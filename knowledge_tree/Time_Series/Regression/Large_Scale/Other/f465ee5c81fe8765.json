@@ -1,0 +1,103 @@
+{
+  "id": "f465ee5c81fe8765",
+  "meta_tags": [
+    "parallelism",
+    "sharded_data",
+    "throughput"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Regression",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Time_Series/Regression/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Embarrassingly-parallel per-group feature computation",
+    "problem_type": "Large-scale feature engineering where raw data are partitioned by entity/file and computing aggregates serially is too slow",
+    "applicability": "Works well when data naturally splits by independent groups (user_id, device_id, symbol_id, session_id, file shards). Compute features per shard in parallel (joblib/dask/spark), concatenate results, and join back to labels by a stable key.",
+    "risk_warning": "Parallel I/O can bottleneck on shared disks; memory pressure spikes when concatenating; ensure deterministic feature generation and consistent schema across shards.",
+    "expected_improvement": "Often enables 2-10x faster iteration time, indirectly improving model quality by allowing more experimentation",
+    "conditions": {
+      "max_samples": 50000000,
+      "min_samples": 50000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.4,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "When features can be computed independently per group/shard, parallelizing extraction drastically reduces wall-clock time and improves iteration speed."
+    },
+    "metric_impact": {
+      "primary_metrics": [],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "compute_cost"
+      ],
+      "trade_off_description": "Higher instantaneous CPU/RAM usage; possible I/O contention.",
+      "expected_improvement": "Indirect: faster iteration often yields better final score due to more feature/model tuning cycles"
+    },
+    "code_stages": [
+      "data_loading",
+      "feature_engineering",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "engineering",
+      "iteration_speed"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "joblib"
+    ],
+    "code_snippet": "from joblib import Parallel, delayed\nimport pandas as pd\n\ndef extract_features_for_entity(entity_id, split):\n    raw = load_partition(split=split, entity_id=entity_id)  # user-implemented\n    feats = (raw.groupby(\"segment_id\")\n               .agg({\"signal1\": [\"mean\", \"std\"], \"signal2\": [\"sum\"]}))\n    feats.columns = [\"_\".join(c) for c in feats.columns]\n    feats = feats.reset_index()\n    feats[\"join_key\"] = feats[\"segment_id\"].map(lambda s: f\"{entity_id}-{s}\")\n    return feats.drop(columns=[\"segment_id\"])\n\ndef build_feature_table(base_df, split, n_jobs=-1):\n    entity_ids = base_df[\"entity_id\"].unique().tolist()\n    parts = Parallel(n_jobs=n_jobs)(\n        delayed(extract_features_for_entity)(eid, split) for eid in entity_ids\n    )\n    return pd.concat(parts, ignore_index=True)\n\n# features_train = build_feature_table(base_train, split=\"train\")\n# train_model = base_train.merge(features_train, on=\"join_key\", how=\"left\")",
+    "usage_example": "train_model = base_train.merge(build_feature_table(base_train, split=\"train\", n_jobs=-1), on=\"join_key\", how=\"left\")",
+    "integration_notes": "Fits in the pipeline after loading the base label/index table and before model training. It is the main feature_engineering step, often followed by optional global aggregations (per-entity/per-segment context), then light preprocessing (dtype fixes, missing value handling), then standard tabular modeling.",
+    "strategy_description": "This strategy scales preprocessing by extracting features independently for each entity (e.g., device, user, asset) in parallel, then concatenates and merges the resulting per-entity feature tables into a single modeling dataset. It works by reducing memory pressure and wall-clock time: each entity’s raw time-series can be processed as a smaller, cache-friendly unit, while parallelism exploits multi-core CPUs. The final merge uses a stable key (entity_id + time/window id) so downstream modeling remains standard tabular regression/classification.",
+    "pseudocode": "1. Load base train/test tables containing keys: entity_id, segment_id (or time/window id), and target (train only)\n2. Define feature_extractor(raw_df):\n   a. Compute derived signals (e.g., returns/diffs/spreads/ratios)\n   b. For each segment_id, aggregate signals into summary stats (mean/std/sum/min/max/quantiles)\n   c. Optionally repeat aggregations for multiple sub-windows (e.g., last N seconds) and suffix feature names\n   d. Build join_key = f\"{entity_id}-{segment_id}\" (or equivalent composite key)\n   e. Return feature_table with join_key + engineered features\n3. Define process_one_entity(entity_id, split):\n   a. Read raw data partition for this entity_id (split=train/test)\n   b. features = feature_extractor(raw_partition)\n   c. Return features\n4. Run parallel extraction:\n   a. entity_ids = unique entity_id values in base split\n   b. feature_tables = Parallel(n_jobs)(process_one_entity(eid, split) for eid in entity_ids)\n   c. all_features = concat(feature_tables)\n5. Merge into modeling tables:\n   a. train_model = base_train merge all_features on join_key\n   b. test_model  = base_test  merge all_features on join_key\n6. (Optional) Add global context features:\n   a. Compute per-entity aggregates across segments and merge back\n   b. Compute per-segment aggregates across entities and merge back\n7. Continue with standard preprocessing (typing/categorical handling/imputation) and model training",
+    "key_parameters": {
+      "entity_id_col": "Column that defines independent partitions for parallel processing; should have moderate-to-high cardinality (e.g., 10s–1000s unique values).",
+      "segment_id_col": "Column defining the aggregation unit (time window/session/bucket); features are grouped to this level.",
+      "join_key_design": "How you uniquely identify rows for merging (composite key or multi-column join). Must be unique per entity+segment.",
+      "n_jobs": "Parallel workers; typically -1 for all cores, or set to CPU_count-1 to leave headroom.",
+      "backend": "Parallel backend (process-based vs thread-based). Prefer processes when heavy pandas/numpy CPU work; threads when I/O bound.",
+      "chunking_strategy": "How many entities per task; batch small entities together to reduce overhead if many tiny partitions.",
+      "window_definitions": "List of sub-window filters (e.g., last 10%, last N seconds, recent K events); 0–5 windows is common to limit feature explosion.",
+      "aggregation_set": "Which summary stats to compute (mean/std/sum/min/max/quantiles/count/unique); start small and expand if needed.",
+      "feature_naming_convention": "Prefix/suffix scheme to avoid collisions when merging multi-window or multi-source features.",
+      "memory_mode": "Whether to downcast dtypes, drop intermediates, and/or write intermediate per-entity features to disk to avoid RAM spikes."
+    },
+    "when_to_use": "Use when you have large raw data that naturally partitions by an entity key and you need aggregated/tabular features per entity-time segment (common in time-series regression/classification). Especially effective when raw partitions are stored separately or can be filtered quickly, and when feature engineering is CPU-heavy (groupby/aggregations). Works well when entities are mostly independent and can be processed without cross-entity joins until after feature extraction.",
+    "when_not_to_use": "Avoid when features require interactions across entities during extraction (e.g., cross-sectional ranks at each timestamp) unless you add a later global feature pass. Also avoid if the dataset is small (parallel overhead dominates), if the storage format makes per-entity reads extremely expensive (high seek cost without partitioning), or if the number of entities is so large and tiny that task scheduling overhead outweighs compute (unless you batch/chunk entities).",
+    "example_impact": "Not reported in the source notebook (no before/after runtime or metric delta provided)."
+  },
+  "source": {
+    "notebook_id": "19044962",
+    "notebook_title": "[Optiver] LGB With Optimized Params",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/felipefonte99_optiver-lgb-with-optimized-params/optiver-lgb-with-optimized-params.ipynb",
+    "competition": "Optiver Realized Volatility Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:58:16.227455",
+  "version": "3.0"
+}

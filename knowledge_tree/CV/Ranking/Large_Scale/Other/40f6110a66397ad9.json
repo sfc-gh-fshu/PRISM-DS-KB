@@ -1,0 +1,107 @@
+{
+  "id": "40f6110a66397ad9",
+  "meta_tags": [
+    "caching",
+    "parallelism",
+    "throughput_optimization"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Ranking",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Ranking/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Compute-aware inference engineering (feature caching + parallel stage execution)",
+    "problem_type": "Inference-time bottlenecks from repeated computation of expensive per-item features and serial execution of independent steps",
+    "applicability": "Works well when the pipeline repeatedly uses the same per-item features across many pair evaluations (e.g., keypoints/descriptors, embeddings) and when stages can be decoupled (feature extraction vs pair scoring vs downstream optimization)",
+    "risk_warning": "GPU memory pressure and cache invalidation issues; concurrency can cause oversubscription and slowdowns; needs careful resource limits (workers, batch sizes) and deterministic file I/O",
+    "expected_improvement": "1.5-5x speedup; can indirectly improve score by enabling stronger models or more pairs within fixed runtime",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 50,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Precompute and cache per-item features once (preferably on GPU/fast storage) and reuse for all pair computations; overlap/parallelize independent steps with controlled worker counts."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "More aggressive settings enabled by speedups can increase false positives if not re-tuned",
+      "expected_improvement": "Usually improves runtime, enabling better quality settings (more pairs, higher resolution, stronger models)"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "fast",
+      "scalable",
+      "engineering"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "concurrent.futures",
+      "h5py (optional for disk cache)",
+      "gc (Python stdlib)"
+    ],
+    "code_snippet": "from concurrent.futures import ProcessPoolExecutor\nimport os\n\ndef extract_features(item):\n    # expensive per-item inference\n    return feature_model(item)\n\ndef score_pair(fi, fj):\n    return matcher(fi, fj)\n\ndef run_group(item_list, candidate_pairs, cache_path=None):\n    cache = {}\n    # (optional) load cache from disk\n    if cache_path and os.path.exists(cache_path):\n        cache.update(load_cache(cache_path))\n\n    for item_id, item in item_list:\n        if item_id not in cache:\n            cache[item_id] = extract_features(item)\n\n    results = []\n    for i, j in candidate_pairs:\n        if i in cache and j in cache:\n            results.append(((i, j), score_pair(cache[i], cache[j])))\n\n    if cache_path:\n        save_cache(cache, cache_path)\n    return results\n\ndef parallel_pipeline(groups):\n    with ProcessPoolExecutor(max_workers=NUM_WORKERS) as ex:\n        futures = [ex.submit(run_group, g.items, g.pairs, g.cache_path) for g in groups]\n    return [f.result() for f in futures]\n",
+    "usage_example": "results_by_group = parallel_pipeline(grouped_work_units)",
+    "integration_notes": "Fits in inference + post-processing stages of matching/ranking pipelines: cache immediately after per-item feature extraction (before any pairwise scoring), and parallelize across independent shards/groups or stages. Candidate shortlisting should run before expensive pairwise scoring to reduce the number of pairs that consume cached features.",
+    "strategy_description": "Cache expensive, reusable intermediate features per item (e.g., keypoints/descriptors per image, embeddings per document) so pairwise or downstream computations reuse them instead of recomputing. Then parallelize independent pipeline stages (or independent groups of items) to overlap CPU-heavy work (I/O, geometry checks, post-processing) with GPU-heavy inference, maximizing throughput under strict time limits. This works because many matching/ranking pipelines repeatedly access the same per-item features across many pair evaluations, and stage-level parallelism reduces idle hardware time.",
+    "pseudocode": "1. Define pipeline stages:\n   a) shortlist_candidates(items)  # cheap global features / ANN\n   b) extract_features(item) -> features  # expensive per-item compute\n   c) score_pair(features_i, features_j) -> matches/similarity\n   d) post_process(pair_scores) -> final outputs\n\n2. Build a feature cache keyed by item_id:\n   - cache[item_id] = extracted features (on CPU or GPU, depending on memory)\n\n3. Precompute or lazily compute per-item features:\n   For each item in items:\n     if item_id not in cache:\n        cache[item_id] = extract_features(item)\n\n4. Generate candidate pairs (or candidate lists per query):\n   candidate_pairs = shortlist_candidates(items)\n\n5. Parallelize independent work:\n   - Choose parallel unit: per-group/per-scene/per-batch of pairs\n   - Use process pool for CPU-heavy stages; use a single GPU worker (or controlled number) for GPU inference\n\n6. Pairwise scoring reusing cache:\n   For each (i, j) in candidate_pairs:\n     Fi = cache[i]\n     Fj = cache[j]\n     s_ij = score_pair(Fi, Fj)\n     store s_ij\n\n7. Optionally write intermediate results to disk (HDF5/NPZ/LMDB) to cap RAM and enable restarts:\n   - save cache after extraction\n   - save pair scores after scoring\n\n8. Post-process results (filtering, merging, deduping, geometric verification, aggregation):\n   final = post_process(all_pair_scores)\n\n9. Cleanup aggressively in long pipelines:\n   - free GPU tensors, clear caches, trigger GC between large stages/batches",
+    "key_parameters": {
+      "cache_scope": "What gets cached (e.g., per-item keypoints+descriptors, per-item embeddings). Recommended: cache the most expensive per-item computations reused across many pairs.",
+      "cache_backend": "In-memory dict vs. disk-backed store (HDF5/LMDB/NPZ). Use in-memory for small/medium N; use disk for large N or restartability.",
+      "cache_device": "Store cached tensors on GPU for fastest matching but higher VRAM use; store on CPU (or mixed) when VRAM is limited.",
+      "max_items_per_batch": "Batch size for feature extraction or matching. Tune to GPU memory; typical: 1–32 depending on model and resolution.",
+      "num_workers_cpu": "Process/thread pool size for CPU-heavy work (I/O, verification, serialization). Typical: 2–(physical_cores-1).",
+      "gpu_worker_count": "Number of concurrent GPU inference streams/workers. Usually 1 per GPU; increase cautiously only if model is small and GPU underutilized.",
+      "candidate_shortlist_size": "How many candidates per query (or total pairs) to evaluate. Larger improves recall but increases runtime; choose to fit time budget.",
+      "serialization_format": "Feature/match storage format (HDF5/NPZ/Parquet). Prefer chunked/append-friendly formats for large outputs.",
+      "min_score_or_min_matches": "Early-exit threshold to skip weak pairs quickly. Tune to avoid wasting time on low-quality pairs.",
+      "stage_overlap_policy": "Whether to overlap stages (e.g., start CPU post-processing while GPU continues extracting). Use when stages are independent and thread-safe."
+    },
+    "when_to_use": "Effective when (1) per-item feature extraction is expensive and reused across many pairwise comparisons, (2) the pipeline has clear independent stages (GPU inference vs CPU verification/post-processing), (3) there is a hard wall-clock limit, and (4) the workload can be partitioned into independent groups (e.g., scenes, shards, query batches).",
+    "when_not_to_use": "Avoid when (1) each item is used only once (no reuse, caching adds overhead), (2) memory is extremely constrained and disk I/O would dominate, (3) the pipeline is dominated by a single non-parallelizable bottleneck, or (4) results depend on global state that prevents safe parallel execution (e.g., shared mutable models without proper synchronization).",
+    "example_impact": "Not quantified numerically in the source notebook; described as a speed-up via CUDA caching of keypoints/descriptors and parallel execution of matching and reconstruction."
+  },
+  "source": {
+    "notebook_id": "55877926",
+    "notebook_title": "IMC-2024-Multi models pipeline",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/motono0223_imc-2024-multi-models-pipeline/imc-2024-multi-models-pipeline.ipynb",
+    "competition": "Image Matching Challenge 2024 - Hexathlon",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:58:54.021006",
+  "version": "3.0"
+}

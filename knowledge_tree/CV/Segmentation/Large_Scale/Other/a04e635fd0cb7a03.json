@@ -1,0 +1,109 @@
+{
+  "id": "a04e635fd0cb7a03",
+  "meta_tags": [
+    "shape_normalization",
+    "label_alignment",
+    "robust_io"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Segmentation/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Canonical image+mask loader with shape normalization",
+    "problem_type": "Segmentation pipelines where images come in inconsistent tensor layouts/sizes (e.g., multi-page TIFFs, channel-first vs channel-last) and labels require precise pixel alignment",
+    "applicability": "Works well when datasets include large microscopy/remote-sensing images, multiple storage formats, or varying dimensions; especially important when masks are encoded separately (RLE/polygons) and must be rasterized consistently",
+    "risk_warning": "Silent transpose/reshape mistakes can destroy training; resizing masks with wrong interpolation can corrupt labels; large TIFFs can exceed memory if loaded naively",
+    "expected_improvement": "Often prevents catastrophic metric loss; commonly 5-30% relative improvement vs misaligned/incorrect mask decoding (or turns a non-working pipeline into a working one)",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "unet",
+        "deeplabv3",
+        "segformer",
+        "maskrcnn"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Create a single source of truth for reading images, fixing channel/layout, decoding labels, optional downscaling, and returning consistently shaped tensors."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "iou",
+        "dice"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "More up-front engineering and added checks can slightly increase preprocessing time",
+      "expected_improvement": "Large gains when label/image alignment bugs exist; otherwise modest stability gains"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "validation"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "bug_prevention",
+      "reproducible"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "opencv-python (or PIL/skimage for resizing)",
+      "an image reader appropriate to your formats (e.g., tifffile, pillow, rasterio)"
+    ],
+    "code_snippet": "import numpy as np\nimport cv2\n\ndef _to_hwc(img):\n    img = np.squeeze(img)\n    if img.ndim == 2:  # HW\n        img = img[..., None]\n    elif img.ndim == 3 and img.shape[0] in (1, 3, 4) and img.shape[0] < img.shape[-1]:\n        img = np.transpose(img, (1, 2, 0))  # CHW->HWC\n    if img.ndim != 3:\n        raise ValueError(f\"Unexpected image ndim: {img.ndim}\")\n    return img\n\ndef resize_pair(img_hwc, mask_hw, scale):\n    h, w = mask_hw.shape\n    new_size = (int(w / scale), int(h / scale))  # (W,H) for cv2\n    img2 = cv2.resize(img_hwc, new_size, interpolation=cv2.INTER_AREA)\n    m2 = cv2.resize(mask_hw, new_size, interpolation=cv2.INTER_NEAREST)\n    m2 = (m2 > 0).astype(mask_hw.dtype)\n    return img2, m2\n\ndef load_and_align(read_fn, decode_fn, sample_id, scale=None):\n    img = _to_hwc(read_fn(sample_id))\n    mask = decode_fn(sample_id, target_hw=img.shape[:2])\n    assert mask.shape == img.shape[:2]\n    if scale is not None:\n        img, mask = resize_pair(img, mask, scale)\n    return img, mask\n",
+    "usage_example": "img, mask = load_and_align(read_fn=read_image_from_disk, decode_fn=decode_annotation_to_mask, sample_id=some_id, scale=4)",
+    "integration_notes": "Fits at the very start of the CV pipeline: data_loading (read/normalize) → data_preprocessing (resize/convert dtype/normalize) → validation (shape/assert/overlay checks) → augmentation → batching/collation → model. Keep all geometric transforms centralized so the same transform is applied to image and mask.",
+    "strategy_description": "Create a small set of I/O utilities that (1) read images from disk, (2) normalize heterogeneous tensor layouts into a single canonical shape, and (3) decode/transform annotations so they are pixel-aligned with the returned image array. This works because many segmentation pipelines fail silently due to inconsistent channel ordering, singleton dimensions, or mismatched width/height conventions; enforcing a canonical representation at load time prevents downstream augmentation, batching, and metric code from operating on misaligned data. Add optional resizing/downscaling that applies identically to both image and mask so quick EDA and prototyping are safe and consistent.",
+    "pseudocode": "1. Define CANONICAL_IMAGE_LAYOUT = HWC (or CHW) and CANONICAL_MASK_LAYOUT = HW.\n2. Implement decode_annotation(annotation, target_shape_hw):\n   a. Create empty mask of size (H*W)\n   b. Decode annotation encoding into flat indices (format depends on dataset: RLE/polygons)\n   c. Fill mask indices with 1s\n   d. Reshape to (H, W) using the correct convention (watch transpose requirements)\n3. Implement normalize_image_tensor(img):\n   a. If img has extra singleton dims, squeeze them\n   b. If channels appear first (C,H,W) or as a stack (e.g., (1,C,H,W)), transpose to HWC\n   c. If grayscale, expand to HWC with C=1 (or repeat to 3 channels if model requires)\n   d. Ensure dtype is consistent (e.g., uint8/float32) and value range policy is explicit\n4. Implement load_image_and_mask(sample_id, scale_factor=None):\n   a. img_raw = read_from_disk(sample_id)\n   b. img = normalize_image_tensor(img_raw)\n   c. mask = decode_annotation(annotation_for_id(sample_id), target_shape_hw=(img.H, img.W))\n   d. Assert mask.shape == (img.H, img.W)\n   e. If scale_factor provided:\n      i. Resize img with interpolation suitable for images\n      ii. Resize mask with nearest-neighbor interpolation\n      iii. Re-assert alignment and binary mask invariants\n   f. Return img, mask\n5. Implement load_image_only(sample_id, scale_factor=None) similarly for test/inference.\n6. Add validation helpers:\n   a. Log/record shapes before/after normalization\n   b. Randomly overlay mask on image for a few samples\n   c. Add asserts: finite values, expected ndim, channel count policy, mask is {0,1} (or integer labels).",
+    "key_parameters": {
+      "canonical_layout": "Target tensor layout for images (\"HWC\" or \"CHW\"); choose to match your augmentation/model stack. Common: HWC for OpenCV/albumentations, CHW for PyTorch.",
+      "squeeze_singletons": "Whether to remove singleton dimensions on load (true/false). Usually true for TIFF/medical formats that store extra dims.",
+      "channel_policy": "How to handle grayscale or unusual channel counts: {\"keep_1ch\", \"repeat_to_3ch\", \"drop_extra\", \"select_channels\"}.",
+      "annotation_format": "Encoding type to decode (e.g., RLE, polygons, label PNG). Must be decoded into a mask matching (H,W).",
+      "resize_scale_factor": "Optional integer/float downscale for fast EDA (e.g., 2–32). Must apply identically to image and mask.",
+      "image_resize_interpolation": "Interpolation for images (e.g., bilinear/area). Use area for downscaling to preserve detail.",
+      "mask_resize_interpolation": "Interpolation for masks (nearest-neighbor only) to preserve class labels.",
+      "dtype_image": "Output image dtype (e.g., uint8 or float32). If float32, define normalization (0–1 or mean/std).",
+      "dtype_mask": "Mask dtype (e.g., uint8/int64). For binary masks keep uint8; for multi-class, use integer labels.",
+      "sanity_check_rate": "How often to run expensive overlay/assert validations (e.g., every N samples or first K samples)."
+    },
+    "when_to_use": "Use for segmentation (and detection/keypoints) when images come from heterogeneous sources (TIFF stacks, medical scanners, mixed channel orders), when annotations are encoded (RLE/polygons) and must be decoded into pixel masks, or whenever you use multiple libraries with different layout conventions (OpenCV vs PIL vs PyTorch). Especially valuable on large images where early downscaling/tiling is common and alignment bugs are costly.",
+    "when_not_to_use": "Avoid spending effort on this if the dataset is already standardized (all images same ndim/layout, masks stored as aligned raster files) and you have strong end-to-end tests. Also avoid resizing masks with non-nearest interpolation, or applying any geometric transform to the image without applying the identical transform to the mask/labels.",
+    "example_impact": "Not quantified in the source notebook (EDA notebook; no model metrics reported)."
+  },
+  "source": {
+    "notebook_id": "12923126",
+    "notebook_title": "HuBMAP - Exploratory Data Analysis",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/ihelon_hubmap-exploratory-data-analysis/hubmap-exploratory-data-analysis.ipynb",
+    "competition": "HuBMAP - Hacking the Kidney",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:13:14.990549",
+  "version": "3.0"
+}

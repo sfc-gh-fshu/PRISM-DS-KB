@@ -1,0 +1,110 @@
+{
+  "id": "621070737c2236b4",
+  "meta_tags": [
+    "constraint_imputation",
+    "entity_consistency",
+    "hierarchical_fallback"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Missing_Values",
+    "solution_family": "Imputation",
+    "path": "Tabular/Classification/Missing_Values/Imputation"
+  },
+  "preview_card": {
+    "method_name": "Relational (constraint-driven) imputation",
+    "problem_type": "Non-random missing values in mixed-type tabular data where records have implicit relational structure (groups, households, sessions, accounts)",
+    "applicability": "Works well when the dataset contains identifiers that induce near-deterministic constraints (e.g., members of the same group share attributes) or strong conditional dependencies that can be validated empirically via joint distributions",
+    "risk_warning": "Can leak information if the relational key is derived from the target or post-outcome data; may encode spurious correlations and overfit if rules are too granular; requires careful validation that constraints hold in training data (and ideally in both train+test without using labels).",
+    "expected_improvement": "0.5-2.5% accuracy/AUC improvement",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": 10,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.3,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost",
+        "catboost",
+        "logistic_regression",
+        "random_forest"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Derive high-confidence imputation rules by checking whether a candidate key (group/entity id) implies single-valued attributes; apply rules first, then fall back to coarse conditional modes/medians, then finally to explicit 'unknown' categories."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "If rules are wrong for a small subset, can introduce systematic bias and reduce precision for those segments.",
+      "expected_improvement": "More stable generalization via reduced noise from missingness; typically 0.5-2.5% uplift in accuracy/AUC when missingness is widespread but structured"
+    },
+    "code_stages": [
+      "eda",
+      "feature_engineering",
+      "data_cleaning",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "interpretable",
+      "works_with_mixed_types"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy"
+    ],
+    "code_snippet": "import pandas as pd\nimport numpy as np\n\nclass RelationalImputer:\n    def __init__(self, group_keys, min_group_size=2, strategy_cat='mode', strategy_num='median'):\n        self.group_keys = group_keys\n        self.min_group_size = min_group_size\n        self.strategy_cat = strategy_cat\n        self.strategy_num = strategy_num\n        self.maps_ = {}  # (key, feature) -> mapping\n        self.global_ = {}  # feature -> fill\n\n    def fit(self, X):\n        X = X.copy()\n        for f in X.columns:\n            if X[f].dtype == 'object':\n                self.global_[f] = X[f].mode(dropna=True).iloc[0] if X[f].notna().any() else None\n            else:\n                self.global_[f] = X[f].median(skipna=True)\n            for k in self.group_keys:\n                g = X[[k, f]].dropna()\n                if g.empty: \n                    continue\n                if X[f].dtype == 'object':\n                    counts = g.groupby([k, f]).size().unstack(fill_value=0)\n                    mapping = counts.idxmax(axis=1)\n                    support = counts.max(axis=1)\n                else:\n                    mapping = g.groupby(k)[f].median()\n                    support = g.groupby(k)[f].size()\n                self.maps_[(k, f)] = (mapping, support)\n        return self\n\n    def transform(self, X):\n        X = X.copy()\n        for f in X.columns:\n            for k in self.group_keys:\n                if (k, f) not in self.maps_:\n                    continue\n                mapping, support = self.maps_[(k, f)]\n                idx = X.index[X[f].isna() & X[k].notna()]\n                ok = X.loc[idx, k].map(support).fillna(0) >= self.min_group_size\n                idx_ok = idx[ok.values]\n                X.loc[idx_ok, f] = X.loc[idx_ok, k].map(mapping)\n            X[f] = X[f].fillna(self.global_.get(f, np.nan))\n        return X",
+    "usage_example": "X_train_imp = RelationalImputer(group_keys=['entity_id','secondary_id']).fit(X_train).transform(X_train)",
+    "integration_notes": "Place this in the data_cleaning/data_preprocessing stage after parsing/creating stable identifier columns (entity/group keys) and before encoding/scaling. For proper evaluation, fit the imputer on the training split (or within each CV fold) and apply to validation/test to avoid information leakage. This can be combined with a final SimpleImputer as a last-resort fallback.",
+    "strategy_description": "This strategy imputes missing values in tabular data by leveraging relational consistency across entity/group identifiers (e.g., records that belong to the same group, household, account, or device). It works by assuming certain attributes are shared or strongly correlated within these identifiers, so missing entries can be filled using within-group majority/mode/median or hierarchical fallbacks (group → related entity → global). This often outperforms naive global imputation because it preserves real-world structure and reduces noise introduced by population-level statistics.",
+    "pseudocode": "1. Inputs: dataframe df, list group_keys (one or more identifier columns), list target_features_to_impute\n2. Optionally: create derived relational keys (e.g., secondary groupings) from existing identifiers\n3. For each feature f in target_features_to_impute:\n   a. Profile consistency:\n      - For each key in group_keys:\n          i. Build contingency/summary table of key vs values of f (counts for categorical; robust stats for numeric)\n         ii. Compute within-key uniqueness rate (how often a key maps to multiple values)\n        iii. If uniqueness is high, downweight or skip that key for feature f\n   b. Imputation pass (high confidence):\n      - For each key in group_keys ordered from most reliable to least:\n          i. For rows where f is missing and key is not missing:\n             - If f is categorical: fill with within-key mode (optionally require minimum support)\n             - If f is numeric: fill with within-key median/mean (optionally winsorized)\n            - If multiple candidate values tie or confidence too low, leave missing\n   c. Hierarchical/relational fallback:\n      - If multiple keys exist, try secondary keys for remaining missing\n      - Optionally use correlated features to define subgroups for conditional mode/median (e.g., segment by a few stable features)\n   d. Final fallback:\n      - Remaining missing: fill with global mode (categorical) or global median (numeric), or leave missing if model can handle NaNs\n4. Validate:\n   - Recompute missingness; ensure no leakage (compute statistics only on training split/folds)\n   - Check distribution shift pre/post-imputation and monitor downstream CV performance\n5. During cross-validation:\n   - Fit imputation mappings on train fold only; apply to validation fold; repeat",
+    "key_parameters": {
+      "group_keys": "Ordered list of identifier columns used to infer shared values. Put the most reliable/consistent key first (e.g., household_id before broader region_id).",
+      "min_group_size": "Minimum number of non-missing observations within a key required to impute (typical: 2–5). Higher reduces noise but imputes fewer rows.",
+      "uniqueness_threshold": "Maximum allowed number (or rate) of distinct values of a feature within a group to consider it consistent (e.g., <=1 distinct value or distinct_rate <= 0.1).",
+      "categorical_strategy": "How to choose a fill value for categoricals: 'mode', 'majority_vote', or 'probabilistic_mode' (mode is default).",
+      "numeric_strategy": "Statistic for numeric imputation: 'median' (robust default) or 'mean' (use when zeros/outliers make median uninformative).",
+      "tie_breaker": "How to handle mode ties: 'leave_missing', 'global_mode', or 'random_weighted' (leave_missing is safest).",
+      "confidence_rule": "Optional rule such as majority proportion >= p (e.g., 0.6–0.9) to impute only when group consensus is strong.",
+      "fallback_order": "Hierarchy of fallbacks (e.g., primary_group -> secondary_group -> conditional_subgroup -> global).",
+      "cv_safe": "Boolean. If true, compute mappings within each fold only to prevent leakage; recommended true for supervised evaluation."
+    },
+    "when_to_use": "Use when the dataset has meaningful relational identifiers (group/entity IDs) and many features are expected to be constant or strongly clustered within those groups (e.g., shared demographics, shared location attributes, shared device/account properties). Especially effective when missingness is moderate and not completely random, and when groups have enough size to provide reliable within-group statistics.",
+    "when_not_to_use": "Avoid when group identifiers are noisy, randomly assigned, or weakly related to the missing features (high within-group diversity), when most groups are singletons (no within-group signal), or when there is a high risk of target leakage because the identifiers encode outcome information and imputation is fit using full data instead of fold-safe training statistics.",
+    "example_impact": "Not quantified in the source notebook; the author reports that relational/rule-based imputation was used to remove all missing values and was intended to improve model accuracy versus simple global median/mode imputation."
+  },
+  "source": {
+    "notebook_id": "25904913",
+    "notebook_title": "🚀 Spaceship Titanic: A complete guide 🏆",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/samuelcortinhas_spaceship-titanic-a-complete-guide/spaceship-titanic-a-complete-guide.ipynb",
+    "competition": "Spaceship Titanic",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Missing_Values",
+    "High_Cardinality",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:00:47.425589",
+  "version": "3.0"
+}

@@ -1,0 +1,117 @@
+{
+  "id": "7609e9d2542217de",
+  "meta_tags": [
+    "blending",
+    "mlp",
+    "gbdt"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Ensemble",
+    "solution_family": "Blending",
+    "path": "Tabular/Regression/Ensemble/Blending"
+  },
+  "preview_card": {
+    "method_name": "Heterogeneous model blending (GBDT + MLP)",
+    "problem_type": "Tabular regression where nonlinear interactions exist and different model classes capture different parts of the signal",
+    "applicability": "Works well when you have strong engineered/tabular features; GBDTs handle missingness and nonlinearity, while NNs benefit from normalized/gaussianized inputs and can add incremental gains; best when OOF predictions are available to tune blend weights",
+    "risk_warning": "NNs are sensitive to feature scaling and leakage; blending weights chosen on the public leaderboard can overfit—prefer OOF-based optimization; training NNs increases compute and tuning complexity",
+    "expected_improvement": "0.5-2.5% error reduction over best single model when models are sufficiently diverse",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 20000,
+      "max_features": 5000,
+      "min_features": 20,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Train a GBDT on raw/aggregate features; train an MLP on the same features after robust normalization (e.g., quantile-to-normal); linearly blend predictions with weights tuned on out-of-fold performance."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "More compute and failure modes (scaling, early stopping, fold instability)",
+      "expected_improvement": "0.5-2.5% improvement vs. best single model"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "model_definition",
+      "training_loop",
+      "validation",
+      "ensemble",
+      "inference"
+    ],
+    "quick_tags": [
+      "robust",
+      "diversity",
+      "leaderboard_gain"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "lightgbm (or xgboost/catboost)",
+      "tensorflow/keras (or pytorch)"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.model_selection import KFold\nfrom sklearn.preprocessing import QuantileTransformer\nimport lightgbm as lgb\n\ndef blend_gbdt_nn(X, y, X_test, build_nn, metric_fn, n_splits=5):\n    kf = KFold(n_splits=n_splits, shuffle=True, random_state=42)\n    oof_g, oof_n = np.zeros(len(y)), np.zeros(len(y))\n    test_g, test_n = np.zeros(len(X_test)), np.zeros(len(X_test))\n\n    for tr, va in kf.split(X):\n        Xtr, Xva, ytr, yva = X[tr], X[va], y[tr], y[va]\n\n        g = lgb.LGBMRegressor(n_estimators=5000, learning_rate=0.05)\n        g.fit(Xtr, ytr, eval_set=[(Xva, yva)], eval_metric='rmse', callbacks=[lgb.early_stopping(50, verbose=False)])\n        oof_g[va] = g.predict(Xva)\n        test_g += g.predict(X_test) / n_splits\n\n        qt = QuantileTransformer(n_quantiles=min(2000, len(tr)), output_distribution='normal', random_state=42)\n        Xtrn, Xvan, Xten = qt.fit_transform(Xtr), qt.transform(Xva), qt.transform(X_test)\n        nn = build_nn(input_dim=Xtrn.shape[1])\n        nn.fit(Xtrn, ytr, validation_data=(Xvan, yva), epochs=200, batch_size=2048, verbose=0)\n        oof_n[va] = nn.predict(Xvan, verbose=0).ravel()\n        test_n += nn.predict(Xten, verbose=0).ravel() / n_splits\n\n    ws = np.linspace(0, 1, 101)\n    w = ws[np.argmin([metric_fn(y, ww*oof_n + (1-ww)*oof_g) for ww in ws])]\n    return w*test_n + (1-w)*test_g, w",
+    "usage_example": "pred_test, w = blend_gbdt_nn(X_train.values, y.values, X_test.values, build_nn, metric_fn=rmspe, n_splits=5)",
+    "integration_notes": "Use after feature engineering and basic cleaning. Fit all transforms (especially NN normalization) inside each CV fold to avoid leakage. Produce OOF predictions for each model, tune blend weights on OOF, then average fold-wise test predictions and apply the tuned weight for final inference.",
+    "strategy_description": "Train two complementary model families on the same tabular regression task—typically a gradient-boosted decision tree (GBDT) and a feed-forward neural network (FFNN)—then blend their predictions with a weighted average. GBDTs excel at learning non-linear interactions from heterogeneous features with minimal preprocessing, while FFNNs can capture smoother/global patterns when features are robustly normalized. Blending reduces variance and model-family-specific bias, often improving generalization compared to either model alone.",
+    "pseudocode": "1. Split data using K-fold cross-validation (optionally group-based/cluster-based folds to reduce leakage).\n2. Build two feature pipelines:\n   a. Tree pipeline: minimal preprocessing (handle missing/inf, optional categorical handling).\n   b. NN pipeline: robust per-feature normalization (e.g., quantile-to-normal or rank-gauss), then optional scaling.\n3. For each fold:\n   a. Train GBDT on (X_train_tree, y_train) with early stopping on fold validation.\n   b. Save fold GBDT predictions for validation and test.\n   c. Train FFNN on (X_train_nn, y_train):\n      - Use embeddings for high-cardinality categorical features (optional).\n      - Use early stopping + LR scheduling.\n   d. Save fold FFNN predictions for validation and test.\n4. Aggregate across folds:\n   a. oof_tree = concat fold val preds; test_tree = mean fold test preds.\n   b. oof_nn = concat fold val preds; test_nn = mean fold test preds.\n5. Choose blending weights:\n   a. Option 1: fixed weights (e.g., 0.5/0.5).\n   b. Option 2: tune weight w in [0,1] to minimize CV metric on OOF: oof_blend = w*oof_nn + (1-w)*oof_tree.\n6. Final inference:\n   pred_test = w*test_nn + (1-w)*test_tree\n7. (Optional) Calibrate/clip predictions for valid target domain if required by problem definition.",
+    "key_parameters": {
+      "cv_n_splits": "Number of folds for OOF + ensembling; typical 5-10. More folds reduces variance but increases training cost.",
+      "fold_strategy": "How folds are constructed (random KFold, StratifiedKFold for binned targets, GroupKFold by entity/time, or cluster-based folds). Use leakage-safe folds when repeated entities/time dependence exists.",
+      "gbdt_num_boost_round": "Maximum boosting iterations; typical 500-5000 depending on learning_rate and data size. Use early stopping to pick effective iterations.",
+      "gbdt_learning_rate": "Step size; typical 0.01-0.1. Lower needs more trees but can generalize better.",
+      "gbdt_num_leaves_or_max_depth": "Tree complexity control; e.g., max_depth 3-10 or num_leaves 31-2048. Tune to avoid overfitting.",
+      "gbdt_feature_fraction_subsample": "Column/row subsampling; typical 0.5-0.9 to reduce overfitting and increase diversity.",
+      "gbdt_l1_l2_regularization": "Regularization strength; typical 0-10. Helps with noisy/high-dimensional features.",
+      "nn_normalization": "Robust feature transform for NN (QuantileTransformer to normal, rank-gauss, or robust scaler). Recommended when features are heavy-tailed/outlier-prone.",
+      "nn_embedding_dim": "Embedding size for categorical IDs; typical min(50, round(n_unique^0.25)*4) or 8-64.",
+      "nn_hidden_units": "MLP layer sizes; typical 2-5 layers, widths 64-1024 with decreasing pattern (e.g., 256-128-64).",
+      "nn_activation": "Nonlinearity; swish/gelu/relu. Swish/gelu often work well on tabular NNs.",
+      "nn_optimizer_lr": "Initial learning rate; typical 1e-4 to 5e-3 (Adam). Use ReduceLROnPlateau or cosine decay.",
+      "nn_batch_size": "Typically 512-8192 depending on dataset size and hardware; larger can stabilize training with normalized inputs.",
+      "nn_early_stopping_patience": "Stop when val metric plateaus; typical 10-50 epochs.",
+      "blend_weight_w": "Weight for NN in final blend: pred = w*pred_nn + (1-w)*pred_gbdt. Tune on OOF, common range 0.3-0.7.",
+      "metric": "Use the task’s evaluation metric consistently for early stopping and blend tuning (e.g., RMSE/MAE/RMSPE)."
+    },
+    "when_to_use": "Effective for tabular regression with mixed feature types, non-linear interactions, heavy-tailed feature distributions, or when a single model family underfits/overfits. Especially useful when you can afford cross-validation and want a robust improvement via model diversity (trees capture interaction rules; NNs leverage normalized continuous representations).",
+    "when_not_to_use": "Avoid when training budget is tight (two CV-trained models are expensive), when dataset is extremely small (NN may be unstable and blending adds noise), or when strong leakage constraints prevent reliable OOF estimation and weight tuning. Also less useful if one model already dominates (e.g., trees on purely categorical/low-signal data) or if feature preprocessing for NN cannot be made leakage-safe.",
+    "example_impact": "Not reported in the source notebook (no before/after metric values or single-model vs blend comparison provided)."
+  },
+  "source": {
+    "notebook_id": "20133686",
+    "notebook_title": "LGBM & FFNN",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/mayangrui_lgbm-ffnn/lgbm-ffnn.ipynb",
+    "competition": "Optiver Realized Volatility Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Hyperparameter_Tuning"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:16:42.897486",
+  "version": "3.0"
+}

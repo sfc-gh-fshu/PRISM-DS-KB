@@ -1,0 +1,114 @@
+{
+  "id": "3a9137aba8782a01",
+  "meta_tags": [
+    "pretrained_transformers",
+    "token_alignment",
+    "span_decoding"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Small_Dataset",
+    "solution_family": "Neural_Network",
+    "path": "NLP/Question_Answering/Small_Dataset/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "QA-style start/end span head on pretrained transformer",
+    "problem_type": "Extracting an exact text span from a short-to-medium input where the output must be a substring of the input",
+    "applicability": "Works well when labels can be represented as contiguous spans and you can align character-level annotations to token indices; especially effective with limited labeled data due to transfer learning",
+    "risk_warning": "Span alignment can be brittle (tokenization/whitespace/punctuation); if the true answer is sometimes non-contiguous or not present verbatim, performance degrades; can predict invalid spans (start > end) unless constrained",
+    "expected_improvement": "5-20% relative improvement over non-span generative or classification formulations on exact-match-style metrics",
+    "conditions": {
+      "max_samples": 500000,
+      "min_samples": 200,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 4.0,
+      "compatible_models": [
+        "transformer_encoder"
+      ],
+      "incompatible_models": [
+        "pure_tree_based",
+        "pure_linear_model"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a pretrained encoder and predict token start/end distributions; decode the span back to text with the same tokenizer."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "exact_match",
+        "token_f1",
+        "jaccard"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Higher compute and memory footprint; slower training/inference than classical models",
+      "expected_improvement": "Often +0.02 to +0.08 absolute on overlap-style metrics versus weaker baselines"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "model_definition",
+      "training_loop",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "transfer_learning",
+      "span_extraction",
+      "high_accuracy"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "tensorflow",
+      "transformers",
+      "tokenizers",
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "def train_span_qa(texts, span_texts, conditions=None, model_name='roberta-base', max_len=128):\n    tok = AutoTokenizer.from_pretrained(model_name, use_fast=True)\n    def encode(t, cond):\n        q = cond if cond is not None else ''\n        return tok(q, t, truncation=True, padding='max_length', max_length=max_len,\n                   return_offsets_mapping=True, return_tensors='tf')\n\n    # Build start/end labels from offsets (sketch)\n    X_ids, X_mask, y_s, y_e = [], [], [], []\n    for i, t in enumerate(texts):\n        enc = encode(t, conditions[i] if conditions is not None else None)\n        offsets = enc['offset_mapping'][0].numpy().tolist()\n        s_idx, e_idx = span_to_token_indices(t, span_texts[i], offsets)  # user-implemented\n        X_ids.append(enc['input_ids'][0]); X_mask.append(enc['attention_mask'][0])\n        y_s.append(tf.one_hot(s_idx, max_len)); y_e.append(tf.one_hot(e_idx, max_len))\n\n    base = TFAutoModel.from_pretrained(model_name)\n    ids = tf.keras.Input((max_len,), dtype=tf.int32)\n    mask = tf.keras.Input((max_len,), dtype=tf.int32)\n    seq = base(ids, attention_mask=mask)[0]\n    start = tf.keras.layers.Dense(1)(seq); start = tf.squeeze(start, -1); start = tf.nn.softmax(start)\n    end = tf.keras.layers.Dense(1)(seq);   end   = tf.squeeze(end, -1);   end   = tf.nn.softmax(end)\n    m = tf.keras.Model([ids, mask], [start, end])\n    m.compile(optimizer=tf.keras.optimizers.Adam(3e-5), loss='categorical_crossentropy')\n    m.fit([tf.stack(X_ids), tf.stack(X_mask)], [tf.stack(y_s), tf.stack(y_e)], epochs=3, batch_size=32)\n    return m, tok",
+    "usage_example": "model, tokenizer = train_span_qa(X_text, y_span_text, conditions=X_condition, model_name='roberta-base', max_len=128)",
+    "integration_notes": "Fits after text cleaning/normalization and tokenization, and before downstream decoding/post-processing. Requires an offset-mapping-capable tokenizer to convert span supervision into token start/end targets; post-processing decodes predicted token boundaries back to a substring and applies fallback heuristics when boundaries are invalid.",
+    "strategy_description": "Reformulate extractive span selection as a question-answering (QA) problem by predicting the start and end token positions of the target substring within a tokenized input sequence. A pretrained transformer encoder provides contextual token embeddings, and two lightweight heads output probability distributions over positions for start and end, enabling robust learning even on small datasets via transfer learning. This works because span extraction aligns naturally with token-level boundary prediction and transformers encode rich context that helps disambiguate boundaries.",
+    "pseudocode": "1. Load raw examples: each has (full_text, optional_aux_context, target_span_text or boundary labels).\n2. Normalize whitespace/casing consistently for both full_text and target_span_text.\n3. For each example:\n   a. Compute character-level mask of the target span within full_text (if only target text is given).\n   b. Tokenize full_text with an offset-mapping (token -> character start/end).\n   c. Convert character-level mask to token-level indices: tokens whose offsets overlap the masked chars.\n   d. Build model inputs: [special_tokens] + token_ids(full_text) + [special_tokens] + optional_condition_tokens + [special_tokens].\n   e. Create one-hot labels for start_position and end_position over MAX_LEN (or integer indices).\n   f. Create attention_mask (1 for real tokens, 0 for padding).\n4. Split data with (stratified) K-fold if labels/conditions are imbalanced.\n5. For each fold:\n   a. Initialize pretrained transformer encoder.\n   b. Add two heads over sequence outputs: start_logits = head(sequence_output), end_logits = head(sequence_output).\n   c. Train with cross-entropy loss for start and end (sum or average).\n   d. Save best weights by validation loss.\n   e. Predict on validation and test; average test predictions across folds.\n6. Inference per example:\n   a. start = argmax(start_probs), end = argmax(end_probs).\n   b. If start > end, fall back to a safe heuristic (e.g., return full_text or condition-dependent default).\n   c. Decode tokens between [start, end] back to text and clean up whitespace.\n7. Evaluate with an overlap metric (e.g., token-level Jaccard) on validation.",
+    "key_parameters": {
+      "MAX_LEN": "Maximum token sequence length (typical 64–192). Must fit GPU/TPU memory; too small truncates spans, too large wastes compute.",
+      "pretrained_model_name_or_path": "Which transformer encoder to use (e.g., RoBERTa/BERT/DeBERTa). Choose based on language/domain and budget.",
+      "learning_rate": "Fine-tuning LR (typically 1e-5 to 5e-5). Smaller for larger models or very small datasets.",
+      "batch_size": "Typically 8–64 depending on memory; increase with gradient accumulation if needed.",
+      "epochs": "Commonly 2–5 for small datasets; use early stopping/checkpointing to prevent overfit.",
+      "dropout_rate": "Head dropout (0.0–0.3) to regularize small datasets.",
+      "span_labeling_method": "How to map target to boundaries: exact substring search + offsets, or direct boundary annotations if available.",
+      "loss_type": "Categorical cross-entropy with one-hot targets, or sparse cross-entropy with integer indices; can also add joint constraints/regularization.",
+      "folding_strategy": "K-fold count (typically 5) and whether to stratify by a condition label to reduce variance."
+    },
+    "when_to_use": "Use for extractive NLP tasks where the output is a contiguous substring/span of the input (e.g., evidence extraction, answer extraction, highlight selection), especially with limited labeled data and when pretrained transformers are available. Works well when spans are mostly short-to-medium and tokenization offsets can be computed reliably.",
+    "when_not_to_use": "Avoid when the desired output is not a contiguous span (abstractive generation), when the text is so long that truncation frequently removes the answer (unless you implement sliding windows), or when labels are noisy/ambiguous such that a single start/end boundary is ill-defined. Also less suitable if tokenization/offset alignment is unreliable (heavy normalization mismatches) without careful preprocessing.",
+    "example_impact": "Leaderboard score reported: 0.705 (span-extraction metric in the source notebook)."
+  },
+  "source": {
+    "notebook_id": "8916215",
+    "notebook_title": "TensorFlow roBERTa - [0.705]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/cdeotte_tensorflow-roberta-0-705/tensorflow-roberta-0-705.ipynb",
+    "competition": "Tweet Sentiment Extraction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Small_Dataset",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:14:25.861540",
+  "version": "3.0"
+}

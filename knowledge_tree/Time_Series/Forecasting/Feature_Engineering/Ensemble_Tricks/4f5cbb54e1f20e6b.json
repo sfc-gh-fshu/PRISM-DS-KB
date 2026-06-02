@@ -1,0 +1,106 @@
+{
+  "id": "4f5cbb54e1f20e6b",
+  "meta_tags": [
+    "per_group_models",
+    "weighted_metric",
+    "oof_aggregation"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Ensemble_Tricks",
+    "path": "Time_Series/Forecasting/Feature_Engineering/Ensemble_Tricks"
+  },
+  "preview_card": {
+    "method_name": "Per-entity specialized models with metric-consistent aggregation",
+    "problem_type": "Heterogeneous multi-entity forecasting where different entities have different dynamics and the evaluation metric is a weighted aggregate",
+    "applicability": "Works well when the dataset contains multiple related time series (assets, stores, sensors, users) with different noise levels/regimes and the metric aggregates across entities (possibly weighted)",
+    "risk_warning": "Operational complexity (many models), higher training time, and risk of overfitting on small entities; needs consistent feature set and careful CV per entity",
+    "expected_improvement": "Often 1-4% improvement vs a single global model when entity behaviors differ materially; larger if heterogeneity is strong",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 20000,
+      "max_features": null,
+      "min_features": 10,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Fit one model per entity when dynamics differ, compute out-of-fold predictions per entity, and aggregate scores/predictions using the same weighting scheme as the competition metric."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May hurt generalization for low-sample entities; can reduce stability if some entity models are weak",
+      "expected_improvement": "1-4% metric lift when entity heterogeneity is high"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop",
+      "validation"
+    ],
+    "quick_tags": [
+      "multi_entity",
+      "specialization",
+      "metric_aligned"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "lightgbm"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.model_selection import KFold\nimport lightgbm as lgb\n\ndef weighted_corr(y_pred, y_true, w):\n    w = np.asarray(w)\n    y_pred = np.asarray(y_pred); y_true = np.asarray(y_true)\n    w = w / (w.sum() + 1e-12)\n    mp = (w * y_pred).sum(); mt = (w * y_true).sum()\n    vp = (w * (y_pred - mp) ** 2).sum(); vt = (w * (y_true - mt) ** 2).sum()\n    cov = (w * (y_pred - mp) * (y_true - mt)).sum()\n    return cov / (np.sqrt(vp * vt) + 1e-12)\n\ndef fit_per_entity_models(df, time_col, entity_col, target_col, feature_cols, entity_weights, params):\n    all_pred, all_true, all_w = [], [], []\n    for ent, df_e in df.groupby(entity_col):\n        df_e = df_e.dropna(subset=[target_col]).sort_values(time_col)\n        folds = KFold(n_splits=5, shuffle=False)\n        X = df_e[feature_cols].values; y = df_e[target_col].values\n        for tr_idx, va_idx in folds.split(X):\n            dtr = lgb.Dataset(X[tr_idx], y[tr_idx])\n            dva = lgb.Dataset(X[va_idx], y[va_idx])\n            m = lgb.train(params, dtr, valid_sets=[dva], verbose_eval=False)\n            p = m.predict(X[va_idx])\n            all_pred.extend(p); all_true.extend(y[va_idx])\n            all_w.extend([entity_weights.get(ent, 1.0)] * len(va_idx))\n    return weighted_corr(all_pred, all_true, all_w)\n",
+    "usage_example": "score = fit_per_entity_models(df, time_col, entity_col, target_col, feature_cols, entity_weights, lgb_params)",
+    "integration_notes": "Use after feature engineering and preprocessing (including entity-specific missing handling if needed) and before final model selection. Pair with time-aware CV (optionally with an embargo gap) to avoid temporal leakage. Persist models per entity for inference; optionally ensemble across folds by averaging fold models per entity.",
+    "strategy_description": "Train one model per entity/subseries (e.g., per asset, store, sensor, region) instead of a single pooled model, so each model can specialize to that entity’s dynamics and noise patterns. During validation, aggregate out-of-fold predictions across entities and compute a weighted metric that matches the production/competition objective, ensuring the training selection criteria aligns with how performance is actually scored. This often improves robustness when entities differ in scale, regimes, sparsity, or feature-target relationships.",
+    "pseudocode": "1. Inputs: dataframe df with columns: time_col, entity_col, target_col, feature_cols; entity_weights mapping (optional)\n2. Create time-aware CV splits (e.g., rolling/blocked CV with optional embargo gap)\n3. Initialize lists: all_oof_pred, all_oof_true, all_oof_weight\n4. For each entity in unique(df[entity_col]):\n   a. Subset df_e = df where entity_col == entity\n   b. Optionally drop rows with missing target\n   c. For each fold (train_times, val_times) in time_cv_splits(df_e[time_col]):\n       i. Fit model_e_fold on df_e where time_col in train_times using feature_cols\n      ii. Predict on df_e where time_col in val_times; store oof_pred_e and oof_true_e\n     iii. Append predictions/targets to global lists; append corresponding weights (entity weight repeated per row)\n   d. Compute per-entity OOF score for diagnostics\n5. Compute aggregated score:\n   a. If metric is weighted correlation (or any weighted metric), evaluate metric(all_oof_pred, all_oof_true, all_oof_weight)\n   b. Otherwise, compute weighted mean of per-entity scores using entity_weights\n6. Persist trained models per entity (and per fold if using CV ensembles)\n7. At inference: for each entity, load its model(s), predict, and (if needed) average across folds; then concatenate predictions across entities",
+    "key_parameters": {
+      "entity_col": "Column identifying subseries/entity. Must partition data into meaningful groups (e.g., product_id).",
+      "entity_weights": "Weights per entity used in aggregated validation to match the target metric. Use positive floats; if unknown, use uniform weights.",
+      "cv_type": "Time-aware CV scheme (blocked K-fold, rolling window, expanding window). Prefer schemes that respect temporal order.",
+      "n_splits": "Number of CV folds (typical 5–10). More folds increases stability but costs compute.",
+      "embargo_gap": "Time gap between train and validation windows to prevent leakage from overlapping/nearby timestamps (often 0 to several multiples of sampling interval).",
+      "model_type": "Any regressor/classifier suitable for tabular time-series features (e.g., gradient boosting, linear models, neural nets).",
+      "early_stopping": "Enable for boosting models; typical patience 20–200 depending on dataset size/noise.",
+      "min_entity_samples": "Minimum rows per entity to train a dedicated model; below this, consider pooling or hierarchical/partial pooling."
+    },
+    "when_to_use": "When the dataset contains multiple related time series/entities with heterogeneous behavior (different volatility, seasonality, regimes, feature importance, missingness) and the evaluation metric aggregates performance across entities—especially with entity-level weights. Works well when each entity has enough history to fit a dedicated model and when leakage risk exists across close timestamps (benefits from time-aware CV/embargo).",
+    "when_not_to_use": "Avoid when many entities are extremely data-sparse (few observations per entity), when entity dynamics are very similar (a pooled model may generalize better), or when you need strong cross-entity generalization to unseen entities. Also avoid if compute/memory budgets cannot support training many models.",
+    "example_impact": "From the source notebook: reports per-entity OOF correlation scores and a final aggregated weighted correlation (printed as 'weighted corr score'), but no baseline comparison is provided, so a before/after improvement cannot be quantified."
+  },
+  "source": {
+    "notebook_id": "26863718",
+    "notebook_title": "[training] 3rd place solution",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/sugghi_training-3rd-place-solution/training-3rd-place-solution.ipynb",
+    "competition": "G-Research Crypto Forecasting",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T05:57:51.765719",
+  "version": "3.0"
+}

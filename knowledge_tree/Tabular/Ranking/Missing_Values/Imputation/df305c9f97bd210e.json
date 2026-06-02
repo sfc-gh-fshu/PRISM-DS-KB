@@ -1,0 +1,98 @@
+{
+  "id": "df305c9f97bd210e",
+  "meta_tags": [
+    "fallback",
+    "priors",
+    "unseen_categories"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Ranking",
+    "challenge": "Missing_Values",
+    "solution_family": "Imputation",
+    "path": "Tabular/Ranking/Missing_Values/Imputation"
+  },
+  "preview_card": {
+    "method_name": "Hierarchical fallback to global top-K (prior-based imputation)",
+    "problem_type": "Inference-time unseen categories/groups cause missing predictions for group-based models/baselines",
+    "applicability": "When predictions are produced by joining precomputed group statistics (e.g., per category, per segment) and test contains new/unseen groups; common in high-cardinality categoricals",
+    "risk_warning": "Global priors may be overly generic and reduce diversity; if distribution shifts, global top-K can be suboptimal; consider multiple fallback levels (e.g., parent category) when available",
+    "expected_improvement": "Prevents catastrophic failures (null predictions); can improve leaderboard by 0.5-3% by covering tail/unseen groups",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": 1,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Whenever group-based joins can yield nulls at inference, use a principled default based on global (or higher-level) aggregates."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "More generic predictions for unseen groups; may not help if unseen rate is tiny.",
+      "expected_improvement": "Up to full recovery of metric on unseen-group subset; overall +0.5-3% typical when unseen rate is non-trivial"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "robustness",
+      "failsafe",
+      "production_ready"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef fit_group_topk(df_train, group_col, item_col, signal_col=None, k=5, weight=0.1):\n    tmp = df_train.copy()\n    if signal_col is None:\n        tmp[\"_signal\"] = 1.0\n    else:\n        tmp[\"_signal\"] = tmp[signal_col].astype(float)\n\n    # Example relevance: primary signal + weight * (total - primary)\n    g = tmp.groupby([group_col, item_col])[\"_signal\"].agg([\"sum\", \"count\"]).reset_index()\n    g[\"relevance\"] = g[\"sum\"] + weight * (g[\"count\"] - g[\"sum\"])\n\n    topk_by_group = (g.sort_values([group_col, \"relevance\"], ascending=[True, False])\n                      .groupby(group_col)[item_col]\n                      .apply(lambda s: list(s.head(k))))\n\n    global_topk = (g.groupby(item_col)[\"relevance\"].sum().sort_values(ascending=False)\n                    .head(k).index.tolist())\n    return topk_by_group, global_topk\n\ndef predict_with_fallback(df_test, group_col, topk_by_group, global_topk):\n    pred = df_test[group_col].map(topk_by_group)\n    return pred.apply(lambda x: x if isinstance(x, list) else global_topk)\n",
+    "usage_example": "pred_lists = predict_with_fallback(X_test, group_col='group_key', topk_by_group=topk_map, global_topk=global_topk)",
+    "integration_notes": "Fits in inference and post-processing stages: after you have computed aggregated group-item statistics from training data (often as a baseline model), and before generating the final submission/output formatting. Can be used standalone or as a fallback layer on top of more complex models (e.g., if model cannot score unseen groups, back off to group-topK or global-topK).",
+    "strategy_description": "This strategy builds group-level predictions (e.g., top-K labels/items per categorical group) from training data, then performs inference by joining these group-specific predictions onto new rows. For rows whose group key was never seen in training, it falls back to a global prior (e.g., overall top-K labels/items). It works because most predictive signal is captured by frequent groups, while the global prior provides a reasonable default that prevents null/empty predictions and stabilizes performance on unseen categories.",
+    "pseudocode": "1. Choose grouping_key(s) (categorical feature(s) that define a group) and label/item column y\n2. From training data, compute group-item statistics:\n   a. For each (group, item): compute positive_event_count and total_event_count\n   b. Optionally derive secondary count (e.g., total - positive) and combine into a relevance score\n3. For each group:\n   a. Rank items by relevance descending\n   b. Store top_K items as the group-level prediction list\n4. Compute global prior:\n   a. Aggregate relevance per item across all groups\n   b. Select global_top_K items\n5. Inference on new data:\n   a. Left-join group-level top_K predictions onto each row by grouping_key(s)\n   b. For rows with missing joined predictions (unseen groups), replace with global_top_K\n6. Post-processing:\n   a. Format predictions as required (list/string/columns)\n   b. Ensure exactly K outputs per row (pad/truncate as needed)",
+    "key_parameters": {
+      "top_k": "Number of items/labels to output per row. Common values: 3–10; must match evaluation/output requirements.",
+      "relevance_weights": "Weights to combine multiple interaction signals into a single score (e.g., purchase vs. click). Defaults: start with 1.0 for primary signal and 0.01–0.2 for weaker/implicit signals; tune on validation.",
+      "grouping_keys": "Which categorical column(s) define the group for memorization. Use keys with strong locality and sufficient support; avoid overly sparse combinations.",
+      "min_group_count": "Optional threshold below which a group uses fallback (or blended prior). Typical: 5–50 depending on data size; prevents noisy top-K from tiny groups.",
+      "smoothing_strength": "Optional blend between group distribution and global prior for low-support groups. Typical: 10–100 pseudo-counts; higher = more conservative toward global.",
+      "chunk_size": "For very large datasets, compute aggregations in chunks. Typical: 1e5–5e6 rows depending on memory."
+    },
+    "when_to_use": "Use when you have tabular data with high-cardinality categorical groups and you need ranked predictions (top-K) based on historical frequencies or implicit feedback. Especially effective as a strong baseline for recommenders/ranking when many test rows share groups seen in training, and when a simple popularity-by-group heuristic captures much of the signal. Also useful when you need robust handling of missing/unseen groups at inference time.",
+    "when_not_to_use": "Avoid when there is little repetition of groups (most groups appear once), when test groups are mostly unseen (fallback dominates), or when personalization/context features beyond the grouping key(s) are critical. Also not ideal if you require calibrated probabilities rather than top-K rankings, unless you add normalization/smoothing. If there is severe covariate shift such that global popularity changes drastically, the global prior may mislead.",
+    "example_impact": "Not reported in the source notebook (no metric improvement numbers provided)."
+  },
+  "source": {
+    "notebook_id": "57202",
+    "notebook_title": "Predict hotel type with pandas",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/dvasyukova_predict-hotel-type-with-pandas/predict-hotel-type-with-pandas.ipynb",
+    "competition": "Expedia Hotel Recommendations",
+    "medal": "silver",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Missing_Values",
+    "High_Cardinality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:17:12.441133",
+  "version": "3.0"
+}

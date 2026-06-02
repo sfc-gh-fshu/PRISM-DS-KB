@@ -1,0 +1,102 @@
+{
+  "id": "e7fa59607c1f7135",
+  "meta_tags": [
+    "dynamic_padding",
+    "fixed_shape_inference",
+    "throughput"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Large_Scale",
+    "solution_family": "Neural_Network",
+    "path": "NLP/Question_Answering/Large_Scale/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Train-time dynamic shapes + inference-time fixed shapes",
+    "problem_type": "Inefficient training/inference for variable-length sequences and slow iteration cycles in transformer fine-tuning",
+    "applicability": "Works when inputs are variable-length sequences (text, audio frames) and the framework benefits from trimming/padding minimization during training, while deployment/prediction pipelines require fixed tensor shapes for batching and speed",
+    "risk_warning": "Implementation complexity; need to ensure identical semantics between train and inference graphs (e.g., correct padding, masking, and output alignment); shape bugs can silently degrade performance",
+    "expected_improvement": "20-50% wall-clock speedup in training/inference pipelines (iteration-time improvement rather than direct metric gain)",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.7,
+      "compatible_models": [
+        "tensorflow",
+        "transformers"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Trim sequences to batch max length during training to reduce compute; produce padded fixed-length outputs at inference to simplify batching, ensembling, and submission generation."
+    },
+    "metric_impact": {
+      "primary_metrics": [],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "engineering_complexity"
+      ],
+      "trade_off_description": "More code paths to maintain; requires thorough tests for padding/offset correctness.",
+      "expected_improvement": "Indirect: faster iteration enables more experiments (seeds, folds, architectures), often leading to better final scores"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop",
+      "inference",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "speed",
+      "efficiency",
+      "iteration_velocity"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "tensorflow",
+      "transformers",
+      "numpy"
+    ],
+    "code_snippet": "def build_train_and_infer_models(backbone, head, max_len, pad_id):\n    ids = Input((max_len,), dtype='int32')\n    mask = Input((max_len,), dtype='int32')\n\n    pad = cast(equal(ids, pad_id), 'int32')\n    true_len = max_len - reduce_sum(pad, axis=-1)\n    batch_len = reduce_max(true_len)\n\n    ids_c = ids[:, :batch_len]\n    mask_c = mask[:, :batch_len]\n\n    h = backbone(ids_c, attention_mask=mask_c)[0]\n    start_p, end_p = head(h)  # (B, batch_len)\n\n    train_model = Model([ids, mask], [start_p, end_p])\n\n    start_pad = tf.pad(start_p, [[0, 0], [0, max_len - batch_len]], constant_values=0.0)\n    end_pad = tf.pad(end_p, [[0, 0], [0, max_len - batch_len]], constant_values=0.0)\n    infer_model = Model([ids, mask], [start_pad, end_pad])\n\n    return train_model, infer_model\n\n@tf.function\ndef cropped_ce(y_true, y_pred):\n    L = tf.shape(y_pred)[1]\n    return tf.reduce_mean(tf.keras.losses.categorical_crossentropy(y_true[:, :L], y_pred, label_smoothing=0.0))",
+    "usage_example": "train_model, infer_model = build_train_and_infer_models(backbone, head, MAX_LEN, PAD_ID)",
+    "integration_notes": "Applies at model-definition time: create both graphs together so they share identical weights. Use the dynamic-length training model inside the training loop (optionally with length-based batching), then switch to the padded inference model for validation prediction, test-time prediction, exporting, and any fold/seed ensembling that expects consistent tensor shapes.",
+    "strategy_description": "Build two closely related models: a training model that can dynamically shorten sequences per batch (by cropping to the batch’s maximum non-padding length) for faster training and lower memory use, and a separate inference model that pads outputs back to a fixed maximum length for stable, fast prediction and easy ensembling. This works because transformer compute scales roughly with sequence length; reducing effective length during training saves compute without changing the underlying task formulation, while fixed-shape inference outputs avoid downstream shape/aggregation issues.",
+    "pseudocode": "1. Choose a global max sequence length: MAX_LEN.\n2. Define model inputs with fixed shape (MAX_LEN,) for ids/masks/types.\n3. Inside the model graph, compute per-sample true lengths from the padding token in input_ids.\n4. For each batch:\n   a. max_len_in_batch = max(true_lengths)\n   b. Crop ids/masks/types to [:, :max_len_in_batch]\n5. Run the backbone encoder on the cropped tensors.\n6. Apply task head to produce logits/probabilities over cropped length.\n7. Training model:\n   a. Output cropped predictions (shape depends on max_len_in_batch)\n   b. Use a loss that also crops y_true to prediction length.\n8. Inference model:\n   a. Take the same cropped predictions\n   b. Pad predictions back to MAX_LEN along the sequence axis\n   c. Output fixed-shape tensors (batch, MAX_LEN).\n9. Train using the training model; save weights.\n10. For validation/test prediction and ensembling, load weights into inference model and predict fixed-shape outputs.\n11. If ensembling across folds/seeds, average (or otherwise combine) the fixed-shape outputs token-wise before decoding spans.",
+    "key_parameters": {
+      "MAX_LEN": "Global maximum sequence length used for input tensors and padded inference outputs. Set based on coverage vs. memory (commonly 64–256 for short texts; 256–512 for longer contexts).",
+      "PAD_ID": "Tokenizer pad token id used to infer true sequence lengths. Must match preprocessing.",
+      "length_estimation_method": "How true length is computed (e.g., count PAD tokens, or first PAD position). Must be robust to special tokens; default: MAX_LEN - sum(input_ids == PAD_ID).",
+      "bucketing_or_sorting": "Whether to group similar-length examples into batches to amplify dynamic-cropping speedups. Options: none, sort-by-length, bucketed sampler. Recommended: bucket/sort within each epoch.",
+      "loss_cropping": "Whether to crop y_true to y_pred length inside the loss. Required if training outputs are dynamically sized. Default: enabled.",
+      "inference_padding_value": "Value used when padding predictions back to MAX_LEN. For probabilities, use 0.0; for logits, use a large negative number if you will softmax later.",
+      "ensemble_reduction": "How to combine multiple model outputs with identical shapes: mean, median, weighted mean. Recommended: mean unless calibrating weights."
+    },
+    "when_to_use": "Use for sequence models where padding is significant (wide length variability) and compute/memory are bottlenecks, especially transformer-based encoders with token-level outputs (QA span heads, token classification). Particularly effective when you can batch by similar lengths and when you need reliable fixed-shape predictions for ensembling, post-processing, or exporting.",
+    "when_not_to_use": "Avoid if sequence lengths are nearly constant (little padding to remove), if your framework/runtime cannot handle dynamic shapes reliably during training, or if your deployment target requires fully static graphs and you cannot maintain a separate fixed-shape inference graph. Also less helpful when using compilation strategies that already require static shapes and would negate dynamic cropping benefits.",
+    "example_impact": "Source notebook reports leaderboard scores ranging approximately from 0.706 to 0.715 across many submissions, with repeated runs around 0.707–0.712+; the dynamic-train/fixed-infer split is noted as enabling faster, reliable inference/ensembling (no explicit runtime numbers provided)."
+  },
+  "source": {
+    "notebook_id": "9580983",
+    "notebook_title": "[TSE2020] RoBERTa (CNN) & Random Seed Distribution",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/khoongweihao_tse2020-roberta-cnn-random-seed-distribution/tse2020-roberta-cnn-random-seed-distribution.ipynb",
+    "competition": "Tweet Sentiment Extraction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Hyperparameter_Tuning"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:09:14.125967",
+  "version": "3.0"
+}

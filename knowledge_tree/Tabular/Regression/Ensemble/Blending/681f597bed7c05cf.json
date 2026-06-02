@@ -1,0 +1,104 @@
+{
+  "id": "681f597bed7c05cf",
+  "meta_tags": [
+    "hard_switch",
+    "soft_weights",
+    "tail_optimization"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Ensemble",
+    "solution_family": "Blending",
+    "path": "Tabular/Regression/Ensemble/Blending"
+  },
+  "preview_card": {
+    "method_name": "Conditional blending based on outlier probability",
+    "problem_type": "Ensembling when different models are strong on different regions of the feature space (regimes)",
+    "applicability": "Effective when you can score samples by regime membership (e.g., outlier probability) and have at least two predictors with complementary strengths (one robust on typical cases, one better on rare/extreme cases)",
+    "risk_warning": "Hard thresholds can be brittle; prefer validation-driven threshold/weight tuning; if the gating score is noisy, conditional blending may underperform simple averaging; can overfit if threshold is tuned to leaderboard feedback",
+    "expected_improvement": "0.2-2% reduction in RMSE compared with single-model inference",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 2000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a gating score to decide which model’s prediction to trust more for each sample (hard switch or soft weighting)."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "stability"
+      ],
+      "trade_off_description": "May reduce stability across folds if the gate/threshold is not validated.",
+      "expected_improvement": "Improves tail-error behavior without sacrificing inlier accuracy"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "conditional_ensemble",
+      "regime_switching",
+      "simple_to_implement"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.model_selection import KFold\nfrom sklearn.ensemble import GradientBoostingRegressor, RandomForestClassifier\n\ndef outlier_routed_blend(X_train, y_train, X_test, outlier_mask=None,\n                         q_low=0.01, q_high=0.99, top_frac=0.1, seed=42):\n    if outlier_mask is None:\n        lo, hi = np.quantile(y_train, [q_low, q_high])\n        outlier_mask = (y_train < lo) | (y_train > hi)\n\n    reg_inlier = GradientBoostingRegressor(random_state=seed)\n    reg_all = GradientBoostingRegressor(random_state=seed)\n    clf_out = RandomForestClassifier(n_estimators=300, random_state=seed, class_weight='balanced')\n\n    reg_inlier.fit(X_train[~outlier_mask], y_train[~outlier_mask])\n    reg_all.fit(X_train, y_train)\n    clf_out.fit(X_train, outlier_mask.astype(int))\n\n    p_out = clf_out.predict_proba(X_test)[:, 1]\n    pred_in = reg_inlier.predict(X_test)\n    pred_all = reg_all.predict(X_test)\n\n    k = int(len(X_test) * top_frac)\n    idx = np.argsort(-p_out)[:k]\n    final = pred_in.copy()\n    final[idx] = pred_all[idx]\n    return final",
+    "usage_example": "y_pred = outlier_routed_blend(X_train, y_train, X_test, top_frac=0.1)",
+    "integration_notes": "Fits in the ensemble stage after you have at least one strong baseline regressor. Requires an inference/post-processing step that computes outlier probabilities and then routes or weights predictions. Validate the entire routing+blend pipeline with cross-validation (including any outlier labeling derived from y) before deploying on the full train and generating final test predictions.",
+    "strategy_description": "Train two complementary models: (1) a primary regressor optimized for the majority (non-outlier) region by excluding extreme targets during training, and (2) an outlier detector that estimates how likely each inference sample is to be an outlier-like case. At inference, blend predictions by routing or weighting samples based on their outlier probability—using the specialized regressor for likely-inliers and a more robust/general model for likely-outliers. This works because the loss is often dominated by rare extreme cases, and separating regimes reduces bias on the bulk while preserving performance on extremes.",
+    "pseudocode": "Inputs: X_train, y_train (continuous), X_test\nOptional: outlier_flag_train (binary) or rule to define outliers from y_train\n\n1) Define outliers on training data\n   a) If outlier_flag_train exists: is_outlier = outlier_flag_train\n   b) Else: is_outlier = (y_train outside robust bounds), e.g. y < q_low or y > q_high\n\n2) Train inlier-specialized regressor (Model_inlier)\n   a) Fit Model_inlier on (X_train[~is_outlier], y_train[~is_outlier])\n   b) Use K-fold CV to get out-of-fold predictions for calibration if needed\n\n3) Train outlier probability model (Model_outlier)\n   a) Labels: y_out = is_outlier (0/1)\n   b) Fit classifier Model_outlier on (X_train, y_out) with CV\n\n4) Prepare a fallback regressor for outlier-like samples\n   Option A) Use an existing strong baseline regressor trained on all data (Model_all)\n   Option B) Train Model_all on (X_train, y_train)\n\n5) Inference\n   a) p_out = Model_outlier.predict_proba(X_test)[:, 1]\n   b) pred_inlier = Model_inlier.predict(X_test)\n   c) pred_all = Model_all.predict(X_test)\n\n6) Blend (choose one)\n   a) Hard routing by top-k / threshold:\n      - mask = (p_out >= threshold) or (rank(p_out) in top_k)\n      - final_pred = pred_inlier\n      - final_pred[mask] = pred_all[mask]\n   b) Soft weighting:\n      - w = clip((p_out - a) / (b - a), 0, 1)\n      - final_pred = (1 - w) * pred_inlier + w * pred_all\n\n7) Validate end-to-end with CV\n   a) Ensure the outlier model and blend decision are derived without leakage\n   b) Tune threshold/top_k or (a,b) to optimize the regression metric",
+    "key_parameters": {
+      "outlier_definition": "How to label outliers in training. Use provided flags if available; otherwise robust rules like tails by quantiles (e.g., 0.5%–2% each tail), MAD-based z-scores (e.g., |z|>3), or domain thresholds.",
+      "outlier_model_type": "Classifier producing calibrated probabilities (e.g., gradient boosting, random forest, logistic regression). Prefer models with good probability ranking; consider calibration (Platt/isotonic) if needed.",
+      "inlier_regressor_type": "Regressor trained on filtered data (e.g., GBDT, linear models). Choose a model that benefits from reduced noise and has strong performance on the majority regime.",
+      "fallback_regressor_choice": "Prediction source for outlier-like samples: a robust model trained on all data, a previously best model, or an ensemble. Should handle extremes better than the inlier-only model.",
+      "blend_method": "Hard routing (threshold/top_k) is simplest; soft weighting is smoother and can reduce discontinuities.",
+      "threshold_or_top_k": "Controls how many test points use fallback predictions. Typical ranges: 0.5–0.9 for threshold; or 1%–20% for top_k depending on expected outlier prevalence and detector quality.",
+      "cv_strategy": "Use K-fold (or time/group-aware splits) to estimate true gains and to tune routing/weights without leakage.",
+      "class_imbalance_handling": "If outliers are rare, use class weights, sampling, or focal loss; monitor AUPRC and calibration of probabilities."
+    },
+    "when_to_use": "Use when regression targets have a heavy tail or a small subset of samples contributes disproportionately to error (rare extreme values), and when you can either label outliers directly or define them reliably from y. Especially effective if a model trained on inliers improves accuracy on the bulk but degrades on extremes, and you have a second model that performs better on those extremes.",
+    "when_not_to_use": "Avoid when outliers are not meaningfully separable from inliers using available features (outlier detector has near-random ranking), when the target distribution is roughly unimodal/light-tailed, or when hard filtering removes important structure causing systematic bias. Also avoid if you cannot validate routing decisions properly (high leakage risk) or if the metric heavily penalizes discontinuous prediction regimes and soft blending cannot compensate.",
+    "example_impact": "Improved leaderboard performance to approximately RMSE 3.695 (used as the strong fallback submission while routing likely-outlier test samples)."
+  },
+  "source": {
+    "notebook_id": "2398049",
+    "notebook_title": "Combining your model with a model without outlier",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/waitingli_combining-your-model-with-a-model-without-outlier/combining-your-model-with-a-model-without-outlier.ipynb",
+    "competition": "Elo Merchant Category Recommendation",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:06:55.361689",
+  "version": "3.0"
+}

@@ -1,0 +1,112 @@
+{
+  "id": "796ed29461cfef6f",
+  "meta_tags": [
+    "tool_augmented",
+    "code_execution",
+    "error_handling"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Long_Text",
+    "solution_family": "Other",
+    "path": "NLP/Question_Answering/Long_Text/Other"
+  },
+  "preview_card": {
+    "method_name": "Program-aided reasoning (execute-and-continue)",
+    "problem_type": "Reasoning tasks where arithmetic/algebraic mistakes and long chains of computation cause hallucinations or drift",
+    "applicability": "Most effective when parts of the solution can be expressed as deterministic code (math, parsing, simulation) and the runtime can be sandboxed with timeouts; works even in zero-shot settings",
+    "risk_warning": "Requires secure execution (timeouts/sandboxing) and robust error handling; models may generate invalid or partial code; tool feedback can cause prompt growth and context exhaustion",
+    "expected_improvement": "5-25% accuracy improvement on computation-heavy QA; larger gains when baseline has arithmetic errors",
+    "conditions": {
+      "max_samples": 200000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 3.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use when a tool (e.g., Python/SymPy) can reliably compute sub-results; interleave generation with execution outputs to ground the reasoning."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Adds latency and engineering complexity; tool errors can degrade performance if not handled gracefully.",
+      "expected_improvement": "Often reduces 'silly mistakes' disproportionately, improving exact-match style metrics"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "grounded_reasoning",
+      "tool_use",
+      "timeout_safe"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "transformers",
+      "torch",
+      "sympy",
+      "numpy",
+      "regex (re)",
+      "subprocess (or equivalent sandbox runner)",
+      "tqdm (optional)"
+    ],
+    "code_snippet": "import re, subprocess, sys\nfrom collections import Counter\n\ndef run_code(code_str, timeout_s=5):\n    wrapped = \"\"\"\\nfrom sympy import *\\n\"\"\" + code_str\n    open(\"tmp_exec.py\",\"w\").write(wrapped)\n    cmd = f\"timeout {timeout_s} {sys.executable} tmp_exec.py\"\n    try:\n        out = subprocess.check_output(cmd, shell=True, stderr=subprocess.STDOUT).decode()\n        last = out.strip().split(\"\\n\")[-1]\n        return last, True\n    except Exception as e:\n        return str(e), False\n\ndef solve_with_tool_loop(model, tokenizer, problem_text, templates, stop_markers, N_samples=10):\n    votes = []\n    for _ in range(N_samples):\n        prompt = templates.sample().format(problem_text)\n        full = model.generate_text(prompt, stop_markers=stop_markers)\n        cum_code = \"\"\n        for _ in range(6):\n            if not full.endswith(\"```python\"):\n                break\n            code_block = full.split(\"```python\")[-1].split(\"```\")[0]\n            cum_code += code_block\n            res, ok = run_code(cum_code)\n            if not ok:\n                break\n            full = model.generate_text(full + f\"```output\\n{res}\\n```\\n\", stop_markers=stop_markers)\n        m = re.findall(r\"\\\\boxed\\{(\\d+)\\}\", full)\n        if m:\n            votes.append(int(m[-1]))\n    return Counter(votes).most_common(1)[0][0] if votes else None\n",
+    "usage_example": "answer = solve_with_tool_loop(model, tokenizer, query_text, templates, stop_markers, N_samples=15)",
+    "integration_notes": "Use during inference for reasoning-heavy Q&A. Place the sandbox runner and answer parser in post-processing, and wrap generation in an iterative tool-feedback loop. Optionally add a self-consistency outer loop that samples multiple runs and aggregates answers; this typically sits after prompt construction and before final answer emission.",
+    "strategy_description": "Generate hybrid solutions that interleave natural-language reasoning with executable code blocks, then run those code blocks in a sandbox and feed the outputs/errors back into the model to refine subsequent steps. This reduces arithmetic/logic hallucinations by delegating computation and symbolic manipulation to a reliable executor (e.g., SymPy) while keeping the model focused on planning and interpretation. Repeating this process with stochastic decoding and aggregating answers (self-consistency) further increases robustness on long, multi-step problems.",
+    "pseudocode": "1. Define prompting templates:\n   a. \"Plan+Code\" template that instructs the model to outline steps and write a complete executable script.\n   b. \"Reasoning+Tools\" template that encourages interleaving explanation with code blocks.\n2. Define stop markers to detect tool calls (e.g., start/end of code block, output block).\n3. Implement a sandboxed code runner:\n   a. Inject required imports (e.g., sympy) and safe defaults.\n   b. Execute with strict timeouts and capture stdout/stderr.\n   c. Return either last printed value or an error message.\n4. For each query:\n   a. Initialize an empty list of candidate_answers and a multiset answer_votes.\n   b. For trial in 1..N_samples:\n      i. Sample one of the prompting templates (weighted by past success of text vs code answers).\n      ii. Generate model output up to a stop marker.\n      iii. While output ends with a tool-call stop marker and token budget remains:\n           - Extract the latest code block(s) and append to cumulative_code.\n           - Execute cumulative_code in sandbox.\n           - If execution fails:\n               * Provide error back to the model; optionally rollback last block; stop if repeated.\n             Else:\n               * Append an ```output``` block with the numeric result back into the prompt.\n           - Continue generation from the updated prompt.\n      iv. Post-process final model text to extract the final answer (prefer \\boxed{...}, else fallback parse).\n      v. If a code-derived numeric answer exists, add it to answer_votes.\n      vi. If a text-extracted numeric answer exists, add it to answer_votes.\n      vii. Update best_answer as the most frequent in answer_votes; early stop if frequency >= threshold.\n   c. Return best_answer.\n5. (Optional) Apply final normalization (e.g., integer casting, modulo constraint) in post-processing.",
+    "key_parameters": {
+      "N_samples": "Number of stochastic generations for self-consistency. Typical 5–30; increase when problems are diverse or model variance is high.",
+      "max_new_tokens": "Generation budget per trial. Typical 512–4096 depending on problem length and code/tool chatter.",
+      "temperature": "Sampling randomness for natural-language reasoning. Typical 0.6–1.0; higher increases diversity for self-consistency but may increase errors.",
+      "top_p": "Nucleus sampling threshold. Typical 0.9–1.0; lower reduces randomness, higher increases diversity.",
+      "temperature_code": "Sampling randomness during code-writing segments. Typical 0.2–0.8; lower often yields more syntactically stable code.",
+      "stop_markers": "Strings/token sequences that indicate a tool boundary (e.g., ```python, ```output). Must match your prompt format exactly.",
+      "timeout_seconds": "Max wall time for each code execution. Typical 2–10s; keep tight to prevent hangs.",
+      "max_tool_loops": "Maximum number of tool-feedback iterations per trial. Typical 2–10 to avoid infinite loops.",
+      "error_retry_limit": "Stop a trial after repeated identical errors. Typical 1–3 to prevent wasting tokens.",
+      "answer_aggregation": "Voting rule for self-consistency (mode, weighted mode, or best-confidence). Mode is simplest and robust.",
+      "answer_extraction_regex": "Pattern to locate final answers (e.g., \\\\boxed\\{(\\d+)\\}). Include fallbacks for unboxed answers.",
+      "constraint_normalization": "Final constraints (e.g., non-negative integer, modulo K). Apply consistently to both text and code answers."
+    },
+    "when_to_use": "Use for long, multi-step reasoning tasks where intermediate computations are error-prone (symbolic algebra, combinatorics, geometry with formulas, multi-stage word problems) and where executing code can reliably validate or compute sub-results. Works best when tasks admit a programmatic solution (SymPy/NumPy) and when you can enforce a structured tool-call format and safe execution.",
+    "when_not_to_use": "Avoid when code execution is not permitted, when the task is primarily subjective/creative, or when required computations depend on external resources (network, large files) that cannot be sandboxed. Also avoid if latency constraints are extremely tight (self-consistency + tool loops are costly), or if the model frequently emits unsafe code that cannot be adequately sandboxed.",
+    "example_impact": "Not reported quantitatively in the source notebook description (no numeric before/after metric provided)."
+  },
+  "source": {
+    "notebook_id": "55582824",
+    "notebook_title": "Submission with the best NB+ new API",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/mbmmurad_submission-with-the-best-nb-new-api/submission-with-the-best-nb-new-api.ipynb",
+    "competition": "AI Mathematical Olympiad - Progress Prize 1",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Long_Text",
+    "Low_Resource"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:10:58.682539",
+  "version": "3.0"
+}

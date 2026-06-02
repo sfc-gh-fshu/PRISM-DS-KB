@@ -1,0 +1,103 @@
+{
+  "id": "73396ff6cd7da75b",
+  "meta_tags": [
+    "selection-bias",
+    "dataset-versioning",
+    "sanity-checks"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Object_Detection",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Other",
+    "path": "CV/Object_Detection/Noisy_Labels/Other"
+  },
+  "preview_card": {
+    "method_name": "Derived-dataset integrity checks (negative retention + coverage sanity checks)",
+    "problem_type": "Accidentally filtering out negative examples or unannotated positives when converting/packaging data (e.g., exporting slices, crops, or cached files)",
+    "applicability": "When generating intermediate datasets (PNG exports, cached tensors, crops around annotations) from raw data where annotations may be sparse, partial, or stored separately",
+    "risk_warning": "If annotations are incomplete, treating 'no annotation' as negative can inject label noise; ensure your checks distinguish 'missing label' vs 'true negative' when possible",
+    "expected_improvement": "5-20% relative improvement versus biased training sets (largest gains when negatives were unintentionally dropped)",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 200,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Works whenever you create a new training artifact from raw sources and need to ensure class distribution and sample coverage remain correct."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1",
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Including hard negatives can lower precision initially but improves generalization",
+      "expected_improvement": "Often improves recall and calibration by restoring representative negatives"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "data_cleaning",
+      "validation"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "anti-leakage",
+      "sanity-check"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy"
+    ],
+    "code_snippet": "import pandas as pd\n\nclass DatasetValidator:\n    def __init__(self, key_cols):\n        self.key_cols = key_cols\n\n    def build_manifest(self, df_raw, df_labels, df_ann=None):\n        df = df_labels.merge(df_raw, on=self.key_cols, how=\"left\", validate=\"one_to_one\")\n        if df_ann is not None:\n            df = df.merge(df_ann, on=self.key_cols, how=\"left\")\n            df[\"has_annotation\"] = df.filter(regex=\"annotation\").notna().any(axis=1)\n        else:\n            df[\"has_annotation\"] = False\n        if df[\"file_path\"].isna().any():\n            missing = df[df[\"file_path\"].isna()][self.key_cols]\n            raise ValueError(f\"Missing raw files for {len(missing)} labeled samples\")\n        return df\n\n    def check_distribution_drift(self, y_before, y_after, tol=0.05):\n        p0, p1 = y_before.mean(), y_after.mean()\n        if abs(p0 - p1) > tol:\n            raise ValueError(f\"Class ratio drift too high: {p0:.3f} -> {p1:.3f}\")\n",
+    "usage_example": "manifest = DatasetValidator(key_cols=['sample_id']).build_manifest(df_raw, df_labels, df_ann)",
+    "integration_notes": "Place this after initial data ingestion (raw indexing + reading label/annotation tables) and before any caching/export/materialization step. Run the validation gates again immediately after materialization to ensure the derived dataset still matches the intended manifest, then version and log the manifest/summary as a reproducible artifact.",
+    "strategy_description": "This strategy validates that labels and annotations are complete and consistently represented before creating any derived dataset (e.g., exported images, filtered samples, or metadata tables). It prevents selection bias by ensuring you do not accidentally keep only labeled/positive/annotated examples or only samples that pass a convenience filter, which would distort class priors and harm generalization. The approach works by reconciling multiple data sources (raw files, label tables, annotation tables, and derived exports), measuring coverage gaps, and enforcing invariant checks prior to materialization.",
+    "pseudocode": "1. Load raw sample index (e.g., file system scan) into df_raw with keys: sample_id, item_id (optional), file_path\n2. Load labels table into df_labels with keys: sample_id and target columns\n3. Load annotations table (optional) into df_ann with keys: sample_id, item_id (optional), annotation fields\n4. Compute coverage metrics:\n   a. raw_samples = unique(df_raw.sample_id)\n   b. labeled_samples = unique(df_labels.sample_id)\n   c. annotated_samples = unique(df_ann.sample_id) (if exists)\n   d. Report set differences: raw\\labeled, labeled\\raw, labeled\\annotated, annotated\\labeled\n5. Detect selection-bias risks:\n   a. If using df_ann to select samples, check whether df_ann covers only positives or a subset\n   b. Compare class distribution in df_labels vs class distribution after any proposed filtering\n6. Build a unified manifest df_manifest:\n   a. Start from df_labels (or df_raw if labels may be missing)\n   b. Left-join df_raw to attach file_path(s)\n   c. Left-join df_ann to attach annotations; mark has_annotation boolean\n   d. Create explicit negative/no-annotation representation if task requires it (e.g., empty list of boxes)\n7. Validation gates (fail-fast):\n   a. Key uniqueness: no duplicate (sample_id, item_id) after merges\n   b. Completeness: required fields present for all rows to be materialized\n   c. Integrity: annotation coordinates/types in valid ranges; file paths exist and are readable\n   d. Distribution drift check: |post_filter_class_ratio - original_class_ratio| < tolerance\n8. Materialize derived dataset ONLY from df_manifest:\n   a. Export files/records for all intended samples (not just annotated ones)\n   b. Save df_manifest + summary report (counts, hashes, version, code commit)\n9. Re-validate after materialization:\n   a. Re-scan derived dataset, rebuild df_derived_index\n   b. Assert df_derived_index keys match df_manifest keys (within tolerance)\n   c. Log/track as an artifact with metadata for reproducibility",
+    "key_parameters": {
+      "primary_key_cols": "Columns that uniquely identify a training unit (e.g., ['sample_id'] or ['sample_id','item_id']). Must match across raw index, labels, and annotations.",
+      "materialization_unit": "Granularity to export (per-sample vs per-item/slice/frame). Choose to match modeling unit; keep consistent across index/labels/annotations.",
+      "coverage_tolerance": "Allowed fraction of missing/extra samples before failing validation (recommended: 0% for training labels; up to 0.1–1% only if you can justify data corruption).",
+      "distribution_drift_tolerance": "Maximum allowed deviation in class/label distribution after filtering/materialization (recommended: 1–5% absolute depending on dataset size).",
+      "negative_representation": "How to encode missing annotations (e.g., empty list, all-zero mask, explicit 'no_object' label). Must be consistent with training pipeline.",
+      "join_type": "Merge strategy for building manifest (recommended: start from labels; use left-joins to avoid unintentionally dropping samples).",
+      "validation_strictness": "Whether to raise exceptions (strict) or warn and quarantine bad samples (lenient). Recommended: strict for competitions/benchmarks; lenient for messy real-world pipelines with quarantine logs."
+    },
+    "when_to_use": "Use this whenever you create a derived dataset (exported images, cached tensors, metadata tables) from multiple sources (raw files + labels + annotations), especially in object detection/segmentation where annotations may exist only for positives. It is most valuable when filtering is tempting (e.g., 'keep only annotated samples') and when downstream training expects a stable class prior and consistent negative examples.",
+    "when_not_to_use": "Avoid only if you are not materializing or filtering any data (training directly from a single canonical table with guaranteed integrity), or when labels/annotations are irrelevant (fully self-supervised setups). It will not help if the ground-truth labeling itself is systematically wrong; it checks completeness/consistency, not semantic correctness.",
+    "example_impact": "No quantitative metric change was reported; the notebook explicitly notes a prior mistake where only annotated/positive slices were kept, causing biased dataset materialization, and states this was later corrected."
+  },
+  "source": {
+    "notebook_id": "29241557",
+    "notebook_title": "🦴 RSNA Fracture Detection: DICOM & Images Explore",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/andradaolteanu_rsna-fracture-detection-dicom-images-explore/rsna-fracture-detection-dicom-images-explore.ipynb",
+    "competition": "RSNA 2022 Cervical Spine Fracture Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels",
+    "Imbalanced_Data"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:10:03.294562",
+  "version": "3.0"
+}

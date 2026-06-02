@@ -1,0 +1,103 @@
+{
+  "id": "7de87fe0fb2f8762",
+  "meta_tags": [
+    "smoothing",
+    "priors",
+    "tail_handling"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Overfitting",
+    "solution_family": "Model_Based",
+    "path": "Tabular/Classification/Overfitting/Model_Based"
+  },
+  "preview_card": {
+    "method_name": "Reliability-aware smoothing for conditional probability curves",
+    "problem_type": "Noisy/unstable probability estimates from sparse counts when estimating conditional probabilities for continuous features",
+    "applicability": "Useful whenever you compute probabilities/likelihoods from histogram bins, rolling windows, or KDE-like counts—especially with class imbalance or heavy-tailed features",
+    "risk_warning": "Over-smoothing can wash out real signal; thresholding can introduce bias toward the prior; smoothing parameters must be tuned with proper CV",
+    "expected_improvement": "0.2-2% AUC improvement vs. raw unsmoothed empirical probabilities; larger gains in small-sample or tail-heavy settings",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 5000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Apply priors/fallbacks when local support is low (a+b below threshold) and optionally smooth probability curves across adjacent bins."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc"
+      ],
+      "secondary_metrics": [
+        "brier"
+      ],
+      "trade_off_metrics": [
+        "recall"
+      ],
+      "trade_off_description": "May slightly reduce recall on rare, extreme-value patterns if they are truly predictive.",
+      "expected_improvement": "More stable CV (lower fold variance) and modest AUC lift from reduced tail noise"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "validation",
+      "inference"
+    ],
+    "quick_tags": [
+      "regularization",
+      "stability",
+      "noise_reduction"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\n\nclass StabilizedLocalProbNB:\n    def __init__(self, num_bins=501, z_range=(-5, 5), bandwidth_divisor=3,\n                 min_count=500, alpha=0.0):\n        self.num_bins=num_bins; self.zmin,self.zmax=z_range\n        self.bandwidth_divisor=bandwidth_divisor\n        self.min_count=min_count; self.alpha=alpha\n\n    def fit(self, X, y):\n        X = np.asarray(X); y = np.asarray(y)\n        self.prior_ = y.mean()\n        self.mu_ = X.mean(0); self.sd_ = X.std(0) + 1e-12\n        z = np.linspace(self.zmin, self.zmax, self.num_bins)\n        self.grid_ = self.mu_[None,:] + z[:,None]*self.sd_[None,:]\n        self.p_ = np.full((X.shape[1], self.num_bins), self.prior_)\n        w = self.sd_ / self.bandwidth_divisor\n        for j in range(X.shape[1]):\n            for b, x0 in enumerate(self.grid_[:, j]):\n                mask = np.abs(X[:, j] - x0) <= w[j]\n                n = mask.sum()\n                if n < self.min_count: continue\n                a = y[mask].sum()\n                self.p_[j, b] = (a + self.alpha*self.prior_) / (n + self.alpha)\n        return self\n\n    def predict_proba(self, X):\n        X = np.asarray(X)\n        z = (X - self.mu_) / self.sd_\n        idx = np.clip(((z - self.zmin)/(self.zmax-self.zmin)*(self.num_bins-1)).round().astype(int), 0, self.num_bins-1)\n        logit = np.log(self.prior_/(1-self.prior_))\n        for j in range(X.shape[1]):\n            p = np.clip(self.p_[j, idx[:, j]], 1e-6, 1-1e-6)\n            logit += np.log(p/(1-p)) - np.log(self.prior_/(1-self.prior_))\n        p1 = 1/(1+np.exp(-logit))\n        return np.c_[1-p1, p1]\n",
+    "usage_example": "model = StabilizedLocalProbNB(min_count=500, bandwidth_divisor=3, num_bins=501).fit(X_train, y_train)",
+    "integration_notes": "Feature engineering: compute per-feature normalization (mean/std or robust equivalents) and optionally winsorize outliers before building local probability tables. Validation: 반드시 out-of-fold (K-fold) to compute probability tables only on training folds, then score validation fold to prevent target leakage. Inference: use the learned per-feature lookup tables to map each feature value to a stabilized probability and combine evidence in log-space; optionally calibrate final probabilities with Platt/Isotonic if needed.",
+    "strategy_description": "Estimate class-conditional evidence from empirical counts in a local neighborhood around each feature value, but stabilize these estimates by (1) requiring a minimum effective sample size before trusting the local ratio and (2) applying smoothing (floor/prior) when data are sparse. This reduces variance and overfitting in low-density regions where naive empirical probabilities become noisy, while still allowing flexible (non-parametric) feature likelihood shapes. The stabilized per-feature probabilities can then be combined (e.g., via a Naive Bayes independence assumption) to score new examples.",
+    "pseudocode": "1. Inputs: X_train (n×d), y_train (n), X_eval (m×d)\n2. Compute per-feature center/scale for normalization (e.g., mean and std) on training data\n3. Choose a grid in normalized units (z) for each feature (e.g., from z_min..z_max with B bins)\n4. For each feature j in 1..d:\n   a. For each bin b with center z_b:\n      i. Convert to raw value x_b = mean_j + z_b * std_j\n      ii. Define local window width w_j (e.g., std_j / bandwidth_divisor)\n      iii. Count positives: a = # {i : y_train[i]=1 and |X_train[i,j] - x_b| <= w_j}\n      iv. Count negatives: b = # {i : y_train[i]=0 and |X_train[i,j] - x_b| <= w_j}\n      v. If (a+b) < min_count: set p_j[b] = fallback_prob (e.g., class prior)\n         Else set p_j[b] = (a + alpha * prior_prob) / (a + b + alpha)  // additive/prior smoothing\n   b. (Optional for visualization only) smooth p_j across bins with a moving kernel; keep unsmoothed for inference\n5. Inference for a row x:\n   a. Initialize score = prior_prob\n   b. For each feature j:\n      i. Normalize z = (x[j]-mean_j)/std_j\n      ii. Map z to nearest bin index b\n      iii. Multiply evidence: score *= p_j[b] / prior_prob  (or accumulate log-odds)\n   c. Output score (optionally clip to [0,1])\n6. Validation: estimate AUC/logloss using out-of-fold predictions to avoid leakage; tune bandwidth/min_count/alpha.",
+    "key_parameters": {
+      "bandwidth_divisor": "Controls local window size around each query value (window ≈ std / divisor). Larger divisor => narrower window (more variance). Typical: 2–10.",
+      "z_range": "Normalized feature range covered by the lookup grid (min_z, max_z). Wider captures tails but increases sparse bins. Typical: (-4,4) to (-6,6).",
+      "num_bins": "Resolution of the probability lookup table per feature. More bins capture detail but increase noise. Typical: 200–2000 depending on n.",
+      "min_count": "Minimum local sample size (pos+neg) required to trust empirical ratio; below this, use fallback/prior. Typical: 100–2000 depending on n and imbalance.",
+      "fallback_prob": "Probability used when local support is too small; usually the global class prior or a conservative floor. Typical: class_prior or max(1e-3, class_prior*0.5).",
+      "alpha": "Strength of additive/prior smoothing in supported bins; alpha=0 is pure empirical, larger alpha shrinks to prior. Typical: 1–100.",
+      "combine_in_log_space": "Whether to sum log-probabilities/log-odds instead of multiplying probabilities to avoid underflow. Recommended: true.",
+      "post_clip": "Whether to clip final probabilities to [eps, 1-eps] for numerical stability. Typical eps: 1e-6."
+    },
+    "when_to_use": "Tabular binary/multiclass classification with mostly continuous features where feature-wise distributions differ between classes and interactions are weak/moderate. Particularly helpful when you want non-parametric per-feature likelihoods but must control overfitting in sparse regions (tails, rare values), or when class imbalance makes local counts unstable. Works well when you have enough data to populate many local neighborhoods but still encounter low-density tails.",
+    "when_not_to_use": "Strong feature interactions (where independent evidence multiplication is misspecified), very small datasets (most bins/windows fall below min_count), or high-dimensional sparse one-hot features where neighborhood windows are not meaningful. Also avoid if features are heavy-tailed with extreme outliers unless robust scaling/clipping is added, or if you cannot do proper out-of-fold estimation (otherwise leakage can inflate validation).",
+    "example_impact": "Reported leaderboard AUC ≈ 0.899 (with stated 5-fold CV ≈ 0.8995) using this stabilized empirical-probability Naive Bayes approach."
+  },
+  "source": {
+    "notebook_id": "3350111",
+    "notebook_title": "Modified Naive Bayes - Santander - [0.899]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/cdeotte_modified-naive-bayes-santander-0-899/modified-naive-bayes-santander-0-899.ipynb",
+    "competition": "Santander Customer Transaction Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Overfitting",
+    "Imbalanced_Data"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:14:22.735756",
+  "version": "3.0"
+}

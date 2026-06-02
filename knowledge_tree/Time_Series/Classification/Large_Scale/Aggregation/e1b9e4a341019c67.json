@@ -1,0 +1,106 @@
+{
+  "id": "e1b9e4a341019c67",
+  "meta_tags": [
+    "panel_to_tabular",
+    "baseline_first",
+    "iteration_speed"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Aggregation",
+    "path": "Time_Series/Classification/Large_Scale/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Per-entity snapshot baseline (last observation)",
+    "problem_type": "Entity-level prediction with repeated measurements where full sequence modeling is expensive",
+    "applicability": "Works well when the target depends heavily on the most recent state, when sequence length varies, or when a fast baseline is needed before investing in temporal feature engineering/modeling",
+    "risk_warning": "May discard predictive temporal dynamics (trends/volatility); can introduce time leakage if the chosen snapshot uses information not available at prediction time; performance may lag sequence-aware approaches",
+    "expected_improvement": "10-40% faster iteration time; sometimes within 0-5% AUC of simple aggregated baselines, but task-dependent",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.6,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a single representative record per entity (often the latest) to turn a panel dataset into a standard tabular dataset for fast, scalable modeling."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "auc"
+      ],
+      "trade_off_description": "Potentially lower ceiling performance vs. temporal aggregations or sequence models",
+      "expected_improvement": "Primarily improves iteration speed; metric gains come indirectly by enabling more experiments"
+    },
+    "code_stages": [
+      "data_loading",
+      "feature_engineering",
+      "model_definition"
+    ],
+    "quick_tags": [
+      "fast",
+      "memory_efficient",
+      "scalable"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "scikit-learn",
+      "lightgbm"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.model_selection import StratifiedKFold\nfrom sklearn.preprocessing import OrdinalEncoder\nfrom lightgbm import LGBMClassifier\n\n\ndef make_last_snapshot(panel_df, entity_col, time_col, feature_cols, target_col=None):\n    df = panel_df.sort_values([entity_col, time_col])\n    snap = df.groupby(entity_col, sort=False).tail(1).set_index(entity_col)\n    snap = snap[feature_cols + ([target_col] if target_col else [])]\n    return snap\n\n\ndef fit_snapshot_gbdt(snapshot_df, target_col, categorical_cols=None, n_splits=5, seed=42):\n    X = snapshot_df.drop(columns=[target_col])\n    y = snapshot_df[target_col].values\n    cat = categorical_cols or []\n\n    enc = OrdinalEncoder(handle_unknown=\"use_encoded_value\", unknown_value=-1)\n    if cat:\n        X.loc[:, cat] = enc.fit_transform(X[cat].astype(str))\n\n    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)\n    oof = np.zeros(len(X))\n    models = []\n    for tr, va in skf.split(X, y):\n        m = LGBMClassifier(n_estimators=2000, learning_rate=0.05, num_leaves=64, random_state=seed)\n        m.fit(X.iloc[tr], y[tr], eval_set=[(X.iloc[va], y[va])], eval_metric=\"auc\")\n        oof[va] = m.predict_proba(X.iloc[va])[:, 1]\n        models.append(m)\n    return models, oof, enc\n",
+    "usage_example": "snapshot_df = make_last_snapshot(panel_df, entity_col='entity_id', time_col='timestamp', feature_cols=feature_cols, target_col='target')",
+    "integration_notes": "Fits in feature_engineering immediately after data_loading: convert panel data to one-row-per-entity features before any modeling. After snapshotting, proceed with standard tabular preprocessing (missing values, categorical encoding) and model_definition/training with cross-validation. If you later add richer aggregates (mean/std/trend), keep the snapshot as a fast baseline to benchmark incremental gains.",
+    "strategy_description": "When each entity has multiple time-stamped rows, collapse the panel into one fixed-length row per entity by taking a simple snapshot (most commonly the last observation in time). This turns a sequence problem into standard tabular classification/regression, dramatically reducing memory/compute while retaining strong recency signal. It works well because many business outcomes are most predictable from the latest known state, and tree models can exploit nonlinear interactions in that snapshot.",
+    "pseudocode": "1. Input: panel_df with columns [entity_id, time_col, feature_cols...], and optionally target per entity.\n2. Sort panel_df by [entity_id, time_col].\n3. Aggregate to entity level:\n   a. snapshot_df = panel_df.groupby(entity_id).take_last_row()  # last time point per entity\n   b. Optionally drop time_col (or keep derived features like month/weekday).\n4. Handle categorical features:\n   a. Encode categorical columns (label encoding or one-hot), ensuring train/test alignment.\n5. Split snapshot_df into X, y.\n6. Train a fast tabular baseline model (e.g., gradient boosting trees) using stratified K-fold if classification is imbalanced.\n7. Predict on test snapshot features; optionally average predictions across folds.\n8. (Optional) Compute feature importance for sanity-checking and iterate.",
+    "key_parameters": {
+      "snapshot_rule": "Which row to keep per entity: 'last' (default), 'first', or 'row_at_reference_time'. Use 'last' when recency matters; consider 'row_at_reference_time' to avoid leakage if there is a cutoff date.",
+      "time_sort_ascending": "Whether later times are larger/smaller; ensure the sort order matches the meaning of 'last'.",
+      "include_time_features": "Whether to drop time_col or convert it to calendar features (year/month/weekday). Often helpful if seasonality exists; keep only non-leaky transforms.",
+      "categorical_encoding": "Label encoding (fast, works with many tree models) vs one-hot (can blow up dimensions). Prefer label encoding for large-scale baselines; ensure unseen categories are handled (e.g., map to -1).",
+      "cv_strategy": "StratifiedKFold for imbalanced classification; K=5–10 commonly. Use GroupKFold if multiple rows per entity remain (not typical after snapshot).",
+      "model_family": "Tree boosting (LightGBM/XGBoost/CatBoost) is recommended for mixed numeric/categorical + missingness; linear models are faster but may underfit.",
+      "n_estimators_and_early_stopping": "Large max estimators (e.g., 500–5000) with early stopping (50–300 rounds) to reduce tuning time while preventing overfit.",
+      "class_imbalance_handling": "Use stratification; optionally set class weights or scale_pos_weight when positives are rare."
+    },
+    "when_to_use": "Use when data are panel/time-series with many rows per entity, but you need a strong baseline quickly or are compute/memory constrained. Effective when the outcome depends strongly on the most recent entity state, the time horizon between last observation and label is consistent, and you plan to use tabular models. Especially useful at large scale (hundreds of thousands to millions of entities) where sequence models or multi-aggregation feature engineering is expensive.",
+    "when_not_to_use": "Avoid when temporal dynamics (trends, volatility, seasonality over the whole history) are critical and cannot be captured by a single snapshot, or when labels depend on changes over time rather than state. Also avoid if the 'last' record may occur after the prediction time (data leakage) or if entities have irregular observation timing where 'last' is not comparable across entities without alignment.",
+    "example_impact": "Not reported in the source notebook (no baseline-vs-improved metric comparison provided)."
+  },
+  "source": {
+    "notebook_id": "27580883",
+    "notebook_title": "AMEX Default Prediction EDA & LGBM Baseline",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/kellibelcher_amex-default-prediction-eda-lgbm-baseline/amex-default-prediction-eda-lgbm-baseline.ipynb",
+    "competition": "American Express - Default Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:57:04.646572",
+  "version": "3.0"
+}

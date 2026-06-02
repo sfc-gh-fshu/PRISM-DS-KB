@@ -1,0 +1,109 @@
+{
+  "id": "e4c4c27df676b2bc",
+  "meta_tags": [
+    "mask-overlap",
+    "overlay-visualization",
+    "contiguity-checks"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Other",
+    "path": "CV/Segmentation/Noisy_Labels/Other"
+  },
+  "preview_card": {
+    "method_name": "Systematic segmentation label auditing (overlays, overlap checks, sequence consistency)",
+    "problem_type": "Segmentation tasks with potential annotation noise, class overlap, or inconsistent masks across related samples (e.g., slices/frames)",
+    "applicability": "Works well when masks may be erroneous (missing regions, artifacts), multiple classes can overlap unintentionally, or samples are ordered (video/3D/temporal) where contiguity should usually hold",
+    "risk_warning": "Over-filtering “weird” samples can remove hard-but-valid cases and reduce generalization; use audits to inform robust losses/augmentation or to exclude only clearly corrupt labels.",
+    "expected_improvement": "Often 1-5% Dice/IoU improvement by avoiding training on corrupted targets; larger if label noise is severe",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 200,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.3,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Validate masks by (a) rendering overlays, (b) checking multi-class overlap area, and (c) checking logical consistency across ordered samples (e.g., isolated positives between negatives)."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "If you exclude edge cases, may increase precision but hurt recall on rare morphologies.",
+      "expected_improvement": "1-5% mean Dice/IoU from cleaner supervision; can also reduce variance across folds"
+    },
+    "code_stages": [
+      "eda",
+      "data_cleaning",
+      "validation"
+    ],
+    "quick_tags": [
+      "high-impact",
+      "debugging",
+      "label-quality"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "opencv-python (or PIL)",
+      "matplotlib (or plotly)",
+      "tqdm"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef decode_mask(ann, shape):\n    \"\"\"Placeholder: implement decoding (RLE/polygon/etc.) -> (H,W) uint8.\"\"\"\n    raise NotImplementedError\n\ndef qa_segmentation(df, image_loader, classes, overlap_thr=10, min_area=50, max_area_ratio=0.8):\n    records = []\n    for _, row in df.iterrows():\n        img = image_loader(row[\"image_path\"])  # (H,W) or (H,W,3)\n        H, W = img.shape[:2]\n        masks = []\n        areas = {}\n        for c in classes:\n            ann = row.get(f\"ann_{c}\")\n            m = np.zeros((H, W), np.uint8) if pd.isna(ann) else decode_mask(ann, (H, W))\n            masks.append(m)\n            a = int(m.sum())\n            areas[c] = a\n        stack = np.stack(masks, axis=-1)\n        overlap_area = int((stack.sum(-1) > 1).sum())\n        img_area = H * W\n        flags = {\n            \"overlap\": overlap_area > overlap_thr,\n            \"too_small\": any(a > 0 and a < min_area for a in areas.values()),\n            \"too_large\": any(a / img_area > max_area_ratio for a in areas.values()),\n        }\n        records.append({\"image_path\": row[\"image_path\"], **{f\"area_{c}\": areas[c] for c in classes},\n                        \"overlap_area\": overlap_area, **{f\"flag_{k}\": v for k, v in flags.items()}})\n    return pd.DataFrame(records)\n",
+    "usage_example": "qa_df = qa_segmentation(index_df, image_loader=load_image, classes=[\"class1\",\"class2\",\"class3\"])",
+    "integration_notes": "Fits in EDA/data-cleaning before dataset splitting and training. Run once to understand label distributions, then re-run after any preprocessing (resizing, orientation fixes, mask decoding changes) as a regression check. Use the resulting flags to filter samples, adjust sampling weights, or trigger targeted manual review before final validation/training.",
+    "strategy_description": "Perform label quality assurance (QA) for segmentation by combining structured visual inspection with automated consistency checks before any model training. The workflow overlays decoded masks onto images to quickly spot systematic issues (misalignment, wrong orientation, missing masks) and computes quantitative diagnostics (mask area distributions, overlap between classes, slice-to-slice continuity) to flag suspicious samples. This reduces training on corrupted labels, improves downstream model stability, and helps decide whether to fix, exclude, or down-weight problematic annotations.",
+    "pseudocode": "1. Parse dataset index to link each image with its mask annotation(s) (e.g., per class).\n2. Implement utilities:\n   a. decode_mask(annotation, image_shape) -> binary mask\n   b. overlay(image, masks_by_class) -> RGB visualization\n   c. compute_mask_stats(masks) -> {area, bbox, centroid, components}\n3. Structured visualization (sampled QA):\n   a. Sample N images across groups (e.g., per subject/scan/session) and across label combinations (no mask / single class / multi-class).\n   b. For each sampled image:\n      - render grayscale image\n      - render each class mask\n      - render RGB overlay\n      - log metadata (shape, spacing if available, class presence)\n4. Automated consistency checks (full pass):\n   a. For each sample:\n      - Decode all class masks\n      - Compute per-class area and store\n      - Compute cross-class overlap area = sum( mask_sum>1 )\n      - Flag if overlap_area > overlap_threshold\n      - Flag if any mask exceeds max_area_ratio or below min_area_pixels\n      - Optionally save masks to disk/cache for faster re-use\n   b. Aggregate diagnostics:\n      - Histogram per-class area distributions\n      - Heatmap of mask spatial frequency (resize masks to canonical size and sum)\n      - Distribution of image sizes / spacing (if heterogeneous)\n5. Sequence/3D continuity checks (when data are ordered):\n   a. Group samples by scan_id (or subject/session) and sort by slice index/time.\n   b. For each class within each group:\n      - compute presence flag per slice\n      - flag isolated positives where neighbors are absent (non-contiguous annotation)\n      - compute per-slice area curve and flag spikes/drops beyond a factor threshold\n   c. (Optional) Create animations over slices with overlays for flagged groups.\n6. Review flagged sets:\n   a. Manually inspect a small subset of highest-severity flags.\n   b. Decide actions: exclude samples, fix decoding/orientation, relabel, or down-weight.\n7. Output artifacts:\n   - qa_report.csv with per-sample metrics + flags\n   - list_of_bad_ids.json\n   - optional cached mask arrays\n8. Use cleaned/filtered dataset for training and keep QA checks as a regression test for future data changes.",
+    "key_parameters": {
+      "n_visual_samples": "Number of examples to render for manual QA. Typical: 30–200 depending on dataset size; stratify across groups/classes.",
+      "sampling_strategy": "How to pick QA samples (random, stratified by class presence, stratified by group, or targeted by outliers). Recommended: stratified + outlier-based.",
+      "overlay_alpha": "Opacity for base image in overlay. Typical 0.6–0.99; higher keeps anatomy visible, lower emphasizes masks.",
+      "overlay_beta": "Opacity for mask colors in overlay. Typical 0.2–0.6.",
+      "min_area_pixels": "Minimum mask area to consider a label plausible. Set based on resolution; start with 10–200 pixels and tune after inspecting area histograms.",
+      "max_area_ratio": "Maximum mask area as fraction of image area to flag potential leakage. Typical 0.3–0.9 depending on anatomy/object.",
+      "overlap_threshold_pixels": "Overlap area above which multi-class overlap is suspicious. Typical 1–50 pixels for mutually exclusive classes; higher if overlaps are expected.",
+      "canonical_heatmap_size": "Resize target for spatial heatmaps (e.g., 128 or 256). Larger gives detail but costs compute.",
+      "continuity_neighbor_window": "How many adjacent frames/slices to check for continuity. Typical 1–2 for simple checks.",
+      "area_change_factor_threshold": "Flag if area changes by >k× between adjacent frames. Typical 3–10×; tune per motion/scan variability.",
+      "cache_masks": "Whether to cache decoded masks (RAM or disk). Recommended true for large datasets or repeated QA iterations."
+    },
+    "when_to_use": "Use when training semantic/instance segmentation models with annotations that may contain noise, encoding/decoding pitfalls (RLE, polygons), heterogeneous image shapes, multi-class masks, or temporally/volumetrically ordered data (videos, slices, timepoints). Particularly valuable before expensive training runs, when label generation involves multiple annotators/tools, or when early experiments show unstable validation metrics.",
+    "when_not_to_use": "Avoid as a heavy workflow when labels are already verified, dataset is tiny and can be fully inspected manually, or when the task has no meaningful spatial structure (e.g., pure classification). Also be cautious with overlap/continuity rules if classes are not mutually exclusive or if object presence is naturally intermittent—otherwise you will over-flag valid samples.",
+    "example_impact": "Not reported in the source notebook (EDA focused; no before/after training metrics)."
+  },
+  "source": {
+    "notebook_id": "26287092",
+    "notebook_title": "UWM -  GI Tract Image Segmentation - EDA",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/dschettler8845_uwm-gi-tract-image-segmentation-eda/uwm-gi-tract-image-segmentation-eda.ipynb",
+    "competition": "UW-Madison GI Tract Image Segmentation",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels",
+    "Imbalanced_Data"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:08:00.578584",
+  "version": "3.0"
+}

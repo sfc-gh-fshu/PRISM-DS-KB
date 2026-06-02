@@ -1,0 +1,106 @@
+{
+  "id": "01c3261c9f1d6958",
+  "meta_tags": [
+    "kfold_ensemble",
+    "probability_averaging",
+    "checkpoint_souping"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Named_Entity_Recognition",
+    "challenge": "Ensemble",
+    "solution_family": "Ensemble_Tricks",
+    "path": "NLP/Named_Entity_Recognition/Ensemble/Ensemble_Tricks"
+  },
+  "preview_card": {
+    "method_name": "Fold ensemble via mean of dense predictions (logits/probability maps)",
+    "problem_type": "High variance and instability in deep NLP models on small/medium datasets leading to inconsistent span boundaries",
+    "applicability": "Works well when you have K-fold training checkpoints and want improved generalization without complex stacking. Particularly effective for boundary-sensitive outputs (token-wise probabilities).",
+    "risk_warning": "Compute- and memory-heavy at inference time (K passes); improvements diminish if folds are highly correlated or if the model is already strongly regularized.",
+    "expected_improvement": "0.5-2.5% absolute F1 gain depending on fold diversity",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 5.0,
+      "compatible_models": [
+        "transformers",
+        "pytorch"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Average per-token/per-character probabilities across fold checkpoints, then run a single decoding step (thresholding/span grouping) on the averaged map."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Inference latency increases roughly linearly with number of folds.",
+      "expected_improvement": "More stable boundaries and fewer false positives/negatives, improving F1 by ~1-3%"
+    },
+    "code_stages": [
+      "inference",
+      "ensemble",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "strong_baseline",
+      "variance_reduction",
+      "compute_heavy"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "transformers",
+      "tqdm"
+    ],
+    "code_snippet": "import numpy as np\n\ndef token_to_char_probs(text, token_probs, offsets, reduce_overlap=\"max\"):\n    char_p = np.zeros(len(text), dtype=float)\n    char_c = np.zeros(len(text), dtype=float)  # for mean overlap if needed\n    for p, (s, e) in zip(token_probs, offsets):\n        if e <= s:  # special/padding\n            continue\n        if reduce_overlap == \"max\":\n            char_p[s:e] = np.maximum(char_p[s:e], p)\n        else:  # mean\n            char_p[s:e] += p\n            char_c[s:e] += 1\n    if reduce_overlap != \"max\":\n        m = char_c > 0\n        char_p[m] /= char_c[m]\n    return char_p\n\ndef ensemble_and_decode(texts, all_model_char_probs, threshold=0.5):\n    ens = np.mean(all_model_char_probs, axis=0)  # [N, L]\n    spans = []\n    for i, text in enumerate(texts):\n        active = np.where(ens[i, :len(text)] >= threshold)[0]\n        if active.size == 0:\n            spans.append([]); continue\n        cuts = np.where(np.diff(active) > 1)[0] + 1\n        groups = np.split(active, cuts)\n        spans.append([(g[0], g[-1] + 1) for g in groups])\n    return spans\n",
+    "usage_example": "final_spans = ensemble_and_decode(text_list, all_model_char_probs, threshold=best_threshold)",
+    "integration_notes": "Fits in the inference → ensemble → post-processing stages: run inference per checkpoint, project token probabilities to a common alignment space (typically character-level), average across models, then apply a single decoding routine (thresholding + contiguous span grouping). If tuning a threshold, do it using out-of-fold/validation predictions before generating final test outputs.",
+    "strategy_description": "Run inference with multiple cross-validated (or otherwise diverse) models and ensemble them by averaging their token-level probabilities aligned to the original text, then decode spans/entities from the averaged probability map. Averaging probabilities (instead of averaging decoded spans) reduces variance and makes the final decoding more stable because the ensemble vote happens before any thresholding/contiguity rules are applied. This is especially effective in sequence labeling/NER tasks where small per-token errors can cause large span-level mistakes after decoding.",
+    "pseudocode": "1. Train K models using K-fold cross-validation (or obtain K checkpoints with different seeds/architectures).\n2. For each model k in {1..K}:\n   a. Run token-level inference on the evaluation set to get token_probs[k][i, t] = P(label=1) for sample i, token t.\n   b. Using tokenizer offset mappings, project token probabilities to a character-level probability array:\n      - char_probs[k][i, c] = token_probs[k][i, t] for all characters c covered by token t.\n      - Use an aggregation rule for overlaps (e.g., max or mean if multiple tokens map to same char).\n3. Compute the ensemble character probabilities:\n   ensemble_char_probs[i, c] = mean_k(char_probs[k][i, c]).\n4. (Optional) Tune a decoding threshold using out-of-fold predictions:\n   a. For threshold in candidate_thresholds:\n      - Decode spans from ensemble_char_probs using threshold.\n      - Score against ground truth spans.\n   b. Select best_threshold.\n5. Decode final predictions on evaluation/test:\n   a. For each sample i:\n      - active_chars = {c | ensemble_char_probs[i, c] >= best_threshold}\n      - Convert contiguous active character indices into spans (start, end).\n6. Output decoded spans/entities.",
+    "key_parameters": {
+      "n_models_or_folds": "Number of independent models in the ensemble. Typical: 3-10; more improves stability but increases compute.",
+      "ensemble_aggregation": "How to combine probability maps across models. Default: mean; alternatives: weighted mean (by CV score), median (robust), logit-mean (average logits then sigmoid).",
+      "probability_space": "Whether to average probabilities or logits. Probability mean is simple; logit mean can be better calibrated when models are confident.",
+      "alignment_level": "Token-level vs character-level ensembling. For span extraction from raw text, character-level is often safer due to tokenizer differences and offset alignment.",
+      "overlap_resolution": "If multiple tokens map to the same character (or special tokens), how to combine them: max/mean/last. Common: max.",
+      "decode_threshold": "Probability cutoff for selecting positive characters/tokens. Typical: 0.4-0.6; tune on OOF/validation.",
+      "min_span_length": "Optional post-processing to drop very short spans (e.g., 1-2 chars) that are often noise.",
+      "gap_merge_size": "Optional: merge spans separated by small gaps (e.g., 1-3 chars) to handle punctuation/whitespace breaks.",
+      "model_weights": "Optional per-model weights proportional to validation performance; keep normalized to sum=1."
+    },
+    "when_to_use": "Use for sequence labeling / NER / span extraction tasks where outputs are derived by decoding token/character probabilities into contiguous spans, and where you have multiple checkpoints from CV folds or seeds. Particularly helpful with limited training data, high variance models, or when the evaluation metric is span-level (F1/IoU) and decoding sensitivity is high.",
+    "when_not_to_use": "Avoid when only one model is available, when inference latency/compute is strictly constrained, or when models are highly correlated (e.g., identical checkpoints) so ensembling adds little. Also less useful when the task output is not probability-decoded (e.g., direct regression) or when offset mappings are unreliable/unavailable (hard to align probabilities back to text).",
+    "example_impact": "Source notebook reports a leaderboard score of 0.883 using this approach (cross-validated DeBERTa-v3-large ensemble with probability-map averaging before decoding)."
+  },
+  "source": {
+    "notebook_id": "25141740",
+    "notebook_title": "Deberta-v3-large - 0.883 LB",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/thanhns_deberta-v3-large-0-883-lb/deberta-v3-large-0-883-lb.ipynb",
+    "competition": "NBME - Score Clinical Patient Notes",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:16:31.808503",
+  "version": "3.0"
+}

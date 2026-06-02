@@ -1,0 +1,107 @@
+{
+  "id": "6c180c40fb919fb8",
+  "meta_tags": [
+    "deduplication",
+    "perceptual_hash",
+    "leakage"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Other",
+    "path": "CV/Image_Classification/Noisy_Labels/Other"
+  },
+  "preview_card": {
+    "method_name": "Duplicate/near-duplicate detection and canonicalization",
+    "problem_type": "Train/test leakage risk and inconsistent labels caused by duplicated or near-duplicated samples",
+    "applicability": "Useful whenever datasets may contain exact copies or lightly edited variants (resized, contrast-changed, cropped, watermarked), especially in web-scraped or user-generated image corpora; also helps when multiple IDs map to the same underlying instance",
+    "risk_warning": "Aggressive duplicate merging can accidentally collapse distinct samples; heuristics require tuning; computing pairwise similarity can be expensive—prefer perceptual hashes + targeted verification and clustering",
+    "expected_improvement": "1-5% improvement on leaderboard metrics (often larger if leakage is severe)",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "any"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Detect duplicates via perceptual hashing + small Hamming-radius search, then confirm with stronger checks (size/mode consistency, normalized pixel error) and choose a canonical sample."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy",
+        "map"
+      ],
+      "secondary_metrics": [
+        "logloss"
+      ],
+      "trade_off_metrics": [
+        "recall"
+      ],
+      "trade_off_description": "If duplicates are removed too aggressively, effective training set size decreases",
+      "expected_improvement": "Improves generalization by reducing leakage and label conflicts"
+    },
+    "code_stages": [
+      "data_cleaning",
+      "data_preprocessing",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "leakage_control",
+      "data_quality",
+      "high_roi"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "Pillow",
+      "imagehash (or equivalent perceptual hashing library)"
+    ],
+    "code_snippet": "from PIL import Image\nimport numpy as np\nfrom imagehash import phash\n\n\ndef build_duplicate_groups(image_paths, hamming_radius=6, mse_threshold=0.1):\n    # 1) hash\n    hashes = {p: phash(Image.open(p)) for p in image_paths}\n    # 2) bucket\n    hash_to_paths = {}\n    for p, h in hashes.items():\n        hash_to_paths.setdefault(str(h), []).append(p)\n    hs = list(hash_to_paths.keys())\n\n    parent = {h: h for h in hs}\n    def find(x):\n        while parent[x] != x:\n            parent[x] = parent[parent[x]]\n            x = parent[x]\n        return x\n    def union(a, b):\n        ra, rb = find(a), find(b)\n        if ra != rb:\n            parent[ra] = rb\n\n    def verify(p1, p2):\n        i1, i2 = Image.open(p1), Image.open(p2)\n        if i1.mode != i2.mode or i1.size != i2.size:\n            return False\n        a1 = np.asarray(i1).astype(np.float32)\n        a2 = np.asarray(i2).astype(np.float32)\n        a1 = (a1 - a1.mean()) / (a1.std() + 1e-6)\n        a2 = (a2 - a2.mean()) / (a2.std() + 1e-6)\n        return np.mean((a1 - a2) ** 2) <= mse_threshold\n\n    # 3) near-duplicate linking (quadratic over unique hashes; optimize with indexing if needed)\n    for i, h1 in enumerate(hs):\n        for h2 in hs[:i]:\n            if (phash(Image.open(hash_to_paths[h1][0])) - phash(Image.open(hash_to_paths[h2][0]))) <= hamming_radius:\n                if verify(hash_to_paths[h1][0], hash_to_paths[h2][0]):\n                    union(h1, h2)\n\n    groups = {}\n    for h in hs:\n        groups.setdefault(find(h), []).extend(hash_to_paths[h])\n    return list(groups.values())\n",
+    "usage_example": "dup_groups = build_duplicate_groups(all_image_paths, hamming_radius=6, mse_threshold=0.1)",
+    "integration_notes": "Apply during data_cleaning to create duplicate groups and resolve label ambiguity; use group_id/canonical image in data_preprocessing for loaders and group-aware splits; optionally use duplicate-group label information in post_processing to rerank/override predictions for known duplicates.",
+    "strategy_description": "Detect and consolidate exact duplicates and near-duplicates (e.g., same scene with minor edits) so they share a single canonical identity during training and inference. This prevents label leakage across train/validation splits, reduces contradictory labels from duplicated content, and stabilizes the mapping between inputs and targets by ensuring each unique visual instance contributes consistently. The approach typically combines fast perceptual hashing for candidate retrieval with stricter pixel-level verification, then resolves label ambiguity by filtering or explicit multi-label handling.",
+    "pseudocode": "1. Collect all image paths from training and inference sets into ALL_IMAGES\n2. For each image in ALL_IMAGES:\n   a. Load image metadata (mode, width, height)\n   b. Compute perceptual hash PHASH[img]\n3. Group images by identical perceptual hash: HASH_TO_IMAGES\n4. For each pair of hashes (h1, h2) that are within a small Hamming distance:\n   a. Verify near-duplicate using strict checks:\n      - same mode and size (or resize-to-common policy)\n      - normalize pixels to zero-mean/unit-variance\n      - compute MSE; if MSE <= mse_threshold => union(h1, h2)\n5. Build DUP_GROUPS as connected components of unioned hashes\n6. For each group g in DUP_GROUPS:\n   a. Choose a canonical representative image (e.g., highest resolution or sharpest)\n   b. Assign a unique group_id to all images in g\n7. Build group-to-label(s) from training annotations:\n   a. GROUP_LABELS[group_id] = set of labels seen among its member training images\n8. Handle ambiguous groups (|GROUP_LABELS[group_id]| > 1):\n   Option A (leakage-safe default): exclude these groups from supervised training\n   Option B: keep but treat as multi-label / soft labels (advanced)\n9. Rebuild training index using group_id instead of raw filename:\n   a. TRAIN_GROUPS = {group_id with an unambiguous label and sufficient examples}\n   b. During data loading: map group_id -> canonical image path\n10. During inference:\n   a. If test image belongs to a group with known label(s), optionally boost/rerank predictions using GROUP_LABELS\n   b. Otherwise run the model normally on the canonical image for that group_id\n11. For evaluation/validation splitting:\n   a. Split by group_id (group-aware split) to ensure no duplicates cross folds",
+    "key_parameters": {
+      "phash_size": "Resolution of perceptual hash (e.g., 8 or 16). Larger improves discrimination but costs more compute; common defaults: 8–16.",
+      "hamming_radius": "Max Hamming distance between hashes to consider near-duplicate candidates. Typical: 4–10 depending on expected edits.",
+      "mse_threshold": "Max normalized pixel MSE to confirm near-duplicate after candidate matching. Typical: 0.05–0.2; lower is stricter.",
+      "normalization": "How to normalize before MSE (e.g., per-image zero-mean/unit-variance). Recommended: standardize each image to reduce lighting effects.",
+      "canonical_selection": "Rule to pick representative per group (e.g., highest area, sharpest, least compressed). Recommended: highest resolution; optionally add sharpness tie-breaker.",
+      "ambiguous_label_policy": "How to handle groups mapping to multiple labels: {'exclude', 'multilabel', 'soft_labels', 'manual_review'}. Default: exclude for maximum safety.",
+      "group_aware_cv": "Whether to enforce group-wise splitting in validation. Recommended: always true when duplicates exist.",
+      "min_samples_per_class": "Optional filter to keep only labels with >=2 groups for pair/metric learning. Typical: 2–5+ depending on objective."
+    },
+    "when_to_use": "When datasets may contain repeated content (exact copies, re-encodes, crops, contrast changes) across splits or between training and inference pools; when labels may be noisy or inconsistently assigned to duplicates; and when evaluation is sensitive to leakage (e.g., retrieval, metric learning, or small datasets where duplicates can dominate). Especially beneficial for image classification/identification tasks with user-generated or aggregated sources.",
+    "when_not_to_use": "When data is known to be strictly deduplicated and split by source identity; when near-duplicate detection would mistakenly merge genuinely different classes (e.g., fine-grained differences where small edits are class-defining); or when compute/memory constraints prohibit pairwise candidate verification at scale (in which case use approximate indexing only, or skip pixel-level verification).",
+    "example_impact": "In the source notebook, duplicate handling was described as a key component; a submission using duplicates-only achieved ~0.107 score, while the full pipeline reached 0.78563."
+  },
+  "source": {
+    "notebook_id": "1268763",
+    "notebook_title": "Whale Recognition Model with score 0.78563",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/martinpiotte_whale-recognition-model-with-score-0-78563/whale-recognition-model-with-score-0-78563.ipynb",
+    "competition": "Humpback Whale Identification Challenge",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:10:10.490162",
+  "version": "3.0"
+}

@@ -1,0 +1,109 @@
+{
+  "id": "622f8efaf9573d79",
+  "meta_tags": [
+    "feature_store",
+    "incremental_inference",
+    "schema_consistency"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Time_Series/Forecasting/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Object-oriented feature store + incremental updates",
+    "problem_type": "Time-series forecasting with iterative/online test-time batches where new covariates and/or targets arrive over time",
+    "applicability": "Works well when inference occurs in steps (rolling/streaming evaluation) and you must repeatedly (a) append new data, (b) deduplicate, (c) regenerate lag/aggregate features consistently; also helpful for preventing train/test feature skew in complex pipelines",
+    "risk_warning": "State bugs can silently break correctness (e.g., duplicate keys, schema drift, time alignment errors); requires careful unique keys, type consistency, and reproducible joins; can increase engineering complexity",
+    "expected_improvement": "Indirect—often enables using richer history-based features reliably; can prevent large regressions due to feature skew (0-10% metric swing in worst cases)",
+    "conditions": {
+      "max_samples": 50000000,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Maintain a persistent store of historical tables and a deterministic feature-engineering class; on each inference step, append new rows, deduplicate on natural keys, and regenerate features identically to training."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "mae",
+        "smape"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "More joins/aggregations per step can increase inference time; requires optimization (column pruning, typing, vectorized ops).",
+      "expected_improvement": "Commonly improves stability and avoids feature skew; latency may increase 10-30%"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "feature_engineering",
+      "inference"
+    ],
+    "quick_tags": [
+      "scalable",
+      "reproducible",
+      "streaming-ready"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "polars (optional, for fast joins/streaming updates)",
+      "scikit-learn",
+      "lightgbm (or any model supporting tabular features)"
+    ],
+    "code_snippet": "class DataStore:\n    def __init__(self, schema):\n        self.schema = schema\n        self.tables = {k: None for k in schema}\n\n    def update(self, batches):\n        for name, df_new in batches.items():\n            df_new = df_new.astype(self.schema[name])\n            df_old = self.tables[name]\n            df_all = df_new if df_old is None else pd.concat([df_old, df_new], axis=0)\n            self.tables[name] = df_all.drop_duplicates(self.schema[name][\"dedup_keys\"])\n\nclass FeaturePipeline:\n    def __init__(self, store, config):\n        self.store, self.cfg = store, config\n\n    def transform(self, X_batch):\n        X = X_batch.copy()\n        X = add_calendar_features(X, self.cfg)\n        X = join_exogenous(X, self.store.tables, self.cfg)\n        X = join_lags_and_stats(X, self.store.tables, self.cfg)\n        X = finalize_matrix(X, self.cfg)\n        return X\n\n# streaming loop\nfor X_step, new_batches in stream():\n    store.update(new_batches)\n    X_feat = pipe.transform(X_step)\n    y_pred = model.predict(X_feat)\n    emit(y_pred)",
+    "usage_example": "y_pred = model.predict(feature_pipeline.transform(X_batch))",
+    "integration_notes": "Fits after data_loading and data_preprocessing, and is the core of feature_engineering for both training and inference. The state update happens at inference-time (and optionally during training simulation) before feature generation; model prediction follows immediately after feature construction. Ensure the exact same FeaturePipeline configuration (lags, alignments, encodings, column order) is reused in both training and production/iterative inference.",
+    "strategy_description": "Build a modular, stateful feature-generation pipeline that maintains an internal “data store” of the most recent observations and auxiliary signals, then incrementally updates that store as new batches arrive. At inference time, features are computed by joining the current batch with the stored history (lags/rolling stats/calendar/external signals) so predictions can be made in a streaming or iterative setting without recomputing everything from scratch. This works well for time-series forecasting because most predictive signal comes from recent history and aligned exogenous data, and statefulness ensures consistent feature definitions across train and live inference.",
+    "pseudocode": "1. Define DataStore class to hold historical tables needed for feature construction\n   a. load_initial_data(paths) -> store as internal frames\n   b. keep schema/dtypes to ensure stable joins and memory\n2. Define DataStore.update(new_batch_dict)\n   a. cast new batches to expected schema\n   b. append to stored frames\n   c. deduplicate by natural keys (e.g., timestamp + entity_id)\n3. Define FeaturePipeline class that references DataStore\n   a. build_base_features(batch): calendar/time encodings, entity segment keys\n   b. add_exogenous_features(batch): join aligned external signals (global + entity-local)\n   c. add_lag_features(batch): join past target values at multiple lags\n   d. add_rolling_stats(batch): mean/std over selected lags or windows\n   e. add_transform_features(batch): ratios/differences/log transforms; cast to compact dtypes\n   f. finalize(batch): drop leakage columns, set categorical dtypes, return model matrix\n4. Training\n   a. Xy_train = FeaturePipeline.generate(train_data_with_target)\n   b. fit model(s) using X_train and y_train (optionally predict residual vs baseline lag)\n5. Streaming/Iterative Inference Loop\n   for each incoming step:\n     a. DataStore.update(new_history_batches)\n     b. X_test = FeaturePipeline.generate(current_test_batch)\n     c. y_pred = model.predict(X_test)\n     d. emit predictions\n     e. (optional) when true targets arrive, DataStore.update({\"target\": new_targets})",
+    "key_parameters": {
+      "state_retention_horizon": "How much history to keep in the DataStore (time-based like 30–180 days, or row-based). Larger improves long-lag features but increases memory/latency.",
+      "deduplication_keys": "Keys used to ensure idempotent updates (typically entity_id + timestamp [+ feature_source]). Must uniquely identify records per table.",
+      "lag_steps": "Which lags to compute/join (e.g., [24, 48, 168] for hourly data). More lags add signal but increase feature size and join cost.",
+      "rolling_windows": "Window sizes for rolling statistics (e.g., 3, 7, 14 periods/days). Choose based on seasonality and latency constraints.",
+      "time_alignment_rule": "How to align exogenous data to prediction timestamp (nearest prior, forward-shifted, or fixed horizon). Critical to avoid leakage; depends on when signals become available.",
+      "global_vs_local_aggregation": "Whether to aggregate exogenous signals globally, per region, or per entity (options: global mean, group mean, both). Improves robustness when local data is missing.",
+      "categorical_handling": "How to represent categoricals (native categorical dtype, one-hot, target encoding). For tree models, categorical dtype or integer codes are typical.",
+      "memory_optimization": "Downcasting floats/ints (e.g., float32) and dropping intermediate columns; recommended for large-scale iterative inference.",
+      "feature_order_and_versioning": "Freeze feature column order and maintain a version string to ensure training/inference parity; necessary when pipeline evolves."
+    },
+    "when_to_use": "Use when forecasting or sequence prediction is deployed in an iterative/streaming setting where new observations and auxiliary data arrive over time, and features depend on historical context (lags, rolling stats, aligned exogenous signals). Particularly effective for large-scale problems with many entities where recomputing features from scratch each step is too slow, and when you need strict consistency between training-time and inference-time feature definitions.",
+    "when_not_to_use": "Avoid when the task is purely i.i.d. tabular with no temporal dependency, or when inference is one-shot offline batch scoring where a stateless pipeline is simpler. Also avoid if data availability timing is unclear (high leakage risk) or if you cannot reliably maintain/update state (e.g., missing entity IDs, unordered timestamps, frequent backfills without reconciliation).",
+    "example_impact": "Not reported in the source notebook (no quantitative metric deltas provided)."
+  },
+  "source": {
+    "notebook_id": "49218225",
+    "notebook_title": "Enefit PEBOP: EDA (Plotly) and Modelling",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/siddhvr_enefit-pebop-eda-plotly-and-modelling/enefit-pebop-eda-plotly-and-modelling.ipynb",
+    "competition": "Enefit - Predict Energy Behavior of Prosumers",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Missing_Values"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:59:30.586487",
+  "version": "3.0"
+}

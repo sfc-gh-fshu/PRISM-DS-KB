@@ -1,0 +1,110 @@
+{
+  "id": "e846c900d39053a4",
+  "meta_tags": [
+    "blend_weights",
+    "heterogeneous_ensemble",
+    "oof_predictions"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Regression",
+    "challenge": "Ensemble",
+    "solution_family": "Blending",
+    "path": "NLP/Regression/Ensemble/Blending"
+  },
+  "preview_card": {
+    "method_name": "Cross-validated GBDT blending (LightGBM + XGBoost)",
+    "problem_type": "Overfitting and model bias in tabularized features where a single learner underperforms due to inductive bias",
+    "applicability": "Works well when you have strong, diverse base learners (e.g., different GBDT implementations/hyperparams) trained under the same CV scheme; especially effective when base models have similar overall skill but make different errors",
+    "risk_warning": "Gains depend on diversity; highly correlated models add little. Ensembling increases training/inference cost and complicates debugging. Avoid tuning blend weights on the test set; use OOF predictions",
+    "expected_improvement": "Often 0.5-3% relative improvement on leaderboard metrics; sometimes 0.005-0.02 absolute on kappa-like metrics",
+    "conditions": {
+      "max_samples": 3000000,
+      "min_samples": 2000,
+      "max_features": null,
+      "min_features": 10,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Train multiple base models per fold, generate OOF predictions, choose blend weights using OOF performance, then average fold predictions at inference for robustness."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Primary trade-off is compute and operational complexity rather than metric degradation.",
+      "expected_improvement": "Reduced generalization error and fewer extreme mistakes; improvements usually strongest on noisy labels or small-to-medium datasets"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop",
+      "validation",
+      "ensemble",
+      "inference"
+    ],
+    "quick_tags": [
+      "variance_reduction",
+      "robust",
+      "cv_ensemble"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "lightgbm",
+      "xgboost"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.model_selection import KFold\nimport lightgbm as lgb\nimport xgboost as xgb\n\nclass Blend2:\n    def __init__(self, model_a, model_b, w=0.5):\n        self.model_a, self.model_b, self.w = model_a, model_b, w\n    def predict(self, X):\n        return self.w*self.model_a.predict(X) + (1-self.w)*self.model_b.predict(X)\n\ndef fit_cv_blend(X, y, n_splits=5, w=0.6, seed=42):\n    kf = KFold(n_splits=n_splits, shuffle=True, random_state=seed)\n    ensembles, oof = [], np.zeros(len(y), dtype=float)\n    for tr_idx, va_idx in kf.split(X):\n        Xa, Xv, ya, yv = X[tr_idx], X[va_idx], y[tr_idx], y[va_idx]\n        m1 = lgb.LGBMRegressor(n_estimators=5000, learning_rate=0.05)\n        m2 = xgb.XGBRegressor(n_estimators=5000, learning_rate=0.05, tree_method=\"hist\")\n        m1.fit(Xa, ya, eval_set=[(Xv, yv)], callbacks=[lgb.early_stopping(100, verbose=False)])\n        m2.fit(Xa, ya, eval_set=[(Xv, yv)], verbose=False)\n        ens = Blend2(m1, m2, w=w)\n        oof[va_idx] = ens.predict(Xv)\n        ensembles.append(ens)\n    return ensembles, oof\n\ndef predict_cv_blend(ensembles, X_test):\n    preds = np.column_stack([ens.predict(X_test) for ens in ensembles])\n    return preds.mean(axis=1)\n",
+    "usage_example": "ensembles, oof_pred = fit_cv_blend(X_train, y_train, n_splits=10, w=0.7); test_pred = predict_cv_blend(ensembles, X_test)",
+    "integration_notes": "Use after feature engineering/vectorization and before final submission/export. The CV loop produces OOF predictions for evaluation and (optionally) threshold calibration; the stored fold ensembles are then used to average predictions at inference for reduced variance.",
+    "strategy_description": "Train multiple heterogeneous gradient-boosting regressors (e.g., LightGBM and XGBoost) inside a K-fold cross-validation loop, then blend their predictions within each fold and finally average predictions across folds at inference. The heterogeneity reduces correlated errors (complementary inductive biases), while fold-averaging reduces variance and improves robustness. Optionally, convert continuous predictions into discrete ordinal classes using learned thresholds when the evaluation metric is ordinal (e.g., quadratic weighted kappa).",
+    "pseudocode": "1. Choose K folds (optionally stratify using binned/ordinal target).\n2. Initialize empty list: fold_ensembles, oof_pred.\n3. For each fold k in {1..K}:\n   a. Split: (X_tr, y_tr), (X_va, y_va).\n   b. Define ModelA = gradient_boosting_regressor_A(paramsA).\n   c. Define ModelB = gradient_boosting_regressor_B(paramsB).\n   d. Train ModelA on (X_tr, y_tr) with early stopping on (X_va, y_va) using metric aligned to the task.\n   e. Train ModelB similarly.\n   f. Compute blended validation predictions:\n      pred_va = w * ModelA.predict(X_va) + (1-w) * ModelB.predict(X_va).\n   g. Store out-of-fold predictions: oof_pred[va_idx] = pred_va.\n   h. Wrap (ModelA, ModelB, w) as a fold_ensemble and append to fold_ensembles.\n4. (Optional for ordinal targets) Fit or search for optimal cut thresholds on (oof_pred, y) to map continuous preds -> ordinal classes.\n5. Inference on test X_te:\n   a. For each fold_ensemble in fold_ensembles:\n        fold_pred = w*ModelA.predict(X_te) + (1-w)*ModelB.predict(X_te)\n        collect fold_pred\n   b. avg_pred = mean(fold_pred over folds)\n   c. (Optional) If ordinal output needed: apply thresholds to avg_pred to get class labels.\n6. Output avg_pred (regression) or discretized labels (ordinal).",
+    "key_parameters": {
+      "n_splits": "Number of CV folds for training and inference averaging. Typical: 5-20; higher reduces variance but increases compute (notebook used 15).",
+      "stratification_scheme": "How to stratify folds in regression/ordinal tasks (e.g., bin target into quantiles or use provided ordinal labels). Use when target distribution is imbalanced across ranges.",
+      "base_models": "Choice of heterogeneous GBDT libraries/variants (e.g., LightGBM + XGBoost; or CatBoost + LightGBM). Prefer models with different regularization/leaf growth/feature sampling to diversify errors.",
+      "blend_weight_w": "Weight for model A in convex blend: pred = w*A + (1-w)*B. Tune via CV; common range 0.3-0.8 (notebook used ~0.71).",
+      "early_stopping_rounds": "Patience for stopping based on validation metric. Typical: 50-300 depending on n_estimators and noise; notebook used 75.",
+      "n_estimators_max": "Upper bound on boosting rounds; set high and rely on early stopping. Typical: 500-5000 depending on learning_rate.",
+      "learning_rate": "Step size for boosting; smaller requires more trees but can generalize better. Typical: 0.01-0.2.",
+      "max_depth/num_leaves": "Tree complexity controls. Keep moderate to avoid overfitting; tune per model.",
+      "subsample/colsample_bytree": "Row/feature sampling for regularization and diversity. Typical: 0.3-0.9; notebook used relatively low feature sampling for one model.",
+      "reg_alpha/reg_lambda": "L1/L2 regularization; increase if overfitting. Useful to tune (notebook tuned reg_lambda).",
+      "custom_objective_or_metric": "If optimizing an ordinal metric (e.g., QWK), use a surrogate objective and/or custom eval metric that matches target behavior; otherwise use standard regression losses (RMSE/MAE).",
+      "threshold_optimization_steps": "If discretizing continuous preds into ordinal bins, number of search steps/heuristic iterations. Larger improves fit but risks overfitting; validate on OOF."
+    },
+    "when_to_use": "When you have tabular or vectorized NLP features and a regression/ordinal scoring target, especially with moderate-to-large sample sizes where single models show fold-to-fold instability. Works well when different boosting implementations capture different interactions and regularization patterns, and when leaderboard/validation metric is sensitive to small ranking/ordinal errors (e.g., kappa-like metrics).",
+    "when_not_to_use": "Avoid when compute/memory is very constrained (K-fold training multiplies cost), when training data is extremely small (blending may overfit and weights become unstable), or when your models are highly correlated (e.g., same algorithm/params) so blending adds little benefit. Also avoid post-hoc threshold fitting if final labels are not ordinal or if you cannot validate thresholds properly (risk of overfitting).",
+    "example_impact": "Mean cross-validation Cohen's kappa (quadratic weighted) reported around 0.84 (with 15 folds and blended LightGBM+XGBoost)."
+  },
+  "source": {
+    "notebook_id": "55431616",
+    "notebook_title": "AES2: tuning ensemble",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/batprem_aes2-tuning-ensemble/aes2-tuning-ensemble.ipynb",
+    "competition": "Learning Agency Lab - Automated Essay Scoring 2.0",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:05:52.683477",
+  "version": "3.0"
+}

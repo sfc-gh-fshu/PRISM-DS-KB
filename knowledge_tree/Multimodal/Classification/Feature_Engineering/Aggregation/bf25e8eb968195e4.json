@@ -1,0 +1,111 @@
+{
+  "id": "bf25e8eb968195e4",
+  "meta_tags": [
+    "entity_aggregation",
+    "auxiliary_data",
+    "join_validation"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Classification",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Aggregation",
+    "path": "Multimodal/Classification/Feature_Engineering/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Aggregate auxiliary records per entity (mean/sum + text pooling)",
+    "problem_type": "Entity-level prediction where each entity has a variable number of associated auxiliary files/records (e.g., multiple images, JSON metadata, logs) with missing coverage",
+    "applicability": "Works well when you can derive numeric signals from auxiliary sources (confidence scores, counts, sentiment scores, etc.) and need a single row per entity for standard ML models; especially useful when auxiliary data coverage is incomplete and per-entity record counts vary",
+    "risk_warning": "Easy to leak information if auxiliary data is generated using post-outcome signals; aggregation choices can wash out informative extremes; joining/aggregation can be compute-heavy and prone to silent key-mismatch bugs—validate row counts and key uniqueness",
+    "expected_improvement": "1-5% relative improvement on leaderboard metrics when auxiliary sources are moderately predictive",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use when you can compute per-record features and need to aggregate to a single entity row (e.g., mean/sum/min/max, plus pooled text tokens)."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May increase overfitting if auxiliary features are noisy; regularization and CV become more important.",
+      "expected_improvement": "0.5-3% absolute uplift on common metrics when auxiliary features add independent signal"
+    },
+    "code_stages": [
+      "data_loading",
+      "feature_engineering",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "handles_missing",
+      "feature_rich"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "glob",
+      "json",
+      "joblib",
+      "tqdm",
+      "scikit-learn"
+    ],
+    "code_snippet": "import pandas as pd\nimport numpy as np\nfrom joblib import Parallel, delayed\n\ndef parse_record(raw):\n    # return dict of per-record features (numeric + optional text)\n    return raw\n\ndef extract_entity(entity_id, source_index):\n    records = source_index.get(entity_id, [])\n    rows = [parse_record(r) for r in records]\n    df = pd.DataFrame(rows)\n    df[\"entity_id\"] = entity_id\n    return df\n\ndef build_aggregates(base_df, entity_ids, source_index, num_aggs=(\"mean\",\"sum\"), text_cols=()):\n    parts = Parallel(n_jobs=8)(delayed(extract_entity)(eid, source_index) for eid in entity_ids)\n    long_df = pd.concat([p for p in parts if p is not None and len(p)], ignore_index=True)\n\n    text_feat = None\n    if text_cols:\n        text_feat = (long_df.groupby(\"entity_id\")[list(text_cols)]\n                           .agg(lambda s: \" \".join(pd.unique(s.dropna().astype(str))))\n                           .reset_index())\n\n    num_cols = [c for c in long_df.columns if c not in (\"entity_id\", *text_cols)]\n    for c in num_cols:\n        long_df[c] = pd.to_numeric(long_df[c], errors=\"coerce\")\n    num_feat = long_df.groupby(\"entity_id\")[num_cols].agg(list(num_aggs))\n    num_feat.columns = [f\"aux_{c}_{a}\" for c,a in num_feat.columns]\n    num_feat = num_feat.reset_index()\n\n    feat_df = num_feat if text_feat is None else num_feat.merge(text_feat, on=\"entity_id\", how=\"left\")\n    return base_df.merge(feat_df, on=\"entity_id\", how=\"left\")\n",
+    "usage_example": "train_aug = build_aggregates(train_df, train_df['entity_id'].unique(), source_index)",
+    "integration_notes": "Use after data loading and before final preprocessing/modeling. The pipeline is: (1) load base table, (2) extract per-record auxiliary features, (3) aggregate to entity-level fixed-length features, (4) merge into the base table, (5) encode/impute as needed, (6) optionally vectorize aggregated text, then (7) train the model.",
+    "strategy_description": "This strategy extracts features from multiple auxiliary data sources (e.g., per-entity files like JSON/text/images) where each entity can have a variable number of records, then aggregates those per entity into fixed-length numeric and text-derived features. It works by converting irregular, multi-instance signals into stable summary statistics (mean/sum/count, unique-text concatenation, etc.) that can be joined to a single-row-per-entity modeling table. The approach is effective because it preserves useful information from rich sources while keeping the final feature matrix tabular and model-friendly.",
+    "pseudocode": "1. Load base tables: train_df, test_df (one row per entity_id)\n2. Enumerate auxiliary sources for each split (e.g., file paths keyed by entity_id)\n3. Define parsers per source to produce a per-record feature dict/row:\n   a. parse_source_A(record) -> numeric_features + optional text_blob\n   b. parse_source_B(record) -> numeric_features + optional text_blob\n4. For each entity_id in train/test:\n   a. Collect all auxiliary records for that entity_id across each source\n   b. For each record, parse into a small per-record DataFrame\n   c. Store per-source per-record frames (variable number of rows)\n5. For each source separately:\n   a. Split features into numeric columns and text columns\n   b. Aggregate numeric columns by entity_id using aggregations (e.g., mean, sum, count, std)\n   c. Aggregate text columns by entity_id using unique/join/concat (optionally capped)\n6. Merge aggregated per-source features back into base train_df/test_df on entity_id (left join)\n7. Handle missing auxiliary data:\n   a. Numeric aggregates: keep NaN or impute (e.g., 0) + add missing-indicator features\n   b. Text aggregates: fill with a sentinel token\n8. Optional: Convert aggregated text columns into numeric features (e.g., TF-IDF + SVD/NMF/embeddings)\n9. Continue with standard preprocessing (encoding, scaling if needed) and model training",
+    "key_parameters": {
+      "entity_id_key": "Primary key used to join auxiliary features back to the base table (must be unique per row in the modeling table).",
+      "sources": "List/dict of auxiliary sources (folders, tables, APIs) and how to map them to entity_id (e.g., filename pattern, foreign key).",
+      "parsers_per_source": "Parsing rules per source defining which raw fields become numeric features vs. text blobs; ensure robust handling of missing keys and schema drift.",
+      "numeric_aggregations": "Which aggregations to compute per entity (common: ['mean','sum','min','max','std','count']; start with mean+sum, expand if data is large enough).",
+      "text_aggregation_method": "How to combine variable-length text per entity (unique-then-join, concat with separators, top-k items by score); consider max length to control memory.",
+      "missing_value_policy": "Keep NaN vs. impute; recommended: keep NaN for tree models and add missing indicators when missingness is informative.",
+      "parallelism_n_jobs": "Number of parallel workers for per-entity extraction; set based on CPU and I/O constraints (e.g., 4–16).",
+      "batching_strategy": "Whether to process entity_ids in batches to reduce memory pressure (recommended for large corpora).",
+      "tfidf_max_features": "Vocabulary cap for TF-IDF on aggregated text (e.g., 20k–200k depending on RAM).",
+      "text_dim_reduction": "Dimensionality reduction method and components (e.g., SVD/NMF with 10–300 components; start small like 10–50)."
+    },
+    "when_to_use": "Use when you have a primary tabular dataset with one row per entity and one or more auxiliary modalities/sources that produce a variable number of records per entity (multiple files, logs, annotations, reviews, events). Especially effective when auxiliary sources contain meaningful signals but cannot be directly fed to a tabular model due to variable length. Works well with tree-based models and linear models once aggregated into fixed-length features, and scales well if extraction is parallelized.",
+    "when_not_to_use": "Avoid when auxiliary data is already fixed-length and cleanly joinable without aggregation, or when the auxiliary sources are extremely sparse/noisy such that aggregates are dominated by missingness. Also avoid overly aggressive text concatenation or very high-dimensional TF-IDF when memory is limited or sample size is too small (risk of overfitting). If end-to-end deep multimodal modeling is feasible and desired (and you have enough data/compute), aggregation may underutilize fine-grained structure.",
+    "example_impact": "Not reported in the source notebook (no baseline vs. improved metric comparison was provided)."
+  },
+  "source": {
+    "notebook_id": "2936015",
+    "notebook_title": "BaselineModeling",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/wrosinski_baselinemodeling/baselinemodeling.ipynb",
+    "competition": "PetFinder.my Adoption Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Missing_Values",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:57:18.474477",
+  "version": "3.0"
+}

@@ -1,0 +1,110 @@
+{
+  "id": "d9b07ed128b4461f",
+  "meta_tags": [
+    "early_stopping",
+    "consensus",
+    "dynamic_budget"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Large_Scale",
+    "solution_family": "Aggregation",
+    "path": "NLP/Question_Answering/Large_Scale/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Budget-aware inference with consensus thresholds",
+    "problem_type": "Large-scale or time-limited inference where uniform sampling per query is too expensive",
+    "applicability": "Useful when running multiple attempts per query: stop early for easy items once consensus is strong; reduce wasted compute by detecting repeated tool errors or stable modes",
+    "risk_warning": "Bad thresholds can prematurely lock onto wrong consensus; requires careful tracking of per-item statistics and conservative stopping rules",
+    "expected_improvement": "Same accuracy at 20-60% lower compute, or +1-5% accuracy at fixed compute by reallocating budget to hard cases",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 100,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when queries vary in difficulty and you can measure confidence via answer agreement, tool success, or stability across attempts."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "If consensus is misleading, early stopping can hurt accuracy; mitigate with minimum-sample floors and diversity in prompts/decoding.",
+      "expected_improvement": "N/A for AUC/F1; typically improves throughput/latency while preserving accuracy, enabling more samples for difficult queries"
+    },
+    "code_stages": [
+      "inference",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "efficient",
+      "budgeting",
+      "scalable"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "collections (Counter)",
+      "time",
+      "regex (re)",
+      "a text-generation LLM interface (e.g., transformers)",
+      "optional: a sandboxed tool runner (e.g., subprocess) for code execution"
+    ],
+    "code_snippet": "from collections import Counter\nimport random\n\ndef solve_with_adaptive_consensus(problem, model, build_prompt, parse_answer,\n                                 run_tool=None, max_passes=10, consensus_k=5,\n                                 error_repeat_limit=1, token_budget=2048,\n                                 init_mode_counts=(2, 3)):\n    outputs, best, best_count = [], None, 0\n    mode_counts = {\"text\": init_mode_counts[0], \"tool\": init_mode_counts[1]}\n\n    for pass_idx in range(1, max_passes + 1):\n        if best_count > (pass_idx ** 0.5):\n            continue\n\n        modes = [\"text\", \"tool\"]\n        weights = [mode_counts[m] for m in modes]\n        mode = random.choices(modes, weights=weights, k=1)[0]\n\n        decoded = model.generate(build_prompt(problem, mode), max_tokens=token_budget)\n\n        tool_err, err_rep = None, 0\n        if mode == \"tool\" and run_tool is not None:\n            while model.ends_with_stop(decoded):\n                code = model.extract_code(decoded)\n                out, ok = run_tool(code)\n                if not ok:\n                    if out == tool_err: err_rep += 1\n                    else: tool_err, err_rep = out, 0\n                    if err_rep >= error_repeat_limit: break\n                    decoded = model.continue(decoded, max_tokens=token_budget)\n                else:\n                    decoded = model.continue(decoded + f\"\\n{out}\\n\", max_tokens=token_budget)\n\n        cand = parse_answer(decoded)\n        if cand is not None:\n            outputs.append(cand)\n            mode_counts[mode] += 1\n\n        if outputs:\n            best, best_count = Counter(outputs).most_common(1)[0]\n            if best_count >= consensus_k:\n                break\n\n    return best",
+    "usage_example": "pred = solve_with_adaptive_consensus(problem, model, build_prompt, parse_answer, run_tool=run_tool)",
+    "integration_notes": "Use at inference time after prompt templates and (optional) tool sandbox are set up. Fits naturally in ensemble/aggregation stages: generate multiple candidates per input, optionally verify via tools, aggregate by majority/consensus, and stop early once confidence is high; log per-sample state (best_count, mode success) to adapt compute allocation across passes.",
+    "strategy_description": "Run multiple stochastic inference attempts (e.g., different prompts/temperatures or reasoning modes), aggregate their candidate answers, and stop early once a strong consensus emerges. Allocate more compute only to samples that remain uncertain, and abort unproductive tool/code execution loops when the same error repeats. This works because self-consistency reduces variance in LLM reasoning while early-stopping and error-repetition guards prevent wasting tokens/time on already-solved or stuck samples.",
+    "pseudocode": "Inputs: problems, model, max_passes, token_budget, consensus_k, skip_rule, error_repeat_limit\nMaintain per-problem state: outputs[], best_answer, best_count, mode_counts(text, tool), solved_flag\n\nfor pass_idx in 1..max_passes:\n  if time_or_budget_exceeded(): break\n\n  for each problem p:\n    state = get_state(p)\n\n    # Adaptive compute: skip if already strong consensus relative to current pass\n    if skip_rule(state.best_count, pass_idx):\n      continue\n\n    mode = sample_mode_weighted([\"text\",\"tool\"], weights=state.mode_counts)\n    prompt = build_prompt(p, mode)\n\n    decoded = generate_with_stops(model, prompt, token_budget)\n\n    tool_error = None\n    tool_error_count = 0\n    cumulative_tool_code = \"\"\n\n    while ends_with_stop_marker(decoded) and tokens_used(decoded) < token_budget:\n      if last_block_is_tool_code(decoded):\n        new_code = extract_latest_tool_block(decoded)\n        cumulative_tool_code += new_code\n\n        tool_result, ok = run_tool(cumulative_tool_code)\n\n        if not ok:\n          # Error repetition early stop\n          if tool_result == tool_error:\n            tool_error_count += 1\n          else:\n            tool_error = tool_result\n            tool_error_count = 0\n\n          if tool_error_count >= error_repeat_limit:\n            break\n\n          # Revert last code chunk to avoid compounding errors\n          cumulative_tool_code = cumulative_tool_code[:-len(new_code)]\n          followup_prompt = decoded\n        else:\n          followup_prompt = append_tool_result(decoded, tool_result)\n      else:\n        followup_prompt = decoded\n\n      decoded = continue_generation(model, followup_prompt, remaining_budget(token_budget, decoded))\n\n    candidates = []\n    text_ans = parse_final_answer(decoded)\n    if text_ans is valid: candidates.append(text_ans)\n\n    tool_ans = extract_last_tool_numeric(tool_result if defined else None)\n    if tool_ans is valid: candidates.append(tool_ans)\n\n    # Update mode weights (bandit-like)\n    if tool_ans valid: state.mode_counts.tool += 1\n    if text_ans valid: state.mode_counts.text += 1\n\n    # Aggregate\n    for a in candidates:\n      state.outputs.append(a)\n\n    state.best_answer, state.best_count = majority_vote(state.outputs)\n\n    # Consensus early stop\n    if state.best_count >= consensus_k:\n      state.solved_flag = True\n\nReturn: best_answer per problem (fallback to majority over all collected outputs)",
+    "key_parameters": {
+      "max_passes (n_repetitions)": "Number of stochastic attempts per sample. Typical 3–10 for fast runs; 10–30 when high accuracy matters and time allows.",
+      "token_budget (max_new_tokens / TOTAL_TOKENS)": "Max tokens per attempt including continuations. Set based on model context and expected reasoning length; common 512–4096.",
+      "temperature / top_p": "Controls diversity for self-consistency. Temperature ~0.7–1.0 and top_p ~0.9–1.0 are common; increase for harder problems, decrease when outputs become noisy.",
+      "modes (e.g., text vs tool/code)": "Multiple reasoning modes/prompts to diversify solution paths. Keep 2–4 modes; ensure each can independently reach a final answer.",
+      "mode_sampling_weights (mode_counts)": "Adaptive allocation toward modes that yield valid answers more often. Initialize with small priors (e.g., 1–3 per mode) to avoid starvation.",
+      "consensus_k (early_stop_threshold)": "Stop once the top answer appears k times. Choose 3–7 depending on desired confidence and per-attempt cost.",
+      "skip_rule(best_count, pass_idx)": "Heuristic to skip additional attempts if confidence is already high early (e.g., best_count > sqrt(pass_idx)). Tune to reduce compute on easy samples.",
+      "stop_markers / stopping_criteria": "Tokens/strings indicating a tool block boundary or output block. Must match your prompting format to avoid over-generation.",
+      "error_repeat_limit": "How many times the same tool error can repeat before aborting the tool loop. Usually 1–2 to prevent infinite retries.",
+      "tool_timeout": "Hard timeout for tool execution (seconds). Typically 2–10s depending on environment; prevents runaway code.",
+      "final_answer_parser": "Rules for extracting the final numeric/label answer (e.g., boxed pattern, last integer). Must be robust to formatting variations."
+    },
+    "when_to_use": "When inference is expensive and you need high reliability per query (math/logic QA, program-aided reasoning, long-form QA with a single final answer). Especially effective when the model can produce diverse candidate solutions under sampling and when some candidates are verifiable via tools (code execution, calculators, search) or at least aggregatable via majority vote.",
+    "when_not_to_use": "Avoid when outputs are inherently multi-modal with many equally valid answers (creative generation), when majority voting is not meaningful (open-ended text), or when the model’s samples collapse to near-identical answers (low diversity) making self-consistency wasteful. Also avoid tool loops if you cannot sandbox/timeout execution safely.",
+    "example_impact": "Not reported in the source notebook (no quantitative metric deltas were provided; the notebook demonstrates early stopping via consensus count > 5 and skipping via best_count > sqrt(pass))."
+  },
+  "source": {
+    "notebook_id": "55042215",
+    "notebook_title": "Updated Code Interpretation",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/abdurrafae_improved-code-interpretation/improved-code-interpretation.ipynb",
+    "competition": "AI Mathematical Olympiad - Progress Prize 1",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Ensemble"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:14:32.938763",
+  "version": "3.0"
+}

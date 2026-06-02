@@ -1,0 +1,105 @@
+{
+  "id": "85c9b07964efbedf",
+  "meta_tags": [
+    "streaming",
+    "prefetch",
+    "efficient_encoding"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Segmentation/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Streaming inference with efficient encoding and batched data input",
+    "problem_type": "Submission-time bottlenecks: slow patch loading, high RAM usage, and expensive mask-to-encoding conversion",
+    "applicability": "Works when test-time data is large (many images or very large images) and the submission format requires converting dense masks into a compact representation; also useful when running on constrained notebook environments",
+    "risk_warning": "Aggressive optimizations can introduce silent bugs (wrong orientation/transpose, off-by-one at boundaries, dtype overflows); add lightweight sanity checks on a small subset",
+    "expected_improvement": "2-10x faster end-to-end inference/submission runtime; fewer OOM crashes (score improvement indirectly by enabling larger ensembles/overlap)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.6,
+      "compatible_models": [
+        "any_segmentation_model"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Batch tiles with a streaming input pipeline, prefetch, avoid storing intermediate full-resolution probabilities, use dtype-appropriate accumulators, and implement an efficient encoding routine that minimizes copies."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "dice",
+        "iou"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Optimizations primarily affect runtime/stability rather than raw model quality",
+      "expected_improvement": "Indirect: enables using heavier overlap/ensembles within time limits, which often improves Dice/IoU"
+    },
+    "code_stages": [
+      "data_loading",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "fast",
+      "production_ready"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "tensorflow (or equivalent inference framework)",
+      "an image I/O library supporting windowed reads (e.g., rasterio, tifffile, openslide, GDAL)",
+      "opencv-python (optional, for fast resize/colorspace)",
+      "pandas (for submission table)",
+      "gc (optional, for explicit cleanup)"
+    ],
+    "code_snippet": "def predict_large_image(reader, models, tile_size, overlap, in_size, thr, batch_size):\n    H, W = reader.shape\n    acc = np.zeros((H, W), np.uint16)\n    tiles = make_grid((H, W), tile_size, overlap)\n\n    batch_imgs, batch_xy = [], []\n    for (x1, x2, y1, y2) in tiles:\n        tile = reader.read_window(x1, x2, y1, y2)          # (h,w,c)\n        tile_in = resize(tile, (in_size, in_size))\n        batch_imgs.append(tile_in)\n        batch_xy.append((x1, x2, y1, y2))\n        if len(batch_imgs) == batch_size:\n            acc = _flush_batch(acc, batch_imgs, batch_xy, models, tile_size, thr)\n            batch_imgs, batch_xy = [], []\n\n    if batch_imgs:\n        acc = _flush_batch(acc, batch_imgs, batch_xy, models, tile_size, thr)\n\n    mask = (acc > 0).astype(np.uint8)\n    return rle_encode_low_memory(mask)\n\ndef _flush_batch(acc, imgs, xys, models, tile_size, thr):\n    x = np.stack(imgs, 0)\n    p = sum(m.predict(x) for m in models) / len(models)\n    p = resize_batch(p, (tile_size, tile_size))\n    b = (p > thr).astype(np.uint8)\n    for k, (x1, x2, y1, y2) in enumerate(xys):\n        acc[x1:x2, y1:y2] += b[k, :x2-x1, :y2-y1]\n    return acc",
+    "usage_example": "rle_str = predict_large_image(image_reader, model_list, tile_size=1024, overlap=256, in_size=512, thr=0.4, batch_size=64)",
+    "integration_notes": "Fits in the inference and post-processing stages: after model training/checkpoint loading and before submission/export. Requires a windowed image reader in data_loading, a batched tile inference loop (optionally via a streaming dataset), and a memory-light encoder in post_processing. If ensembling, average predictions before thresholding; if using overlap, stitch via accumulation and finalize with a voting/merge rule.",
+    "strategy_description": "This strategy performs memory- and I/O-efficient inference for very large images by splitting each image into overlapping tiles, running batched model predictions on tiles (optionally from a pre-tiled on-disk format), and then stitching the results back into a full-resolution mask using simple accumulation and thresholding. It works because tiling caps peak RAM/VRAM usage, batching improves throughput, and overlap reduces boundary artifacts from convolutional models. A low-memory run-length encoder (RLE) (or equivalent sparse encoding) is used at the end to avoid holding multiple large intermediate arrays during submission creation.",
+    "pseudocode": "1. Load inference configuration: tile_size, overlap, input_size, threshold, batch_size, ensemble_models\n2. For each large_image in test_set:\n   a. Open image as a lazy reader (do not load full into RAM)\n   b. Initialize accumulator_mask = zeros(full_height, full_width, dtype=uint8 or uint16)\n   c. If pre_tiled_files_exist(large_image):\n        i. Create dataset iterator over serialized tiles with stored (x, y) offsets\n       ii. For each tile_batch, offset_batch from dataset:\n             - pred_batch = average_over_models(model.predict(tile_batch))\n             - pred_batch = resize_to(tile_size) if model input size differs\n             - bin_batch = pred_batch > threshold\n             - For k in batch:\n                 accumulator_mask[x_k:x_k+tile_size, y_k:y_k+tile_size] += bin_batch[k]\n      Else:\n        i. Compute tile_grid = make_overlapping_grid(full_shape, tile_size, overlap)\n       ii. For each (x1, x2, y1, y2) in tile_grid:\n             - tile = read_window(large_image, x1:x2, y1:y2)\n             - tile = resize(tile, input_size)\n             - pred = average_over_models(model.predict(tile[None]))\n             - pred = resize(pred, (x2-x1, y2-y1))\n             - accumulator_mask[x1:x2, y1:y2] += (pred > threshold)\n   d. final_mask = accumulator_mask > voting_threshold  # e.g., >0 for union, or >=2 for majority\n   e. encoded = rle_encode_low_memory(final_mask)\n   f. Store (image_id, encoded) in submission table\n3. Write submission table to disk\n\nHelper: make_overlapping_grid(shape, tile_size, overlap)\n- step = tile_size - overlap\n- generate top-left coordinates so last tile aligns to image boundary\n- return list of (x1, x2, y1, y2)\n\nHelper: rle_encode_low_memory(binary_mask)\n- flatten in required order\n- find run boundaries via diff\n- emit runs as string without allocating large extra arrays",
+    "key_parameters": {
+      "tile_size": "Size of inference tiles in original image coordinates. Larger improves throughput but increases memory/I/O per tile. Typical: 512–2048 depending on GPU/TPU RAM and image resolution.",
+      "overlap": "Overlap between adjacent tiles to reduce seam artifacts. Typical: 10–40% of tile_size (e.g., 64–512). Higher overlap increases compute but improves edge quality.",
+      "model_input_size": "Spatial size expected by the model. Tiles are resized to this for inference. Common: 256–1024. Keep aspect ratio fixed (square if model trained that way).",
+      "threshold": "Probability cutoff for binarizing predictions. Typical: 0.3–0.7; tune on validation to optimize Dice/IoU.",
+      "batch_size": "Number of tiles per forward pass. Set to maximum that fits accelerator memory. Typical: 8–128 depending on model and hardware.",
+      "ensemble_size": "Number of models/checkpoints to average. More improves robustness but increases compute. Typical: 1–5.",
+      "stitching_rule": "How to combine overlapping tile predictions. Options: (a) union: accumulator>0, (b) majority vote: accumulator>=k, (c) average logits/probs with weight mask. Use majority/average to reduce false positives in overlaps.",
+      "pre_tiled_storage": "Whether to store/read tiles from an efficient on-disk format (e.g., TFRecord/WebDataset/LMDB). Use when reading random windows from huge images is slow or repeated often.",
+      "prefetch_and_parallelism": "Data pipeline knobs (prefetch, num_parallel_calls, deterministic). Increase for throughput; disable determinism for speed if ordering not required."
+    },
+    "when_to_use": "Use for semantic/instance segmentation on very large images (e.g., gigapixel slides, satellite mosaics, high-res medical scans) where full-image inference does not fit into memory or is I/O bound. Especially effective when test-time requires producing compressed encodings (RLE/polygons) for many large masks and when overlap is needed to mitigate boundary artifacts. Also beneficial when you can pre-tile once and reuse tiles across runs/checkpoints.",
+    "when_not_to_use": "Avoid when images are small enough to run end-to-end efficiently (tiling overhead may slow inference), when the target requires global context that is lost in tiles (unless using larger tiles or context padding), or when precise probabilistic blending across overlaps is required but you only use hard voting (can introduce artifacts). Also not ideal if storage constraints make pre-tiling impractical and random-window reads are already fast.",
+    "example_impact": "Reported inference speedup of ~3.5× by switching from full sliding-window inference (~3 hours full set) to using pre-generated tiled records for a subset (~20 minutes), while maintaining strong leaderboard performance (e.g., LB around 0.848–0.849 in the notebook history)."
+  },
+  "source": {
+    "notebook_id": "13399114",
+    "notebook_title": "HuBMAP: TF with TPU EfficientUNet 512x512[subm]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/wrrosa_hubmap-tf-with-tpu-efficientunet-512x512-subm/hubmap-tf-with-tpu-efficientunet-512x512-subm.ipynb",
+    "competition": "HuBMAP - Hacking the Kidney",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:15:41.684514",
+  "version": "3.0"
+}

@@ -1,0 +1,113 @@
+{
+  "id": "1297551d4825e897",
+  "meta_tags": [
+    "reshape",
+    "sequence_modeling",
+    "residual"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Neural_Network",
+    "path": "Tabular/Regression/Feature_Engineering/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Sequence-ifying tabular features + hybrid Conv/RNN with residual mixing",
+    "problem_type": "High-dimensional numeric inputs with latent ordered/group structure where local patterns and cross-position dependencies matter",
+    "applicability": "Works when features can be meaningfully grouped into repeated blocks (e.g., per-timestep/per-level/per-sensor) and reshaped into (length × channels); Conv1D captures local interactions and RNN/GRU captures longer dependencies; residuals/global pooling help gradient flow and global context",
+    "risk_warning": "If the chosen ordering/grouping is arbitrary, the inductive bias can hurt; RNN layers can be slower than pure MLP/Transformer; needs careful shape bookkeeping to map outputs back to target layout",
+    "expected_improvement": "1-6% improvement versus plain MLP baselines when meaningful sequence/group structure exists",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 50000,
+      "max_features": null,
+      "min_features": 100,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.3,
+      "compatible_models": [
+        "keras",
+        "tensorflow",
+        "pytorch"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": false,
+      "description": "When flat features have repeatable structure, reshape into sequences and apply Conv1D + recurrent/temporal layers, optionally with residual connections and a global pooling context path."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "mae",
+        "r2"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "Higher latency/compute than an MLP; performance depends on the correctness of the imposed structure.",
+      "expected_improvement": "Often improves average per-target accuracy by leveraging structure; can especially boost weak targets that need context across positions"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "model_definition",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "inductive_bias",
+      "conv1d",
+      "rnn"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "keras",
+      "tensorflow (or keras backend)",
+      "numpy"
+    ],
+    "code_snippet": "import keras\nimport tensorflow as tf\n\nclass SeqReshape(keras.layers.Layer):\n    def __init__(self, L, idx_groups, idx_static=None):\n        super().__init__(); self.L=L; self.idx_groups=idx_groups; self.idx_static=idx_static\n    def call(self, x):\n        parts=[]\n        for idx, ch in self.idx_groups:  # idx: slice/indices for (ch*L)\n            t=tf.reshape(tf.gather(x, idx, axis=1), (-1, ch, self.L))\n            parts.append(tf.transpose(t, (0, 2, 1)))\n        if self.idx_static is not None:\n            s=tf.gather(x, self.idx_static, axis=1)[:, None, :]\n            parts.append(tf.repeat(s, self.L, axis=1))\n        return tf.concat(parts, axis=-1)\n\ndef build_model(input_dim, out_dim, L, idx_groups, idx_static=None, d=64):\n    inp=keras.Input((input_dim,))\n    x=keras.layers.Normalization()(inp)\n    x=SeqReshape(L, idx_groups, idx_static)(x)\n    h0=keras.layers.Conv1D(d, 1, padding='same')(x)\n    h=keras.layers.Conv1D(d, 3, padding='same', activation='relu')(h0)\n    h=keras.layers.GRU(d, return_sequences=True)(h)\n    h=h0 + h + keras.layers.GlobalAveragePooling1D(keepdims=True)(h)\n    y=keras.layers.GlobalAveragePooling1D()(h)\n    out=keras.layers.Dense(out_dim)(y)\n    return keras.Model(inp, out)",
+    "usage_example": "model = build_model(input_dim=X_train.shape[1], out_dim=y_train.shape[1], L=seq_len, idx_groups=group_specs, idx_static=static_idx)",
+    "integration_notes": "Feature engineering step: define the reshape/grouping map from flat features to (L, C) sequences. Model definition: Conv1D/RNN blocks with residual + global pooling, plus output heads matching target structure. Training loop: standard regression training; strongly consider input/target normalization and a smooth LR schedule; checkpoint best model.",
+    "strategy_description": "Reshape a high-dimensional flat feature vector into a structured sequence (tokens/levels/time-steps) so 1D convolutions and lightweight recurrent blocks can exploit local adjacency and long-range dependencies. Add residual connections and global pooling to stabilize training and allow information mixing across the entire sequence with low compute. This turns otherwise unstructured tabular regression into a sequence modeling problem that often generalizes better when the feature order has meaning (e.g., stacked measurements, levels, channels).",
+    "pseudocode": "1. Inspect the flat input vector and define a deterministic mapping from slices of features to a sequence tensor:\n   - Choose sequence length L (e.g., number of levels/time steps)\n   - Group feature slices into channels per step, plus optional global/static features repeated across steps\n2. Build a reshape function:\n   a. seq_part_A = reshape(X[:, idx_A], (batch, channels_A, L)) then transpose -> (batch, L, channels_A)\n   b. seq_part_B = reshape(X[:, idx_B], (batch, channels_B, L)) then transpose -> (batch, L, channels_B)\n   c. static = X[:, idx_static] -> (batch, 1, static_dim), then repeat along L -> (batch, L, static_dim)\n   d. X_seq = concat([seq_part_A, seq_part_B, static], axis=-1)  # (batch, L, C)\n3. Normalize inputs (and optionally targets) using statistics computed on training data.\n4. Define an efficient sequence model:\n   a. Project X_seq with 1x1 Conv1D to a working width d_model\n   b. Apply a stack of: Conv1D blocks (kernel 3/5) + normalization + dropout\n   c. Add lightweight RNN(s) (LSTM/GRU) with return_sequences=True for long-range mixing\n   d. Use residual connections: h = h + block(h)\n   e. Add global pooling mixed back into the sequence: h = h + GlobalAveragePooling1D(keepdims=True)(h)\n5. Produce outputs:\n   - For sequence-like targets: apply 1x1 Conv1D to required channel count, then transpose/flatten\n   - For global targets: pool across sequence (mean/max/attention) and apply Dense\n   - Concatenate heads to match final target dimension\n6. Train with MSE/Huber; use a smooth LR schedule (e.g., cosine decay with warmup) and checkpointing.\n7. At inference, reverse any target normalization (y = pred * y_std + y_mean).",
+    "key_parameters": {
+      "sequence_length_L": "Number of steps/tokens after reshaping; should match the natural structure (e.g., levels/time). Common: 16–256.",
+      "channel_grouping_scheme": "How you slice the flat vector into per-step channels vs static features; must be deterministic and reflect feature semantics.",
+      "d_model (projection width)": "Working channel width after 1x1 Conv; typical 32–256. Larger improves capacity but increases compute.",
+      "conv_kernel_size": "Local receptive field (e.g., 3 or 5). Use 3 for efficiency; 5–7 if local neighborhoods are broader.",
+      "num_conv_layers": "Depth of convolutional stack per block; typical 1–4.",
+      "rnn_type": "GRU (faster) or LSTM (more expressive). Often 1–2 layers total to keep compute low.",
+      "rnn_units": "Hidden size for RNN; typical 32–256.",
+      "residual_connections": "Whether to add skip connections around blocks; usually enabled to stabilize deeper stacks.",
+      "global_pool_fusion": "Method to inject global context (e.g., GlobalAveragePooling1D keepdims + add). Helps mixing across all steps.",
+      "dropout_rate": "Regularization strength; typical 0.1–0.5 depending on data size and noise.",
+      "normalization": "LayerNorm or BatchNorm; BatchNorm can work well with large batch sizes; LayerNorm is batch-size-agnostic.",
+      "target_normalization": "Standardize targets (mean/std) to balance multi-output scales; almost always beneficial for multi-target regression.",
+      "learning_rate_schedule": "Cosine decay with warmup often works well; tune base LR (1e-4–3e-3) and warmup (0–5 epochs).",
+      "batch_size": "Larger batches stabilize BatchNorm and speed up training; tune to hardware limits."
+    },
+    "when_to_use": "Use when inputs are flat but have an implicit ordered structure (e.g., repeated measurements across positions/levels/time) and the task is regression with many correlated outputs. Especially effective when you want better inductive bias than an MLP, but need a lighter model than full Transformers. Works well for large datasets where batch normalization and cosine schedules can be leveraged.",
+    "when_not_to_use": "Avoid when feature order is arbitrary (no meaningful adjacency) or when inputs are truly heterogeneous without a consistent per-step grouping—reshaping would inject a misleading bias. Also less suitable for very small datasets (risk of overfitting), extremely sparse one-hot features, or when the natural structure is graph-like rather than sequential.",
+    "example_impact": "Not reported in the source notebook (no before/after metric comparison provided)."
+  },
+  "source": {
+    "notebook_id": "59761208",
+    "notebook_title": "Keras Baseline Seq2Seq",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/enzosebiane_keras-baseline-seq2seq/keras-baseline-seq2seq.ipynb",
+    "competition": "LEAP - Atmospheric Physics using AI (ClimSim)",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "High_Dimensionality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:07:52.841834",
+  "version": "3.0"
+}

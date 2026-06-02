@@ -1,0 +1,90 @@
+{
+  "id": "44740785649e8e1d",
+  "meta_tags": [
+    "tfrecord",
+    "pipeline_optimization",
+    "determinism_control"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Image_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Optimized tf.data input pipeline for large image datasets",
+    "problem_type": "Input pipeline bottlenecks that prevent full utilization of accelerators during training/inference",
+    "applicability": "Works well when data is stored as many shards (e.g., TFRecords) and you train on accelerators; especially important when decoding images and augmentations are expensive",
+    "risk_warning": "Caching large validation/train sets can exceed memory; non-deterministic order complicates reproducibility; must preserve order for test-time id alignment",
+    "expected_improvement": "10-50% throughput improvement (steps/sec), often translating to better final score via more epochs/experiments",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.7,
+      "compatible_models": [
+        "tensorflow_keras_cnn"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best for image pipelines where data decoding/IO can become the bottleneck; static shapes are particularly important on TPU."
+    },
+    "metric_impact": {
+      "primary_metrics": [],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "",
+      "expected_improvement": ""
+    },
+    "code_stages": [],
+    "quick_tags": []
+  },
+  "implementation": {
+    "dependencies": [
+      "tensorflow",
+      "numpy"
+    ],
+    "code_snippet": "import tensorflow as tf\n\nAUTO = tf.data.AUTOTUNE\n\ndef build_dataset(file_patterns, parse_fn, batch_size, training=False, ordered=False, cache=False, drop_remainder=False):\n    files = tf.io.gfile.glob(file_patterns)\n    opts = tf.data.Options()\n    if training and not ordered:\n        opts.experimental_deterministic = False\n\n    ds = tf.data.TFRecordDataset(files, num_parallel_reads=AUTO).with_options(opts)\n    ds = ds.map(parse_fn, num_parallel_calls=AUTO)\n\n    if training:\n        ds = ds.shuffle(2048).repeat()\n\n    ds = ds.batch(batch_size, drop_remainder=drop_remainder)\n    if cache:\n        ds = ds.cache()\n    return ds.prefetch(AUTO)\n",
+    "usage_example": "train_ds = build_dataset(train_glob, parse_train, batch_size=GLOBAL_BATCH_SIZE, training=True, ordered=False, drop_remainder=True)",
+    "integration_notes": "Use after data storage format is decided (prefer many TFRecord shards) and before model.fit/model.predict. For TPU, ensure decode/resize yields fixed shapes and choose a global batch size compatible with the distribution strategy; for validation, add caching and deterministic ordering for stable evaluation.",
+    "strategy_description": "Build an input pipeline that keeps accelerators (GPU/TPU) saturated by overlapping storage reads, CPU decode/parse, and device training. It increases throughput by reading multiple TFRecord shards in parallel, allowing non-deterministic ordering during training, using shuffle→repeat→batch to create an infinite randomized stream, caching validation to avoid repeated decode work, and enforcing static tensor shapes required for efficient compilation on TPUs.",
+    "pseudocode": "1. Define constants: IMAGE_SHAPE (static), GLOBAL_BATCH_SIZE = per_replica_batch * num_replicas\n2. Define parse_and_decode(serialized_example, labeled):\n   a. Parse TFRecord features into raw bytes (+ label if present)\n   b. Decode bytes into tensor (e.g., JPEG->float)\n   c. Set/reshape to static shape (IMAGE_SHAPE) for accelerator compatibility\n   d. Return (image, label) if labeled else (image, id)\n3. Define make_dataset(file_patterns, labeled, training, ordered):\n   a. Resolve shard_files = glob(file_patterns)\n   b. ds = TFRecordDataset(shard_files, num_parallel_reads=AUTO)\n   c. If training and not ordered: set dataset option deterministic=False\n   d. ds = ds.map(parse_and_decode, num_parallel_calls=AUTO)\n   e. If training:\n      - ds = ds.shuffle(buffer_size)\n      - ds = ds.repeat()\n   f. ds = ds.batch(GLOBAL_BATCH_SIZE, drop_remainder=training_on_tpu)\n   g. If not training (e.g., validation): ds = ds.cache()\n   h. ds = ds.prefetch(AUTO)\n   i. Return ds\n4. Use make_dataset(...) to build train/val/test datasets\n5. Train with steps_per_epoch (since training ds repeats indefinitely)\n6. For prediction on datasets that also carry identifiers:\n   a. Keep ordered=True, deterministic=True to preserve alignment\n   b. Predict on images stream and separately collect ids in the same order",
+    "key_parameters": {
+      "num_parallel_reads": "Parallel TFRecord shard reads. Use tf.data.AUTOTUNE or a small multiple of CPU cores; higher improves I/O until storage/CPU saturates.",
+      "experimental_deterministic (ordered flag)": "If False, allows out-of-order element delivery for higher throughput; set True for evaluation or when aligning predictions with ids.",
+      "shuffle_buffer_size": "Controls randomness vs memory. Typical: 1k–50k; larger improves shuffling but costs RAM.",
+      "repeat() placement": "Repeat before shuffle for best randomness across epochs; required when using steps_per_epoch with infinite stream.",
+      "GLOBAL_BATCH_SIZE": "Per-replica batch * number of replicas. Tune for accelerator memory; on TPU prefer multiples of 8/16 and keep static.",
+      "drop_remainder": "Set True for TPU training to keep static batch shapes; False is fine for validation/test unless required by model/strategy.",
+      "cache()": "Cache validation/test when dataset fits in RAM (or cache to local disk) to avoid repeated decode/parse each epoch.",
+      "prefetch": "Use tf.data.AUTOTUNE to overlap input pipeline with device compute; almost always beneficial.",
+      "static_shape_enforcement": "Use set_shape/reshape to fixed dimensions (and channels) so TPU/XLA can compile efficiently; required when input size is known."
+    },
+    "when_to_use": "Use for large-scale image/audio/text pipelines backed by many TFRecord shards, especially when training on TPU or when GPU utilization is low due to input bottlenecks. Particularly effective when decoding/parsing is CPU-heavy and you can parallelize reads/maps and overlap with training.",
+    "when_not_to_use": "Avoid non-deterministic ordering when you need strict reproducibility, stable sample ordering, or aligned paired streams without careful handling. Caching is not recommended when validation/test data is too large for memory or when per-epoch augmentation changes inputs (cache would freeze augmented outputs). Static reshaping is unsafe when inputs truly have variable size and cannot be padded/resized consistently.",
+    "example_impact": "Not quantified in the source notebook (no before/after throughput or metric comparison reported)."
+  },
+  "source": {
+    "notebook_id": "10206108",
+    "notebook_title": "A Simple Petals TF 2.2 notebook",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/philculliton_a-simple-petals-tf-2-2-notebook/a-simple-petals-tf-2-2-notebook.ipynb",
+    "competition": "Petals to the Metal - Flower Classification on TPU",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:59:53.496114",
+  "version": "3.0"
+}

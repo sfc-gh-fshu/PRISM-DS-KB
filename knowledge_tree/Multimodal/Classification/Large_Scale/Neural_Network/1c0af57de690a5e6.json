@@ -1,0 +1,115 @@
+{
+  "id": "1c0af57de690a5e6",
+  "meta_tags": [
+    "reinforcement_learning",
+    "off_policy_correction",
+    "distributed_training"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Neural_Network",
+    "path": "Multimodal/Classification/Large_Scale/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "V-trace off-policy actor-critic (IMPALA-style) for distributed RL",
+    "problem_type": "Training reinforcement learning agents efficiently when experience is generated asynchronously and policies lag behind learners",
+    "applicability": "Works well when you need high-throughput experience collection (many actors) with a centralized learner, especially when on-policy methods become unstable/slow due to policy lag, or when environment steps are expensive and you want to maximize utilization",
+    "risk_warning": "More moving parts than single-process RL; sensitive to rollout length, learner/actor throughput imbalance, and clipping parameters—can silently underperform if off-policy gap becomes too large",
+    "expected_improvement": "1.5-5x faster wall-clock learning to a given reward level vs. naive on-policy scaling; 5-20% higher final performance than replay-free baselines in laggy distributed setups",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 100000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.5,
+      "compatible_models": [
+        "custom_nn_policy",
+        "actor_critic",
+        "impala_vtrace"
+      ],
+      "incompatible_models": [
+        "pure_on_policy_pg_without_correction"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when scaling out actors creates policy lag; V-trace stabilizes learning by correcting off-policy trajectories with clipped importance weights."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "episode_return",
+        "win_rate"
+      ],
+      "secondary_metrics": [
+        "sample_efficiency"
+      ],
+      "trade_off_metrics": [
+        "compute_cost"
+      ],
+      "trade_off_description": "Higher engineering/compute overhead; if actor/learner speeds are mismatched, performance may degrade despite more compute.",
+      "expected_improvement": "Often improves stability and wall-clock time; can increase final win-rate/return by 5-20% in distributed settings vs. unstable on-policy scaling"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop",
+      "validation"
+    ],
+    "quick_tags": [
+      "scalable",
+      "distributed",
+      "stable_off_policy"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "tensorflow",
+      "tensorflow_probability",
+      "an RL environment API (e.g., gymnasium-like)",
+      "a distributed execution framework (optional: multiprocessing/ray)",
+      "SEED RL or an equivalent IMPALA/V-trace implementation (optional)"
+    ],
+    "code_snippet": "def vtrace_targets(rewards, discounts, values, bootstrap_value, logp_target, logp_behavior,\n                   clip_rho=1.0, clip_c=1.0):\n    # rewards, discounts: [T,B]; values: [T,B]; logp_*: [T,B]\n    import tensorflow as tf\n    rhos = tf.exp(logp_target - logp_behavior)\n    rho_bar = tf.minimum(clip_rho, rhos)\n    c = tf.minimum(clip_c, rhos)\n    v_tp1 = tf.concat([values[1:], tf.expand_dims(bootstrap_value, 0)], axis=0)\n    deltas = rho_bar * (rewards + discounts * v_tp1 - values)\n\n    def scan_fn(acc, elems):\n        delta_t, discount_t, c_t, v_tp1_t = elems\n        return delta_t + discount_t * c_t * acc\n\n    vs_minus_v = tf.scan(\n        fn=scan_fn,\n        elems=(tf.reverse(deltas, [0]), tf.reverse(discounts, [0]), tf.reverse(c, [0]), tf.reverse(v_tp1, [0])),\n        initializer=tf.zeros_like(bootstrap_value),\n    )\n    vs = values + tf.reverse(vs_minus_v, [0])\n    adv = rho_bar * (rewards + discounts * tf.concat([vs[1:], tf.expand_dims(bootstrap_value, 0)], 0) - values)\n    return vs, adv\n",
+    "usage_example": "vs, advantages = vtrace_targets(rewards, discounts, values, bootstrap_value, logp_pi, logp_mu)",
+    "integration_notes": "Model definition: build a shared encoder with two heads (policy logits and scalar value). Training loop: collect actor rollouts with behavior logits, compute V-trace targets on the learner, and optimize combined policy/value/entropy losses with gradient clipping. Validation: run periodic evaluation episodes with the latest checkpoint (typically deterministic or low-temperature sampling) and save checkpoints for deployment.",
+    "strategy_description": "Use a distributed off-policy actor-critic agent where many actors generate experience asynchronously while a centralized learner updates a policy/value network. Because actors may run with slightly stale parameters, apply V-trace corrections (truncated importance sampling) to compute stable, low-variance policy-gradient and value targets from off-policy trajectories. This enables high-throughput scaling (many actors) while keeping training stable on long-horizon, partially observable environments.",
+    "pseudocode": "1. Initialize policy_value_network θ (outputs action_logits and state_value)\n2. Initialize optimizer and global_step\n3. Spawn N actors with environment instances\n4. Repeat until global_step >= max_steps:\n   4.1. ACTORS (in parallel):\n        a. Sync actor parameters θ_old ← θ periodically\n        b. Rollout unroll_length steps using π_{θ_old}(a|s)\n        c. Store trajectory: states s_t, actions a_t, rewards r_t, discounts γ_t, behavior_logits b_t, dones\n        d. Send trajectory to learner queue\n   4.2. LEARNER:\n        a. Sample a batch of trajectories from queue\n        b. For each trajectory step t:\n           i. Compute target policy logits p_t, values v_t = f_θ(s_t)\n           ii. Compute importance ratios ρ_t = π_θ(a_t|s_t) / μ(a_t|s_t) using logits (μ is behavior policy)\n           iii. Clip: ρ̄_t = min(clip_rho, ρ_t), c_t = min(clip_c, ρ_t)\n        c. Compute V-trace targets backwards:\n           - δ_t = ρ̄_t * (r_t + γ_t * v_{t+1} - v_t)\n           - v_trace_t = v_t + δ_t + γ_t * c_t * (v_trace_{t+1} - v_{t+1})\n        d. Compute policy-gradient advantages:\n           - adv_t = ρ̄_t * (r_t + γ_t * v_trace_{t+1} - v_t)\n        e. Loss:\n           - policy_loss = -E_t[ log π_θ(a_t|s_t) * stop_gradient(adv_t) ]\n           - value_loss = E_t[ (v_t - stop_gradient(v_trace_t))^2 ]\n           - entropy_loss = -E_t[ entropy(π_θ(.|s_t)) ]\n           - total_loss = policy_loss + value_coef*value_loss + entropy_coef*entropy_loss\n        f. Backprop, gradient clipping, optimizer step, increment global_step\n5. Periodically: evaluate current policy in separate envs (no exploration) and checkpoint model\n6. For validation/inference: load checkpoint and act with argmax or sampled actions depending on requirement",
+    "key_parameters": {
+      "num_actors": "Parallel environment instances generating experience. Typical: 8–1024 depending on hardware; more improves throughput but increases off-policy lag.",
+      "unroll_length": "Steps per actor rollout sent to learner. Typical: 20–200; longer improves temporal credit assignment but increases variance and latency.",
+      "batch_size": "Number of unrolls (or time*batch) per learner update. Typical: 16–256 unrolls; tune to GPU/TPU memory.",
+      "discount_gamma": "Reward discount factor. Typical: 0.99 for long-horizon tasks; 0.95–0.999 depending on episode length.",
+      "clip_rho": "Truncation for importance sampling in V-trace (ρ̄). Typical: 1.0 (IMPALA default) to 2.0; higher is less biased but noisier.",
+      "clip_c": "Truncation for trace coefficients c_t. Typical: 1.0; smaller increases stability but may slow learning.",
+      "entropy_coef": "Encourages exploration. Typical: 1e-4 to 1e-2; anneal down during training if policy becomes too random.",
+      "value_coef": "Weight on value regression loss. Typical: 0.25–1.0.",
+      "learning_rate": "Optimizer step size. Typical: 1e-5–1e-3 (Adam); often with warmup/decay.",
+      "grad_clip_norm": "Global norm clipping for stability. Typical: 20–80.",
+      "sync_period": "How often actors refresh θ_old from learner. Typical: every rollout or every few rollouts; shorter reduces off-policy gap at bandwidth cost.",
+      "reward_clipping": "Optional to stabilize training (e.g., clip to [-1,1]). Use when rewards have heavy tails."
+    },
+    "when_to_use": "Use for reinforcement learning problems with expensive environment interaction where you can parallelize simulation (e.g., games, robotics simulators, sequential decision tasks). Especially effective when on-policy methods (A2C/PPO) become throughput-limited and you need scalable distributed training while maintaining stability with stale policies.",
+    "when_not_to_use": "Avoid when you cannot run multiple environment instances (no parallelism), when action spaces are extremely large and logits become expensive without additional structure, or when off-policy drift is severe due to very infrequent actor synchronization and highly non-stationary policies. Also unnecessary for small problems where simple on-policy methods already converge quickly.",
+    "example_impact": "Not reported in the source notebook (no quantitative before/after metrics provided; training was run for a small number of steps for demonstration)."
+  },
+  "source": {
+    "notebook_id": "11873249",
+    "notebook_title": "GFootball - train SEED RL agent",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/piotrstanczyk_gfootball-train-seed-rl-agent/gfootball-train-seed-rl-agent.ipynb",
+    "competition": "Google Research Football with Manchester City F.C.",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:17:07.255823",
+  "version": "3.0"
+}

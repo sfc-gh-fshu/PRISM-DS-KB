@@ -1,0 +1,106 @@
+{
+  "id": "5495c3587f90655e",
+  "meta_tags": [
+    "tfdata_pipeline",
+    "prefetch",
+    "seed_control"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "NLP/Text_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Optimized dataset pipeline for batched inference",
+    "problem_type": "Inference-time bottlenecks and nondeterminism when preprocessing is expensive and test sets are large",
+    "applicability": "Effective when tokenization/preprocessing is a major fraction of runtime, when running multiple checkpoints, or when competition notebooks enforce strict time/memory budgets",
+    "risk_warning": "Caching can exceed memory for very large corpora; shuffling/determinism flags must be set appropriately (shuffle off for test). Batch sizing should be adapted to available VRAM to avoid OOM",
+    "expected_improvement": "2-10× faster end-to-end inference throughput (often the difference between timing out vs. finishing)",
+    "conditions": {
+      "max_samples": 20000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.5,
+      "compatible_models": [
+        "tensorflow",
+        "keras",
+        "keras_nlp"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when preprocessing is heavy (e.g., subword tokenization) and inference must be repeated (ensembles, TTA-like loops)"
+    },
+    "metric_impact": {
+      "primary_metrics": [],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "memory"
+      ],
+      "trade_off_description": "Higher memory use if caching/prefetching is too aggressive",
+      "expected_improvement": "No direct metric gain; enables larger ensembles/more robust inference within runtime limits"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "fast",
+      "reproducible",
+      "runtime_safe"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "tensorflow (tf.data)",
+      "keras / keras-core",
+      "keras-nlp (or equivalent tokenizer/preprocessor)",
+      "numpy",
+      "pandas (optional for loading)"
+    ],
+    "code_snippet": "import tensorflow as tf\n\n\ndef make_preprocess_fn(text_preprocessor):\n    def _fn(x, y=None):\n        x = text_preprocessor(x)\n        return (x, y) if y is not None else x\n    return _fn\n\n\ndef build_dataset(texts, labels=None, preprocess_fn=None,\n                  batch_size=32, cache=False, shuffle=False,\n                  shuffle_buffer=1024, seed=42,\n                  drop_remainder=False, repeat=False):\n    AUTO = tf.data.AUTOTUNE\n    ds = tf.data.Dataset.from_tensor_slices((texts, labels) if labels is not None else texts)\n    if cache:\n        ds = ds.cache()\n    ds = ds.map(preprocess_fn, num_parallel_calls=AUTO)\n    if repeat:\n        ds = ds.repeat()\n    if shuffle:\n        ds = ds.shuffle(shuffle_buffer, seed=seed)\n    ds = ds.batch(batch_size, drop_remainder=drop_remainder)\n    return ds.prefetch(AUTO)\n\n\ndef ensemble_predict(checkpoint_paths, dataset_builder, load_model_fn):\n    preds_sum = None\n    for p in checkpoint_paths:\n        model = load_model_fn(p)\n        preds = model.predict(dataset_builder(), verbose=0)\n        preds_sum = preds if preds_sum is None else (preds_sum + preds)\n        del model\n    return preds_sum / float(len(checkpoint_paths))",
+    "usage_example": "y_pred = ensemble_predict(ckpt_paths, lambda: build_dataset(X_test, preprocess_fn=pre_fn, batch_size=bs), load_model_fn)",
+    "integration_notes": "Fits after raw data loading/cleaning and before model.predict(). The same preprocess_fn should be shared between training and inference to prevent drift. Enable cache/repeat/shuffle for training pipelines; disable shuffle/repeat and set drop_remainder=False for inference. When ensembling, reuse the same dataset definition across checkpoints to avoid input order mismatches.",
+    "strategy_description": "Build an end-to-end inference input pipeline that is fast, deterministic, and resistant to subtle data bugs by using a single, shared preprocessing function wrapped in a tf.data pipeline with caching, parallel mapping, batching, and prefetching. Determinism is enforced via global seeding and controlled shuffle options, while throughput is improved with AUTOTUNE parallelism and prefetch overlap. This reduces input inconsistencies across runs, prevents train/test preprocessing drift, and helps meet strict runtime limits during large-scale inference or multi-checkpoint ensembling.",
+    "pseudocode": "1. Set global random seed(s) for all relevant frameworks to ensure reproducible data order and preprocessing.\n2. Detect available accelerator(s) (GPU/TPU/CPU) and set distributed strategy; derive effective batch size from replica count.\n3. Create tokenizer/preprocessor object(s) once (stateless if possible) and reuse across the pipeline.\n4. Define preprocess_fn(sample_text, optional_label):\n   a. Apply standardized text normalization/tokenization/packing to fixed sequence length.\n   b. Return model-ready tensors (and label if provided).\n5. Define build_dataset(texts, labels=None, batch_size, cache, shuffle, repeat, drop_remainder):\n   a. ds = Dataset.from_tensor_slices(texts or (texts, labels))\n   b. If cache: ds = ds.cache()  // memory or file cache\n   c. ds = ds.map(preprocess_fn, num_parallel_calls=AUTOTUNE)\n   d. If repeat: ds = ds.repeat()\n   e. If shuffle:\n      - ds = ds.shuffle(buffer_size, seed=global_seed)\n      - Optionally set deterministic option depending on whether exact order matters\n   f. ds = ds.batch(batch_size, drop_remainder=drop_remainder)\n   g. ds = ds.prefetch(AUTOTUNE)\n   h. Return ds\n6. For inference:\n   a. Build test_ds with shuffle=False, repeat=False, drop_remainder=False.\n   b. For each checkpoint/model in an ensemble:\n      - Load model weights\n      - preds = model.predict(test_ds, verbose=...)\n      - Accumulate/average predictions\n      - Release model and clear memory\n7. Post-process predictions into required output format and write submission/artifact.",
+    "key_parameters": {
+      "seed": "Controls reproducibility across shuffling and any stochastic ops. Use a fixed int (e.g., 0–10^6). Set in all libraries you use.",
+      "batch_size": "Inference throughput vs memory. Tune to maximize device utilization without OOM; commonly 8–256 depending on model/sequence length.",
+      "sequence_length": "Fixed input length for padding/truncation. Larger improves recall for long texts but increases latency/memory; typical 128–1024.",
+      "cache": "Whether to cache dataset after slicing (and optionally after preprocessing). Use True for repeated epochs/ensembles when data fits RAM; False if memory constrained.",
+      "num_parallel_calls": "Parallel preprocessing workers. Use tf.data.AUTOTUNE or a fixed number if contention occurs.",
+      "prefetch": "Overlaps input pipeline with compute. Use AUTOTUNE in most cases; disable only for debugging.",
+      "shuffle_buffer": "Shuffle quality vs memory/time. 256–10000 typical; set 0/False for deterministic inference ordering.",
+      "drop_remainder": "If True, ensures static batch shapes (often faster) but drops tail samples. For inference, usually False to keep all samples.",
+      "deterministic_option": "tf.data option controlling deterministic iteration. Keep True for exact reproducibility; allow non-determinism for max throughput when ordering is irrelevant.",
+      "effective_batch_size_scaling": "Multiply batch_size by number of replicas for distributed inference; ensure last batch handling is correct."
+    },
+    "when_to_use": "Use when inference must be fast and reliable: large test sets, long sequence NLP preprocessing, multi-checkpoint ensembling, limited runtime budgets, or when prior runs showed flaky results due to nondeterministic input order. Particularly effective when preprocessing is expensive (tokenization/packing) and can be parallelized and overlapped with GPU/TPU compute.",
+    "when_not_to_use": "Avoid heavy caching or large prefetch buffers when memory is tight or when inputs are streamed from an external source that changes over time. If preprocessing is trivial and the dataset is tiny, the added pipeline complexity may not provide benefits. If strict sample-by-sample traceability is required, do not disable determinism or shuffle ordering.",
+    "example_impact": "Not reported in the source notebook (no quantitative runtime or metric delta provided)."
+  },
+  "source": {
+    "notebook_id": "45493093",
+    "notebook_title": "Detect Fake Text: KerasNLP [TF/Torch/JAX][Infer]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/awsaf49_detect-fake-text-kerasnlp-tf-torch-jax-infer/detect-fake-text-kerasnlp-tf-torch-jax-infer.ipynb",
+    "competition": "LLM - Detect AI Generated Text",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Ensemble"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:06:29.724872",
+  "version": "3.0"
+}

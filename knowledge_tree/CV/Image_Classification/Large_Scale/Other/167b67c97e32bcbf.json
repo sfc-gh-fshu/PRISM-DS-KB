@@ -1,0 +1,103 @@
+{
+  "id": "167b67c97e32bcbf",
+  "meta_tags": [
+    "hdf5",
+    "streaming",
+    "dataloader"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Image_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "On-the-fly image loading from containerized storage",
+    "problem_type": "Inference/training on large image datasets where disk I/O and file-count overhead become bottlenecks",
+    "applicability": "Works well when images are stored in a single/few shard files (e.g., HDF5/LMDB/tar shards) and you need fast, reproducible batch loading with limited filesystem overhead",
+    "risk_warning": "Random access can be slower than expected; multi-worker dataloaders can cause file-handle contention; ensure safe file opening per worker and watch memory spikes from caching/decoding",
+    "expected_improvement": "10-50% reduction in data-loading wall time; fewer OOM/timeout issues in constrained notebook environments",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.8,
+      "compatible_models": [
+        "torchvision",
+        "timm",
+        "custom_cnn"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when filesystem overhead is high (many small files) or when competition environment limits I/O; useful for both training and inference pipelines."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Main gains are throughput and stability, not model quality directly.",
+      "expected_improvement": "Usually indirect (enables larger batch sizes / more test-time augmentation / more experiments), occasionally 0.1-1% AUC from being able to run stronger inference reliably"
+    },
+    "code_stages": [
+      "data_loading",
+      "inference"
+    ],
+    "quick_tags": [
+      "scalable",
+      "io_optimized",
+      "memory_aware"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "torchvision",
+      "numpy",
+      "Pillow",
+      "h5py"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\nfrom torch.utils.data import Dataset\nfrom PIL import Image\nfrom io import BytesIO\n\nclass ContainerImageDataset(Dataset):\n    def __init__(self, ids, labels, container_path, transforms=None, open_fn=None, read_fn=None):\n        self.ids = np.asarray(ids)\n        self.labels = None if labels is None else np.asarray(labels)\n        self.container_path = container_path\n        self.transforms = transforms\n        self._handle = None\n        self.open_fn = open_fn      # e.g., lambda p: h5py.File(p, 'r')\n        self.read_fn = read_fn      # e.g., lambda h, k: h[k][()]\n\n    def _ensure_open(self):\n        if self._handle is None:\n            self._handle = self.open_fn(self.container_path)\n\n    def __len__(self):\n        return len(self.ids)\n\n    def __getitem__(self, i):\n        self._ensure_open()\n        key = str(self.ids[i])\n        raw = self.read_fn(self._handle, key)          # bytes\n        img = np.array(Image.open(BytesIO(raw)))\n        if self.transforms is not None:\n            img = self.transforms(image=img)[\"image\"]\n        y = -1 if self.labels is None else self.labels[i]\n        return {\"image\": img, \"target\": y}\n",
+    "usage_example": "dataset = ContainerImageDataset(ids, labels, container_path, transforms=val_tfms, open_fn=open_container, read_fn=read_bytes_by_key)",
+    "integration_notes": "Fits in the data_loading stage: replace file-path-based Dataset logic with container key-based access and on-the-fly decode. Works for both training and inference; during inference, keep shuffle=False and optimize DataLoader settings (num_workers/prefetch/pin_memory) to saturate the accelerator.",
+    "strategy_description": "Store many images inside a container format (e.g., HDF5/LMDB/WebDataset tar shards) and decode each sample on-the-fly inside the Dataset __getitem__ rather than extracting millions of individual files. This reduces filesystem overhead (inode pressure, slow metadata lookups), improves sequential I/O patterns, and makes dataset distribution/replication easier. During inference/training, workers read bytes from the container and decode to arrays/tensors just-in-time, keeping memory usage bounded to the current batch.",
+    "pseudocode": "1. Choose a container format:\n   - HDF5: key -> encoded image bytes\n   - LMDB: key -> encoded image bytes\n   - WebDataset: tar shards with (key, jpg/png) pairs\n2. Create an index mapping sample_id -> container key (and optionally shard id / offset).\n3. Implement a Dataset:\n   a. In __init__, store metadata (ids, labels) and container path(s).\n   b. In each worker process, open the container lazily (not in the main process).\n   c. In __getitem__(i):\n      - key = ids[i]\n      - raw_bytes = container[key]\n      - image = decode_bytes_to_image(raw_bytes)  # PIL/OpenCV\n      - image = apply_transforms(image)\n      - return {\"image\": image, \"target\": label}\n4. Build DataLoader:\n   - Use multiple workers\n   - Pin memory for GPU transfer\n   - Tune prefetching/persistent workers\n5. Run training/inference normally; decoding happens on-the-fly per sample.",
+    "key_parameters": {
+      "container_format": "Choice of backend (HDF5, LMDB, WebDataset). HDF5 is convenient for single-file datasets; LMDB is robust for key-value at scale; WebDataset is strong for distributed streaming. Pick based on infrastructure and sharding needs.",
+      "worker_container_opening": "Open container per DataLoader worker (lazy init inside worker). Avoid sharing a single open handle across processes/threads. Recommended: open-on-first-getitem per worker.",
+      "image_encoding": "Store compressed bytes (JPEG/PNG) vs raw arrays. Compressed bytes reduce disk size and I/O, but add CPU decode cost. Typical: JPEG for photos, PNG if lossless needed.",
+      "num_workers": "Parallelism for decoding/I/O. Typical range 2–16 depending on CPU cores and storage throughput; increase until GPU stops waiting for data.",
+      "prefetch_factor": "Batches prefetched per worker (PyTorch). Typical 2–8; higher can improve throughput but increases RAM usage.",
+      "persistent_workers": "Keep workers alive across epochs to avoid repeated container open cost. Use True for multi-epoch training; for one-pass inference it matters less.",
+      "pin_memory": "If using GPU, set True to speed host->device transfer (works well with large batches).",
+      "container_sharding": "For WebDataset or very large datasets, shard into multiple files (e.g., 100MB–2GB each) to improve parallel reads and reduce single-file contention."
+    },
+    "when_to_use": "Use when the dataset contains many images (tens of thousands to millions) where reading individual files becomes an I/O bottleneck, when working on environments with slow metadata operations (network filesystems, shared disks), or when you need portable single-artifact datasets for reproducible training/inference. Especially effective when GPU throughput is high and the pipeline is data-loading bound.",
+    "when_not_to_use": "Avoid if the dataset is small and already fits comfortably as normal files, if random access to individual samples must be extremely low-latency and your container choice performs poorly for your access pattern, or if your environment disallows container libraries. Also avoid opening a single shared container handle across multiprocessing workers (can cause crashes/corruption/slowdowns).",
+    "example_impact": "Not reported in the source notebook (no before/after throughput or metric comparison provided)."
+  },
+  "source": {
+    "notebook_id": "61097367",
+    "notebook_title": "[ISIC] PyTorch Inference Baseline (Image only)",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/motono0223_isic-pytorch-inference-baseline-image-only/isic-pytorch-inference-baseline-image-only.ipynb",
+    "competition": "ISIC 2024 - Skin Cancer Detection with 3D-TBP",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:04:29.315056",
+  "version": "3.0"
+}

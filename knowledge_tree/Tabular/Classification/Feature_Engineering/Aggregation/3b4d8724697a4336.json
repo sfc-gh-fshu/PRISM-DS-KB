@@ -1,0 +1,107 @@
+{
+  "id": "3b4d8724697a4336",
+  "meta_tags": [
+    "count_features",
+    "unique_counts",
+    "recency",
+    "log_binning"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Aggregation",
+    "path": "Tabular/Classification/Feature_Engineering/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Frequency/uniqueness aggregates + recency features (log-binned)",
+    "problem_type": "Sparse identifiers where frequency, diversity, and temporal recency are predictive signals",
+    "applicability": "Works when entities repeat (users/devices/accounts/products) and behavior intensity matters. Useful for fraud/abuse, recommender-style events, advertising logs, and many event-based tabular datasets. Log-binning helps when counts are highly skewed.",
+    "risk_warning": "Aggregation can leak target/time information if not computed with proper temporal boundaries. Naive groupby on massive data can be expensive; may require approximate counting or per-chunk state. Recency features need correct event ordering and timezone handling.",
+    "expected_improvement": "2-10% AUC improvement depending on how behavior-driven the label is.",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 50000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.6,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm",
+        "linear_model",
+        "fm_ftrl"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Create aggregate statistics (counts, unique counts) over meaningful entity/group keys and add recency/time-delta features; apply log/quantile binning to reduce skew."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "logloss"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Adds feature computation cost; may increase inference latency if aggregates must be computed online",
+      "expected_improvement": "Improves ranking by capturing intensity and temporal patterns not available in raw IDs"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "behavioral_signals",
+      "time_aware"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef add_agg_and_recency_features(df, ts_col, count_groups, nunique_specs, entity_keys,\n                                 log_base=2.0, bin_cap=None, fill_recency=None):\n    out = df.copy()\n    out[ts_col] = pd.to_datetime(out[ts_col])\n\n    # Count aggregations\n    for keys in count_groups:\n        feat = \"count_\" + \"_\".join(keys)\n        out[feat] = out.groupby(keys)[ts_col].transform('size').astype('int32')\n\n    # Unique-count aggregations\n    for group_keys, unique_col in nunique_specs:\n        feat = f\"nunique_{unique_col}_by_\" + \"_\".join(group_keys)\n        out[feat] = out.groupby(group_keys)[unique_col].transform('nunique').astype('int32')\n\n    # Time-to-next-event (recency)\n    out = out.sort_values(entity_keys + [ts_col])\n    next_ts = out.groupby(entity_keys)[ts_col].shift(-1)\n    rec = (next_ts - out[ts_col]).dt.total_seconds()\n    if fill_recency is None:\n        fill_recency = float(np.nanmax(rec.dropna())) if rec.notna().any() else 0.0\n    out['time_to_next_event'] = rec.fillna(fill_recency).clip(lower=0)\n\n    # Log-binning\n    engineered = [c for c in out.columns if c.startswith('count_') or c.startswith('nunique_') or c == 'time_to_next_event']\n    for c in engineered:\n        b = np.floor(np.log1p(out[c].to_numpy()) / np.log(log_base)).astype('int16')\n        if bin_cap is not None:\n            b = np.minimum(b, bin_cap)\n        out[c + '_bin'] = b\n\n    return out",
+    "usage_example": "df_fe = add_agg_and_recency_features(df, ts_col='timestamp', count_groups=[['cat1'], ['cat1','cat2']], nunique_specs=[(['cat1'],'cat3')], entity_keys=['cat1','cat2'])",
+    "integration_notes": "Use during feature_engineering after basic cleaning and timestamp parsing, and before encoding/scaling/modeling. In cross-validation, compute aggregations/recency using only the training fold (or past-only for time splits) and apply the learned statistics to the validation/test data to prevent leakage.",
+    "strategy_description": "Create aggregation features that summarize historical behavior of categorical entities (e.g., counts and unique counts over combinations of categorical keys) and add a recency feature that measures time until the next event within an entity (time-to-next-event). Because these engineered features are typically heavy-tailed, apply log-binning (e.g., floor(log2(1+x))) to stabilize scale and reduce the influence of extreme values. This helps linear or low-capacity models capture non-linear frequency/recency effects without overfitting.",
+    "pseudocode": "1. Input: event_table with categorical_cols, timestamp_col, optional target_col\n2. Parse timestamp_col to datetime; extract time parts if useful (e.g., day-of-week, hour)\n3. Count features:\n   a. Choose key combinations K = [(c1), (c1,c2), (c1,c2,c3), ...] based on domain/high-cardinality\n   b. For each keys in K:\n      - compute group_size = event_table.groupby(keys).size()\n      - join group_size back as feature: count_keys\n4. Unique-count features:\n   a. Choose pairs (group_keys -> unique_col)\n   b. For each (group_keys, unique_col):\n      - compute nunique = event_table.groupby(group_keys)[unique_col].nunique()\n      - join back as feature: unique_{unique_col}_by_{group_keys}\n5. Recency feature (time-to-next-event):\n   a. Choose entity_keys defining an “event stream” (single key or composite)\n   b. Sort rows by timestamp within each entity\n   c. Compute next_time = shift(timestamp, -1) within each entity\n   d. recency = (next_time - timestamp).in_seconds(); fill missing (last event) with a large constant or sentinel\n6. Log-binning stabilization:\n   For each engineered numeric feature f in {counts, unique_counts, recency}:\n      - f_binned = floor(log_base(1 + max(f,0))) cast to int\n      - optionally cap at a max_bin\n7. Data preprocessing:\n   a. Keep original categorical variables (for one-hot/hashing/embeddings) and append engineered binned features\n   b. Ensure no target leakage:\n      - If doing offline CV, compute aggregations/recency within each training fold only and apply to validation fold\n      - For online/streaming settings, compute aggregations causally (past-only)\n8. Train model using combined features (often strong with linear/FTRL/FM, but also works with tree/GBDT/neural models)",
+    "key_parameters": {
+      "group_key_combinations": "Which categorical key tuples to aggregate over. Prefer 1–3 way combos; start with high-cardinality IDs and their interactions. Too many combos increases memory and leakage risk.",
+      "unique_count_pairs": "List of (group_keys, unique_col) for nunique features. Useful when a group’s diversity matters (e.g., how many distinct partners/devices/etc.).",
+      "entity_keys_for_recency": "Keys defining the event stream for next-event computation (single ID or composite). More specific keys give sharper recency signals but sparser coverage.",
+      "recency_unit": "Seconds/minutes/hours for time deltas. Use seconds for dense logs; coarser units reduce noise.",
+      "missing_next_event_fill": "Value for last event in an entity (e.g., global max delta or a high percentile like p99). Should be large enough to encode ‘no soon next event’.",
+      "log_base": "Base for log-binning (commonly 2 or e). Base 2 yields interpretable integer bins and compact ranges.",
+      "bin_cap": "Optional maximum bin index to clip extremes (e.g., 20–30). Helps prevent rare huge values from creating many sparse bins.",
+      "cv_leakage_control": "Fold-wise aggregation or time-based split to avoid using future information. Mandatory when validating offline."
+    },
+    "when_to_use": "Effective for tabular classification/regression on event or transaction logs with timestamps and high-cardinality categorical identifiers, especially when behavior frequency and recency are predictive. Works well with large datasets where simple models benefit from informative non-linear transforms, and when raw counts/time gaps are heavy-tailed.",
+    "when_not_to_use": "Avoid naive (global) computation when you need strict leakage control (random CV or future prediction) and cannot compute features fold-wise or causally. Less helpful when there is no meaningful timestamp ordering, very small data (aggregations become too sparse/noisy), or when using models already capturing these patterns with robust temporal representation and sufficient capacity (though it can still help).",
+    "example_impact": "Achieved leaderboard AUC ≈ 0.9769 in the source notebook (reported as LB: 0.9769)."
+  },
+  "source": {
+    "notebook_id": "732961",
+    "notebook_title": "TalkingData Wordbatch FM_FTRL LB:0.9769",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/anttip_talkingdata-wordbatch-fm-ftrl-lb-0-9769/talkingdata-wordbatch-fm-ftrl-lb-0-9769.py",
+    "competition": "TalkingData AdTracking Fraud Detection Challenge",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "High_Cardinality",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:19:20.347145",
+  "version": "3.0"
+}

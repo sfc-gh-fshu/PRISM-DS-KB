@@ -1,0 +1,108 @@
+{
+  "id": "17dbc3b0649e83e3",
+  "meta_tags": [
+    "stochastic_imputation",
+    "distribution_preservation",
+    "missing_data"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Missing_Values",
+    "solution_family": "Imputation",
+    "path": "Tabular/Classification/Missing_Values/Imputation"
+  },
+  "preview_card": {
+    "method_name": "Distribution-aware stochastic imputation for numeric features",
+    "problem_type": "Non-trivial missingness in important continuous features where mean/median imputation can distort the feature distribution",
+    "applicability": "Works well in tabular problems when numeric features have moderate missingness and the model benefits from preserving variance/shape (e.g., linear models, distance-based models), especially on small datasets where distribution shifts from naive imputation are amplified",
+    "risk_warning": "Injects noise and can harm reproducibility unless you fix random seeds; if missingness is not at random, stochastic fills may still bias results; for tree models, simpler median + missing indicator can be as good or better; avoid leaking target information by fitting imputation only on training data during CV",
+    "expected_improvement": "0.5-3% accuracy/AUC uplift on small tabular benchmarks with meaningful missingness",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 200,
+      "max_features": null,
+      "min_features": 5,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "logistic_regression",
+        "linear_svm",
+        "knn",
+        "random_forest",
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Use when preserving the marginal distribution of a numeric feature is important and missingness is moderate; consider adding a missingness indicator when missingness may carry signal."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "accuracy"
+      ],
+      "secondary_metrics": [
+        "logloss"
+      ],
+      "trade_off_metrics": [
+        "stability"
+      ],
+      "trade_off_description": "May increase variance across runs; requires careful CV hygiene to avoid optimistic estimates.",
+      "expected_improvement": "Small but consistent gains (often 0.5-3%) vs. constant imputation on small datasets"
+    },
+    "code_stages": [
+      "data_cleaning",
+      "data_preprocessing",
+      "validation"
+    ],
+    "quick_tags": [
+      "fast",
+      "low_complexity",
+      "small_data_friendly"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\nclass DistributionSamplerImputer:\n    def __init__(self, method=\"normal\", add_indicator=True, clip_quantiles=None, random_state=0):\n        self.method = method\n        self.add_indicator = add_indicator\n        self.clip_quantiles = clip_quantiles\n        self.rng = np.random.default_rng(random_state)\n        self.params_ = {}\n\n    def fit(self, X, numeric_cols):\n        X = X.copy()\n        for c in numeric_cols:\n            obs = X[c].dropna().to_numpy()\n            if self.method == \"empirical_bootstrap\":\n                self.params_[c] = {\"obs\": obs}\n            else:\n                self.params_[c] = {\"mu\": float(np.mean(obs)), \"sigma\": float(np.std(obs) + 1e-9), \"obs\": obs}\n        return self\n\n    def transform(self, X, numeric_cols):\n        X = X.copy()\n        for c in numeric_cols:\n            miss = X[c].isna()\n            if self.add_indicator:\n                X[f\"{c}__missing\"] = miss.astype(int)\n            n = int(miss.sum())\n            if n == 0:\n                continue\n            p = self.params_[c]\n            if self.method == \"empirical_bootstrap\":\n                samp = self.rng.choice(p[\"obs\"], size=n, replace=True)\n            else:\n                samp = self.rng.normal(p[\"mu\"], p[\"sigma\"], size=n)\n            if self.clip_quantiles is not None:\n                lo, hi = np.quantile(p[\"obs\"], self.clip_quantiles)\n                samp = np.clip(samp, lo, hi)\n            X.loc[miss, c] = samp\n        return X\n",
+    "usage_example": "X_train = DistributionSamplerImputer(method='empirical_bootstrap', add_indicator=True, random_state=42).fit(X_train, numeric_cols).transform(X_train, numeric_cols)",
+    "integration_notes": "Apply during data_cleaning/data_preprocessing after basic type casting and before feature scaling/encoding and model fitting. In validation (e.g., K-fold), fit the imputer on each training fold and transform the corresponding validation fold to avoid leakage; then proceed with downstream preprocessing and model training.",
+    "strategy_description": "This strategy imputes missing numeric values by sampling plausible replacements from an estimated distribution of the observed data, rather than using a single constant like the mean/median. By preserving variance and the overall shape of the feature distribution, it can reduce bias introduced by deterministic imputation and help models that benefit from realistic feature spread. A missingness audit is performed to quantify missing rates and decide whether to impute, add a missing-indicator feature, or drop a feature with excessive missingness.",
+    "pseudocode": "1. Split data into train/test (or prepare CV folds); never fit imputation parameters on validation/test.\n2. Identify numeric columns: numeric_cols = columns with dtype in {int, float}.\n3. Missingness audit:\n   a. For each col in numeric_cols:\n      - missing_rate = mean(isnull(X_train[col]))\n      - log/plot missing_rate\n      - if missing_rate > drop_threshold: mark for drop (optional)\n      - else: mark for imputation\n      - optionally create missing_indicator[col] = 1 if null else 0\n4. For each imputation column col (fit on training data only):\n   a. observed = X_train[col] where not null\n   b. Estimate distribution parameters (choose one):\n      - Normal-like: mu = mean(observed), sigma = std(observed)\n      - Empirical: keep observed values for bootstrap sampling\n      - Robust: median and MAD/IQR\n   c. Determine bounds/clipping rules (e.g., valid_range, quantile clip)\n5. Impute training data:\n   a. n_missing = count nulls in X_train[col]\n   b. draw n_missing samples from chosen distribution\n   c. clip/round to match feature constraints (non-negative, integer, etc.)\n   d. fill missing positions with sampled values\n6. Impute validation/test data using the SAME fitted distribution (from train or per-fold train split).\n7. Continue preprocessing (encoding/scaling as needed) and model training.\n8. Validation: compare pre/post-imputation histograms and summary stats; ensure no leakage in CV.",
+    "key_parameters": {
+      "imputation_method": "How to sample: 'normal' (mu/sigma), 'empirical_bootstrap' (sample observed values), or 'robust_normal' (median/MAD). Recommended: empirical_bootstrap for skewed/multimodal; normal for roughly symmetric.",
+      "random_state": "Seed for reproducible sampling. Recommended: fixed int (e.g., 0–10_000).",
+      "clip_quantiles": "Optional (low_q, high_q) to clip sampled values to plausible range (e.g., (0.01, 0.99) or None). Helps avoid extreme draws with normal sampling.",
+      "add_missing_indicator": "Whether to add a binary feature per imputed column indicating original missingness (True/False). Often True when missingness may be informative.",
+      "drop_threshold": "If missing_rate exceeds this, consider dropping the feature (e.g., 0.6–0.95 depending on domain and feature importance).",
+      "rounding": "Whether to round/cast imputed values to integer for discrete numeric features (None, 'round', or dtype-cast)."
+    },
+    "when_to_use": "Use for tabular classification/regression when numeric features have moderate missingness and you want to preserve the observed distribution (variance/shape) rather than shrink it with mean/median imputation. Particularly helpful for linear models or distance-based models where reduced variance can distort decision boundaries, and when missingness is not purely random (add missing indicators). Works well when the observed portion is large enough to estimate a reasonable distribution (e.g., hundreds+ non-missing values).",
+    "when_not_to_use": "Avoid when missingness is extremely high and the observed distribution is too small to estimate reliably, when values must obey complex constraints that simple sampling can violate (unless you implement strict constraint handling), or when deterministic imputers are required for interpretability/auditing. Also be cautious for highly skewed/heavy-tailed features if using normal sampling without clipping; prefer empirical/robust alternatives.",
+    "example_impact": "Not reported in the source notebook (no before/after validation metric was provided for this imputation choice)."
+  },
+  "source": {
+    "notebook_id": "24037",
+    "notebook_title": "A Journey through Titanic",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/omarelgabry_a-journey-through-titanic/a-journey-through-titanic.ipynb",
+    "competition": "Titanic - Machine Learning from Disaster",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Missing_Values"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:10:45.644172",
+  "version": "3.0"
+}

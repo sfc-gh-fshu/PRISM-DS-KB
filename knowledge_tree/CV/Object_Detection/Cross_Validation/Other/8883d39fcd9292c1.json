@@ -1,0 +1,96 @@
+{
+  "id": "8883d39fcd9292c1",
+  "meta_tags": [
+    "metric_parity",
+    "edge_cases",
+    "unit_tests"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Object_Detection",
+    "challenge": "Cross_Validation",
+    "solution_family": "Other",
+    "path": "CV/Object_Detection/Cross_Validation/Other"
+  },
+  "preview_card": {
+    "method_name": "Metric-faithful local evaluation for object detection",
+    "problem_type": "Mismatch between offline validation score and leaderboard score due to incorrect metric implementation or unhandled edge cases",
+    "applicability": "Any detection task where the official metric involves IoU-based matching, multiple IoU thresholds, confidence-ordered predictions, and special-case handling (e.g., images with no ground truth)",
+    "risk_warning": "Small implementation mistakes (box format, inclusive/exclusive pixel convention, GT matching policy, empty-GT behavior) can completely invalidate validation; must unit-test with synthetic cases",
+    "expected_improvement": "Often enables 5-30% better leaderboard performance indirectly by making offline model selection reliable",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "any_detector"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when you need to compare many training choices offline and must ensure the validation metric matches the official scoring exactly."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Slightly more engineering time and validation compute",
+      "expected_improvement": "Reduces offline-online gap; improves model/threshold selection quality"
+    },
+    "code_stages": [
+      "validation",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "reliable_validation",
+      "edge_case_safe"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy"
+    ],
+    "code_snippet": "import numpy as np\n\ndef _to_xyxy(box, fmt):\n    x1, y1, a, b = box\n    if fmt == \"xywh\":\n        return np.array([x1, y1, x1 + a, y1 + b], dtype=float)\n    return np.array([x1, y1, a, b], dtype=float)\n\ndef iou(gt, pr, fmt=\"xywh\", pixel_inclusive=True):\n    gt = _to_xyxy(gt, fmt); pr = _to_xyxy(pr, fmt)\n    adj = 1.0 if pixel_inclusive else 0.0\n    iw = min(gt[2], pr[2]) - max(gt[0], pr[0]) + adj\n    ih = min(gt[3], pr[3]) - max(gt[1], pr[1]) + adj\n    if iw <= 0 or ih <= 0: return 0.0\n    inter = iw * ih\n    ag = (gt[2]-gt[0] + adj) * (gt[3]-gt[1] + adj)\n    ap = (pr[2]-pr[0] + adj) * (pr[3]-pr[1] + adj)\n    return inter / (ag + ap - inter)\n\ndef image_score(gt_boxes, pred_boxes, pred_scores, thresholds, fmt=\"xywh\"):\n    order = np.argsort(pred_scores)[::-1]\n    preds = pred_boxes[order]\n    cache = np.full((len(gt_boxes), len(preds)), -1.0)\n    out = 0.0\n    for t in thresholds:\n        matched = np.zeros(len(gt_boxes), dtype=bool)\n        tp = fp = 0\n        for j, p in enumerate(preds):\n            best_iou, best_k = -1.0, -1\n            for k, g in enumerate(gt_boxes):\n                if matched[k]:\n                    continue\n                if cache[k, j] < 0:\n                    cache[k, j] = iou(g, p, fmt=fmt)\n                if cache[k, j] >= t and cache[k, j] > best_iou:\n                    best_iou, best_k = cache[k, j], k\n            if best_k >= 0:\n                matched[best_k] = True; tp += 1\n            else:\n                fp += 1\n        fn = (~matched).sum()\n        out += tp / (tp + fp + fn) / len(thresholds)\n    return float(out)\n",
+    "usage_example": "score = image_score(gt_boxes, pred_boxes, pred_scores, thresholds=np.arange(0.5, 0.76, 0.05), fmt=\"xywh\")",
+    "integration_notes": "Use during validation after model inference and post-processing (e.g., score thresholding, NMS/WBF), but before selecting checkpoints/hyperparameters. Ensure the same box coordinate convention is used throughout the pipeline (data augmentation, model outputs, post-processing, and metric). Add unit tests early to lock down edge-case behavior so later refactors don’t silently change scoring.",
+    "strategy_description": "Build a local, byte-for-byte faithful implementation of the official object-detection evaluation metric (IoU + per-image precision averaged over multiple IoU thresholds), including edge cases like empty ground-truth and prediction ordering by confidence. This ensures offline validation matches the server metric, preventing misleading CV estimates caused by subtle differences in box format, IoU conventions, matching rules, or threshold aggregation. It works because detection metrics are highly sensitive to matching policy (one-to-one assignment), coordinate conventions, and tie/ordering behavior—small deviations can change scores materially.",
+    "pseudocode": "1. Define a function CONVERT_BOX(box, box_format) -> [x1,y1,x2,y2]\n   - If format is (x,y,w,h): x2=x+w, y2=y+h\n   - If format is already (x1,y1,x2,y2): keep\n2. Define IOU(gt_box, pred_box, box_format, pixel_inclusive) -> float\n   a. Convert both to [x1,y1,x2,y2]\n   b. inter_w = min(x2_gt,x2_pr) - max(x1_gt,x1_pr) + (1 if pixel_inclusive else 0)\n      if inter_w <= 0: return 0\n   c. inter_h = min(y2_gt,y2_pr) - max(y1_gt,y1_pr) + (1 if pixel_inclusive else 0)\n      if inter_h <= 0: return 0\n   d. inter = inter_w * inter_h\n   e. area_gt = (x2_gt-x1_gt + adj) * (y2_gt-y1_gt + adj)\n      area_pr = (x2_pr-x1_pr + adj) * (y2_pr-y1_pr + adj)\n      union = area_gt + area_pr - inter\n   f. return inter/union\n3. Define BEST_MATCH(gt_boxes, pred_box, threshold, iou_cache, pred_index) -> gt_index_or_-1\n   - Iterate over unmatched gt boxes\n   - Get IoU from cache if available else compute and cache\n   - Select gt with highest IoU >= threshold\n4. Define PRECISION_AT_THRESHOLD(gt_boxes, pred_boxes_sorted, threshold) -> float\n   a. Mark all gt as unmatched\n   b. For each prediction in descending confidence order:\n      - j = BEST_MATCH(...)\n      - if j != -1: TP++, mark gt[j] matched\n      - else FP++\n   c. FN = number of unmatched gt\n   d. If TP+FP+FN == 0: return 0 (defensive)\n   e. return TP/(TP+FP+FN)\n5. Define IMAGE_SCORE(gt_boxes, pred_boxes_sorted, thresholds) -> float\n   - Initialize iou_cache with sentinel values sized (num_gt, num_pred)\n   - For each t in thresholds:\n       score_t = PRECISION_AT_THRESHOLD(copy(gt_boxes), pred_boxes_sorted, t) using shared cache\n   - return mean(score_t over thresholds)\n6. Define DATASET_SCORE(list_of_images) -> float\n   - For each image:\n       a. Collect gt_boxes\n       b. Collect predicted boxes + confidence; sort preds by confidence desc\n       c. image_score = IMAGE_SCORE(gt_boxes, preds_sorted, thresholds)\n   - return mean(image_score)\n7. Validation checklist (must match official metric):\n   - Confirm coordinate format and pixel-inclusive vs exclusive boundaries\n   - Confirm confidence sorting direction and stable ordering policy\n   - Confirm one-to-one matching (each GT matched at most once)\n   - Confirm behavior when gt is empty (score should follow official definition; commonly 0 if any preds)\n   - Add unit tests for: no overlap, full overlap, partial overlap, empty-gt, empty-preds, duplicate preds",
+    "key_parameters": {
+      "box_format": "Input box coordinate convention. Common: 'xywh' (x,y,width,height) or 'xyxy' (x1,y1,x2,y2). Must be used consistently across IoU + matching.",
+      "pixel_inclusive": "Whether to add +1 when computing widths/heights (integer pixel indexing convention). Use True if the reference metric treats endpoints as inclusive; otherwise False.",
+      "iou_thresholds": "List of IoU thresholds over which to average per-image precision. Typical range is 0.5–0.75 with step 0.05, but should match the target benchmark exactly.",
+      "confidence_sort": "Sort predictions by confidence descending before matching. Required for metrics where early high-confidence matches consume GT boxes.",
+      "match_policy": "One-to-one greedy matching per prediction against the best available GT above threshold. (Not Hungarian unless explicitly specified by the benchmark.)",
+      "iou_cache_enabled": "Cache IoUs in a (num_gt x num_pred) matrix to avoid recomputation when sweeping thresholds; improves speed for multi-threshold scoring.",
+      "max_predictions_per_image": "Optional cap to mirror server-side limits (if any). Only apply if the official metric specifies it."
+    },
+    "when_to_use": "When model selection depends on an external evaluation server or a published metric definition (object detection/instance segmentation) and you need reliable offline validation. Especially important with small score deltas, heavy post-processing (NMS/WBF), varying box formats, integer-vs-float coordinates, or multi-threshold averaging where subtle implementation differences can skew CV.",
+    "when_not_to_use": "When you are not constrained by an external metric (e.g., training with a differentiable proxy only) or when the official evaluation code is already directly callable in your environment without modification. Also avoid inventing edge-case behavior—if the official spec is unclear, do not assume; obtain/inspect the reference implementation first.",
+    "example_impact": "Not quantified in the source notebook (no before/after metric numbers reported); primary impact is correctness of local validation versus the official evaluation."
+  },
+  "source": {
+    "notebook_id": "9307074",
+    "notebook_title": "Competition metric details + script",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/pestipeti_competition-metric-details-script/competition-metric-details-script.ipynb",
+    "competition": "Global Wheat Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:12:58.215954",
+  "version": "3.0"
+}

@@ -1,0 +1,103 @@
+{
+  "id": "cd4bc0e72b9d5c5f",
+  "meta_tags": [
+    "lazy_loading",
+    "dtype_optimization",
+    "parquet"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Tabular/Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Lazy ingestion and memory-aware typing",
+    "problem_type": "Training/inference on wide, multi-file tabular datasets that strain RAM and slow iteration speed",
+    "applicability": "Works well when data is stored across many parquet/csv files, has mixed numeric/categorical columns, and you need to iterate quickly on feature sets and models under memory limits",
+    "risk_warning": "Aggressive downcasting can overflow or lose precision if min/max checks are wrong; converting between dataframe engines (e.g., Polars->Pandas) can negate gains if done too early; categorical casting can increase memory if cardinality is huge",
+    "expected_improvement": "20-70% lower RAM usage and faster end-to-end iteration time (often 1.2-3x faster pipelines)",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 50000,
+      "max_features": 20000,
+      "min_features": 50,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.7,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use lazy scans/streaming reads, cast dtypes based on observed ranges, and only materialize to an eager dataframe right before modeling."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Usually no metric trade-off if casting is safe; precision loss risk if float downcasting is too aggressive.",
+      "expected_improvement": "0-1% metric gain indirectly (enables more experiments); primary benefit is faster iteration and avoiding OOM"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "scalable",
+      "fast"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "polars",
+      "numpy",
+      "pandas"
+    ],
+    "code_snippet": "import numpy as np\nimport polars as pl\n\ndef load_tabular(file_globs, join_key, drop_cols=None):\n    lazy_parts = [pl.scan_parquet(g, low_memory=True) for g in file_globs]\n    lf = pl.concat(lazy_parts, how=\"vertical_relaxed\")\n\n    # Early coarse downcast\n    lf = lf.with_columns([\n        pl.col(pl.Float64).cast(pl.Float32),\n        pl.col(pl.Int64).cast(pl.Int32),\n    ])\n\n    if drop_cols:\n        lf = lf.drop(drop_cols)\n\n    df = lf.collect()\n\n    # Second-pass range-aware integer downcast\n    for c in df.columns:\n        dt = df[c].dtype\n        if dt in (pl.Int64, pl.Int32, pl.Int16, pl.Int8):\n            mn, mx = df[c].min(), df[c].max()\n            if mn is None or mx is None:\n                continue\n            if np.iinfo(np.int8).min <= mn <= mx <= np.iinfo(np.int8).max:\n                df = df.with_columns(pl.col(c).cast(pl.Int8))\n            elif np.iinfo(np.int16).min <= mn <= mx <= np.iinfo(np.int16).max:\n                df = df.with_columns(pl.col(c).cast(pl.Int16))\n\n    return df",
+    "usage_example": "df = load_tabular(file_globs=train_paths, join_key='id', drop_cols=prune_cols)",
+    "integration_notes": "Use in data_loading (scan/concat/joins lazily) and data_preprocessing (early column pruning + dtype optimization) before fitting models. For inference, apply the same ingestion and dtype rules to ensure feature schema consistency and avoid train/test dtype mismatches.",
+    "strategy_description": "Use a lazy, streaming-capable dataframe engine to scan many tabular files without materializing them immediately, push down projections/filters/joins, and only collect to memory at the end. During ingestion, aggressively downcast numeric dtypes (e.g., int64→int32/int16, float64→float32) based on observed min/max ranges to reduce RAM and speed up joins/modeling. This works because I/O and memory bandwidth are often the bottleneck in large-scale tabular pipelines; early type narrowing and deferred execution minimize peak memory and unnecessary reads.",
+    "pseudocode": "1. Define file patterns for each table/source split (train/test) and a unique key for joining.\n2. For each source table:\n   a. Create a lazy scan (no full read yet) over matching files.\n   b. Apply early parsing/casting rules (e.g., parse date strings, cast selected strings to categorical).\n3. Start from a base lazy frame and left-join additional lazy sources on the key.\n4. Push down schema optimizations:\n   a. Drop columns not needed (e.g., timestamps if not used, extremely high-cardinality categoricals if not encoded).\n   b. Globally downcast numeric columns (float64→float32, int64→int32) as a first pass.\n5. Collect (materialize) the final table once.\n6. Perform a second-pass, range-aware downcast:\n   a. For each numeric column, compute min/max.\n   b. Choose the smallest safe integer/float dtype that fits the range.\n7. Replace inf with NaN and convert to the modeling framework’s preferred format (e.g., pandas/NumPy).\n8. Proceed with feature selection, training, and inference using the reduced-memory tables.",
+    "key_parameters": {
+      "lazy_engine": "Lazy/streaming dataframe engine to use (e.g., Polars LazyFrame, DuckDB, Dask). Choose one that supports predicate/projection pushdown.",
+      "join_key": "Column(s) used to join tables. Must be consistent across sources; ensure uniqueness/expected multiplicity.",
+      "collect_strategy": "When to materialize: 'collect_once_at_end' (recommended) vs. collecting intermediate joins (avoid unless necessary).",
+      "numeric_downcast_policy": "Rules for dtype narrowing (e.g., int64→int32 by default; range-aware int8/int16/int32; float64→float32 when safe).",
+      "float32_minmax_guard": "Whether to guard float downcast using min/max checks (recommended) or always cast to float32 (faster but risk overflow/precision loss).",
+      "categorical_casting": "Whether to cast strings to categorical/enum types early to reduce memory; may help joins/groupbys.",
+      "column_pruning": "Criteria to drop columns early (e.g., unused date columns; high-cardinality categoricals beyond a threshold unless encoded).",
+      "low_memory_scan": "Enable low-memory scanning options if available (reduces peak RAM during file scan)."
+    },
+    "when_to_use": "Large tabular datasets spread across many files (e.g., parquet partitions) where loading everything as pandas is memory-prohibitive; pipelines involving multiple joins/merges; environments with constrained RAM (notebooks/containers); tree-based models that do not require float64 precision; when many columns are unused and can be pruned before materialization.",
+    "when_not_to_use": "Small datasets where pandas load time is negligible; tasks requiring high-precision numerics (scientific/financial calculations sensitive to float32 rounding); when downstream libraries strictly require specific dtypes; when min/max scans are too expensive relative to dataset size and you cannot amortize the cost (though lazy engines often make this cheap).",
+    "example_impact": "Not reported in the source notebook (memory usage is printed before/after downcasting, but no numeric before/after values are provided)."
+  },
+  "source": {
+    "notebook_id": "50639607",
+    "notebook_title": "Home Credit Risk Mode: utility scripts",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/batprem_home-credit-risk-mode-utility-scripts/home-credit-risk-mode-utility-scripts.ipynb",
+    "competition": "Home Credit - Credit Risk Model Stability",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "High_Dimensionality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:09:59.692607",
+  "version": "3.0"
+}

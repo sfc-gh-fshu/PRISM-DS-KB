@@ -1,0 +1,117 @@
+{
+  "id": "0231f66da9c4be57",
+  "meta_tags": [
+    "late_fusion",
+    "multi_task",
+    "hybrid_pipeline"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Object_Detection",
+    "challenge": "Ensemble",
+    "solution_family": "Ensemble_Tricks",
+    "path": "Multimodal/Object_Detection/Ensemble/Ensemble_Tricks"
+  },
+  "preview_card": {
+    "method_name": "Cascaded/parallel multi-task ensemble with late fusion",
+    "problem_type": "Problems where you must output both global labels and localized regions (or where global prediction benefits from localized evidence)",
+    "applicability": "Works well when one model family is strong at image-level signals (classification) and another is strong at spatial localization (detection/segmentation), and the submission or downstream consumer can accept merged outputs or combined scores.",
+    "risk_warning": "Fusion can be brittle if the two models are poorly calibrated; maintaining two inference pipelines increases complexity, runtime, and failure modes (I/O, coordinate transforms).",
+    "expected_improvement": "0.5-3% relative leaderboard/metric gain from complementary error patterns",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "pytorch_cnn",
+        "tf_keras_cnn",
+        "yolov5",
+        "detectron2",
+        "unet"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Most useful when tasks decompose into complementary subtasks (e.g., image-level classification plus region proposals) and when errors are not perfectly correlated."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map",
+        "f1"
+      ],
+      "secondary_metrics": [
+        "auc"
+      ],
+      "trade_off_metrics": [
+        "inference_time"
+      ],
+      "trade_off_description": "Higher latency and engineering complexity; may reduce precision if detector adds false positives without good calibration.",
+      "expected_improvement": "1-5% improvement in localization-aware metrics when global classifier guides 'empty' cases"
+    },
+    "code_stages": [
+      "model_definition",
+      "inference",
+      "post_processing",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "robustness",
+      "systems_complexity"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "Pillow",
+      "torch",
+      "opencv-python (optional for image ops)",
+      "tensorflow or pytorch-lightning (for classifier, depending on implementation)",
+      "a detection framework (e.g., ultralytics/yolov5 or equivalent)",
+      "pydicom (only if inputs are DICOM/medical imaging)"
+    ],
+    "code_snippet": "def late_fusion_predict(samples, cls_models, det_model, w_cls, cfg):\n    # samples: list of dicts with {\"img\": array, \"orig_size\": (H,W)}\n    cls_probs_all = []\n    for m, w in zip(cls_models, w_cls):\n        cls_probs_all.append(w * m.predict([s[\"img_cls\"] for s in samples]))\n    cls_probs = sum(cls_probs_all) / (sum(w_cls) + 1e-12)\n\n    det_out = det_model.predict([s[\"img_det\"] for s in samples],\n                                conf=cfg[\"conf\"], iou=cfg[\"iou\"], tta=cfg[\"tta\"])\n\n    fused = []\n    for i, s in enumerate(samples):\n        boxes = postprocess_and_rescale(det_out[i], s[\"orig_size\"], cfg)\n        if len(boxes) == 0:\n            pred = serialize_background(cls_probs[i], cfg)\n        else:\n            if cfg.get(\"gate_with_cls\", False):\n                boxes = gate_box_scores(boxes, cls_probs[i], cfg)\n            pred = serialize_boxes_and_globals(boxes, cls_probs[i], cfg)\n        fused.append(pred)\n    return fused",
+    "usage_example": "pred_strings = late_fusion_predict(samples, cls_models, det_model, w_cls=[1,1,1], cfg={\"conf\":0.01,\"iou\":0.5,\"tta\":True})",
+    "integration_notes": "Fits at inference/post-processing time after both models are trained. Requires consistent preprocessing pipelines per stage (potentially different resizing/normalization) and a shared final serialization step. Probability calibration and ensemble weighting should be tuned on a validation set before final deployment.",
+    "strategy_description": "Train two complementary models: (1) a global image-level classifier that predicts high-level categories for each sample, and (2) a localized object detector that predicts bounding boxes (and optionally a background/none probability). At inference, run both models and perform late fusion by converting outputs into a shared prediction schema, then combining them using calibrated probabilities and rules (e.g., append “none/background” confidence to detection strings). This works because the classifier captures global context and class priors, while the detector adds spatial evidence; late fusion preserves strengths of both without forcing a single model to learn both tasks.",
+    "pseudocode": "1. Prepare inputs for both stages\n   a. For each raw sample, decode to a numeric array (handle modality-specific transforms)\n   b. Create classifier_input (e.g., resized/normalized image)\n   c. Create detector_input (e.g., resized/letterboxed image)\n   d. Store original_width, original_height for box rescaling\n\n2. Global classification stage (optionally ensemble)\n   a. Load one or more trained classification models\n   b. For each model m:\n      - probs_m = m.predict(classifier_input_batch)\n   c. Blend: probs_cls = sum(w_m * probs_m) / sum(w_m)\n   d. (Optional) Calibrate probabilities (temperature scaling / isotonic)\n\n3. Localized detection stage\n   a. Load trained detector\n   b. det_raw = detector.predict(detector_input_batch, conf_thresh, iou_thresh, augment=T/F)\n   c. For each sample:\n      - Convert detector box format to desired format\n      - Rescale boxes from detector resolution back to original image size\n      - Apply NMS / Soft-NMS / box merging as needed\n\n4. Late fusion into a single prediction format\n   a. For each sample:\n      - Start with detection entries: [label, score, x1, y1, x2, y2] repeated\n      - If no boxes survive: emit a sentinel/background entry (e.g., \"none\")\n      - Attach/append classifier-derived probabilities for global categories in the required schema\n      - Optionally adjust detection scores using classifier signal:\n           score_det' = score_det * g(probs_cls)  (e.g., multiply by probability of \"positive\" class)\n      - Optionally adjust background/none probability using classifier output\n\n5. Export\n   a. Ensure one row per required id\n   b. Serialize fused predictions to the target submission/serving format",
+    "key_parameters": {
+      "classifier_input_size": "Resolution for global classifier. Typical: 224–768. Higher can improve accuracy but increases latency/memory.",
+      "detector_input_size": "Resolution for detector. Typical: 512–1280. Larger improves small-object recall but slows inference.",
+      "ensemble_weights": "Relative weight per classifier model in blending. Use uniform (all 1) as baseline; tune via CV/LB. Keep weights normalized.",
+      "conf_threshold": "Detector confidence threshold for candidate boxes. Typical: 0.001–0.25. Lower for high recall then rely on NMS/fusion.",
+      "iou_threshold": "NMS IoU threshold. Typical: 0.4–0.7. Higher keeps more overlapping boxes; lower is stricter.",
+      "max_detections": "Max boxes per image after NMS. Typical: 20–300 depending on expected object count.",
+      "tta_augment": "Enable test-time augmentation for detector/classifier. Improves robustness but increases compute (often 1.5–8×).",
+      "score_fusion_rule": "How to combine stages (append-only, multiplicative gating, logistic stacking). Start with append-only; gate if detector false positives are high.",
+      "prob_calibration": "Temperature scaling (T≈1–5) or isotonic on a validation set to align probabilities across models for better fusion."
+    },
+    "when_to_use": "Use when outputs must include both global labels and localized regions, or when global context and local evidence are both informative (e.g., medical imaging findings, satellite imagery, industrial inspection). Especially effective when detector alone has false positives/negatives due to low contrast/small objects, and a classifier can provide strong priors or image-level confirmation. Also useful when you already have separately trained strong classifier and detector checkpoints and need a unified downstream format.",
+    "when_not_to_use": "Avoid when the task is purely global classification (no localization requirements) or purely detection (no global categories needed), as fusion adds complexity and calibration overhead. Also less helpful when training data is too small to reliably calibrate probabilities, or when label schemas between stages are incompatible (e.g., classifier categories do not correspond to detection presence). If latency is extremely constrained, running two models may be impractical unless you compress/quantize.",
+    "example_impact": "Reported leaderboard improvement: ~0.598 to ~0.602 by extending detector training; further to ~0.604 after adding model blending for the classification stage."
+  },
+  "source": {
+    "notebook_id": "18031935",
+    "notebook_title": "siim-cov19 efnb7+yolov5 [infer]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/pvtien96_siim-cov19-efnb7-yolov5-infer/siim-cov19-efnb7-yolov5-infer.ipynb",
+    "competition": "SIIM-FISABIO-RSNA COVID-19 Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:13:53.934112",
+  "version": "3.0"
+}

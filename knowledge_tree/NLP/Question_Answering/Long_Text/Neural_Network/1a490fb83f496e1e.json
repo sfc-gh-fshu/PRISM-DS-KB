@@ -1,0 +1,106 @@
+{
+  "id": "1a490fb83f496e1e",
+  "meta_tags": [
+    "multi_task_learning",
+    "no_answer_handling",
+    "span_extraction"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Long_Text",
+    "solution_family": "Neural_Network",
+    "path": "NLP/Question_Answering/Long_Text/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Joint QA head (start/end logits + answer-type logits)",
+    "problem_type": "Extractive QA where some questions may be unanswerable or require predicting an answer category in addition to a span",
+    "applicability": "Works well when the label space includes both token spans and discrete answer states (e.g., no-answer, yes/no, span types), and when a single encoder representation can support both predictions",
+    "risk_warning": "If answer-type labels are noisy or poorly defined, the classification head can destabilize training/inference; ensure loss balancing and calibration. Adds extra compute and potential mismatch if downstream evaluation expects only spans.",
+    "expected_improvement": "1-5% relative improvement in end-to-end QA metric (exact match/F1-like), especially on no-answer handling",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "bert",
+        "roberta",
+        "deberta",
+        "electra"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when QA needs both span localization and a discrete decision about answerability/type; can share the encoder and add lightweight heads."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Over-predicting no-answer/type can reduce span recall if not calibrated",
+      "expected_improvement": "Improves no-answer/answer-type correctness and reduces false positive spans"
+    },
+    "code_stages": [
+      "model_definition",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "robust",
+      "multi_task",
+      "production_friendly"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "tensorflow",
+      "numpy",
+      "transformers (or an equivalent Transformer/BERT implementation)"
+    ],
+    "code_snippet": "import tensorflow as tf\n\nclass JointQAModel(tf.keras.Model):\n    def __init__(self, encoder, num_answer_types):\n        super().__init__()\n        self.encoder = encoder\n        self.span_head = tf.keras.layers.Dense(2)      # per-token\n        self.type_head = tf.keras.layers.Dense(num_answer_types)  # pooled\n\n    def call(self, inputs, training=False):\n        enc = self.encoder(inputs, training=training)\n        seq = enc[0]                  # [B,L,H]\n        pooled = enc[1]               # [B,H] (or take seq[:,0])\n        span = self.span_head(seq)    # [B,L,2]\n        start = span[..., 0]\n        end = span[..., 1]\n        ans_type = self.type_head(pooled)\n        return start, end, ans_type\n\ndef score_best_span(start_logits, end_logits, token_map, n_best=10, max_len=30):\n    import numpy as np\n    valid = np.where(token_map != -1)[0]\n    s_idx = valid[np.argsort(start_logits[valid])[-n_best:]]\n    e_idx = valid[np.argsort(end_logits[valid])[-n_best:]]\n    best = (-1e9, None)\n    null = start_logits[0] + end_logits[0]\n    for s in s_idx:\n        for e in e_idx:\n            if s < e and (e - s) <= max_len:\n                score = (start_logits[s] + end_logits[e]) - null\n                if score > best[0]:\n                    best = (score, (token_map[s], token_map[e] + 1))\n    return best  # (score, (orig_start, orig_end))",
+    "usage_example": "start_logits, end_logits, answer_type_logits = model(batch_inputs, training=False)",
+    "integration_notes": "Model definition: after selecting a transformer encoder, add a per-token span head and a pooled answer-type head. Inference: run over windowed features for long documents and collect logits per window. Post-processing: generate candidate spans, apply length and mapping constraints, calibrate against a null baseline (CLS), then fuse with answer-type decision to output either abstention/yes-no or extracted span(s).",
+    "strategy_description": "Train a single transformer QA model with two heads: (1) token-level start/end logits to extract a text span, and (2) a pooled-sequence classifier that predicts the answer type (e.g., no-answer, yes, no, short span, long span). The span head provides precise localization when an answer exists, while the answer-type head lets the system abstain or emit structured outcomes (yes/no) without forcing an invalid span. During inference, candidate spans are scored and combined with a null (CLS) baseline; the final prediction is selected and mapped back to original text coordinates using a token-to-text alignment map.",
+    "pseudocode": "1. Prepare examples\n   a. For each (document, question), tokenize with special tokens and truncation/striding for long texts\n   b. Create features: input_ids, attention_mask, token_type_ids\n   c. Create token_to_original_map (token index -> original token/char index; -1 for non-mappable tokens)\n   d. (Training) Create labels: start_pos, end_pos, answer_type\n\n2. Define model (shared encoder + 2 heads)\n   a. encoder_outputs = TransformerEncoder(input_ids, attention_mask, token_type_ids)\n   b. sequence_output = encoder_outputs.sequence (shape [B, L, H])\n   c. pooled_output   = encoder_outputs.pooled   (shape [B, H])\n   d. span_logits = Linear(sequence_output, out_dim=2)\n      start_logits, end_logits = split(span_logits)\n   e. answer_type_logits = Linear(pooled_output, out_dim=K_answer_types)\n\n3. Train jointly\n   a. span_loss = CE(start_logits, start_pos) + CE(end_logits, end_pos)\n   b. type_loss = CE(answer_type_logits, answer_type)\n   c. total_loss = span_loss_weight*span_loss + type_loss_weight*type_loss\n   d. Optimize total_loss\n\n4. Inference on long texts\n   a. Run model on all windows/chunks to get start_logits, end_logits, answer_type_logits per feature\n   b. For each original example, gather all feature results\n\n5. Post-processing to produce final structured answer\n   a. For each feature:\n      - Filter candidate token indices to those with token_to_original_map != -1\n      - Take top-N start indices and top-N end indices\n      - Form candidate spans where start < end and (end-start) <= max_answer_length\n      - Compute span_score = start_logits[start] + end_logits[end]\n      - Compute null_score = start_logits[CLS] + end_logits[CLS]\n      - Compute final_candidate_score = span_score - null_score (or another calibrated combination)\n      - Map (start,end) token indices -> original indices via token_to_original_map\n   b. Across all features, select best candidate by final_candidate_score\n   c. Choose answer type = argmax(answer_type_logits) (optionally after calibration)\n   d. If answer type is NO_ANSWER: output empty span(s)\n      If YES/NO: output yes/no label (span may be empty)\n      If SHORT/LONG: output mapped span and, if needed, derive a long span that contains the short span (e.g., from a list of candidate passages)\n\n6. Export predictions\n   a. Convert into the task’s required format (spans and/or labels), ensuring empty outputs for abstentions.",
+    "key_parameters": {
+      "max_seq_length": "Maximum tokens per window fed to the encoder. Common values: 256–512; larger improves recall but costs memory/latency.",
+      "doc_stride": "Overlap between consecutive windows for long documents. Typical: 64–256. Higher stride (less overlap) is faster but can miss answers near boundaries.",
+      "n_best_size": "How many top start/end indices to consider per feature. Typical: 5–20; larger increases compute and may add false positives.",
+      "max_answer_length": "Maximum allowed span length in tokens. Typical: 10–50 depending on task; smaller reduces nonsense spans.",
+      "answer_type_count (K)": "Number of answer types (e.g., {no, yes, no, short, long} => 5). Must match labeling scheme.",
+      "span_loss_weight / type_loss_weight": "Relative weighting of extraction vs classification losses. Start with 1.0/1.0; tune if type accuracy or span quality dominates.",
+      "null_score_method": "How to compute abstention baseline (e.g., CLS start+end) and how to combine with span score (difference vs ratio). Difference is a common robust default.",
+      "token_map_policy": "Rules for marking tokens as mappable to original text (exclude special tokens and non-context tokens). Critical to avoid invalid offsets."
+    },
+    "when_to_use": "Use when QA outputs can be heterogeneous: extractive spans plus special outcomes like unanswerable and yes/no, or when you need both short and long answers. Especially effective on long documents requiring sliding windows, where a separate answer-type head can reduce false span hallucinations by allowing abstention.",
+    "when_not_to_use": "Avoid when the task is pure generative QA (free-form answers) or when only classification (yes/no) is required without spans. Also less helpful if documents are short and always contain an answer (span-only models may be simpler and sufficient), or if you lack reliable labels for answer types.",
+    "example_impact": "Not reported in the source notebook (no metric improvement numbers were included)."
+  },
+  "source": {
+    "notebook_id": "6657035",
+    "notebook_title": "bert joint baseline notebook",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/prokaj_bert-joint-baseline-notebook/bert-joint-baseline-notebook.ipynb",
+    "competition": "TensorFlow 2.0 Question Answering",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Long_Text",
+    "Noisy_Labels"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:59:26.358127",
+  "version": "3.0"
+}

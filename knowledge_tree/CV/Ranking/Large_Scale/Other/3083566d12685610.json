@@ -1,0 +1,115 @@
+{
+  "id": "3083566d12685610",
+  "meta_tags": [
+    "nearest_neighbors",
+    "threshold_tuning",
+    "candidate_generation"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Ranking",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Ranking/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Embedding + approximate ranking via kNN with thresholded 'unknown' option",
+    "problem_type": "Retrieval/ranking problems where you must return top-K candidates and optionally predict 'unknown/new class'",
+    "applicability": "Effective when classes are numerous and/or evolving, and when a nearest-neighbor search over learned embeddings is competitive or required; especially useful for open-set or partial-label coverage scenarios",
+    "risk_warning": "kNN can be memory/time heavy at scale; threshold selection can overfit validation distribution; needs careful deduping/aggregation of neighbor votes and confidence calibration",
+    "expected_improvement": "2-10% improvement in MAP@K/Recall@K compared to direct softmax argmax when test requires ranking or open-set handling",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 5000,
+      "max_features": 8192,
+      "min_features": 64,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "cnn",
+        "vit",
+        "efficientnet"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use when the evaluation is top-K ranking or when you need an explicit unknown-class decision based on similarity."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map@k",
+        "recall@k"
+      ],
+      "secondary_metrics": [
+        "accuracy"
+      ],
+      "trade_off_metrics": [
+        "latency",
+        "memory"
+      ],
+      "trade_off_description": "Inference is slower and heavier than pure classification; large embedding indices may require ANN libraries (Faiss/ScaNN) and batching.",
+      "expected_improvement": "Often increases Recall@K by retrieving multiple plausible candidates and improves MAP@K via better ordering"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing",
+      "validation"
+    ],
+    "quick_tags": [
+      "kNN",
+      "open_set",
+      "ranking"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scikit-learn",
+      "tensorflow_or_pytorch",
+      "pandas (optional for aggregation)",
+      "faiss (optional for large-scale ANN retrieval)"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.neighbors import NearestNeighbors\n\ndef fit_knn_index(emb_gallery, labels_gallery, k=100):\n    emb = emb_gallery / (np.linalg.norm(emb_gallery, axis=1, keepdims=True) + 1e-12)\n    knn = NearestNeighbors(n_neighbors=k, metric='cosine').fit(emb)\n    return knn, emb, np.asarray(labels_gallery)\n\ndef predict_ranked(emb_query, knn, emb_gallery_norm, labels_gallery, out_k=5, thr=0.5):\n    q = emb_query / (np.linalg.norm(emb_query, axis=1, keepdims=True) + 1e-12)\n    dists, idxs = knn.kneighbors(q, return_distance=True)\n    preds = []\n    for di, ii in zip(dists, idxs):\n        conf = 1.0 - di\n        lab = labels_gallery[ii]\n        best = {}\n        for l, c in zip(lab, conf):\n            best[l] = max(best.get(l, -1), float(c))\n        ranked = [l for l, _ in sorted(best.items(), key=lambda x: -x[1])]\n        top_label, top_conf = ranked[0], best[ranked[0]]\n        ranked = ([top_label, 'unknown'] if top_conf >= thr else ['unknown', top_label]) + ranked[1:]\n        seen, final = set(), []\n        for l in ranked:\n            if l not in seen:\n                final.append(l); seen.add(l)\n            if len(final) == out_k:\n                break\n        preds.append(final)\n    return preds",
+    "usage_example": "ranked_preds = predict_ranked(emb_query, *fit_knn_index(emb_gallery, y_gallery, k=100), out_k=5, thr=0.5)",
+    "integration_notes": "Training: replace/augment standard softmax classification with an embedding + metric-learning head to improve retrieval quality. Inference: after embedding extraction, run kNN retrieval, then apply open-set threshold gating and top-K post-processing before formatting outputs. Validation: run the same retrieval pipeline on held-out data to tune the open-set threshold (and any aggregation rules) against the ranking metric.",
+    "strategy_description": "Train a deep metric-learning model to map each image (or item) into a compact embedding space where same-identity items are close and different identities are far. At inference, perform k-nearest-neighbor retrieval over a gallery of labeled embeddings, then apply distance-based open-set gating to decide whether to predict a known identity or an \"unknown/new\" class, and finally apply top-K post-processing (deduplication, confidence aggregation, and padding) to produce a fixed-length ranked list. This works well for large-scale recognition because retrieval scales better than full softmax over many classes and naturally supports open-set scenarios.",
+    "pseudocode": "1. Split labeled data into K folds for validation and threshold tuning.\n2. Train an embedding model (e.g., CNN/ViT backbone + projection head) with a metric-learning classification head (ArcFace/CosFace) or contrastive objective:\n   a. For each minibatch: sample images and identity labels.\n   b. Forward pass to embeddings.\n   c. Compute metric-learning loss (e.g., ArcFace logits + softmax loss).\n   d. Backprop + update.\n3. Build the retrieval index:\n   a. Extract embeddings for all training items: E_gallery = embed_model(X_gallery).\n   b. L2-normalize embeddings (recommended for cosine similarity).\n   c. Fit a kNN index (exact or approximate) on E_gallery.\n4. Validation (threshold search for open-set gating):\n   a. Extract embeddings for validation items: E_val.\n   b. For each item i: retrieve (idxs_i, dists_i) = knn(E_val[i], k).\n   c. Convert distances to confidence (e.g., conf = 1 - cosine_distance).\n   d. Aggregate confidence per retrieved label (e.g., max over duplicates).\n   e. For each candidate threshold t in grid:\n      - If top_conf >= t: ranked_preds = [top_label, 'unknown', next_best_labels...]\n      - Else: ranked_preds = ['unknown', top_label, next_best_labels...]\n      - Enforce uniqueness of labels; truncate/pad to K_submit.\n      - Score with a ranking metric (e.g., MAP@K).\n   f. Choose best threshold (optionally reweight \"unknown\" prevalence to match expected deployment prior).\n5. Final inference:\n   a. Extract embeddings for test/query items.\n   b. Retrieve kNN neighbors from the full gallery.\n   c. Apply the chosen threshold gating + top-K post-processing to output fixed-length ranked predictions.\n6. (Optional) Improve gallery by adding validation embeddings/labels after threshold tuning, then refit kNN for final test.",
+    "key_parameters": {
+      "embedding_dim": "Size of the learned representation. Common values: 256–2048; larger can improve separability but increases memory and retrieval cost.",
+      "backbone_model": "Feature extractor capacity (e.g., EfficientNet/ConvNeXt/ViT). Larger backbones typically improve embeddings but require more compute.",
+      "metric_head_type": "ArcFace/CosFace/Softmax/Contrastive. ArcFace-style angular margins often yield strong retrieval embeddings for identity tasks.",
+      "arcface_scale_s": "Logit scaling factor controlling separation strength. Typical range 16–64; common default ~30.",
+      "arcface_margin_m": "Angular margin controlling intra-class compactness. Typical range 0.2–0.5; tune for dataset difficulty.",
+      "embedding_normalization": "Whether to L2-normalize embeddings before kNN. Strongly recommended for cosine similarity retrieval.",
+      "knn_k_retrieval": "Number of neighbors retrieved before post-processing. Typical 50–200 depending on gallery size and class ambiguity.",
+      "distance_metric": "Cosine distance is common for normalized embeddings; Euclidean can work if embeddings are appropriately trained/normalized.",
+      "open_set_threshold": "Confidence cutoff for predicting known vs unknown. Tune on validation; typical grid 0.0–1.0 in steps of 0.01–0.1.",
+      "confidence_aggregation": "How to combine multiple neighbors with same label: max/mean/sum of (similarity or 1-distance). Max is simple and robust.",
+      "top_k_output": "Final number of ranked labels required by the evaluator (e.g., 5). Post-process to ensure unique labels and pad if needed.",
+      "unknown_prior_adjustment": "Optional weighting to reflect expected unknown frequency at deployment; improves threshold selection when validation prior differs."
+    },
+    "when_to_use": "Use for large-scale recognition/re-identification where the number of identities/classes is high, new/unknown identities may appear at inference (open-set), and the evaluation rewards ranked retrieval (MAP@K, Recall@K, precision@K). Especially effective when you can precompute a gallery index and need fast query-time predictions.",
+    "when_not_to_use": "Avoid when the task is closed-set classification with a small number of classes (a standard classifier may be simpler and stronger), when you cannot store or search a large gallery efficiently, or when labels are noisy enough that nearest-neighbor retrieval becomes unstable without robust cleaning. Also less suitable if the evaluator requires calibrated class probabilities rather than rankings.",
+    "example_impact": "Not reported in the source notebook (no baseline vs improved metric deltas provided; only threshold-swept CV values were printed)."
+  },
+  "source": {
+    "notebook_id": "24866269",
+    "notebook_title": "Happywhale - Effnet B7 fork with Detic Training",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/aikhmelnytskyy_happywhale-effnet-b7-fork-with-detic-training/happywhale-effnet-b7-fork-with-detic-training.ipynb",
+    "competition": "Happywhale - Whale and Dolphin Identification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "High_Cardinality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:02:08.326830",
+  "version": "3.0"
+}

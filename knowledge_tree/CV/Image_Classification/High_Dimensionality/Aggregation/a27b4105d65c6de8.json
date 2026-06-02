@@ -1,0 +1,109 @@
+{
+  "id": "a27b4105d65c6de8",
+  "meta_tags": [
+    "slice_sampling",
+    "aggregation",
+    "fixed_input_shape"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "High_Dimensionality",
+    "solution_family": "Aggregation",
+    "path": "CV/Image_Classification/High_Dimensionality/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Slice sampling + mean/median aggregation to form 2D multi-channel images",
+    "problem_type": "Volumetric or sequential imaging where each sample contains a variable number of slices/frames, but the model expects fixed-size tensors",
+    "applicability": "Works well when each example is a stack/sequence (e.g., CT/MRI, video clips, microscopy z-stacks) and you need a simple, robust way to summarize 3D/temporal information without full 3D models",
+    "risk_warning": "Can discard important 3D context; poor slice selection can miss pathology; aggregation may blur small features; validate that sampled slices cover informative regions",
+    "expected_improvement": "1-5% AUC improvement vs using a single arbitrary slice; large speed/memory gains vs full 3D modeling",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.6,
+      "compatible_models": [
+        "efficientnet",
+        "resnet",
+        "convnext",
+        "vit",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Sample a small set of evenly-spaced slices/frames, resize/normalize, then aggregate (mean/median/max) per modality/channel to produce a fixed HxW×C tensor."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "recall"
+      ],
+      "trade_off_description": "If signal is highly localized, aggregation can reduce recall for small findings unless sampling is sufficiently dense.",
+      "expected_improvement": "Often improves stability and reduces variance; may improve AUC by 1-5%"
+    },
+    "code_stages": [
+      "data_loading",
+      "feature_engineering",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "fast",
+      "memory_efficient",
+      "scalable"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "opencv-python (or PIL/skimage for resizing)",
+      "pydicom (for DICOM) or nibabel (for NIfTI)",
+      "torch (or tensorflow/keras) for dataset/dataloader integration"
+    ],
+    "code_snippet": "import numpy as np\n\n\ndef study_to_fixed_2d(study_paths_by_seq, sequences, out_hw=(256, 256), K=10,\n                      exclude_frac=0.1, agg=\"mean\"):\n    channels = []\n    for seq in sequences:\n        slice_paths = sorted(study_paths_by_seq[seq], key=lambda p: p[\"index\"])\n        slice_paths = [p for p in slice_paths if p.get(\"valid\", True)]\n        n = len(slice_paths)\n        if n == 0:\n            channels.append(np.zeros(out_hw, dtype=np.float32))\n            continue\n        lo = int(n * exclude_frac)\n        hi = max(lo + 1, int(n * (1 - exclude_frac)))\n        usable = slice_paths[lo:hi]\n        m = len(usable)\n        idxs = list(range(m)) if m <= K else np.linspace(0, m - 1, K).round().astype(int)\n\n        imgs = []\n        for i in idxs:\n            img = usable[int(i)][\"read\"]()          # returns 2D array\n            img = img.astype(np.float32)\n            img = (img - img.min()) / (img.max() - img.min() + 1e-6)\n            img = usable[int(i)].get(\"resize\", lambda x: x)(img)  # or resize externally\n            imgs.append(img)\n        stack = np.stack(imgs, axis=0)\n        if agg == \"mean\":\n            ch = stack.mean(axis=0)\n        elif agg == \"max\":\n            ch = stack.max(axis=0)\n        else:\n            ch = np.median(stack, axis=0)\n        channels.append(ch)\n    return np.stack(channels, axis=0).astype(np.float32)\n",
+    "usage_example": "X = study_to_fixed_2d(study_paths_by_seq, sequences=[\"seqA\",\"seqB\",\"seqC\"], out_hw=(256,256), K=10, agg=\"mean\")",
+    "integration_notes": "Fits in data_loading/feature_engineering: after enumerating slice files per study and reading pixel data, but before model training. Typically implemented inside a Dataset/DataLoader (on-the-fly) or as an offline preprocessing step to cache fixed tensors; follows intensity normalization and resizing, precedes augmentation and batching.",
+    "strategy_description": "This strategy converts variable-length 3D medical imaging studies (e.g., a stack of slices per series) into fixed-size multi-channel 2D tensors suitable for standard 2D CNN classifiers. It works by sampling a consistent set of representative slices along the depth axis for each imaging sequence, resizing them to a common spatial resolution, then aggregating the sampled slices (commonly via mean/median/max) into one 2D image per sequence. Stacking these per-sequence aggregated images as channels yields a fixed input shape while preserving coarse 3D context and multi-sequence contrast information.",
+    "pseudocode": "1. Define imaging_sequences = [seq1, seq2, ...] (e.g., different MRI contrasts)\n2. For each study_id in dataset:\n   a. channels = []\n   b. For each seq in imaging_sequences:\n      i. slice_files = list_files(study_id/seq) sorted by slice index\n      ii. Remove slices with invalid/empty pixel data if needed\n      iii. Choose sampling_indices:\n           - If num_slices < min_slices: use all indices\n           - Else compute K roughly-uniform indices across depth, optionally excluding margins\n      iv. sampled = []\n      v. For idx in sampling_indices:\n           - img = read_slice(slice_files[idx])\n           - img = intensity_normalize(img)  (e.g., scale to [0,1])\n           - img = resize(img, (H, W))\n           - sampled.append(img)\n      vi. aggregated = aggregate(sampled)  (e.g., mean over slices)\n      vii. channels.append(aggregated)\n   c. X_fixed = stack(channels, axis=channel_dim)   # shape: (C, H, W)\n   d. Return X_fixed (and label y if training)\n3. Feed X_fixed to a 2D CNN model expecting fixed (C,H,W) input",
+    "key_parameters": {
+      "imaging_sequences": "Which series/modalities to use as channels. Use 1-4 common sequences; more channels can help but increases I/O and model complexity.",
+      "K_slices": "Number of slices to sample per sequence before aggregation. Typical 5-20. Larger K captures more depth context but increases loading time.",
+      "exclude_margins_fraction": "Fraction of slices to skip at both ends to avoid non-informative anatomy (e.g., 0.05-0.2). Set to 0 if anatomy spans full stack.",
+      "sampling_strategy": "How to pick indices: uniform spacing (default), random uniform (adds augmentation), or center-focused (good when pathology is central).",
+      "aggregation_method": "How to collapse K slices into 1 image: mean (robust baseline), median (robust to outliers), max (emphasizes bright lesions), or weighted mean (center-weighted).",
+      "output_size_(H,W)": "Spatial size for CNN input. Common 224-384 depending on backbone and GPU memory.",
+      "slice_quality_filter": "Rule to drop empty/invalid slices (e.g., max intensity == 0). Helps avoid averaging in blank frames.",
+      "intensity_normalization": "Per-slice min-max to [0,1] (simple), z-score, percentile clipping, or modality-specific windowing. Choose consistent normalization across train/test.",
+      "channel_ordering": "Consistent ordering of sequences when stacking channels; must match between train/inference."
+    },
+    "when_to_use": "Use when each example is a variable-length 3D stack (or multiple stacks) but you want to train fast, leverage pretrained 2D CNNs, or avoid the memory/compute cost of 3D models. Effective when slice count varies substantially across studies, labels are at study-level (not per-slice), and a coarse summary of 3D context is sufficient for classification.",
+    "when_not_to_use": "Avoid when the task requires precise 3D localization or volumetric shape cues (e.g., small lesions spanning only 1-2 slices where averaging may wash out signal), when strong anisotropy or inconsistent slice spacing makes uniform index sampling misleading, or when you can afford and benefit from true 3D/2.5D models using many slices without heavy aggregation.",
+    "example_impact": "Not reported in the source notebook (no before/after metric comparing aggregation vs alternatives)."
+  },
+  "source": {
+    "notebook_id": "18569428",
+    "notebook_title": "🧠Brain Tumor🧠 - EDA with Animations and Modeling",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/ihelon_brain-tumor-eda-with-animations-and-modeling/brain-tumor-eda-with-animations-and-modeling.ipynb",
+    "competition": "RSNA-MICCAI Brain Tumor Radiogenomic Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "High_Dimensionality",
+    "Small_Dataset"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:15:14.216359",
+  "version": "3.0"
+}

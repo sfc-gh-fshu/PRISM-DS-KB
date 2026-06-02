@@ -1,0 +1,109 @@
+{
+  "id": "758c3a9677f1cf56",
+  "meta_tags": [
+    "ratio_features",
+    "spread_features",
+    "numba"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Regression",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Interaction",
+    "path": "Time_Series/Regression/Feature_Engineering/Interaction"
+  },
+  "preview_card": {
+    "method_name": "Pairwise/tuple interaction ratios with JIT acceleration",
+    "problem_type": "Nonlinear relationships and relative differences between related numeric signals that linear features miss",
+    "applicability": "Works well when you have multiple correlated numeric measurements per row (e.g., competing estimates, bid/ask-like pairs, sensor arrays) and the target depends on relative spreads/ratios rather than absolute levels",
+    "risk_warning": "Combinatorial explosion in feature count can cause overfitting and memory pressure; ratio features can blow up with zeros—needs clipping/NaN handling; JIT/Numba adds complexity and compile overhead",
+    "expected_improvement": "Commonly 0.5-5% relative metric improvement for GBDT models on structured data with strong interaction effects",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 20000,
+      "max_features": null,
+      "min_features": 6,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Generate robust relative-difference features (spreads, normalized differences, ratios) and higher-order interactions; accelerate expensive loops with vectorization/JIT to keep iteration speed acceptable."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "mae",
+        "rmse",
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time",
+        "memory"
+      ],
+      "trade_off_description": "More features can increase training time and overfitting risk; needs regularization and validation discipline.",
+      "expected_improvement": "0.5-5% relative improvement depending on signal strength of interactions"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "interaction_features",
+      "jit_speedup",
+      "gbdt_friendly"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "numba",
+      "scikit-learn",
+      "lightgbm"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom numba import njit, prange\nfrom itertools import combinations\n\n@njit(parallel=True)\ndef triplet_imbalance(arr, combs, eps=1e-6):\n    n, k = arr.shape[0], len(combs)\n    out = np.empty((n, k), dtype=np.float32)\n    for i in prange(k):\n        a, b, c = combs[i]\n        for r in range(n):\n            x, y, z = arr[r, a], arr[r, b], arr[r, c]\n            mx = max(x, y, z); mn = min(x, y, z)\n            md = x + y + z - mx - mn\n            denom = (md - mn)\n            out[r, i] = np.nan if abs(denom) < eps else (mx - md) / (denom + eps)\n    return out\n\ndef add_interaction_features(df, base_cols, tri_cols, lags, entity_col, time_col, eps=1e-6):\n    df = df.sort_values([entity_col, time_col]).copy()\n    for a, b in combinations(base_cols, 2):\n        df[f\"ratio_{a}_{b}\"] = (df[a] - df[b]) / (df[a] + df[b] + eps)\n    arr = df[tri_cols].to_numpy(np.float32)\n    combs = [(i, j, k) for i, j, k in combinations(range(len(tri_cols)), 3)]\n    tri = triplet_imbalance(arr, combs)\n    for idx, (i, j, k) in enumerate(combs):\n        df[f\"tri_{tri_cols[i]}_{tri_cols[j]}_{tri_cols[k]}\"] = tri[:, idx]\n    g = df.groupby(entity_col, sort=False)\n    for col in base_cols:\n        for L in lags:\n            s = g[col].shift(L)\n            df[f\"diff_{col}_{L}\"] = df[col] - s\n            df[f\"ret_{col}_{L}\"] = (df[col] / (s + eps)) - 1\n    return df.replace([np.inf, -np.inf], 0.0)\n",
+    "usage_example": "X_fe = add_interaction_features(X_raw, base_cols=num_cols, tri_cols=key_num_cols, lags=[1,2,5], entity_col='entity_id', time_col='time_idx')",
+    "integration_notes": "Use in feature_engineering after basic cleaning/sorting and before model fitting. Compute any per-entity/global statistics using training data only (to avoid leakage), then merge/map them into both train and inference. In streaming inference, keep a per-entity rolling cache sized to max lag and recompute features for only the newest rows.",
+    "strategy_description": "Create a large, information-rich feature set for time-series regression by engineering scalable interaction and imbalance-style ratios between related numeric signals (e.g., pairs/triplets, spreads, normalized differences) plus lag/return/diff features within each entity. To keep this feasible with heavy feature engineering, compute expensive higher-order interactions using vectorization and JIT compilation, and control memory via numeric downcasting. This works because tree/GBDT models benefit from explicit non-linear interactions and state-change signals, while efficient computation allows adding many such features without exceeding time/memory constraints.",
+    "pseudocode": "1. Inputs: dataframe df with columns: entity_id, time_index, numeric_features[], target (train only)\n2. (Optional) Define per-entity global statistics on training split only:\n   a. For each entity: compute robust stats over selected numeric columns (median/std/range)\n   b. Store as dictionaries/maps for fast lookup\n3. Feature engineering (per row):\n   a. Basic derived signals:\n      - totals: sum of related size/volume fields\n      - midpoints/averages: mean of related price-like fields\n      - normalized imbalances: (A-B)/(A+B+eps), A/(B+eps)\n   b. Pairwise interaction ratios for a chosen feature set F (size m):\n      - for each (fi,fj) in combinations(F,2): add (fi-fj)/(fi+fj+eps)\n   c. Triplet (or k-tuple) imbalance interactions for a smaller subset G:\n      - for each triplet (a,b,c): compute imbalance = (max(a,b,c)-mid(a,b,c)) / (mid(a,b,c)-min(a,b,c)+eps)\n      - implement this with JIT (Numba) over numpy arrays\n   d. Cross-sectional row-wise aggregations over groups of columns:\n      - row_mean, row_std, row_skew, row_kurt for selected numeric groups\n4. Temporal features (within each entity, sorted by time_index):\n   a. For each selected column s and each lag in L:\n      - add shift_lag = s shifted by lag\n      - add diff_lag = s - shift_lag\n      - add pct_change_lag = (s/shift_lag) - 1 (guard division)\n5. Time/context features:\n   a. Add simple time decomposition from time_index (e.g., minute/second bins, day-of-week mod features) if applicable\n   b. Map in per-entity global stats computed in step 2\n6. Clean-up:\n   a. Replace inf with 0; keep NaN or impute consistently (model-dependent)\n   b. Downcast numeric dtypes to reduce memory\n7. Training:\n   a. Use time-aware split (forward/blocked split) to avoid leakage\n   b. Train a fast GBDT regressor on engineered features; early stop on last-time validation\n8. Inference (streaming/online):\n   a. Maintain a rolling cache per entity of last K rows\n   b. Recompute only features needed for current batch using the cache window\n   c. Predict; optionally post-process (e.g., mean-centering or clipping) if required by deployment constraints",
+    "key_parameters": {
+      "pairwise_feature_set_size": "How many base numeric columns participate in pairwise interactions. Typical: 4–12; grows O(m^2).",
+      "triplet_feature_set_size": "How many columns participate in triplet interactions. Typical: 3–8; grows O(m^3), so keep small.",
+      "eps": "Small constant to stabilize ratios and avoid division by zero. Typical: 1e-6 to 1e-3 depending on scale.",
+      "lag_windows": "List of lags for shift/diff/pct-change features. Typical: [1,2,3,5,10] or tuned to sampling frequency.",
+      "rolling_cache_length": "Number of past rows per entity kept at inference to compute lagged features. Typical: max(lag_windows)+1 to 3x that.",
+      "rowwise_aggregations": "Which aggregations to compute across selected columns (mean/std/skew/kurt). More adds cost; start with mean/std.",
+      "jit_parallel": "Whether to use Numba parallel loops. Use True when combinations/rows are large and CPU cores available.",
+      "dtype_downcast": "Whether to downcast floats/ints to reduce RAM. Usually True for large tabular time-series.",
+      "time_split_strategy": "Blocked/forward chaining split parameters (e.g., last N time units as validation) to prevent leakage."
+    },
+    "when_to_use": "When you have tabular time-series with repeated entities (panel data), numeric micro-structure-like signals, and a GBDT-style model that benefits from explicit interaction features. Particularly effective when baseline features are mostly raw measurements but target depends on relative differences, imbalances, and short-term dynamics. Useful when inference must be fast and you can maintain a small rolling window per entity.",
+    "when_not_to_use": "Avoid if features are mostly categorical/text with weak numeric structure, or if the task is i.i.d. without meaningful temporal ordering (lags become noise). Also avoid high-order interaction explosion when data is small (overfitting) or when compute constraints disallow JIT/parallelism. If using deep sequence models that learn interactions end-to-end, manual triplet features may add little.",
+    "example_impact": "Offline MAE improved from 5.9712 to 5.9589 after adding richer imbalance/interaction features; inference time per step increased from ~0.1887s to ~0.2351s. With additional global/time features, offline MAE ~5.9616 and inference ~0.1964s (single model setup)."
+  },
+  "source": {
+    "notebook_id": "44859056",
+    "notebook_title": "⚡Optiver 🚀Robust Best ⚡ Single Model",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/lblhandsome_optiver-robust-best-single-model/optiver-robust-best-single-model.ipynb",
+    "competition": "Optiver - Trading at the Close",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:10:13.900990",
+  "version": "3.0"
+}

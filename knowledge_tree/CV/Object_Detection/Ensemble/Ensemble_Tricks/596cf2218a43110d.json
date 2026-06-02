@@ -1,0 +1,111 @@
+{
+  "id": "596cf2218a43110d",
+  "meta_tags": [
+    "tta",
+    "geometry",
+    "box_deaugmentation"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Object_Detection",
+    "challenge": "Ensemble",
+    "solution_family": "Ensemble_Tricks",
+    "path": "CV/Object_Detection/Ensemble/Ensemble_Tricks"
+  },
+  "preview_card": {
+    "method_name": "Geometry-consistent TTA for detection",
+    "problem_type": "Prediction variance and missed detections in object detection at inference time",
+    "applicability": "Works well when objects are reasonably invariant to geometric transforms (flips/rotations) and the detector is sensitive to viewpoint/pose; especially useful when you cannot train multiple models but can afford extra inference cost",
+    "risk_warning": "Incorrect inverse-transform (deaugmentation) logic silently harms performance; some transforms may break assumptions (e.g., non-square resize, rotated boxes not axis-aligned); increased latency proportional to number of TTAs",
+    "expected_improvement": "1-5% mAP improvement (sometimes more on small/occluded objects)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "efficientdet",
+        "yolox",
+        "yolov5",
+        "faster_rcnn",
+        "retinanet",
+        "detr"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Apply a set of deterministic test-time transforms, run inference on each, then map predicted boxes back to the original coordinate system before merging."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map"
+      ],
+      "secondary_metrics": [
+        "recall"
+      ],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Inference time grows roughly linearly with number of augmentations",
+      "expected_improvement": "Typically increases recall and stabilizes mAP across hard images"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "inference_only",
+      "latency_cost"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch (or your inference framework)",
+      "a detection model runtime (framework-specific)",
+      "ensemble-boxes (for Weighted Boxes Fusion) or an equivalent fusion implementation"
+    ],
+    "code_snippet": "def tta_wbf_infer(detector, image, tta_transforms, score_thr=0.25,\n                 iou_thr=0.5, skip_box_thr=0.0, weights=None):\n    all_boxes, all_scores, all_labels = [], [], []\n    H, W = image.shape[:2]\n\n    for t in tta_transforms:\n        img_t = t.augment(image)\n        boxes, scores, labels = detector(img_t)  # boxes in xyxy pixels of img_t space\n        keep = scores >= score_thr\n        boxes, scores, labels = boxes[keep], scores[keep], labels[keep]\n        boxes = t.deaugment_boxes(boxes, orig_size=(H, W))\n        boxes = clip_boxes_xyxy(boxes, H, W)\n\n        all_boxes.append((boxes / [W, H, W, H]).tolist())\n        all_scores.append(scores.tolist())\n        all_labels.append(labels.tolist())\n\n    fused_boxes, fused_scores, fused_labels = weighted_boxes_fusion(\n        all_boxes, all_scores, all_labels, weights=weights,\n        iou_thr=iou_thr, skip_box_thr=skip_box_thr\n    )\n    fused_boxes = fused_boxes * [W, H, W, H]\n    return fused_boxes, fused_scores, fused_labels",
+    "usage_example": "boxes, scores, labels = tta_wbf_infer(detector, image, tta_transforms=[Identity(), HFlip(), Rot90()])",
+    "integration_notes": "Fits in the inference stage after standard preprocessing (resize/normalize) but before final per-image post-processing export. Exact box deaugmentation belongs to post-processing immediately after each TTA forward pass. Fusion (WBF/NMS) is an ensemble trick applied after collecting all TTA predictions for the same image; then apply any final thresholding/format conversion.",
+    "strategy_description": "Test-time augmentation (TTA) for object detection runs inference on multiple deterministic geometric variants of the same test image (e.g., flips/rotations), then maps each variant’s predicted boxes back into the original image coordinate system (exact deaugmentation). The multiple deaugmented predictions are then merged into a single, more stable set of boxes using a box-level ensembling method such as Weighted Boxes Fusion (WBF) or NMS. This improves robustness to viewpoint/orientation changes and reduces prediction variance without retraining the model.",
+    "pseudocode": "1. Define a set of TTA transforms T = {identity, hflip, vflip, rot90, compositions...}\n2. For each transform t in T:\n   a. Apply t to the input image (or batch): img_t = augment(image, t)\n   b. Run detector: preds_t = model(img_t)\n   c. Convert detector outputs to a common box format (e.g., xyxy in pixels)\n   d. Filter low-confidence boxes with score_thr\n   e. Map boxes back to original coordinates: boxes_orig = deaugment_boxes(preds_t.boxes, t)\n   f. (Optional) Clip boxes to image bounds\n   g. Store (boxes_orig, scores, labels)\n3. Fuse predictions across T for each image:\n   a. Normalize boxes to [0,1] by dividing by (W,H)\n   b. Apply WBF (or alternative): fused_boxes, fused_scores, fused_labels = fuse(all_boxes, all_scores, all_labels, iou_thr, skip_box_thr, weights)\n   c. Denormalize fused_boxes back to pixel coordinates\n4. Post-process fused boxes:\n   a. (Optional) Apply final score thresholding\n   b. Convert box format as required by downstream consumer (xyxy, xywh, etc.)\n5. Output fused detections per image",
+    "key_parameters": {
+      "tta_set": "Which transforms to apply (e.g., identity, horizontal flip, vertical flip, 90° rotations, and their compositions). More transforms increase robustness but raise inference cost; common sizes: 2–8 variants.",
+      "deaugmentation_math": "Exact inverse mapping from transformed coordinates back to original; must match each augmentation precisely (flip axes, swap coords for rotations). Errors here degrade performance strongly.",
+      "score_thr (per-TTA prefilter)": "Minimum confidence to keep boxes before fusion (typical 0.05–0.40). Too high can remove true positives needed for fusion; too low increases noise and runtime.",
+      "fusion_method": "WBF (preferred for averaging box locations), or NMS/Soft-NMS. WBF often improves localization when predictions are consistent across TTAs.",
+      "iou_thr (fusion)": "IoU threshold to consider boxes as the same object during fusion (typical 0.40–0.60). Lower merges more aggressively; higher preserves distinct boxes.",
+      "skip_box_thr (WBF)": "Discard boxes with score below this inside fusion (typical 0.0–0.5). Often similar to or slightly above score_thr.",
+      "weights": "Relative weighting per TTA variant (usually uniform). Can down-weight transforms that degrade predictions.",
+      "image_size_handling": "Whether boxes are predicted on resized/padded images; deaugmentation must occur in the same coordinate space, then scale back to the original resolution."
+    },
+    "when_to_use": "Effective for object detection when the model is somewhat sensitive to orientation/flip changes, test distribution has varied viewpoints, or you want a performance boost without retraining. Most beneficial when the detector is already reasonably accurate (so multiple TTAs produce consistent boxes that fusion can refine), and when extra inference latency is acceptable.",
+    "when_not_to_use": "Avoid when strict real-time/low-latency inference is required, when deaugmentation cannot be implemented exactly (complex warps/crops), or when the detector is very unstable (TTAs produce highly inconsistent boxes), which can cause fusion to add false positives. Also less helpful if the object orientation is fixed and the model is already invariant.",
+    "example_impact": "Not reported in the source notebook (no quantitative before/after metric provided)."
+  },
+  "source": {
+    "notebook_id": "9937338",
+    "notebook_title": "[WBF over TTA][Single Model] EfficientDet",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/shonenkov_wbf-over-tta-single-model-efficientdet/wbf-over-tta-single-model-efficientdet.ipynb",
+    "competition": "Global Wheat Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:05:05.732445",
+  "version": "3.0"
+}

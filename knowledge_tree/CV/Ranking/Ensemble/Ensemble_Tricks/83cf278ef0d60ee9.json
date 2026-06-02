@@ -1,0 +1,112 @@
+{
+  "id": "83cf278ef0d60ee9",
+  "meta_tags": [
+    "model_diversity",
+    "correspondence_merging",
+    "outlier_filtering"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Ranking",
+    "challenge": "Ensemble",
+    "solution_family": "Ensemble_Tricks",
+    "path": "CV/Ranking/Ensemble/Ensemble_Tricks"
+  },
+  "preview_card": {
+    "method_name": "Multi-matcher correspondence ensembling with geometric sanity checks",
+    "problem_type": "Single model fails on diverse visual conditions (textureless areas, viewpoint changes, lighting, blur), reducing match recall/robustness",
+    "applicability": "Useful when multiple methods have different failure modes (e.g., local feature matchers vs dense matchers). Merge outputs to improve coverage, then control noise via deduplication and robust geometry checks (e.g., F-matrix RANSAC)",
+    "risk_warning": "Naively concatenating matches can inject many outliers and hurt downstream estimation; requires strong deduplication and optionally re-filtering; increases compute and memory footprint",
+    "expected_improvement": "1-6% downstream metric improvement (or higher robustness) depending on complementarity and filtering quality",
+    "conditions": {
+      "max_samples": 200000,
+      "min_samples": 10,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Run multiple complementary generators of pairwise correspondences; merge them, deduplicate near-identical points, and optionally apply robust geometric filtering to keep inliers before downstream optimization."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May add outliers that reduce precision unless filtered",
+      "expected_improvement": "Improves recall/coverage of true correspondences, often improving final objective"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "robust",
+      "ensemble",
+      "higher_recall"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "opencv-python",
+      "h5py (optional, for storing match results)",
+      "torch (if using neural matchers)",
+      "kornia/lightglue/other matcher libraries (optional, depending on matchers used)"
+    ],
+    "code_snippet": "import numpy as np\nimport cv2\n\ndef ensemble_merge_correspondences(pair_list, matcher_fns, min_total=15,\n                                  dedup_round=True, geom_filter=False,\n                                  ransac_thresh=1.0, ransac_conf=0.999):\n    results = {}\n    for imgA, imgB in pair_list:\n        corrs = []\n        for match_fn in matcher_fns:\n            c = match_fn(imgA, imgB)  # Nx4 float: [xA,yA,xB,yB]\n            if c is not None and len(c) > 0:\n                corrs.append(c)\n        if not corrs:\n            continue\n        mk = np.vstack(corrs)\n        if len(mk) < min_total:\n            continue\n        if dedup_round:\n            mk = np.hstack([np.round(mk[:, :2]), np.round(mk[:, 2:])]).astype(np.int32)\n        mk = np.unique(mk, axis=0)  # remove exact duplicates\n        # one-to-one (greedy by first occurrence)\n        _, ia = np.unique(mk[:, :2], axis=0, return_index=True)\n        mk = mk[np.sort(ia)]\n        _, ib = np.unique(mk[:, 2:], axis=0, return_index=True)\n        mk = mk[np.sort(ib)]\n        if geom_filter and len(mk) >= min_total:\n            F, inl = cv2.findFundamentalMat(mk[:, :2].astype(np.float32),\n                                            mk[:, 2:].astype(np.float32),\n                                            cv2.USAC_MAGSAC, ransac_thresh, ransac_conf)\n            if inl is not None:\n                mk = mk[inl.ravel().astype(bool)]\n        if len(mk) >= min_total:\n            results[(imgA, imgB)] = mk\n    return results\n",
+    "usage_example": "merged = ensemble_merge_correspondences(candidate_pairs, matcher_fns, geom_filter=True)",
+    "integration_notes": "Fits in inference + post-processing: run per-pair matching with multiple matchers (inference), then merge/deduplicate and optionally apply geometric verification (post_processing), then pass cleaned matches to downstream geometry modules (pose/SfM) or ranking/scoring (ensemble output). Works best after a candidate-pair shortlisting step to control compute.",
+    "strategy_description": "Run multiple complementary local feature matchers (e.g., different detectors+descriptors or dense matchers) on the same set of candidate image pairs, then union their correspondences to increase coverage and robustness. After concatenation, deduplicate matches by collapsing near-identical keypoint locations and enforcing one-to-one pairing to remove collisions introduced by the ensemble. Optionally apply a geometric consistency filter (e.g., robust F-matrix RANSAC) to reject outliers, producing cleaner correspondences for downstream geometry (pose estimation, SfM) or match scoring.",
+    "pseudocode": "1. Define a set of matchers M = {matcher_1, matcher_2, ...} chosen to be complementary.\n2. For each image pair (imgA, imgB) in candidate_pairs:\n   a. all_corrs = []\n   b. For each matcher in M:\n      i. corrs = matcher.match(imgA, imgB)  # returns Nx4 array: [xA, yA, xB, yB] (and optionally confidence)\n      ii. If len(corrs) >= min_matches_per_matcher: append corrs to all_corrs\n   c. If all_corrs is empty: continue\n   d. corrs_merged = concatenate(all_corrs)\n   e. If len(corrs_merged) < min_matches_total: continue\n   f. Deduplicate keypoints:\n      i. Quantize or cluster (xA,yA) and (xB,yB) to merge near-duplicates (e.g., round to pixel, or radius-based clustering)\n      ii. Build unique keypoint lists for imgA and imgB\n      iii. Convert each correspondence to index form (iA, iB) referencing unique keypoints\n   g. Enforce one-to-one matching (collision removal):\n      i. Remove duplicate correspondence rows (iA, iB)\n      ii. Keep only first occurrence per iA (unique on left)\n      iii. Keep only first occurrence per iB (unique on right)\n   h. Optionally apply geometric consistency filtering:\n      i. Run robust estimate of epipolar geometry (e.g., F with RANSAC/USAC)\n      ii. Keep only inlier correspondences\n      iii. If remaining < min_matches_total: continue\n   i. Save:\n      - unique_keypoints_A, unique_keypoints_B\n      - final_matches as index pairs (iA, iB) (and optionally scores)\n3. Downstream use: pose estimation / reconstruction / verification uses the ensembled, deduplicated, (optionally) filtered matches.",
+    "key_parameters": {
+      "matchers": "Set of complementary matchers to ensemble (e.g., sparse detector+descriptor matchers, dense matchers). Prefer diversity in failure modes; 2–5 matchers is typical.",
+      "min_matches_per_matcher": "Minimum correspondences required to accept a matcher's output for a pair. Typical: 10–50 depending on downstream needs.",
+      "min_matches_total": "Minimum correspondences after merging/dedup to keep the pair. Typical: 15–100.",
+      "dedup_method": "How to merge near-identical keypoints: rounding to integer pixels (fast) or clustering within radius r (more robust).",
+      "dedup_radius_px": "If clustering, spatial radius in pixels for considering keypoints identical. Typical: 1–3 px (after any resizing is accounted for).",
+      "enforce_one_to_one": "Whether to ensure each keypoint matches at most one counterpart. Usually true for SfM/pose pipelines; may be false for dense flow use-cases.",
+      "geometric_filter": "Enable robust epipolar filtering (F/E/H). Off for speed; on for precision-critical geometry.",
+      "ransac_method": "Robust estimator (e.g., RANSAC, USAC_MAGSAC). USAC variants often best under heavy outliers.",
+      "ransac_threshold_px": "Inlier threshold in pixels for geometric filtering. Typical: 0.5–3.0 px depending on noise/resolution.",
+      "ransac_confidence": "Target confidence for RANSAC. Typical: 0.99–0.9999.",
+      "ransac_max_trials": "Max iterations/trials for robust estimation. Typical: 2k–50k depending on outlier rate and time budget.",
+      "consensus_repeats": "Optional: repeat RANSAC multiple times and keep points consistently inlier (stability filter). Typical: 5–20 repeats; keep if inlier count >= keep_threshold.",
+      "keep_threshold": "If using repeats, minimum number of times a correspondence must be an inlier to keep. Typical: 50–90% of repeats."
+    },
+    "when_to_use": "When matching is difficult due to viewpoint/scale/illumination changes, repetitive textures, or mixed scene types where a single matcher is brittle. Particularly effective when downstream tasks require many correct correspondences (pose estimation, SfM) and you can afford extra inference cost. Also useful when you already shortlist candidate pairs and want to maximize the chance each shortlisted pair yields usable inliers.",
+    "when_not_to_use": "When latency/compute is extremely constrained (mobile/real-time) or when a single strong matcher already saturates performance. Avoid aggressive merging if your downstream objective needs calibrated confidence scores per match (ensembles can distort score distributions) unless you normalize/learn fusion. If images are very low-resolution or heavily compressed, dedup-by-rounding can collapse distinct points—prefer radius-based clustering.",
+    "example_impact": "Not reported in the source notebook (no quantitative before/after metric provided)."
+  },
+  "source": {
+    "notebook_id": "55877926",
+    "notebook_title": "IMC-2024-Multi models pipeline",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/motono0223_imc-2024-multi-models-pipeline/imc-2024-multi-models-pipeline.ipynb",
+    "competition": "Image Matching Challenge 2024 - Hexathlon",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:58:11.905587",
+  "version": "3.0"
+}

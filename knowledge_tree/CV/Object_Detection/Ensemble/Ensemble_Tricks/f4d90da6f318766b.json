@@ -1,0 +1,111 @@
+{
+  "id": "f4d90da6f318766b",
+  "meta_tags": [
+    "tta",
+    "coordinate_inversion",
+    "late_fusion"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Object_Detection",
+    "challenge": "Ensemble",
+    "solution_family": "Ensemble_Tricks",
+    "path": "CV/Object_Detection/Ensemble/Ensemble_Tricks"
+  },
+  "preview_card": {
+    "method_name": "TTA + late fusion (flip/rotate) for detector robustness",
+    "problem_type": "Object detection with high variance predictions due to viewpoint/appearance changes and limited ability to retrain multiple models",
+    "applicability": "Works well when the detector is somewhat invariant but still benefits from seeing flipped/rotated versions at inference; especially useful when evaluation rewards robust localization and you can afford modest inference overhead",
+    "risk_warning": "Increases inference time roughly proportional to number of augmentations; incorrect inverse-transform logic will silently degrade results; some augmentations (e.g., rotations) may be invalid if objects are not rotation-invariant",
+    "expected_improvement": "1-5% mAP / localization metric improvement, sometimes more on small/noisy datasets",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "yolov5",
+        "yolov8",
+        "yolov10",
+        "faster_rcnn",
+        "retinanet",
+        "detr"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Run inference on multiple test-time transforms, invert predictions back to original coordinates, then fuse boxes/scores."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Higher runtime and potential precision loss if fusion is too permissive",
+      "expected_improvement": "Improves recall and localization stability under distribution shift"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "robustness",
+      "inference_only",
+      "easy_win"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "opencv-python",
+      "torch",
+      "a detection framework (e.g., ultralytics/YOLO, torchvision, detectron2)"
+    ],
+    "code_snippet": "import numpy as np\n\ndef iou_xyxy(a, b):\n    x1, y1 = max(a[0], b[0]), max(a[1], b[1])\n    x2, y2 = min(a[2], b[2]), min(a[3], b[3])\n    inter = max(0, x2-x1) * max(0, y2-y1)\n    area_a = max(0, a[2]-a[0]) * max(0, a[3]-a[1])\n    area_b = max(0, b[2]-b[0]) * max(0, b[3]-b[1])\n    return inter / (area_a + area_b - inter + 1e-9)\n\ndef wbf_single_class(boxes, scores, iou_thr=0.55):\n    used = np.zeros(len(boxes), dtype=bool)\n    fused = []\n    for i in range(len(boxes)):\n        if used[i]:\n            continue\n        idx = [i]\n        used[i] = True\n        for j in range(i+1, len(boxes)):\n            if not used[j] and iou_xyxy(boxes[i], boxes[j]) >= iou_thr:\n                idx.append(j); used[j] = True\n        w = scores[idx] / (scores[idx].sum() + 1e-9)\n        b = (boxes[idx] * w[:, None]).sum(axis=0)\n        s = scores[idx].mean()\n        fused.append((b, s))\n    return fused\n\ndef infer_with_tta(image, detector, tta_fns, invert_box_fns, iou_fuse=0.55):\n    boxes_all, scores_all = [], []\n    for tta, inv in zip(tta_fns, invert_box_fns):\n        img_t = tta(image)\n        boxes, scores = detector(img_t)  # boxes: (N,4) xyxy in img_t coords\n        boxes_all.append(inv(boxes, image.shape))\n        scores_all.append(scores)\n    boxes = np.concatenate(boxes_all, 0)\n    scores = np.concatenate(scores_all, 0)\n    fused = wbf_single_class(boxes, scores, iou_thr=iou_fuse)\n    return fused",
+    "usage_example": "fused_dets = infer_with_tta(image, detector_fn, tta_fns, invert_box_fns, iou_fuse=0.55)",
+    "integration_notes": "Use during inference after model training. Apply TTAs before post-processing; invert coordinates immediately after each augmented inference; then perform late fusion (WBF/NMS) across all TTA predictions; finally apply any task-specific selection logic (top-K, thresholds) and export in the required output format.",
+    "strategy_description": "Run object detection inference multiple times on test images using simple geometric test-time augmentations (TTAs) such as horizontal/vertical flips and rotations. For each TTA, invert the predicted box coordinates back to the original image coordinate system, then perform late fusion (e.g., Weighted Box Fusion or NMS) across all predictions to produce a single, more robust set of detections. This improves recall and localization stability by averaging out model sensitivity to orientation and minor spatial variations.",
+    "pseudocode": "1. Define a list of TTA transforms T = {identity, hflip, vflip, rot90, ...}.\n2. For each input image I:\n   a. all_preds = []\n   b. For each transform t in T:\n      i. I_t = apply_transform(I, t)\n      ii. preds_t = detector_infer(I_t)  # boxes in coords of I_t\n      iii. preds_orig = invert_boxes(preds_t, t, original_shape=shape(I))\n      iv. all_preds.append(preds_orig)\n   c. Concatenate all_preds across TTAs into preds_all\n   d. Optionally filter by score threshold (pre_fusion_score_thres)\n   e. Late fuse preds_all:\n      - If using WBF: group boxes by class, cluster by IoU >= iou_fuse, compute confidence-weighted average coords\n      - If using NMS: run class-wise NMS with iou_nms\n   f. Optionally cap max detections per image\n   g. Return fused detections for I\n3. Downstream post-processing as needed (e.g., convert boxes to centers, track across frames/slices, etc.).",
+    "key_parameters": {
+      "tta_transforms": "Set of augmentations to apply at inference. Common: ['identity','hflip','vflip','rot90','rot180','rot270','scale'] (2–8 variants). More variants improve robustness but increase latency linearly.",
+      "img_size": "Inference resize size for the detector. Use the model’s native size; larger sizes can improve small-object recall but cost memory/time.",
+      "pre_fusion_score_thres": "Confidence threshold applied before fusion to reduce noise. Typical 0.001–0.3 for WBF (low), 0.1–0.5 for NMS-only pipelines.",
+      "fusion_method": "Late-fusion choice: 'wbf' (better localization/recall) or 'nms' (simpler/faster).",
+      "iou_fuse": "IoU threshold for grouping boxes during WBF. Typical 0.4–0.7; higher merges fewer boxes (more conservative).",
+      "iou_nms": "IoU threshold for NMS if used. Typical 0.3–0.7 depending on object density.",
+      "conf_weighting": "How box coordinates are averaged in WBF (e.g., weight by score, score^p). p in [1, 2] often works well.",
+      "max_det": "Maximum detections kept per image after fusion (e.g., 100–300 for dense scenes, 1–20 for sparse scenes).",
+      "class_aware_fusion": "Whether to fuse only within the same class (recommended true for multiclass detection)."
+    },
+    "when_to_use": "Effective for object detection tasks where objects can appear in multiple orientations or where the detector is sensitive to flips/rotations (e.g., microscopy, aerial, document layouts). Especially helpful when you have a strong single model but want a low-risk accuracy boost at inference time, and when test-time latency is acceptable (offline batch inference, leaderboard submissions, or server-side batch scoring).",
+    "when_not_to_use": "Avoid when strict real-time constraints exist (mobile/edge or high-FPS video) because runtime scales with the number of TTAs. Also avoid TTAs that break semantics (e.g., vertical flips for natural images with gravity-dependent cues) or when the detector is already trained with heavy equivalent augmentations and shows minimal TTA gains. WBF can hurt if the model outputs many duplicate low-quality boxes and pre-fusion filtering is too permissive.",
+    "example_impact": "Not reported in the source notebook (no before/after metric or ablation provided)."
+  },
+  "source": {
+    "notebook_id": "80487346",
+    "notebook_title": "LB0.81-MHAFYOLO -tta-wbf-Submission Notebook",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/playwithme_lb0-81-mhafyolo-tta-wbf-submission-notebook/lb0-81-mhafyolo-tta-wbf-submission-notebook.ipynb",
+    "competition": "BYU - Locating Bacterial Flagellar Motors 2025",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Hyperparameter_Tuning"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:55:18.591830",
+  "version": "3.0"
+}

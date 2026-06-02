@@ -1,0 +1,107 @@
+{
+  "id": "5af8b0cafeb00c53",
+  "meta_tags": [
+    "self_consistency",
+    "tool_integrated_reasoning",
+    "majority_vote"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Ensemble",
+    "solution_family": "Voting",
+    "path": "NLP/Question_Answering/Ensemble/Voting"
+  },
+  "preview_card": {
+    "method_name": "SC-TIR (Self-Consistency + Tool-Integrated Reasoning) with Majority Vote",
+    "problem_type": "Reasoning-heavy question answering where single-pass generation is brittle and benefits from verifiable intermediate computations",
+    "applicability": "Works well when answers can be validated/derived via deterministic tools (e.g., code execution, symbolic math) and when the model can output structured tool calls or code blocks; especially useful under stochastic decoding where diversity helps",
+    "risk_warning": "Compute-expensive (width×depth generations); requires robust tool sandboxing/timeouts; can amplify systematic model bias if all samples make the same wrong assumption; tool errors/hallucinated execution results must be handled",
+    "expected_improvement": "5-25% relative improvement in exact match / accuracy on hard reasoning QA (high variance; depends on baseline and tool reliability)",
+    "conditions": {
+      "max_samples": 200000,
+      "min_samples": 10,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 10.0,
+      "compatible_models": [
+        "llm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use multiple sampled solution attempts, integrate external computation at each attempt, and aggregate final answers via majority voting to reduce variance and exploit verifiable computation."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency",
+        "cost"
+      ],
+      "trade_off_description": "Higher inference latency and cost proportional to number of samples and tool calls.",
+      "expected_improvement": "3-15 absolute points accuracy on subsets requiring multi-step reasoning with computable intermediates"
+    },
+    "code_stages": [
+      "inference",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "robustness",
+      "tool_use",
+      "compute_heavy"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "transformers (or any LLM client)",
+      "vllm (optional for high-throughput sampling)",
+      "datasets (optional for batch/stream handling)",
+      "numpy",
+      "sympy (optional, for math tool execution)",
+      "python stdlib: re, subprocess, tempfile, signal, collections"
+    ],
+    "code_snippet": "import re\nfrom collections import Counter\n\ndef sc_tir_answer(question, llm, exec_tool, build_prompt, extract_answer,\n                  M=16, N=4, temperature=0.8, max_tokens=1024, restart_on_fail=True):\n    base = build_prompt(question)\n    traces = [{\"text\": base, \"ans\": None, \"alive\": True} for _ in range(M)]\n\n    for step in range(N):\n        for t in traces:\n            if not t[\"alive\"]:\n                continue\n            t[\"text\"] = llm.generate(t[\"text\"], temperature=temperature, max_tokens=max_tokens)\n\n            code = re.findall(r\"```python(.*?)```\", t[\"text\"], flags=re.S)\n            if code:\n                out, ok = exec_tool(code[-1])\n                t[\"text\"] += f\"\\n```output\\n{out}\\n```\\n\"\n            elif restart_on_fail:\n                t[\"text\"] = base\n            else:\n                t[\"alive\"] = False\n                continue\n\n            ans = extract_answer(t[\"text\"])\n            if ans is not None:\n                t[\"ans\"] = ans\n                t[\"alive\"] = False\n\n    cands = [t[\"ans\"] for t in traces if t[\"ans\"] is not None]\n    if not cands:\n        return None\n    return Counter(cands).most_common(1)[0][0]\n",
+    "usage_example": "final = sc_tir_answer(question_text, llm=llm_client, exec_tool=python_sandbox, build_prompt=make_prompt, extract_answer=parse_final)",
+    "integration_notes": "Use at inference time after prompt/template construction and before final postprocessing/formatting. Fits naturally into an ensemble stage: generate multiple traces, run tool execution within each trace, then aggregate via voting. If you already have a retrieval or reranking component, apply it before SC-TIR to improve the base prompt; apply answer normalization immediately before voting.",
+    "strategy_description": "Generate multiple independent solution traces for the same question using stochastic decoding, and integrate a tool (e.g., a Python REPL) to execute intermediate code embedded in the trace. Iteratively extend each trace by alternating model generation and tool execution, pruning traces that fail to produce valid tool calls or a parseable final answer. Finally, normalize candidate answers and select the output via majority voting, which improves robustness by averaging out sampling noise and reasoning errors while leveraging exact computation from tools.",
+    "pseudocode": "Inputs: llm, tool_executor, prompt_builder, answer_extractor, answer_normalizer\nParams: num_samples M, num_steps N, temperature, max_tokens, restart_on_fail, stop_tokens\n\nFor each question q:\n1) base_prompt = prompt_builder(q)\n2) Initialize traces = [ {text: base_prompt, answer: None, alive: True} for i in 1..M ]\n3) For step in 1..N:\n   For each trace in traces where trace.alive:\n     a) trace.text = llm.sample(trace.text, temperature=temperature, max_tokens=max_tokens, stop=stop_tokens)\n     b) If trace.text contains a tool/code block that is complete:\n          i) result, ok = tool_executor(extract_last_code_block(trace.text))\n          ii) Append formatted tool output (or sanitized error) to trace.text\n        Else:\n          i) If restart_on_fail: trace.text = base_prompt  (optionally keep a short prefix of prior text)\n          ii) Else: trace.alive = False\n     c) If answer_extractor finds a final answer in trace.text:\n          trace.answer = answer_normalizer(extracted_answer)\n          trace.alive = False   # mark as completed\n4) Collect candidate_answers = [t.answer for t in traces if t.answer is not None]\n5) Filter/validate candidate_answers (e.g., numeric-only, range checks, modulo rules if task defines them)\n6) final_answer = majority_vote(candidate_answers)\n7) Return final_answer",
+    "key_parameters": {
+      "num_samples (M)": "Number of independent traces (self-consistency width). Typical 8–64; higher improves robustness but increases cost linearly.",
+      "num_steps (N)": "Number of tool-augmented reasoning iterations (depth). Typical 2–6; increase for multi-stage problems, but watch compounding latency.",
+      "temperature": "Stochasticity for diverse traces. Typical 0.6–1.0; lower reduces diversity, higher increases variance and invalid tool calls.",
+      "max_tokens": "Generation budget per step. Typical 512–4096 depending on expected reasoning length and code verbosity.",
+      "stop_tokens / stop_sequences": "Where to stop generation to trigger tool execution (e.g., end of a code fence or an output marker). Must align with the model’s tool-call formatting.",
+      "restart_on_fail": "If a trace fails to produce a valid/complete tool block, either restart/regenerate (True) or prune (False). Restart improves yield but can reduce diversity if overused.",
+      "tool_timeout_seconds": "Hard limit for tool execution (e.g., 2–10s). Prevents runaway computation and keeps throughput predictable.",
+      "allowed_imports / sandbox_policy": "Controls tool safety and reproducibility; restrict dangerous modules and filesystem/network access.",
+      "answer_extraction_pattern": "Rules for detecting final answers (e.g., LaTeX boxed, 'Answer:', JSON field). Must match your task’s expected formatting.",
+      "answer_normalization_rules": "String cleanup and canonicalization (remove units, whitespace, LaTeX wrappers; parse to number/symbol). Impacts voting accuracy."
+    },
+    "when_to_use": "Best for question answering tasks where (1) multiple valid reasoning paths exist, (2) the model can be prompted to emit executable intermediate steps (math/programming/logic), and (3) final answers can be normalized into a small canonical form for voting. Especially effective when exact computation/verification via tools can correct arithmetic/algebra mistakes and when sampling diversity helps escape brittle single-trace failures.",
+    "when_not_to_use": "Avoid when answers are long free-form text where majority voting is ill-defined, or when tool execution is unsafe/unavailable (no sandbox, high risk of harmful code). Also less useful when the model already produces highly deterministic, correct outputs (temperature near 0) or when latency/cost constraints prohibit generating many traces.",
+    "example_impact": "Not reported quantitatively in the notebook (no before/after metric deltas were provided); the notebook prints an accuracy over an evaluation split but does not include a comparative baseline."
+  },
+  "source": {
+    "notebook_id": "61827961",
+    "notebook_title": "Numina 1st Place Solution",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/lewtun_numina-1st-place-solution/numina-1st-place-solution.ipynb",
+    "competition": "AI Mathematical Olympiad - Progress Prize 1",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:07:58.075604",
+  "version": "3.0"
+}

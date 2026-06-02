@@ -1,0 +1,116 @@
+{
+  "id": "6affc149484cee2f",
+  "meta_tags": [
+    "transformer",
+    "cross_encoder",
+    "context_packing"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Ranking",
+    "challenge": "Long_Text",
+    "solution_family": "Neural_Network",
+    "path": "Multimodal/Ranking/Long_Text/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Cross-encoder ranking with context concatenation + global ratio feature",
+    "problem_type": "Learning to rank items when each item’s relevance/order depends on surrounding context and text is longer than the model’s native input limit",
+    "applicability": "Works well when each query/item needs to be scored using both its own text and a compact representation of its context (e.g., neighbor snippets, summary of related items), especially when end-to-end context modeling is expensive",
+    "risk_warning": "Concatenating context can silently introduce truncation that drops critical tokens; careful budgeting of per-part token lengths is required. Cross-encoders are slower than bi-encoders at inference.",
+    "expected_improvement": "1-5% relative improvement on ranking metrics (e.g., NDCG/MAP) over using item text alone",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 3.0,
+      "compatible_models": [
+        "transformers"
+      ],
+      "incompatible_models": [
+        "linear_model_without_text_embeddings"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Use a pretrained transformer to encode the main text plus selected context snippets; optionally append simple global numeric signals (ratios/counts) before the final scoring head."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "ndcg",
+        "map"
+      ],
+      "secondary_metrics": [
+        "spearman"
+      ],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Higher inference cost and sensitivity to truncation/packing scheme",
+      "expected_improvement": "Often improves ranking correlation/ordering metrics by leveraging contextual cues"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing",
+      "model_definition",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "context_aware",
+      "gpu"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "torch",
+      "transformers",
+      "tqdm"
+    ],
+    "code_snippet": "def uniform_sample(text_list, k):\n    if k >= len(text_list):\n        return text_list\n    step = len(text_list) / k\n    idx, out = 0.0, []\n    while round(idx) < len(text_list) and len(out) < k:\n        out.append(text_list[int(round(idx))])\n        idx += step\n    out[-1] = text_list[-1]\n    return out\n\ndef score_group(candidates, context_texts, numeric_feats, tokenizer, model, total_max_len=512,\n                cand_max_len=128, snippet_max_len=32, k_snips=10):\n    snips = uniform_sample(context_texts, k_snips)\n    scores = []\n    for i, cand in enumerate(candidates):\n        cand_ids = tokenizer.encode(cand, add_special_tokens=True, max_length=cand_max_len,\n                                    truncation=True)\n        snip_ids = [tokenizer.encode(s, add_special_tokens=True, max_length=snippet_max_len,\n                                     truncation=True) for s in snips]\n        ids = cand_ids + sum([x[:-1] for x in snip_ids], [])\n        ids = (ids + [tokenizer.pad_token_id] * total_max_len)[:total_max_len]\n        attn = [1 if t != tokenizer.pad_token_id else 0 for t in ids]\n        score = model(input_ids=ids, attention_mask=attn, features=numeric_feats[i])\n        scores.append(float(score))\n    order = sorted(range(len(scores)), key=lambda j: scores[j])\n    return order",
+    "usage_example": "predicted_order = score_group(candidates, context_texts, numeric_feats, tokenizer, model)",
+    "integration_notes": "Feature engineering builds sampled context snippets and structured numeric features before tokenization. Data preprocessing concatenates candidate + context into a single cross-encoder sequence with truncation/padding. Model definition adds a small head on top of the transformer pooled output plus numeric features. Inference computes per-candidate scores within each group, and post-processing sorts candidates by score to produce the final ranking.",
+    "strategy_description": "Train a transformer-based cross-encoder ranker that scores each candidate item by encoding it together with structured context about its surrounding environment (e.g., sampled neighboring content and simple numeric context features). This works because cross-encoding lets self-attention directly model fine-grained interactions between the candidate text and its context, while lightweight structured features (counts/ratios/positions) provide global signals that are hard to infer from truncated text alone. At inference, score all candidates within each group and sort by score to obtain the final ranking.",
+    "pseudocode": "1. Define the ranking problem groups: each group contains multiple candidate items to be ordered.\n2. Build context for each group:\n   a. Collect context texts related to the group (e.g., other items, surrounding snippets).\n   b. If context is long, downsample to a fixed number of snippets using uniform/strided sampling.\n   c. Compute structured context features per candidate or per group (e.g., ratio of type counts, position priors, length stats).\n3. Construct cross-encoder inputs per candidate:\n   a. Tokenize candidate text up to candidate_max_len.\n   b. Tokenize each sampled context snippet up to snippet_max_len.\n   c. Concatenate: [CLS] candidate_tokens [SEP] snippet1_tokens [SEP] ... snippetK_tokens [SEP]\n   d. Truncate/pad to total_max_len and build attention mask.\n   e. Prepare numeric feature vector f for the same candidate/group.\n4. Model definition:\n   a. Base encoder = pretrained transformer.\n   b. Take pooled representation (e.g., CLS hidden state).\n   c. Concatenate pooled rep with numeric features.\n   d. Apply small MLP/linear head to produce a scalar score.\n5. Training (choose one):\n   Option A (pointwise): regress a normalized target position/score with MSE/Huber.\n   Option B (pairwise): sample item pairs within group, optimize RankNet / margin ranking loss.\n   Option C (listwise): optimize softmax cross-entropy over permutation proxies (more complex).\n6. Inference:\n   a. For each group, compute score for every candidate.\n   b. Sort candidates by score to get the predicted order.\n7. Post-processing:\n   a. If needed, apply per-group score normalization (e.g., min-max) but keep ordering.\n   b. Export ordered identifiers per group.",
+    "key_parameters": {
+      "pretrained_model_name_or_path": "Backbone transformer (e.g., BERT/CodeBERT/RoBERTa). Choose a model aligned with text domain; larger models often help but increase latency.",
+      "total_max_len": "Total token budget after concatenation (typical 256–1024). Set by GPU memory and expected context length.",
+      "candidate_max_len": "Max tokens for the candidate text (typical 32–256). Increase if candidates are long and informative.",
+      "num_context_snippets": "How many context snippets to include (typical 5–30). More improves context coverage but increases truncation risk.",
+      "snippet_max_len": "Max tokens per context snippet (typical 16–64). Tune to balance breadth vs depth of context.",
+      "context_sampling_strategy": "How to downsample context (e.g., uniform stride, top-k by heuristic, first/last). Uniform stride is a strong default for coverage.",
+      "structured_feature_set": "Which numeric/global features to add (counts, ratios, relative positions, lengths). Keep small (1–20 dims) to avoid overfitting.",
+      "head_architecture": "Linear vs small MLP; linear is stable, MLP may help if features are rich (hidden size 64–256).",
+      "loss_type": "Pointwise regression (simple), pairwise ranking (better ordering), listwise (best but complex). Start pointwise/pairwise.",
+      "learning_rate": "Typical 1e-5 to 5e-5 for transformer finetuning; use warmup and weight decay (0.01) as defaults.",
+      "batch_size": "As large as fits memory (typical 8–64). Use gradient accumulation if needed.",
+      "mixed_precision": "fp16/bf16 to speed up and fit longer sequences; usually beneficial on modern GPUs."
+    },
+    "when_to_use": "When ranking depends on interactions between a candidate item and rich surrounding context (long text, multiple related snippets, or multi-part documents) and you can afford scoring each candidate with a cross-encoder. Especially effective when local textual cues plus simple global signals (counts/ratios/position priors) jointly determine order, and when context is too long to include fully without sampling/truncation.",
+    "when_not_to_use": "Avoid when you need very low-latency retrieval over huge candidate sets (cross-encoders are expensive) or when context is minimal/irrelevant (a simpler encoder or heuristic may suffice). Also less suitable when you cannot form meaningful groups for ranking, or when training labels do not reflect relative order (high noise), making ranking supervision unreliable.",
+    "example_impact": "Not reported in the source notebook (no quantitative metric deltas provided)."
+  },
+  "source": {
+    "notebook_id": "27348511",
+    "notebook_title": "Stronger baseline with code cells",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/suicaokhoailang_stronger-baseline-with-code-cells/stronger-baseline-with-code-cells.ipynb",
+    "competition": "Google AI4Code – Understand Code in Python Notebooks",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Long_Text",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:01:34.401281",
+  "version": "3.0"
+}

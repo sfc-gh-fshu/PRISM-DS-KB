@@ -1,0 +1,115 @@
+{
+  "id": "ad7aadc59683f0aa",
+  "meta_tags": [
+    "annotation_qc",
+    "outlier_analysis",
+    "distribution_checks"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Object_Detection",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Other",
+    "path": "CV/Object_Detection/Noisy_Labels/Other"
+  },
+  "preview_card": {
+    "method_name": "Outlier-driven annotation audit (boxes + image stats)",
+    "problem_type": "Object detection with noisy annotations and heterogeneous image acquisition conditions",
+    "applicability": "When bounding boxes may contain mistakes (extreme sizes, missing/extra boxes) and images vary strongly in illumination/zoom; especially common in crowdsourced/weakly curated datasets",
+    "risk_warning": "Over-filtering can remove legitimate rare cases and hurt generalization; require spot-checking with visualization and keeping a reversible log of removed/ignored annotations",
+    "expected_improvement": "0.5-3% mAP improvement (or reduced validation instability) depending on noise severity",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 200,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "faster_rcnn",
+        "retinanet",
+        "yolox",
+        "yolov5",
+        "efficientdet",
+        "detr"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Most useful when label noise is suspected: compute per-box area/aspect outliers, per-image box count and total box coverage, and per-image brightness/color proxies; visually inspect tails and decide on filtering/weighting rules."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map"
+      ],
+      "secondary_metrics": [
+        "iou"
+      ],
+      "trade_off_metrics": [
+        "recall"
+      ],
+      "trade_off_description": "Filtering extreme annotations may reduce recall on legitimately large/small objects; mitigate by using soft weighting instead of hard removal.",
+      "expected_improvement": "Often improves precision and stabilizes mAP by removing grossly incorrect labels; recall can drop if rare true positives are removed"
+    },
+    "code_stages": [
+      "eda",
+      "data_cleaning",
+      "validation"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "low_cost",
+      "diagnostic"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "opencv-python",
+      "Pillow",
+      "matplotlib",
+      "seaborn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\n\ndef compute_detection_eda(ann_df, img_meta_df, img_area_col=\"image_area\"):\n    df = img_meta_df.merge(ann_df, on=\"image_id\", how=\"left\")\n    # Expect parsed numeric bbox columns already present: x_min, y_min, width, height\n    df[\"width\"] = df[\"width\"].fillna(0)\n    df[\"height\"] = df[\"height\"].fillna(0)\n    df[\"box_area\"] = (df[\"width\"].clip(lower=0) * df[\"height\"].clip(lower=0))\n    df[\"is_valid_box\"] = (df[\"width\"] > 0) & (df[\"height\"] > 0)\n\n    per_img = df.groupby(\"image_id\").agg(\n        n_boxes=(\"is_valid_box\", \"sum\"),\n        total_box_area=(\"box_area\", \"sum\"),\n        invalid_boxes=(\"is_valid_box\", lambda s: (~s).sum())\n    ).reset_index()\n\n    per_img = per_img.merge(img_meta_df[[\"image_id\", img_area_col]], on=\"image_id\", how=\"left\")\n    per_img[\"coverage_pct\"] = 100.0 * per_img[\"total_box_area\"] / per_img[img_area_col].clip(lower=1)\n\n    # Quantile-based outliers for triage\n    q = per_img[[\"n_boxes\", \"coverage_pct\"]].quantile([0.01, 0.99])\n    flags = {\n        \"low_count\": per_img[per_img[\"n_boxes\"] <= q.loc[0.01, \"n_boxes\"]][\"image_id\"].tolist(),\n        \"high_count\": per_img[per_img[\"n_boxes\"] >= q.loc[0.99, \"n_boxes\"]][\"image_id\"].tolist(),\n        \"low_coverage\": per_img[per_img[\"coverage_pct\"] <= q.loc[0.01, \"coverage_pct\"]][\"image_id\"].tolist(),\n        \"high_coverage\": per_img[per_img[\"coverage_pct\"] >= q.loc[0.99, \"coverage_pct\"]][\"image_id\"].tolist(),\n    }\n    return df, per_img, flags\n",
+    "usage_example": "df_boxes, df_per_image, flagged_ids = compute_detection_eda(ann_df, img_meta_df)",
+    "integration_notes": "Run in the EDA stage immediately after loading images and annotations, before any training/augmentation pipelines are finalized. Use outputs to (1) define data-cleaning rules, (2) design stratified/robust validation splits that reflect identified shifts, and (3) tailor augmentation (e.g., brightness/contrast, scale/crop) to match observed variability. Re-run after cleaning to confirm distributions and anomaly counts improved; optionally add these checks as a validation gate in the data pipeline.",
+    "strategy_description": "Perform quantitative exploratory data analysis (EDA) on object-detection annotations and image-level statistics to proactively surface label/annotation anomalies (e.g., missing boxes, extreme box sizes, invalid geometry) and distribution shifts (e.g., lighting/color differences) before model training. This works because object detectors are highly sensitive to annotation noise and domain shift; simple aggregate metrics and outlier triage quickly identify problematic subsets that can be cleaned, down-weighted, or handled with targeted augmentation. The strategy combines dataset-wide distribution summaries with targeted visual inspection of automatically flagged outliers to confirm true issues versus rare-but-valid cases.",
+    "pseudocode": "1. Load annotations table and list of all image files\n2. Ensure every image has an annotation record (left join image list with annotations)\n3. Parse bounding boxes into numeric fields (x_min, y_min, width, height) and standardize format\n4. Validate annotation geometry:\n   a. Flag boxes with width<=0 or height<=0\n   b. Flag boxes outside image bounds or with extreme aspect ratios\n   c. Compute per-box area and per-image counts\n5. Compute per-image label coverage:\n   a. total_box_area = sum(area of boxes in image)\n   b. coverage_pct = total_box_area / image_area\n   c. Flag images with coverage_pct near 0 (possible missing labels) or unusually high (overlaps/giant boxes)\n6. Compute image-level distribution features for shift detection:\n   a. brightness/luminance statistics\n   b. color composition proxies (e.g., HSV thresholds, channel means, saturation)\n   c. optional: blur/sharpness metric, resolution, EXIF-derived info\n7. Plot distributions (histograms/boxplots) for:\n   a. boxes-per-image\n   b. box areas/aspect ratios\n   c. coverage percentage\n   d. image brightness and color proxies\n8. Outlier triage:\n   a. Select tails via quantiles or robust z-scores (e.g., top/bottom 1–2%)\n   b. For each flagged group, sample images and overlay boxes for quick visual confirmation\n9. Decide actions per anomaly type:\n   a. Remove/clip invalid boxes; drop images with corrupted labels\n   b. Optionally ignore extremely large/suspicious boxes or mark as uncertain\n   c. Keep tiny boxes if they are plausible but consider evaluation impact\n   d. Create stratified validation splits using identified shift factors\n10. Document thresholds, counts of affected images/boxes, and expected mitigation (cleaning, augmentation, weighting)\n11. (Optional) Define sanity checks for model validation:\n   a. Compare predicted count/coverage distributions to training distributions\n   b. Alert if predictions are far outside expected ranges",
+    "key_parameters": {
+      "box_format": "Annotation format to parse (e.g., 'coco', 'pascal_voc'); must match dataset. Choose one canonical internal format.",
+      "invalid_box_policy": "How to handle invalid geometry: {'drop_box','clip_to_bounds','drop_image'}. Default: drop_box; drop_image if many invalid boxes.",
+      "outlier_rule": "Outlier definition for triage: quantiles (e.g., <1% or >99%), IQR (e.g., 1.5*IQR), or robust z-score (e.g., |z|>3). Start with quantiles for simplicity.",
+      "bins": "Histogram bin count for numeric distributions. Typical range: 20–60 depending on dataset size.",
+      "coverage_extremes": "Thresholds for near-empty and near-full coverage (use quantiles rather than fixed values). Typical: bottom/top 1–2% for review.",
+      "count_extremes": "Thresholds for unusually low/high box counts per image (again, quantile-based). Typical: bottom/top 1–2%.",
+      "aspect_ratio_limits": "Optional hard limits for plausible aspect ratios (task-dependent). Start with broad limits and refine after inspection.",
+      "image_stats": "Which shift proxies to compute: brightness (mean luminance), color ratios/proportions, saturation, blur metric. Choose minimal set that correlates with domain changes.",
+      "sampling_per_bucket": "Number of images to visualize per flagged bucket. Typical: 9–25 to keep review fast.",
+      "random_seed": "Seed for reproducible sampling in visual triage. Typical: 42."
+    },
+    "when_to_use": "Use for any computer-vision object detection task where annotations come from humans, automated labelers, or multiple sources, especially with moderate dataset sizes where manual review is possible. Particularly effective when you suspect inconsistent labeling, mixed capture conditions (lighting/season/camera), varying object scale, or when early baselines underperform and you need to diagnose data issues quickly.",
+    "when_not_to_use": "Avoid as a primary effort when labels are already rigorously QA’d at scale and you have strong automated validators, or when the dataset is so large that per-image visualization triage is infeasible without sampling/automation. Also less useful if you cannot access image pixels (only boxes) and domain shift is primarily semantic (new object types) rather than photometric or geometric.",
+    "example_impact": "Not reported in the source notebook (EDA-only; no model metrics or before/after cleaning results provided)."
+  },
+  "source": {
+    "notebook_id": "9315028",
+    "notebook_title": "GlobalWheatDetection EDA",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/aleksandradeis_globalwheatdetection-eda/globalwheatdetection-eda.ipynb",
+    "competition": "Global Wheat Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:14:22.354773",
+  "version": "3.0"
+}

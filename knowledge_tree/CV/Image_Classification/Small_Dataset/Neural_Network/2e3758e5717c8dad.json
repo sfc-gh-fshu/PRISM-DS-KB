@@ -1,0 +1,117 @@
+{
+  "id": "2e3758e5717c8dad",
+  "meta_tags": [
+    "metric_learning",
+    "hard_negative_mining",
+    "curriculum_learning"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Small_Dataset",
+    "solution_family": "Neural_Network",
+    "path": "CV/Image_Classification/Small_Dataset/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Curriculum hard-negative mining for Siamese/metric learning",
+    "problem_type": "Instance-level recognition or retrieval with limited labeled examples per class and many visually similar non-matches",
+    "applicability": "Works well when you can train on pairs/triplets (Siamese/contrastive/triplet losses or a learned matching head) and performance is limited by confusing negatives; especially effective when classes have 2+ samples and the model benefits from progressively harder examples",
+    "risk_warning": "If hard negatives are introduced too early, training can diverge or learn inverted decision boundaries; mining can be computationally expensive (often O(n^2) scoring) and may require approximations (subsampling, ANN search, periodic refresh)",
+    "expected_improvement": "3-12% relative improvement on ranking/identification metrics",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 3.0,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow",
+        "keras"
+      ],
+      "incompatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best for metric-learning-style training where the bottleneck is confusing negatives; use balanced batches and gradually increase negative difficulty."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map",
+        "ndcg",
+        "accuracy"
+      ],
+      "secondary_metrics": [
+        "recall_at_k"
+      ],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "More compute for mining and periodic recomputation of similarity scores",
+      "expected_improvement": "Higher recall@K / mAP by reducing false matches among visually similar instances"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "training_loop",
+      "hyperparameter_tuning"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "compute_heavy",
+      "robust"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch (or tensorflow/keras)",
+      "scikit-learn (optional for metrics)",
+      "faiss or annoy (optional for approximate hard-negative mining)"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\n\nclass BalancedHardPairSampler:\n    def __init__(self, y, pairs_per_epoch, topk, seed=0):\n        self.y = np.asarray(y)\n        self.pairs_per_epoch = pairs_per_epoch\n        self.topk = topk\n        self.rng = np.random.default_rng(seed)\n        self.class_to_idx = {c: np.where(self.y == c)[0] for c in np.unique(self.y)}\n        self.valid_classes = [c for c, idx in self.class_to_idx.items() if len(idx) >= 2]\n\n    def mine_pairs(self, embeddings):\n        z = torch.nn.functional.normalize(embeddings, dim=1)\n        sim = (z @ z.T).detach().cpu().numpy()\n        n = len(self.y)\n        pos, neg = [], []\n        # positives: derangement per class\n        for c in self.valid_classes:\n            idx = self.class_to_idx[c].copy()\n            perm = idx.copy(); self.rng.shuffle(perm)\n            while np.any(perm == idx):\n                self.rng.shuffle(perm)\n            pos += list(zip(idx, perm))\n        # negatives: per anchor choose one from top-k most similar with different label\n        for i in range(n):\n            order = np.argsort(-sim[i])\n            cand = [j for j in order if self.y[j] != self.y[i] and j != i][: self.topk]\n            j = cand[self.rng.integers(len(cand))]\n            neg.append((i, j))\n        self.rng.shuffle(pos); self.rng.shuffle(neg)\n        m = min(len(pos), len(neg), self.pairs_per_epoch)\n        pairs = pos[:m] + neg[:m]\n        labels = np.array([1]*m + [0]*m, dtype=np.float32)\n        return pairs, labels\n",
+    "usage_example": "pairs, labels = sampler.mine_pairs(encoder(X_batch_or_all))",
+    "integration_notes": "Fits in the training_loop stage of metric learning: after data_preprocessing and augmentation are defined, but before/inside each epoch’s batch construction. Hard-negative mining requires periodically computing embeddings for a large portion of the training set; this can be done at epoch boundaries (common) or every N steps. Hyperparameter_tuning typically targets the hardness_schedule/topK, update_frequency, embedding_dim, and learning-rate schedule; monitor retrieval metrics rather than only pairwise loss.",
+    "strategy_description": "This strategy trains a metric-learning model (e.g., Siamese/dual-encoder) using balanced positive/negative pairs while progressively focusing on harder negatives. It works by (1) ensuring stable learning via controlled, class-balanced pair coverage and (2) continuously updating negative pairs to those the current model confuses most, which sharpens the embedding space where it matters (near decision boundaries). A curriculum (easy→hard) reduces early optimization noise and prevents collapse or overfitting to extreme hard negatives too soon.",
+    "pseudocode": "1. Split data into train/validation identities (optional but recommended)\n2. Build an encoder f(·) that maps inputs to embeddings; choose a pairwise head or a metric loss\n3. Initialize training pair sampler with balanced sampling:\n   a. For each identity k, store indices I_k\n   b. Maintain a list of eligible identities with |I_k| >= 2\n4. For epoch = 1..E:\n   a. Compute embeddings for all training samples (or a large subset): Z = f(X_train)\n   b. Compute similarity matrix S between samples (cosine/dot) or distances D\n   c. Build positive pairs P:\n      - For each identity k: form a derangement/permutation of I_k so each sample pairs with a different same-identity sample\n      - Add (i, perm(i)) to P\n   d. Build hard-negative candidates N using curriculum hardness h(epoch):\n      - For each anchor i, consider negatives j with y_j != y_i\n      - Rank negatives by similarity (highest S) / lowest distance\n      - Choose negatives from top-K(epoch) or above a margin threshold\n      - Optionally solve a global assignment so each sample appears a fixed number of times (balanced coverage)\n   e. Construct mini-batches with 50% positives and 50% negatives:\n      - Batch contains pairs (x_a, x_b) and labels {1 for positive, 0 for negative}\n   f. Train for one epoch on these sampled pairs\n   g. Increase hardness gradually (e.g., decrease K(epoch) or increase proportion of hard negatives)\n5. Periodically validate using retrieval metrics (e.g., Recall@K, mAP) or pair classification AUC\n6. Stop when validation plateaus; optionally fine-tune with smaller LR and hardest negatives",
+    "key_parameters": {
+      "batch_size": "Number of pairs per batch; keep even to enforce 50/50 pos/neg (typical: 32–256 pairs depending on memory).",
+      "pos_neg_ratio": "Fraction of positive vs negative pairs per batch; common default 0.5/0.5 for stability, sometimes 0.25/0.75 if many identities.",
+      "pairs_per_sample_per_epoch": "How many times each sample should appear in pairs per epoch (e.g., 2–8); higher improves coverage but increases compute.",
+      "embedding_dim": "Dimensionality of encoder output (e.g., 128–1024); larger can help fine-grained IDs but risks overfit on small data.",
+      "similarity_metric": "Cosine similarity or dot-product for normalized embeddings; Euclidean distance if using contrastive/triplet losses.",
+      "hardness_schedule": "Controls curriculum from easy to hard; e.g., topK(epoch) decreasing from 1000→50, or hard-negative probability increasing from 0.0→1.0.",
+      "topK_negatives": "Candidate pool size for selecting hard negatives per anchor; start large (easier) and shrink over time (harder). Typical: 50–5000 depending on dataset size.",
+      "margin_or_threshold": "Optional constraint to avoid too-hard/label-noisy negatives early; e.g., pick negatives with similarity in [s_low, s_high] or distance within margin.",
+      "global_matching_method": "Optional balancing via assignment/greedy matching so each sample is used evenly; choices: greedy, min-cost matching/assignment, batched assignment.",
+      "update_frequency": "How often to recompute embeddings/scores for mining (every epoch or every N epochs); more frequent is better but more expensive.",
+      "augmentation_strength": "Data augmentation applied before encoding; moderate augmentation improves invariance but too strong can create false negatives.",
+      "learning_rate_schedule": "Often needs staged decay; e.g., constant warmup then stepwise reductions during later hard-negative phases."
+    },
+    "when_to_use": "Use when you need instance/identity-level recognition, retrieval, or open-set classification with limited labeled examples per identity (often 2–20) and many identities. Especially effective when naive random negatives are too easy (loss quickly saturates) and you observe slow improvements in retrieval metrics. Works well for small-to-medium datasets where periodically computing a similarity matrix (O(n^2) or approximate) is feasible or can be approximated.",
+    "when_not_to_use": "Avoid when labels are very noisy or identities are ambiguous (hard-negative mining will amplify label noise by selecting mislabeled \"hard\" pairs). Also avoid when the dataset is extremely large and you cannot afford embedding refresh/mining (unless you use approximate nearest neighbor mining), or when a simple closed-set classifier is sufficient and performs strongly without metric learning.",
+    "example_impact": "In the source notebook, the author states that the largest accuracy improvement came from the hard negative pair-generation procedure; the final ensemble achieved 0.78563 score, while a standard (non-ensemble) model achieved ~0.766."
+  },
+  "source": {
+    "notebook_id": "1268763",
+    "notebook_title": "Whale Recognition Model with score 0.78563",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/martinpiotte_whale-recognition-model-with-score-0-78563/whale-recognition-model-with-score-0-78563.ipynb",
+    "competition": "Humpback Whale Identification Challenge",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Small_Dataset",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:09:31.976632",
+  "version": "3.0"
+}

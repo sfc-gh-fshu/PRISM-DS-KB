@@ -1,0 +1,112 @@
+{
+  "id": "cc786cc3141d4dc2",
+  "meta_tags": [
+    "segmented_models",
+    "mixture_of_experts",
+    "regime_switching"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Cross_Validation",
+    "solution_family": "Other",
+    "path": "Tabular/Regression/Cross_Validation/Other"
+  },
+  "preview_card": {
+    "method_name": "Segmented modeling (mixture-of-experts by known group label)",
+    "problem_type": "Regression where data consists of distinct regimes/subtypes with different feature-target relationships",
+    "applicability": "Works when there is a reliable, known segment key (e.g., product category, region, device type) and each segment has enough samples; improves fit by letting models specialize rather than compromising on one global mapping",
+    "risk_warning": "Small segments overfit; operational complexity increases (many models, versioning, monitoring); segment distribution shift can hurt if test differs from train",
+    "expected_improvement": "1-10% error reduction depending on regime heterogeneity and segment sizes",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 5000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm",
+        "keras",
+        "catboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Fit one model per segment; validate per-segment and aggregate; consider fallback to a global model for rare segments or use hierarchical sharing (shared trunk + segment heads) when data per segment is limited."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "mae",
+        "rmse",
+        "r2"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time",
+        "model_size"
+      ],
+      "trade_off_description": "More models to train/store; risk of worse generalization for low-sample segments",
+      "expected_improvement": "Typically improves MAE/RMSE when relationships differ meaningfully across segments"
+    },
+    "code_stages": [
+      "validation",
+      "training_loop",
+      "inference"
+    ],
+    "quick_tags": [
+      "robust",
+      "scalable",
+      "specialization"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "tensorflow",
+      "keras"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.model_selection import KFold\nfrom sklearn.preprocessing import StandardScaler\n\ndef fit_segmented_models(X, y, segment_id, model_fn, n_splits=5, min_n=1000):\n    models, oof = {}, np.full(len(y), np.nan)\n    for s in np.unique(segment_id):\n        idx = np.where(segment_id == s)[0]\n        if len(idx) < min_n:\n            continue\n        kf = KFold(n_splits=n_splits, shuffle=True, random_state=42)\n        for tr, va in kf.split(idx):\n            tr_idx, va_idx = idx[tr], idx[va]\n            scaler = StandardScaler().fit(X[tr_idx])\n            m = model_fn(input_dim=X.shape[1])\n            m.fit(scaler.transform(X[tr_idx]), y[tr_idx],\n                  validation_data=(scaler.transform(X[va_idx]), y[va_idx]),\n                  verbose=0)\n            oof[va_idx] = m.predict(scaler.transform(X[va_idx])).ravel()\n        scaler = StandardScaler().fit(X[idx])\n        m = model_fn(input_dim=X.shape[1])\n        m.fit(scaler.transform(X[idx]), y[idx], verbose=0)\n        models[s] = (scaler, m)\n    return models, oof\n\ndef predict_segmented(models, X, segment_id, fallback_pred=0.0):\n    pred = np.full(len(segment_id), fallback_pred, dtype=float)\n    for s, (scaler, m) in models.items():\n        idx = np.where(segment_id == s)[0]\n        if len(idx):\n            pred[idx] = m.predict(scaler.transform(X[idx])).ravel()\n    return pred",
+    "usage_example": "models, oof = fit_segmented_models(X_train, y_train, seg_train, model_fn); y_test_pred = predict_segmented(models, X_test, seg_test, fallback_pred=y_train.mean())",
+    "integration_notes": "Fits after standard feature engineering and before final training/inference. The segmentation key must be created/validated early (during data prep) and carried through CV, training, and inference. For correct validation, all preprocessing and training must be performed within each segment and within each fold to prevent leakage; then predictions are stitched back together by original row indices.",
+    "strategy_description": "Train multiple specialist models, each dedicated to a heterogeneous subpopulation (segment) of the data, then route each sample to the appropriate specialist at inference time. This works because different segments often have different feature-target relationships and noise regimes; a single global model can underfit or compromise across segments. Segment-wise models reduce bias by learning simpler, more consistent mappings within each subgroup while preserving overall coverage via routing.",
+    "pseudocode": "1. Choose a segmentation key (segment_id) available at both train and test time (e.g., group label, regime, product type).\n2. Enumerate unique segments S = unique(segment_id in training data).\n3. Initialize an empty dict models = {} and oof_pred = zeros(len(train)).\n4. For each segment s in S:\n   a. Subset: X_s, y_s = X_train[segment_id==s], y_train[segment_id==s]\n   b. Create a validation protocol inside the segment (holdout or K-fold CV).\n   c. For each fold:\n      i. Fit preprocessing using only fold-train (e.g., scaler/encoder).\n     ii. Train a model on fold-train (optionally with early stopping on fold-val).\n    iii. Predict on fold-val; store in oof_pred for those indices.\n   d. Retrain final specialist model on all (X_s, y_s) using chosen hyperparameters.\n   e. Save specialist artifacts: models[s] = {preprocessor_s, model_s}\n5. Evaluate overall CV by aggregating per-sample errors from oof_pred (optionally weighted by segment sizes).\n6. Inference:\n   a. Initialize test_pred = zeros(len(test)).\n   b. For each segment s in S:\n      i. Subset X_test_s = X_test[segment_id==s]\n     ii. Apply preprocessor_s, predict with model_s.\n    iii. Write predictions into test_pred at the corresponding indices.\n   c. Handle unseen segments (fallback): use a global model, nearest-segment model, or pooled-small-segments model.\n7. (Optional) If segments are small, pool rare segments, share a common backbone, or use multi-task heads per segment.",
+    "key_parameters": {
+      "segment_key": "Feature used to define subpopulations; must be stable and available at inference. Prefer semantically meaningful regimes; avoid leakage. Typical: 5–50 segments.",
+      "min_samples_per_segment": "Minimum samples required to train a standalone specialist; below this, pool into 'other' or use global fallback. Common thresholds: 500–10,000 depending on model capacity.",
+      "validation_scheme_within_segment": "Holdout vs K-fold inside each segment. Use K-fold (3–10) for small/medium segments; holdout (5–20%) for very large segments.",
+      "shared_vs_independent_preprocessing": "Whether to fit a single global preprocessor or segment-specific preprocessors. Segment-specific can improve fit; global reduces variance and complexity.",
+      "model_capacity_per_segment": "Depth/width/regularization chosen relative to segment size. Smaller segments need stronger regularization or simpler models.",
+      "early_stopping_patience": "Stops training when segment validation loss plateaus; typical 5–20 epochs (or iterations) depending on noise.",
+      "learning_rate_schedule": "Reduce-on-plateau or cosine/one-cycle; helps stabilize training across segments with different scales.",
+      "rare_segment_strategy": "Pooling rule (e.g., merge segments with <N samples), fallback model choice, and routing behavior for unseen segments.",
+      "metric_aggregation": "How to combine segment metrics: simple mean, sample-weighted mean, or business-cost-weighted mean."
+    },
+    "when_to_use": "Use when the dataset contains clear subpopulations with distinct data-generating processes (different conditional relationships, scales, or noise), and the segment label is known at inference. Especially effective for tabular regression with mixed regimes, when a single model shows uneven performance across groups, or when segment-wise feature distributions differ substantially.",
+    "when_not_to_use": "Avoid when no reliable segment identifier exists at inference, when segments are extremely small and cannot be pooled, or when differences across groups are minor (the added complexity may overfit and increase variance). Also avoid if routing could introduce leakage (segment label derived from target or post-outcome information).",
+    "example_impact": "Not reported quantitatively in the source notebook; the approach trains one model per segment and reports per-segment CV log(MAE) plus an overall average, but no baseline single-model comparison numbers are provided."
+  },
+  "source": {
+    "notebook_id": "4608658",
+    "notebook_title": "Keras Neural Net for CHAMPS",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/todnewman_keras-neural-net-for-champs/keras-neural-net-for-champs.ipynb",
+    "competition": "Predicting Molecular Properties",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:05:50.137253",
+  "version": "3.0"
+}

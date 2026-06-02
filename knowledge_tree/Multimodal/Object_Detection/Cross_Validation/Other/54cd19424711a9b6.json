@@ -1,0 +1,101 @@
+{
+  "id": "54cd19424711a9b6",
+  "meta_tags": [
+    "metric_fidelity",
+    "constraint_handling",
+    "offline_online_alignment"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Object_Detection",
+    "challenge": "Cross_Validation",
+    "solution_family": "Other",
+    "path": "Multimodal/Object_Detection/Cross_Validation/Other"
+  },
+  "preview_card": {
+    "method_name": "Constraint-aware local scorer (metric-faithful evaluation harness)",
+    "problem_type": "Competitions where the official metric includes matching rules/constraints (e.g., one-to-one assignment, max predictions per sample, IoU gating, weighted subsets) that can invalidate or distort naive offline validation",
+    "applicability": "Any structured prediction task (detection, tracking, matching, retrieval) where evaluation involves post-processing rules (deduping, top-match selection) and/or sample weights; especially code competitions where public test is non-representative",
+    "risk_warning": "If your local scorer diverges from the official implementation, you can overfit to the wrong objective; keep the scorer minimal, test against known baselines, and validate edge cases (duplicates, missing preds, ties)",
+    "expected_improvement": "Often 5-30% relative improvement in the target metric from better iteration speed and avoiding invalid submissions",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 50,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Build an offline scoring pipeline that enforces submission constraints, performs the same matching logic as evaluation (e.g., greedy max-IoU one-to-one), and computes the exact weighted metric used on the leaderboard."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May reduce raw recall if constraints force pruning/deduplication, but improves the actual scored metric",
+      "expected_improvement": "Reduces invalid submissions to near 0% and typically improves offline-to-online correlation substantially"
+    },
+    "code_stages": [
+      "validation",
+      "post_processing",
+      "inference"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "debuggable",
+      "competition_safe"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\nclass LocalEvaluator:\n    def __init__(self, iou_thr=0.35, max_k=100, special_w=1000, strict=True):\n        self.iou_thr, self.max_k, self.special_w, self.strict = iou_thr, max_k, special_w, strict\n\n    def _iou(self, a, b):\n        x1, y1 = np.maximum(a[:2], b[:2])\n        x2, y2 = np.minimum(a[2:], b[2:])\n        inter = np.maximum(0, x2 - x1) * np.maximum(0, y2 - y1)\n        area_a = (a[2]-a[0]) * (a[3]-a[1])\n        area_b = (b[2]-b[0]) * (b[3]-b[1])\n        return inter / (area_a + area_b - inter + 1e-9)\n\n    def score(self, gt_df, pred_df):\n        # 1) constraints (example: top-K per sample)\n        if pred_df.groupby('sample_id').size().max() > self.max_k:\n            if self.strict: return float('-inf')\n        # 2) match best prediction per GT within each sample\n        scores, weights = [], []\n        for sid, gt_s in gt_df.groupby('sample_id'):\n            pr_s = pred_df[pred_df.sample_id == sid]\n            for _, gt in gt_s.iterrows():\n                best_iou, best_cls = 0.0, None\n                for _, pr in pr_s.iterrows():\n                    i = self._iou(gt[['x1','y1','x2','y2']].values, pr[['x1','y1','x2','y2']].values)\n                    if i > best_iou: best_iou, best_cls = i, pr['pred_class']\n                ok = (best_iou >= self.iou_thr) and (best_cls == gt['gt_class'])\n                w = self.special_w if bool(gt.get('special_flag', False)) else 1.0\n                scores.append(float(ok)); weights.append(w)\n        return np.average(scores, weights=weights)\n",
+    "usage_example": "score = LocalEvaluator(iou_thr=0.5, max_k=50, special_w=100).score(gt_df, pred_df)",
+    "integration_notes": "Use during validation and cross-validation after inference and post-processing (e.g., confidence filtering, NMS, top-K capping, deduplication). The evaluator should be the final step of the local pipeline so it reflects exactly what would be submitted/scored; store per-instance match diagnostics to guide error analysis and post-processing tuning.",
+    "strategy_description": "Implement a local evaluator that reproduces the production/leaderboard metric and enforces the same submission constraints, so model iteration uses the same objective and failure modes as final scoring. This works by (1) validating hard rules early (e.g., per-sample limits and uniqueness), (2) matching predictions to ground truth using the same pairing logic (e.g., IoU-based assignment), and (3) computing the exact weighted metric used in evaluation. It reduces overfitting to a proxy metric and prevents wasted iterations on outputs that would be invalid at submission time.",
+    "pseudocode": "Inputs:\n- gt_df: ground truth annotations per sample (e.g., per image/frame)\n- pred_df: predicted annotations per sample\n- config: thresholds, weights, constraint limits\n\n1) Validate prediction schema\n   - Ensure required columns exist (sample_id, bbox coords, predicted_class, etc.)\n   - Ensure bbox coords are valid (non-negative sizes, within expected bounds if applicable)\n\n2) Enforce/verify hard constraints (fail-fast)\n   a. For each sample_id:\n      - if num_predictions(sample_id) > config.max_preds_per_sample: INVALID\n   b. For each sample_id:\n      - if duplicate predicted_class within sample_id and config.enforce_unique_class: INVALID\n   c. For each sample_id:\n      - if duplicate bbox rows within sample_id and config.enforce_unique_bbox: INVALID\n   - If INVALID and config.strict: return sentinel score (e.g., -inf) + diagnostics\n\n3) Prepare geometry for matching\n   - Convert bbox format to corner coordinates (x1,y1,x2,y2) for both gt_df and pred_df\n\n4) Generate candidate matches\n   For each sample_id:\n      - Build all (pred, gt) pairs within that sample\n      - Compute IoU for each pair\n      - Discard pairs with IoU < config.iou_threshold\n\n5) Apply the same matching policy as evaluation\n   - Example policy: for each ground-truth object, keep only the prediction with highest IoU\n   - (Optionally) also enforce one-to-one matching by resolving conflicts if required\n\n6) Determine correctness per matched GT\n   For each gt object:\n      - is_correct = (matched_pred_class == gt_class) AND (matched_iou >= threshold)\n      - If no matched prediction: is_correct = False\n\n7) Compute weighted metric\n   - weight_i = config.positive_weight if gt has special flag else 1\n   - Score = weighted_mean(is_correct, weights)\n\n8) Return score + optional debug table\n   - Provide per-object diagnostics: iou, matched_pred_id, is_correct, weight, reasons for invalidation\n\n9) Use in cross-validation\n   For each fold:\n      - Train on train split\n      - Predict on valid split\n      - Post-process to satisfy constraints (cap top-K, de-dup)\n      - Score with local evaluator\n   - Aggregate fold scores (mean/std)",
+    "key_parameters": {
+      "iou_threshold": "Minimum overlap required for a prediction to be eligible for matching; typical range 0.3–0.7 depending on annotation noise and box tightness.",
+      "max_preds_per_sample": "Upper bound on number of predictions allowed per evaluation unit (image/frame/document); set to the same value as the real evaluator; common values are task-dependent (e.g., top-K).",
+      "enforce_unique_class": "Whether a class/identity can appear at most once per evaluation unit; use true when the task defines a unique assignment constraint.",
+      "enforce_unique_bbox": "Whether identical boxes are disallowed per evaluation unit; typically true to prevent degenerate duplicates.",
+      "special_case_weight": "Multiplicative weight applied to important ground-truth instances (e.g., rare/critical events); choose per metric definition; often 10–1000+.",
+      "matching_policy": "How to pair predictions to ground truth (e.g., best-per-GT, Hungarian one-to-one, best-per-pred); must mirror official evaluation.",
+      "strict_mode": "If true, return a sentinel score or raise error on constraint violation; if false, attempt auto-fixes (cap K, remove duplicates) but log changes.",
+      "tie_breaker": "Rule when multiple predictions have identical IoU (e.g., higher confidence, deterministic ordering) to ensure reproducibility.",
+      "coordinate_convention": "Whether boxes are inclusive/exclusive pixel bounds and how widths/heights are interpreted; must match evaluation to avoid off-by-one IoU shifts."
+    },
+    "when_to_use": "Use when the official metric is non-trivial (weighted scoring, matching/assignment, IoU thresholds) and/or the evaluation imposes hard validity constraints that can invalidate predictions. Especially helpful for multimodal detection/assignment tasks, highly imbalanced importance weighting, and any pipeline where post-processing (top-K, NMS, deduplication) materially affects the final score. Also recommended when doing cross-validation and you need fold scores that correlate strongly with leaderboard/production scoring.",
+    "when_not_to_use": "Avoid if the metric is already a simple standard function (e.g., plain accuracy without constraints) and there is no matching/assignment step, or when ground truth is unavailable locally (true test-only settings). Also be cautious if the official evaluator is unknown/ambiguous—an incorrect replica can mislead optimization more than a simpler proxy metric.",
+    "example_impact": "Sample submission scores: 0.0098; perfect impacts-only: 0.5066; perfect non-impacts-only: 0.0005; perfect training submission: 1.0000."
+  },
+  "source": {
+    "notebook_id": "19469527",
+    "notebook_title": "NFL Helmet Assignment - Getting Started Guide",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/robikscube_nfl-helmet-assignment-getting-started-guide/nfl-helmet-assignment-getting-started-guide.ipynb",
+    "competition": "NFL Health & Safety - Helmet Assignment",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:01:47.758670",
+  "version": "3.0"
+}

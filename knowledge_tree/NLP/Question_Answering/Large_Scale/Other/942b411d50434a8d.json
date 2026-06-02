@@ -1,0 +1,115 @@
+{
+  "id": "942b411d50434a8d",
+  "meta_tags": [
+    "early_stopping",
+    "resource_monitoring",
+    "budgeting"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "NLP/Question_Answering/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Time/memory budget scheduler for streaming LLM inference",
+    "problem_type": "Online/streaming inference with strict runtime limits and risk of OOM/timeout",
+    "applicability": "Useful in any constrained environment (competition kernels, production endpoints) where you must trade off quality vs throughput. Particularly relevant for long-context or multi-sample ensembling where memory (KV cache) and time can spike.",
+    "risk_warning": "Overly conservative cutoffs can reduce quality; monitoring signals may be noisy; requires careful fail-safe defaults when budgets are exceeded.",
+    "expected_improvement": "Often improves completion rate to near-100% (fewer timeouts/OOMs); quality retained by prioritizing early finalization when confidence is high",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Implement global and per-item cutoffs, stop generation once a valid answer is detected, and monitor resource signals to avoid OOM/timeout while maximizing solved items."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "More aggressive early stopping may reduce per-item reasoning depth, potentially lowering precision on hard items.",
+      "expected_improvement": "Indirect but substantial via fewer failed predictions (timeouts/OOMs) which typically score as incorrect"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "timeout_safe",
+      "oom_safe",
+      "streaming"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "time",
+      "os",
+      "concurrent.futures",
+      "re",
+      "collections",
+      "numpy",
+      "cachetools",
+      "openai (or compatible client for a streaming chat API)",
+      "a model serving backend that supports streaming (e.g., vLLM)"
+    ],
+    "code_snippet": "def budgeted_stream_solve(query_text, llm_client, *,\n                         system_prompts, hard_deadline,\n                         max_tokens=8000, n_attempts=4,\n                         kv_usage_fn=None, kv_stop=95.0,\n                         parse_fn=None, validate_fn=None,\n                         consensus_fn=None, fallback=0):\n    import time, concurrent.futures\n    from collections import Counter\n\n    votes = Counter()\n    done = False\n\n    def worker(prompt):\n        nonlocal done\n        msgs = [{\"role\":\"system\",\"content\":prompt}, {\"role\":\"user\",\"content\":query_text}]\n        text, tokens = \"\", 0\n        stream = llm_client.stream_chat(msgs)\n        for chunk in stream:\n            if done or time.time() >= hard_deadline: break\n            if kv_usage_fn and kv_usage_fn() >= kv_stop: break\n            text += chunk\n            tokens += 1\n            cand = parse_fn(text) if parse_fn else None\n            if cand is not None and (validate_fn(cand) if validate_fn else True):\n                break\n            if tokens >= max_tokens: break\n        stream.close()\n        cand = parse_fn(text) if parse_fn else None\n        if cand is not None and (validate_fn(cand) if validate_fn else True):\n            return cand\n        return None\n\n    with concurrent.futures.ThreadPoolExecutor(max_workers=n_attempts) as ex:\n        futures = [ex.submit(worker, p) for p in system_prompts[:n_attempts]]\n        for fut in concurrent.futures.as_completed(futures):\n            cand = fut.result()\n            if cand is not None:\n                votes[cand] += 1\n                if consensus_fn and consensus_fn(votes):\n                    done = True\n                    break\n\n    return max(votes, key=votes.get) if votes else fallback\n",
+    "usage_example": "answer = budgeted_stream_solve(query_text, llm_client, system_prompts=prompts, hard_deadline=time.time()+30, parse_fn=parse_answer, validate_fn=is_valid, consensus_fn=has_winner)",
+    "integration_notes": "Fits in the inference and post-processing stages: after model/server initialization and before final output formatting. Combine with self-consistency (parallel attempts) and a lightweight parser/validator to enable early stopping; optionally add resource monitors (KV-cache/GPU memory) to prevent OOM and to adapt concurrency or max_tokens dynamically.",
+    "strategy_description": "Orchestrate LLM inference under strict time/GPU limits by streaming generations, monitoring resource signals (time, GPU KV-cache/memory), and applying early stopping once an answer is confidently extractable. This works by avoiding wasted tokens/latency on low-value continuation, dynamically adapting follow-up prompts, and terminating parallel attempts as soon as a consensus (or deadline) is reached. The approach increases throughput and reliability in large-scale batch QA while keeping within fixed inference budgets.",
+    "pseudocode": "1. Initialize global_budget:\n   a. start_time = now()\n   b. hard_deadline = start_time + total_time_budget\n   c. per_item_deadlines = schedule_deadlines(hard_deadline, num_items)  # optional pacing\n2. Start local/remote inference backend (optional):\n   a. launch_server(model_path, max_context, gpu_util_target)\n   b. wait_until_ready(health_check)\n3. Define monitors:\n   a. get_resource_usage() -> {kv_cache_pct, mem_pct, tokens_generated, ...}\n   b. time_remaining() = hard_deadline - now()\n4. Define answer utilities:\n   a. parse_candidate(output_text) -> candidate_answer or None\n   b. validate(candidate_answer) -> bool (format/range/type constraints)\n5. For each query (query_text, query_id):\n   a. if now() >= per_item_deadline[query_id] or now() >= hard_deadline: return fallback_answer\n   b. initialize vote_counter = empty\n   c. spawn N parallel attempts with diverse system_prompts/decoding seeds\n   d. for each attempt worker:\n        i. messages = [system_prompt, user_query]\n       ii. stream = start_streaming_completion(messages, decoding_params)\n      iii. accumulated_text = \"\"\n       iv. while stream has chunks:\n             - chunk_text = read_next_chunk(stream)\n             - accumulated_text += chunk_text\n             - if validate(parse_candidate(accumulated_text)):\n                   stop_stream(stream)  # early stop on valid answer\n                   break\n             - if now() >= per_item_deadline[query_id] or now() >= hard_deadline:\n                   stop_stream(stream)  # time-based cutoff\n                   break\n             - if get_resource_usage().kv_cache_pct >= kv_cache_stop_threshold:\n                   stop_stream(stream)  # resource-based cutoff\n                   break\n             - if tokens_generated >= max_tokens_per_attempt:\n                   stop_stream(stream)  # token-based cutoff\n                   break\n        v. candidate = parse_candidate(accumulated_text)\n       vi. if validate(candidate): vote_counter[candidate] += 1\n      vii. persist_debug_log(query_id, attempt_id, accumulated_text, candidate)\n   e. aggregation / early finalize:\n        i. periodically compute consensus_score(vote_counter)\n       ii. if winner_confidence >= consensus_threshold: cancel_remaining_workers\n      iii. final_answer = select_winner(vote_counter) if not empty else fallback_answer\n   f. return final_answer\n6. Post-processing:\n   a. enforce output schema/type\n   b. store metrics: avg_tokens, stop_reasons, resource peaks, timeout counts",
+    "key_parameters": {
+      "total_time_budget_sec": "Hard wall-clock budget for the whole run; set to platform limit minus safety margin (e.g., 5–15%).",
+      "per_item_deadline_strategy": "How to pace items (uniform slices, adaptive based on remaining items, or priority-based).",
+      "num_parallel_attempts": "Number of concurrent generations per query (typical 2–8). More increases robustness but consumes GPU KV cache and time.",
+      "max_tokens_per_attempt": "Upper bound on tokens streamed before forcing stop (typical 1k–20k depending on task and context).",
+      "streaming_enabled": "Use streaming to enable mid-generation inspection and early stopping (true/false).",
+      "decode_temperature": "Controls diversity across attempts (often 0.7–1.2 for reasoning; lower for determinism).",
+      "min_p_or_top_p": "Sampling constraint to reduce degenerate outputs; tune to balance diversity vs coherence.",
+      "stop_conditions": "Set of conditions: valid_answer_found, time_cutoff, token_cutoff, resource_cutoff, external_cancel.",
+      "resource_signal_type": "What to monitor (KV-cache usage %, GPU memory %, queue depth, latency). Choose the most correlated with OOM/slowdown.",
+      "kv_cache_stop_threshold_pct": "Stop/cancel threshold to prevent OOM or severe contention (e.g., 85–98% depending on backend).",
+      "consensus_threshold": "Rule to accept a winner early (e.g., top_score > f(total_score) or top_count >= k and margin >= m).",
+      "fallback_answer_policy": "What to output if no valid answer (safe default, last valid partial, or deterministic baseline).",
+      "follow_up_prompting": "Whether to issue a short follow-up prompt if output lacks required format (on/off; max follow-ups 1–3).",
+      "logging_granularity": "Whether to save full transcripts, stop reasons, and resource snapshots for debugging."
+    },
+    "when_to_use": "When running LLM inference at scale under strict wall-clock/GPU memory limits; when outputs must satisfy a strict schema (e.g., single value); when long-form reasoning may run away in tokens; when parallel self-consistency/voting is beneficial but must be budgeted; when the serving stack supports streaming and you can observe resource signals (KV cache/memory/latency).",
+    "when_not_to_use": "When streaming is unavailable (no mid-generation control); when the task requires full long-form outputs (summaries, essays) where early stopping harms quality; when resource monitoring is unreliable or too expensive; when single-shot deterministic decoding already meets constraints; when concurrency would exceed backend capacity and reduce throughput due to contention.",
+    "example_impact": "Not quantitatively reported in the source notebook (no before/after metrics provided)."
+  },
+  "source": {
+    "notebook_id": "102989613",
+    "notebook_title": "[27/50] streaming-inference reflexion prompting",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/nihilisticneuralnet_27-50-streaming-inference-reflexion-prompting/27-50-streaming-inference-reflexion-prompting.ipynb",
+    "competition": "AI Mathematical Olympiad - Progress Prize 3",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:10:03.369022",
+  "version": "3.0"
+}

@@ -1,0 +1,107 @@
+{
+  "id": "6f173ceb6cc51cac",
+  "meta_tags": [
+    "program_aided",
+    "sandbox",
+    "timeout"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Other",
+    "path": "NLP/Question_Answering/Noisy_Labels/Other"
+  },
+  "preview_card": {
+    "method_name": "Tool-augmented answer verification (code execution)",
+    "problem_type": "Reasoning-heavy QA where natural-language derivations are error-prone but a computable check can confirm or refute candidate answers",
+    "applicability": "Best when problems can be translated into deterministic computations (algebra, counting, simulation, unit checks) and you can sandbox execution with timeouts; also useful for extracting answers from code output when the model forgets formatting",
+    "risk_warning": "Security/sandboxing is mandatory; timeouts and resource caps are needed; model may write incorrect or non-terminating code; parsing stdout can introduce errors if not constrained",
+    "expected_improvement": "2-12% absolute accuracy improvement",
+    "conditions": {
+      "max_samples": 200000,
+      "min_samples": 1,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "any_llm_api",
+        "vllm",
+        "transformers"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Extract code blocks, run them in a restricted environment with strict timeouts, and treat successful numeric outputs as higher-confidence candidates during final selection."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Adds runtime overhead; may fail on tasks not easily executable",
+      "expected_improvement": "Improves exact-match by filtering/overriding incorrect verbal reasoning"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "tool_use",
+      "verification",
+      "safer_with_timeouts"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "python>=3.10",
+      "a chat/inference LLM runtime (e.g., vLLM or HF Transformers)",
+      "subprocess or a sandbox executor",
+      "regex (re)",
+      "tempfile"
+    ],
+    "code_snippet": "import re, tempfile, subprocess\nfrom collections import Counter\n\ndef extract_code_blocks(text):\n    return re.findall(r\"```python\\s*(.*?)\\s*```\", text, flags=re.S)\n\ndef extract_text_answers(text):\n    # Customize delimiter to your task; example for \\boxed{...}\n    m = re.findall(r\"boxed\\{(.*?)\\}\", text)\n    return m\n\ndef run_code(code, timeout_s=5):\n    with tempfile.TemporaryDirectory() as d:\n        path = f\"{d}/main.py\"\n        with open(path, \"w\", encoding=\"utf-8\") as f:\n            f.write(\"import math\\n\" + code)\n        p = subprocess.run([\"python3\", path], capture_output=True, text=True, timeout=timeout_s)\n        return (p.returncode == 0), (p.stdout.strip() if p.returncode == 0 else p.stderr.strip())\n\ndef select_weighted_answer(weighted_answers):\n    # weighted_answers: list of (answer, weight)\n    counts = Counter()\n    for a, w in weighted_answers:\n        counts[a] += w\n    return counts.most_common(1)[0][0] if counts else None\n\ndef program_aided_verify(llm_generate_fn, prompt_list, code_weight=3, timeout_s=5):\n    weighted = []\n    completions = llm_generate_fn(prompt_list)\n    for text in completions:\n        for a in extract_text_answers(text):\n            weighted.append((a, 1))\n        for code in extract_code_blocks(text)[:2]:\n            ok, out = run_code(code, timeout_s)\n            if ok:\n                nums = re.findall(r\"-?\\d+\", out)\n                for n in nums:\n                    weighted.append((n, code_weight))\n    return select_weighted_answer(weighted)",
+    "usage_example": "answer = program_aided_verify(llm_generate_fn, prompt_list)",
+    "integration_notes": "Inference-time technique: after generating candidate solutions, before final post-processing/formatting. Best paired with multi-sample prompting (self-consistency) and a strict answer parser. Execution results can be fed back into a second-round prompt for repair, but keep retries limited to meet latency budgets.",
+    "strategy_description": "Generate multiple candidate solutions with an LLM that includes executable code (e.g., Python) intended to compute or verify the final answer. Automatically extract and run that code in a sandbox; then upweight or prefer answers that are supported by successful execution outputs, reducing hallucinations and arithmetic/logic slips. Finally, aggregate answers across candidates (and optionally across natural-language boxed answers) using a weighted vote to select the most reliable final prediction.",
+    "pseudocode": "1. Define N diverse system prompts that encourage (a) step-by-step reasoning and (b) emitting executable code and a final formatted answer.\n2. For each input problem q:\n   a. Create N conversations: messages_i = [system_i, user(q + verification_instructions)].\n   b. Run LLM to generate one completion per conversation.\n   c. For each completion:\n      i. Extract any final answer strings (e.g., within \\boxed{} or a known answer delimiter).\n     ii. Extract one or more code blocks (e.g., fenced ```python ... ```).\n    iii. For each extracted code block:\n         - Prepend safe imports/helpers.\n         - Execute in a sandbox with timeouts and restricted resources.\n         - If execution succeeds, parse numeric tokens / structured output as candidate answers.\n         - Add these answers to an answer pool with higher weight than text-only answers.\n     iv. Add any extracted text answers to the answer pool with normal weight.\n   d. If no answers found, optionally prompt again with a repair instruction and repeat for up to R rounds.\n   e. Aggregate the weighted answer pool (e.g., weighted majority vote; tie-break by first-seen or confidence).\n   f. Post-process to match task constraints (e.g., integer casting, modulo, range clipping).\n3. Return the selected answer.",
+    "key_parameters": {
+      "num_samples (N)": "Number of parallel generations to ensemble. Typical: 4–16; increase until latency/cost limits bind.",
+      "max_rounds (R)": "Retry rounds when no parseable answer/code appears. Typical: 1–3; keep low to control time.",
+      "sampling_temperature": "Diversity of candidates. Typical: 0.7–1.2 for reasoning tasks; lower for deterministic tasks.",
+      "top_p / min_p": "Controls tail sampling; helps avoid degenerate outputs. Typical top_p 0.9–1.0 or min_p 0.01–0.1.",
+      "code_timeout_seconds": "Max runtime for each code execution. Typical: 2–10s depending on expected computation.",
+      "max_code_blocks": "Limit executed blocks per completion to reduce risk/latency. Typical: 1–3.",
+      "answer_extraction_rule": "Delimiter/regex for text answers (e.g., boxed, 'Final:'), and parsing rules (integer/float/modulo).",
+      "code_answer_weight": "Multiplier for answers backed by successful code execution. Typical: 2–5x text-only weight.",
+      "sandbox_restrictions": "Allowed imports, disabled network/fs access, memory limits. Stricter is safer but may reduce solvable cases.",
+      "aggregation_method": "Weighted majority vote, median, or consistency checks. Majority vote is simplest and robust to outliers."
+    },
+    "when_to_use": "Use when the task has verifiable structure and can be checked or computed by code (math word problems, symbolic manipulation, deterministic algorithmic questions, unit conversions, constrained numeric outputs). Especially effective when LLMs often produce plausible but incorrect arithmetic and when you can cheaply execute candidate code under time limits.",
+    "when_not_to_use": "Avoid when answers are subjective or not programmatically verifiable (open-ended generation, creative writing, ambiguous labels), when running untrusted code is disallowed, or when strict latency/cost constraints prevent multi-sampling and sandbox execution. Also less useful if the correct solution cannot be feasibly computed within the timeout (e.g., very large search problems without efficient algorithms).",
+    "example_impact": "Not reported numerically in the source notebook (no before/after metric provided)."
+  },
+  "source": {
+    "notebook_id": "69553940",
+    "notebook_title": "Qwen-QwQ-32B-Preview-DeepReasoning",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/boristown_qwen-qwq-32b-preview-deepreasoning/qwen-qwq-32b-preview-deepreasoning.ipynb",
+    "competition": "AI Mathematical Olympiad - Progress Prize 2",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:16:14.807382",
+  "version": "3.0"
+}

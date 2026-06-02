@@ -1,0 +1,110 @@
+{
+  "id": "776b7a0ae2bdcfbe",
+  "meta_tags": [
+    "artifact_augmentation",
+    "blur",
+    "vignetting"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Overfitting",
+    "solution_family": "Neural_Network",
+    "path": "CV/Image_Classification/Overfitting/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Acquisition-artifact augmentation (vignetting/masking + mild blur)",
+    "problem_type": "Generalization gap caused by models exploiting dataset-specific acquisition artifacts (borders, illumination falloff, sharpness differences)",
+    "applicability": "Works when images come from mixed sources or have inconsistent framing/borders/sharpness; especially valuable when background/border correlates with labels or site",
+    "risk_warning": "Too-strong artifacts can destroy label signal; tune probability and severity; validate visually and via ablations; avoid label leakage by not using metadata-driven augment severity",
+    "expected_improvement": "0.5-4% relative improvement; larger gains when artifacts differ between train/test",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.05,
+      "compatible_models": [
+        "torchvision_cnn",
+        "efficientnet",
+        "resnet",
+        "vit"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when you observe border/vignetting/contrast or sharpness discrepancies across samples and suspect the model may latch onto them."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_loss"
+      ],
+      "trade_off_description": "May slow convergence and reduce training accuracy; mitigate with warmup (start aug later) or lower aug probability.",
+      "expected_improvement": "Improves out-of-distribution robustness; sometimes slightly worsens training loss while improving validation/test metrics"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "training_loop",
+      "validation"
+    ],
+    "quick_tags": [
+      "robust",
+      "ood_generalization",
+      "low_overhead"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "opencv-python (cv2) or pillow",
+      "torchvision (optional)"
+    ],
+    "code_snippet": "import random\nimport numpy as np\nimport torch\nimport torch.nn.functional as F\n\nclass VignetteMask:\n    def __init__(self, p=0.3, radius=(0.7, 1.05), strength=(0.0, 0.5), center_jitter=0.1):\n        self.p, self.radius, self.strength, self.center_jitter = p, radius, strength, center_jitter\n\n    def __call__(self, x):  # x: Tensor [C,H,W] in [0,1]\n        if random.random() > self.p: return x\n        C,H,W = x.shape\n        cy = (H-1)/2 + random.uniform(-self.center_jitter, self.center_jitter)*H\n        cx = (W-1)/2 + random.uniform(-self.center_jitter, self.center_jitter)*W\n        r0 = random.uniform(*self.radius) * min(H,W)/2\n        edge = random.uniform(*self.strength)\n        yy, xx = torch.meshgrid(torch.arange(H), torch.arange(W), indexing='ij')\n        d = torch.sqrt((yy-cy)**2 + (xx-cx)**2).to(x.device)\n        mask = torch.clamp(1 - (d - r0).clamp(min=0) / (min(H,W)/2), 0, 1)\n        mask = edge + (1-edge)*mask  # border darker\n        return x * mask.unsqueeze(0)\n\nclass MildBlur:\n    def __init__(self, p=0.2, sigma=(0.3, 1.2)):\n        self.p, self.sigma = p, sigma\n\n    def __call__(self, x):\n        if random.random() > self.p: return x\n        s = random.uniform(*self.sigma)\n        k = int(2*round(3*s)+1)\n        w = torch.exp(-0.5*(torch.arange(k)-k//2).float()**2/(s**2))\n        w = (w / w.sum()).to(x.device)\n        x = F.conv2d(x.unsqueeze(0), w.view(1,1,1,k).repeat(x.size(0),1,1,1), padding=(0,k//2), groups=x.size(0))\n        x = F.conv2d(x, w.view(1,1,k,1).repeat(x.size(0),1,1,1), padding=(k//2,0), groups=x.size(0))\n        return x.squeeze(0)\n",
+    "usage_example": "train_transform = lambda img: MildBlur(p=0.2)(VignetteMask(p=0.3)(img))",
+    "integration_notes": "Fits in data_preprocessing as part of the training-time augmentation pipeline; used implicitly inside the training_loop via the training DataLoader/transform. Validation should use only deterministic resizing/normalization (no artifact simulation) to accurately assess generalization.",
+    "strategy_description": "Add domain-specific image augmentations that imitate common acquisition artifacts (e.g., circular vignetting/border masks, mild defocus/blur, subtle intensity non-uniformity) during training so the model cannot rely on spurious cues tied to a particular scanner, crop, or preprocessing pipeline. This reduces shortcut learning and improves robustness by forcing the network to learn pathology- or object-relevant structure that remains stable under realistic acquisition variations. Apply these augmentations only to the training split, and keep validation/test preprocessing deterministic to measure true generalization.",
+    "pseudocode": "1. Inspect a sample of images and list recurrent acquisition artifacts (e.g., borders, vignetting, blur, noise, compression).\n2. Define artifact augmentations that mimic those effects while preserving label semantics:\n   a. Vignetting/border mask augmentation (random radius/center/strength)\n   b. Mild blur augmentation (Gaussian/defocus with small sigma)\n   c. Optional: mild noise, brightness/contrast drift, slight down-up sampling\n3. Build preprocessing pipelines:\n   a. train_transforms = [standard augments (flip/rotate/crop), artifact_augments, normalization]\n   b. val_transforms   = [resize/center-crop (if needed), normalization]\n4. Create data loaders using train_transforms for training and val_transforms for validation.\n5. Training loop:\n   For each epoch:\n     For each batch (images, labels) in train_loader:\n       images_aug = train_transforms(images)\n       preds = model(images_aug)\n       loss = criterion(preds, labels)\n       backprop + optimizer.step\n6. Validation:\n   Evaluate on val_loader without artifact augmentations.\n7. Tune augmentation probabilities/strengths to maximize validation performance without destabilizing training (watch for underfitting).",
+    "key_parameters": {
+      "artifact_prob": "Probability of applying each artifact augmentation per image. Typical range 0.1–0.6; start ~0.3.",
+      "vignette_radius_frac": "Relative radius of the unmasked region (as fraction of min(H,W)). Typical 0.6–1.1 with randomness; allow >1.0 to sometimes have no vignette.",
+      "vignette_center_jitter": "Max center offset as fraction of image size. Typical 0.0–0.15 to avoid always-centered masks.",
+      "vignette_strength": "How dark the border gets. Typical multiply factor in masked region 0.0–0.5 (0=black, 0.5=dim).",
+      "blur_prob": "Probability to apply blur. Typical 0.1–0.4; start ~0.2.",
+      "blur_sigma": "Gaussian sigma (pixels). Typical 0.3–1.5 for 'mild' blur; keep small to preserve edges.",
+      "blur_kernel_size": "Kernel size for blur (odd int). Derive from sigma; common 3–9.",
+      "intensity_drift_prob": "Optional probability for mild brightness/contrast drift. Typical 0.1–0.3.",
+      "compose_order": "Order of transforms; usually apply geometric transforms first, then artifact simulation, then normalization.",
+      "apply_to_validation": "Should be false. Keep validation deterministic to measure generalization."
+    },
+    "when_to_use": "When images come from heterogeneous acquisition pipelines (different devices/sites/protocols), when there are visible borders/vignettes or scan-frame artifacts that correlate with labels, when you observe strong train/val gaps suggestive of overfitting/shortcut learning, or when deployment data is expected to include similar acquisition variability. Especially useful for medical imaging, microscopy, and any setting where scanner/optics artifacts are common.",
+    "when_not_to_use": "Avoid when artifacts are label-defining (the border/marker is part of the class), when the task is highly sensitive to fine details and blur would remove essential signal (unless sigma is extremely small), when data is already heavily standardized and artifacts are absent, or when training set is so small that aggressive artifact augmentation causes underfitting. Also avoid applying these augmentations to validation/test, which can mask true performance.",
+    "example_impact": "Not reported in the source notebook (augmentation was demonstrated visually without a quantitative before/after metric)."
+  },
+  "source": {
+    "notebook_id": "10549320",
+    "notebook_title": "Fibrosis EDA (fast.ai)",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/nxrprime_fibrosis-eda-fast-ai/fibrosis-eda-fast-ai.ipynb",
+    "competition": "OSIC Pulmonary Fibrosis Progression",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Overfitting",
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:03:04.429253",
+  "version": "3.0"
+}

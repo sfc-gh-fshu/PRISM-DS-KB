@@ -1,0 +1,105 @@
+{
+  "id": "a009335bc7bc0746",
+  "meta_tags": [
+    "gating",
+    "two_stage_model",
+    "postprocess_blend"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Ranking",
+    "challenge": "Ensemble",
+    "solution_family": "Blending",
+    "path": "Tabular/Ranking/Ensemble/Blending"
+  },
+  "preview_card": {
+    "method_name": "Classifier-gated score adjustment",
+    "problem_type": "Heterogeneous populations where a subset follows a different risk regime that a single regressor/ranker underfits",
+    "applicability": "Works when you can train a reasonably accurate classifier for an important regime indicator (e.g., event-likelihood, segment membership, or high-risk flag) and the final metric depends mainly on correct ordering",
+    "risk_warning": "Hard thresholds and fixed additive offsets can be brittle across datasets; prefer learning the blend weight on OOF predictions or using a smooth gate (e.g., add alpha * p(class)). Overfitting risk if the gate is trained on leakage features.",
+    "expected_improvement": "0-2% relative improvement in ranking metrics; occasionally larger if regimes are strongly separated",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 5000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.3,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm",
+        "catboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Train a secondary classifier to estimate membership in a special regime; use its probability as a gate to shift or reweight the primary model’s ranking score."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "cindex"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "stability"
+      ],
+      "trade_off_description": "If the gate is noisy, it can hurt ordering; stability improves if you tune blending weights using OOF",
+      "expected_improvement": "Small but consistent gains when subpopulation separation exists"
+    },
+    "code_stages": [
+      "training_loop",
+      "validation",
+      "post_processing",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "mixture_of_experts",
+      "simple",
+      "often_helpful"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.model_selection import StratifiedKFold\n\ndef gated_scores_cv(X, y_primary, y_aux, primary_model_fn, aux_model_fn,\n                    alpha=0.1, t=0.5, n_splits=5, seed=42):\n    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)\n    S_oof = np.zeros(len(X), dtype=float)\n    G_oof = np.zeros(len(X), dtype=float)\n\n    for tr_idx, va_idx in skf.split(X, y_aux):\n        primary = primary_model_fn().fit(X[tr_idx], y_primary[tr_idx])\n        aux = aux_model_fn().fit(X[tr_idx], y_aux[tr_idx])\n\n        s = primary.predict(X[va_idx])\n        g = aux.predict_proba(X[va_idx])[:, 1]\n\n        S_oof[va_idx] = s\n        G_oof[va_idx] = g\n\n    mask = (G_oof > t).astype(float)\n    S_adj = S_oof + alpha * mask\n    return S_adj, S_oof, G_oof\n",
+    "usage_example": "S_adj_oof, S_oof, G_oof = gated_scores_cv(X, y_rank, y_event, make_primary, make_aux, alpha=0.2, t=0.5)",
+    "integration_notes": "Fit the auxiliary gating model in parallel with the primary model within the same cross-validation loop so you can tune gating parameters using OOF predictions. Apply the gating adjustment in post-processing before final ensembling/blending (e.g., before rank-averaging multiple submissions). If you do stacking, treat the gated score as an additional meta-feature rather than replacing the original score outright.",
+    "strategy_description": "Train a strong primary ranking/regression model to produce continuous risk scores, then train one or more auxiliary models that estimate a discrete property (e.g., event likelihood, data quality, subgroup membership, or high-risk flag). At inference time, convert auxiliary predictions into a gating/masking signal and use it to shift or rescale the primary scores for selected samples, creating a lightweight mixture-of-experts effect without learning a full gating network. This can improve ranking metrics by correcting systematic under/over-scoring for specific regions of the feature space identified by the auxiliary model(s).",
+    "pseudocode": "1. Split data with K-fold CV appropriate for the task (stratified if needed).\n2. For each fold k:\n   a. Fit PRIMARY model on (X_train_k, y_train_k) to predict continuous risk scores s_k.\n   b. Fit AUXILIARY model on (X_train_k, y_aux_train_k) to predict gating probability g_k (e.g., event probability).\n   c. Predict on validation: s_val, g_val.\n   d. Store out-of-fold (OOF) primary scores S_oof[val_idx] = s_val.\n   e. Store OOF gating scores G_oof[val_idx] = g_val (probability).\n3. Choose a gating transform:\n   - Hard mask: m = 1[g > t]\n   - Soft mask: m = sigmoid((g - t)/tau) or m = clip(g, 0, 1)\n4. Choose an adjustment rule for final score:\n   - Additive boost: s' = s + alpha * m\n   - Multiplicative scaling: s' = s * (1 + alpha * m)\n   - Piecewise blend: s' = (1 - m) * s + m * (beta * s + b)\n5. Tune (t, alpha, tau, beta, b) using ONLY OOF predictions to maximize the target metric.\n6. Refit models on full training data (or average fold models) and generate test predictions:\n   a. s_test = primary.predict(X_test)\n   b. g_test = auxiliary.predict_proba(X_test)\n   c. m_test = gating_transform(g_test)\n   d. s_test' = adjust(s_test, m_test)\n7. If ensembling multiple submissions/models, apply the same gating to each base score before rank-averaging or weighted blending.",
+    "key_parameters": {
+      "aux_model_type": "Model family for gating (e.g., logistic regression, gradient boosting classifier). Prefer well-calibrated probabilities; tree boosters often work well on tabular. If calibration is poor, add post-hoc calibration (Platt/Isotonic).",
+      "gating_threshold_t": "Decision threshold for hard gating. Typical range 0.3–0.7; tune on OOF. Use 0.5 as a starting point if probabilities are calibrated.",
+      "temperature_tau": "Soft-gate sharpness for sigmoid gating. Smaller = more binary. Typical 0.05–0.5 after probability scaling; tune on OOF.",
+      "alpha": "Strength of adjustment (additive or multiplicative). Typical magnitude 0.01–0.5 times the std of primary scores; tune on OOF to avoid over-shifting.",
+      "adjustment_form": "Additive is simplest and robust for rank-based metrics; multiplicative can be better if score scale is meaningful; piecewise blend is useful when you want a different slope in gated regions.",
+      "cv_scheme": "Use identical folds for primary and auxiliary so OOF gating aligns with OOF primary scores. Stratify by relevant labels if severe imbalance.",
+      "probability_calibration": "Optional. If gating probabilities are miscalibrated, apply CalibratedClassifierCV or temperature scaling on OOF to stabilize thresholding."
+    },
+    "when_to_use": "Effective when (1) the primary model is strong but has systematic errors concentrated in a detectable subset of samples, (2) you can define an auxiliary label or proxy target that correlates with where the primary model should be shifted, and (3) the evaluation is ranking-like (C-index/AUC/NDCG) where monotonic shifts for subsets can improve ordering. Especially helpful on tabular problems with heterogeneous subpopulations or censoring/label-noise patterns.",
+    "when_not_to_use": "Avoid when (1) auxiliary predictions are weak/noisy and do not reliably identify a correctable subset, (2) the metric is highly sensitive to absolute calibration and the adjustment breaks calibration requirements, or (3) you cannot tune the gating/shift using unbiased OOF predictions (risk of leakage/overfitting). Also less useful if the primary model is already well-calibrated and uniformly accurate across the feature space.",
+    "example_impact": "In the source notebook, adding a classifier-based mask/boost to the pairwise ranking model improved the reported cross-validation score (exact numeric before/after not provided in the notebook output excerpt)."
+  },
+  "source": {
+    "notebook_id": "77162150",
+    "notebook_title": "CIBMTR Ensemble",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/gogo4974_cibmtr-ensemble/cibmtr-ensemble.ipynb",
+    "competition": "CIBMTR - Equity in post-HCT Survival Predictions",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T05:56:27.488907",
+  "version": "3.0"
+}

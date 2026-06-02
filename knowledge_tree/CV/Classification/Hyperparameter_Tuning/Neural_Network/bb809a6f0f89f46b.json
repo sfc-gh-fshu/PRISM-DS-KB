@@ -1,0 +1,102 @@
+{
+  "id": "bb809a6f0f89f46b",
+  "meta_tags": [
+    "cosine_lr",
+    "grad_clipping",
+    "checkpointing"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Classification",
+    "challenge": "Hyperparameter_Tuning",
+    "solution_family": "Neural_Network",
+    "path": "CV/Classification/Hyperparameter_Tuning/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Training stability toolkit (cosine LR + grad clipping + checkpointing)",
+    "problem_type": "Training instability and sensitivity to learning rate/epochs in deep neural networks, leading to inconsistent validation performance",
+    "applicability": "Useful for most neural network training regimes, especially with pretrained backbones, moderately large batch sizes, or when you see occasional loss spikes/NaNs; cosine schedules are particularly effective when training for a fixed small number of epochs",
+    "risk_warning": "Over-aggressive clipping can slow convergence; cosine schedules require a reasonable choice of T_max/epochs; saving by loss vs metric can select different models—choose the criterion aligned with the competition metric",
+    "expected_improvement": "0.5-3% AUC improvement via more stable convergence and better checkpoint selection",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "pytorch"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use gradient clipping to prevent exploding gradients, cosine LR to improve convergence without manual step schedules, and save checkpoints based on validation loss/metric to reduce overfitting."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May slightly reduce peak precision if selecting checkpoints by loss instead of a thresholded metric; compute overhead is small.",
+      "expected_improvement": "Improves training reliability; can yield modest but consistent gains by landing on better minima"
+    },
+    "code_stages": [
+      "training_loop",
+      "validation"
+    ],
+    "quick_tags": [
+      "stable_training",
+      "low_overhead",
+      "reproducible"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "numpy"
+    ],
+    "code_snippet": "import torch\n\ndef fit_one_run(model, train_loader, val_loader, optimizer, loss_fn, metric_fn,\n                epochs, max_grad_norm=1.0, min_lr=1e-6, device=\"cuda\"):\n    model.to(device)\n    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(\n        optimizer, T_max=epochs, eta_min=min_lr\n    )\n    best = {\"metric\": float(\"-inf\"), \"loss\": float(\"inf\"), \"state_metric\": None, \"state_loss\": None}\n\n    for _ in range(epochs):\n        model.train()\n        for xb, yb in train_loader:\n            xb, yb = xb.to(device), yb.to(device)\n            optimizer.zero_grad()\n            logits = model(xb)\n            loss = loss_fn(logits.view(-1), yb.view(-1))\n            loss.backward()\n            torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)\n            optimizer.step()\n\n        model.eval()\n        val_losses, val_probs, val_y = [], [], []\n        with torch.no_grad():\n            for xb, yb in val_loader:\n                xb, yb = xb.to(device), yb.to(device)\n                logits = model(xb).view(-1)\n                val_losses.append(loss_fn(logits, yb.view(-1)).item())\n                val_probs.append(torch.sigmoid(logits).cpu())\n                val_y.append(yb.view(-1).cpu())\n        val_loss = sum(val_losses) / max(1, len(val_losses))\n        val_prob = torch.cat(val_probs).numpy(); y_true = torch.cat(val_y).numpy()\n        val_metric = metric_fn(y_true, val_prob)\n\n        scheduler.step()\n        if val_metric > best[\"metric\"]:\n            best[\"metric\"], best[\"state_metric\"] = val_metric, {k: v.cpu() for k, v in model.state_dict().items()}\n        if val_loss < best[\"loss\"]:\n            best[\"loss\"], best[\"state_loss\"] = val_loss, {k: v.cpu() for k, v in model.state_dict().items()}\n\n    return best",
+    "usage_example": "best = fit_one_run(model, train_loader, val_loader, optimizer, loss_fn, metric_fn, epochs=E, max_grad_norm=1.0)",
+    "integration_notes": "Apply inside the training loop after loss.backward() and before optimizer.step() (gradient clipping). Configure the cosine scheduler right after optimizer creation and step it consistently (typically once per epoch for epoch-based training). Run validation at a fixed cadence (commonly each epoch), compute both validation loss and a task metric, and save checkpoints when either improves; later load the chosen best checkpoint for inference or further evaluation.",
+    "strategy_description": "Stabilize and regularize deep neural network training by (1) clipping gradients to prevent exploding updates, (2) using a cosine learning-rate schedule to smoothly anneal the step size over training, and (3) saving the best checkpoint based on a validation signal (metric and/or loss) to avoid overfitting and recover the best-performing weights. This combination typically improves convergence reliability for deep/high-capacity models and yields better final generalization without manual learning-rate tuning. Best-checkpoint saving ensures you deploy the best observed model even if later epochs degrade.",
+    "pseudocode": "1. Split data into train/validation (or K folds)\n2. Initialize model, optimizer, and loss_fn\n3. Initialize cosine LR scheduler with total_epochs and min_lr\n4. best_metric = -inf; best_loss = +inf\n5. For epoch in [1..total_epochs]:\n   a. model.train()\n   b. For each batch (X_batch, y_batch):\n      i. y_hat = model(X_batch)\n      ii. loss = loss_fn(y_hat, y_batch)\n      iii. loss.backward()\n      iv. Clip gradients: clip_grad_norm(model.parameters, max_norm)\n      v. optimizer.step(); optimizer.zero_grad()\n   c. model.eval(); collect validation predictions without grad\n   d. val_loss = mean(loss_fn(val_pred_logits, y_val))\n   e. val_metric = metric_fn(y_val, val_pred_probs)\n   f. Scheduler step:\n      - If cosine annealing: scheduler.step() once per epoch\n      - If plateau scheduler: scheduler.step(val_loss)\n   g. If val_metric improves: save checkpoint tagged 'best_metric'\n   h. If val_loss improves: save checkpoint tagged 'best_loss'\n6. For inference or OOF: load the desired best checkpoint (best_metric or best_loss) and predict",
+    "key_parameters": {
+      "max_grad_norm": "Gradient norm threshold for clipping (L2 norm). Typical: 0.5–5 for many models; can be higher for some architectures. Start with 1.0 or 5.0 and adjust if you see instability/NaNs.",
+      "scheduler_type": "CosineAnnealingLR (smooth decay) vs ReduceLROnPlateau (reactive) vs WarmRestarts (periodic). CosineAnnealingLR is a strong default for fixed-epoch training.",
+      "T_max / total_epochs": "Cosine schedule horizon (usually set to total_epochs if stepping once per epoch; or total_steps if stepping per iteration).",
+      "min_lr (eta_min)": "Floor learning rate at the end of cosine decay; common: 1e-6 to 1e-5 relative to base LR.",
+      "base_lr": "Initial optimizer learning rate; tune jointly with batch size and weight decay.",
+      "checkpoint_criterion": "Which validation signal to track: metric (e.g., AUC/accuracy/F1) and/or validation loss. Saving both is useful when metric is noisy.",
+      "eval_frequency": "How often to validate and checkpoint (every epoch is common; more frequent for short epochs or volatile training).",
+      "gradient_accumulation_steps (optional)": "Accumulate gradients over N batches to simulate larger batch sizes; remember to clip after backward and before optimizer.step()."
+    },
+    "when_to_use": "Use for deep/high-capacity neural networks (especially image/audio/text encoders) where training can be unstable or sensitive to learning-rate choice; when you train for a fixed number of epochs; when validation performance can peak before the last epoch; and when you want robust convergence without extensive manual LR scheduling.",
+    "when_not_to_use": "Avoid or deprioritize if the model is shallow and already stable; if you must use strict step-based schedules driven by iteration counts but cannot correctly set T_max/total_steps; if validation labels/metric are extremely noisy or non-representative (best-checkpoint may overfit the val split); or when using certain adaptive clipping/normalization methods where additional clipping can slow learning (test with/without).",
+    "example_impact": "Not reported in the source notebook (no before/after metrics or deltas provided)."
+  },
+  "source": {
+    "notebook_id": "16910458",
+    "notebook_title": "SETI / NFNet_l0 starter [training]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/yasufuminakama_seti-nfnet-l0-starter-training/seti-nfnet-l0-starter-training.ipynb",
+    "competition": "SETI Breakthrough Listen - E.T. Signal Search",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Hyperparameter_Tuning",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:58:14.698477",
+  "version": "3.0"
+}

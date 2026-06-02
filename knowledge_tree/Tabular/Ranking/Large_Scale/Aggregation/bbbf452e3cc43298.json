@@ -1,0 +1,99 @@
+{
+  "id": "bbbf452e3cc43298",
+  "meta_tags": [
+    "dtype_downcast",
+    "columnar_df",
+    "outer_join"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Ranking",
+    "challenge": "Large_Scale",
+    "solution_family": "Aggregation",
+    "path": "Tabular/Ranking/Large_Scale/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Scalable post-processing with typed columns and vectorized groupby/joins",
+    "problem_type": "Ensembling or aggregating very large prediction tables where naive Python loops or high-memory dtypes cause slowdowns or OOM",
+    "applicability": "Works when you must merge multiple large prediction files (e.g., query-candidate rows) and compute aggregate scores; especially effective with columnar DataFrame engines and explicit dtype control",
+    "risk_warning": "Over-aggressive downcasting can overflow if IDs/scores exceed dtype range; outer joins can explode row counts—monitor intermediate sizes and prefer incremental aggregation when necessary",
+    "expected_improvement": "Often enables completing the pipeline within memory/time limits; 2-10× speedups vs. row-wise processing are common",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 100000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use explicit integer dtypes for IDs, small integer types for vote counters, and vectorized explode/join/groupby to keep memory bounded and runtime low."
+    },
+    "metric_impact": {
+      "primary_metrics": [],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Primarily an engineering optimization; metric gains come from enabling larger/better ensembles rather than changing modeling.",
+      "expected_improvement": "Indirect: prevents OOM/timeouts and allows more/stronger models to be ensembled"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "post_processing",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "scalable",
+      "vectorized"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "polars"
+    ],
+    "code_snippet": "import polars as pl\n\ndef load_pred(path: str, weight: float = 1.0) -> pl.DataFrame:\n    df = pl.read_csv(path)\n    # df must contain a group key and a candidate list (or candidate_id already long)\n    if df.schema.get(\"candidate_list\") is not None:\n        df = df.with_columns(pl.col(\"candidate_list\").str.split(\" \"))\n        df = df.explode(\"candidate_list\").rename({\"candidate_list\": \"candidate_id\"})\n    df = df.with_columns([\n        pl.lit(weight).alias(\"w\").cast(pl.Float32),\n        pl.col(\"group_id\").cast(pl.UInt32),\n        pl.col(\"candidate_id\").cast(pl.UInt32),\n    ])\n    return df.select([\"group_id\", \"candidate_id\", \"w\"])\n\ndef ensemble(paths, weights, top_k: int = 20) -> pl.DataFrame:\n    dfs = [load_pred(p, w) for p, w in zip(paths, weights)]\n    merged = dfs[0]\n    for i, d in enumerate(dfs[1:], start=1):\n        merged = merged.join(d, on=[\"group_id\", \"candidate_id\"], how=\"outer\", suffix=f\"_{i}\")\n    merged = merged.fill_null(0)\n    w_cols = [c for c in merged.columns if c.startswith(\"w\")]\n    merged = merged.with_columns(pl.sum_horizontal(w_cols).alias(\"ensemble_score\"))\n    ranked = merged.sort([\"group_id\", \"ensemble_score\"], descending=[False, True])\n    return ranked.group_by(\"group_id\").head(top_k)\n",
+    "usage_example": "final_df = ensemble(prediction_paths, model_weights, top_k=50)",
+    "integration_notes": "Fits in the post-processing/ensemble stage after generating per-model candidate predictions (or ranked lists). Run before final formatting/export. If using score-based ensembling, consider adding a normalization/calibration step per model before the join-and-sum aggregation.",
+    "strategy_description": "This strategy ensembles multiple large prediction files by converting each file into a long (row-wise) format and then performing vectorized outer joins and aggregations to compute a combined score per (query, candidate) pair. It works because vote/score aggregation across diverse models reduces variance and improves ranking robustness, while using a columnar engine and compact dtypes keeps memory usage manageable. The approach is optimized for large-scale post-processing where Python loops would be too slow or memory-intensive.",
+    "pseudocode": "1. Define a function load_predictions(file_path, weight):\n   a. Read prediction file into a columnar dataframe\n   b. Parse candidate lists into arrays (if stored as strings)\n   c. Explode arrays so each row is (group_id, candidate_id)\n   d. Add a numeric column 'w' = weight (or model score)\n   e. Cast group_id/candidate_id to compact integer types; cast w to small int/float\n   f. Return dataframe with keys: [group_id, candidate_id] and value: [w]\n\n2. Load all prediction files:\n   dfs = [load_predictions(p_i, weight_i) for each model i]\n\n3. Merge model outputs on keys using vectorized joins:\n   merged = dfs[0]\n   For i from 1..M-1:\n     merged = merged.outer_join(dfs[i], on=[group_id, candidate_id], suffix=f\"_m{i}\")\n\n4. Replace missing weights with 0:\n   merged = merged.fill_null(0)\n\n5. Aggregate into an ensemble score:\n   merged['ensemble_score'] = sum_over_models(weight_columns)\n\n6. Rank candidates within each group_id:\n   - Sort by (group_id asc, ensemble_score desc)\n   - Take top_K candidates per group_id\n\n7. Convert back to required submission/output format:\n   - Group by group_id and collect candidate_id into ordered list/string\n   - Write to disk",
+    "key_parameters": {
+      "model_weights": "Per-model contribution in the ensemble (e.g., uniform = 1.0 for all, or tuned weights such as [0.5, 1.0, 1.5]). Recommended: start uniform, then tune on a validation split.",
+      "join_strategy": "How to merge candidates across models. Use outer join (union) to keep any candidate proposed by any model; use inner join only if you want intersection (rarely recommended).",
+      "top_k": "Number of final candidates per group/query. Typical ranges: 10–100 depending on evaluation and latency constraints.",
+      "score_type": "Aggregation basis: votes (binary presence) or weighted scores (real-valued). Votes are robust; scores can be stronger if calibrated.",
+      "dtype_keys": "Integer dtype for keys to reduce memory (e.g., 32-bit unsigned/signed if IDs fit). Choose the smallest type that safely fits the ID range.",
+      "dtype_weights": "Small integer (for votes) or float32 (for scores) to reduce memory. Avoid float64 unless necessary.",
+      "tie_breaking": "Secondary sort to stabilize ordering when ensemble_score ties (e.g., prefer higher single-model max score, or deterministic candidate_id ordering)."
+    },
+    "when_to_use": "Use when you have multiple candidate lists or ranked predictions per query/entity and need a fast, memory-safe ensemble on millions of rows. Especially effective when each model produces partially different candidates and you want to union them and re-rank by vote/weight. Best suited for tabular ranking/retrieval pipelines where post-processing must run under strict RAM/time limits.",
+    "when_not_to_use": "Avoid when candidate sets are tiny (simple Python/pandas may be sufficient), when you only have dense score vectors that are better ensembled earlier, or when IDs cannot be safely downcast (risk of overflow). Also less helpful if all models produce near-identical candidates/rankings (little diversity) or if calibration differences make naive score-summing harmful without normalization.",
+    "example_impact": "Improved leaderboard score from 0.577 (single best input) to 0.578 (ensemble)."
+  },
+  "source": {
+    "notebook_id": "33911505",
+    "notebook_title": "0.578 | Ensemble of Public Notebooks",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/karakasatarik_0-578-ensemble-of-public-notebooks/0-578-ensemble-of-public-notebooks.ipynb",
+    "competition": "OTTO – Multi-Objective Recommender System",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Ensemble",
+    "High_Cardinality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:08:15.901212",
+  "version": "3.0"
+}

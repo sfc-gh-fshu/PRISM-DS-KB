@@ -1,0 +1,105 @@
+{
+  "id": "1fe23cd4c385d1b8",
+  "meta_tags": [
+    "tta",
+    "rank_ensemble",
+    "calibration_mismatch"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Ensemble",
+    "solution_family": "Ensemble_Tricks",
+    "path": "CV/Image_Classification/Ensemble/Ensemble_Tricks"
+  },
+  "preview_card": {
+    "method_name": "TTA + per-fold rank normalization before ensemble",
+    "problem_type": "Model ensemble where different folds/models have mismatched probability calibration and variance, hurting naive averaging",
+    "applicability": "Works well with cross-validation ensembles and image models where simple geometric transforms preserve labels; especially useful when each fold sees slightly different data distributions and outputs are not well-calibrated",
+    "risk_warning": "Rank-averaging optimizes ordering (AUC-like metrics) but can hurt probability calibration (logloss/Brier); TTA increases inference cost linearly with number of transforms",
+    "expected_improvement": "0.5-3% AUC improvement",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "pytorch_cnn",
+        "vit",
+        "efficientnet"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Run multiple label-preserving transforms at inference to reduce variance, then convert each fold/model's outputs to ranks (percentiles) before averaging to reduce calibration mismatch."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "logloss"
+      ],
+      "trade_off_description": "May worsen logloss due to loss of absolute probability calibration.",
+      "expected_improvement": "0.5-3% AUC via reduced variance and better ensemble robustness"
+    },
+    "code_stages": [
+      "validation",
+      "inference",
+      "post_processing",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "robust",
+      "inference_heavy",
+      "auc_focused"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "torch"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nimport torch\n\n@torch.no_grad()\ndef predict_with_tta(model, loader, tta_fns, device):\n    model.eval()\n    preds = []\n    for x in loader:\n        x = x.to(device)\n        p = 0.0\n        for t in tta_fns:\n            logits = model(t(x))\n            p = p + torch.softmax(logits, dim=1)\n        p = p / len(tta_fns)\n        preds.append(p.cpu().numpy())\n    return np.concatenate(preds, axis=0)\n\ndef rank_percentile(vec):\n    return pd.Series(vec).rank(pct=True).to_numpy()\n\ndef ensemble_folds_rank_avg(fold_pred_list):\n    ranked = [rank_percentile(p) for p in fold_pred_list]\n    return np.mean(np.stack(ranked, axis=0), axis=0)\n",
+    "usage_example": "final_pred = ensemble_folds_rank_avg([pred_fold1, pred_fold2, pred_fold3, pred_fold4, pred_fold5])",
+    "integration_notes": "Fits in inference and ensemble stages: after training and checkpoint selection per fold, run fold-wise inference with strong TTA, then perform post-processing by converting each fold’s prediction vector to percentile ranks, and finally average across folds/models. Optionally validate the approach by applying the same TTA+ranking procedure to out-of-fold predictions before committing to test-time use.",
+    "strategy_description": "At inference time, generate multiple predictions per sample by applying a strong set of deterministic test-time augmentations (e.g., flips/transposes/rotations) and averaging the resulting probabilities. When ensembling across cross-validation folds (or across different model checkpoints), first convert each fold’s predictions to within-fold ranks (percentiles) before averaging; this reduces sensitivity to fold-to-fold calibration shifts and logit scale differences while preserving ordering, which is what rank-based metrics (and many downstream ensemble behaviors) primarily depend on.",
+    "pseudocode": "1. Train K-fold models and save best checkpoint per fold.\n2. Define a deterministic TTA set T (e.g., 8 transforms from flips + transpose/rot90).\n3. For each fold k in 1..K:\n   a. Load model_k.\n   b. For each batch in inference_loader:\n      i. For each transform t in T:\n         - x_t = apply_tta(x, t)\n         - p_t = softmax(model_k(x_t))  # or sigmoid for binary\n      ii. p_batch = mean_t(p_t)\n      iii. Store p_batch for fold k.\n4. (Optional OOF calibration check)\n   a. For each fold k:\n      - Compute oof_pred_k on validation split using the same TTA averaging.\n      - Replace oof_pred_k with rank_percentile(oof_pred_k) within that fold.\n      - Evaluate metric on concatenated OOF.\n5. Final ensemble on test:\n   a. For each fold k:\n      - pred_k = model_k test predictions (after TTA averaging).\n      - pred_k_rank = rank_percentile(pred_k)  # computed across the test set for that fold\n   b. pred_ens = mean_k(pred_k_rank)\n6. Output pred_ens as final prediction (or per-class rank-averaged scores for multiclass).",
+    "key_parameters": {
+      "n_folds": "Number of CV folds/models to ensemble. Typical: 5 or 10; more folds increase compute but often stabilize the ensemble.",
+      "tta_transforms": "Deterministic augmentation set used at inference. Common sets: {identity, H-flip, V-flip, HV-flip} and optionally {transpose/rot90 variants} for 8-way TTA. Use label-preserving transforms only.",
+      "n_tta": "Number of TTA views per sample. Typical: 4–16. Diminishing returns beyond ~8 for many image classifiers.",
+      "aggregation_per_model": "How to combine TTA predictions for one model: mean of probabilities (recommended) or mean of logits then softmax (sometimes slightly different).",
+      "rank_method": "Percentile rank within each fold’s prediction vector. Use average ranking for ties; output in [0,1].",
+      "ensemble_aggregation": "How to combine folds after ranking: simple mean (default) or weighted mean (weights from fold CV).",
+      "per_class_or_target_score": "For multiclass, rank-average either (a) the class-of-interest probability, or (b) each class probability separately if you need a full distribution."
+    },
+    "when_to_use": "Use for image classification (binary or multiclass) when (1) test-time transformations are label-preserving, (2) models trained on different folds have noticeable calibration/scale differences, (3) evaluation depends strongly on ranking (e.g., AUC) or you want more robust ensembling without explicit calibration, and (4) you can afford extra inference compute (n_folds × n_tta). Particularly helpful with small/medium data where fold variance is high or with heavy augmentations/regularization that change calibration.",
+    "when_not_to_use": "Avoid or reduce TTA when transforms can change the label semantics (e.g., text in images, asymmetric medical views, orientation-dependent tasks), when latency/compute is strict, or when the metric depends on calibrated probabilities (e.g., log-loss, Brier score) and you cannot post-calibrate after rank-averaging. Rank averaging can also be less appropriate if you need well-calibrated probabilities for decision thresholds or cost-sensitive operations without an additional calibration step.",
+    "example_impact": "Observed improvement on validation: using per-fold rank normalization increased overall AUC from 0.9567 (raw) to 0.9656 (rank-per-fold). On a subset evaluation, AUC increased from 0.9418 (raw) to 0.9609 (rank-per-fold). (TTA with n_test=8 was used for these OOF predictions.)"
+  },
+  "source": {
+    "notebook_id": "11252594",
+    "notebook_title": "1st Place Soluiton Code (small ver.)",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/haqishen_1st-place-soluiton-code-small-ver/1st-place-soluiton-code-small-ver.ipynb",
+    "competition": "SIIM-ISIC Melanoma Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:04:06.472701",
+  "version": "3.0"
+}

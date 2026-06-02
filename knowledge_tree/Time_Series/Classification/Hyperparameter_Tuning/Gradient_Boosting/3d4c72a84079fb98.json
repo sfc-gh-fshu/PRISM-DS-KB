@@ -1,0 +1,109 @@
+{
+  "id": "3d4c72a84079fb98",
+  "meta_tags": [
+    "optuna",
+    "cv_objective",
+    "boosted_trees"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Hyperparameter_Tuning",
+    "solution_family": "Gradient_Boosting",
+    "path": "Time_Series/Classification/Hyperparameter_Tuning/Gradient_Boosting"
+  },
+  "preview_card": {
+    "method_name": "Optuna Bayesian HPO with time-series CV objective",
+    "problem_type": "Large hyperparameter spaces where grid search is inefficient and tuning must respect temporal validation",
+    "applicability": "Works well for boosted trees and other models with many interacting hyperparameters; particularly useful when each training run is expensive and you need to find good settings in limited trials.",
+    "risk_warning": "If the CV is mis-specified, HPO will overfit the wrong objective; ensure correct metric computation (use probabilities for AUC); trial counts must match budget; can be compute-intensive.",
+    "expected_improvement": "1-6% AUC/PR-AUC improvement vs. defaults or small manual tuning, depending on baseline strength and noise.",
+    "conditions": {
+      "max_samples": 20000000,
+      "min_samples": 5000,
+      "max_features": null,
+      "min_features": 10,
+      "requires_gpu": false,
+      "estimated_time_factor": 3.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Define an Optuna objective that trains/evaluates across forward-chaining (purged) folds and returns an aggregate score; tune the most sensitive parameters (depth, learning rate, subsample, column sample, regularization, estimators)."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Can overfit the CV procedure and slightly harm precision if optimizing AUC alone; requires careful metric choice.",
+      "expected_improvement": "Typically improves AUC/robustness by finding better bias-variance trade-offs; may improve calibration-dependent metrics if tuned accordingly."
+    },
+    "code_stages": [
+      "hyperparameter_tuning",
+      "validation",
+      "model_definition"
+    ],
+    "quick_tags": [
+      "bayesian_optimization",
+      "efficient_search",
+      "scalable"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scikit-learn",
+      "optuna",
+      "xgboost (or other gradient boosting library)"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.pipeline import Pipeline\nfrom sklearn.impute import SimpleImputer\nfrom sklearn.preprocessing import StandardScaler\nfrom sklearn.metrics import roc_auc_score\nimport optuna\nimport xgboost as xgb\n\ndef tune_with_purged_cv(X_train, y_train, groups, cv_splitter, n_trials=100):\n    def objective(trial):\n        params = {\n            \"n_estimators\": trial.suggest_int(\"n_estimators\", 200, 1500),\n            \"max_depth\": trial.suggest_int(\"max_depth\", 3, 12),\n            \"learning_rate\": trial.suggest_float(\"learning_rate\", 1e-3, 0.3, log=True),\n            \"subsample\": trial.suggest_float(\"subsample\", 0.5, 1.0),\n            \"colsample_bytree\": trial.suggest_float(\"colsample_bytree\", 0.5, 1.0),\n            \"reg_lambda\": trial.suggest_float(\"reg_lambda\", 1e-8, 10.0, log=True),\n        }\n        model = xgb.XGBClassifier(**params, eval_metric=\"auc\")\n        pipe = Pipeline([\n            (\"imputer\", SimpleImputer(strategy=\"mean\")),\n            (\"scaler\", StandardScaler()),\n            (\"model\", model),\n        ])\n        scores = []\n        for tr_idx, va_idx in cv_splitter.split(X_train, y_train, groups=groups):\n            pipe.fit(X_train[tr_idx], y_train[tr_idx])\n            p = pipe.predict_proba(X_train[va_idx])[:, 1]\n            scores.append(roc_auc_score(y_train[va_idx], p))\n        return float(np.mean(scores))\n\n    study = optuna.create_study(direction=\"maximize\")\n    study.optimize(objective, n_trials=n_trials)\n    return study.best_params",
+    "usage_example": "best_params = tune_with_purged_cv(X_train, y_train, groups, cv_splitter, n_trials=200)",
+    "integration_notes": "Use after basic preprocessing decisions are fixed (feature set, target definition, grouping variable) and after defining a leakage-safe time-series CV splitter. Run tuning before training the final production model; then refit the chosen preprocessing+model pipeline on the full training history (or the intended rolling window) using the best hyperparameters. Keep all data transforms inside the per-fold pipeline to avoid leaking validation statistics into training.",
+    "strategy_description": "Use Bayesian hyperparameter optimization (e.g., Optuna) to search a model’s parameter space while evaluating each candidate with leakage-safe, time-aware cross-validation (e.g., purged/grouped rolling splits with an optional temporal gap). This works because Bayesian search allocates trials to promising regions more efficiently than grid/random search, while time-series CV with purging/gaps prevents optimistic bias from temporal leakage. The result is a set of hyperparameters that are tuned against the same validation protocol you will rely on for true generalization.",
+    "pseudocode": "1. Prepare arrays/matrices: X_train, y_train, and time_groups (e.g., timestamps or session/day IDs).\n2. Define a leakage-safe time-series CV splitter:\n   a. Split by groups to keep all samples from the same time group together\n   b. Use forward-chaining (train occurs strictly before validation)\n   c. Add a group_gap between train and validation to reduce leakage from lag/window effects\n   d. Optionally cap max_train_group_size and max_valid_group_size\n3. Define an objective(trial):\n   a. Sample hyperparameters with trial.suggest_* over reasonable ranges\n   b. Build a preprocessing+model pipeline (fit preprocessing inside each fold)\n   c. For each (train_idx, valid_idx) from the purged time-series splitter:\n      i. Fit pipeline on X_train[train_idx], y_train[train_idx]\n      ii. Predict scores/probabilities on X_train[valid_idx]\n      iii. Compute fold_metric (e.g., ROC-AUC)\n      iv. Store fold_metric\n   d. Return aggregate metric across folds (mean/median; optionally penalize high variance)\n4. Run Bayesian optimization for N trials:\n   a. study = create_study(direction='maximize')\n   b. study.optimize(objective, n_trials=N)\n5. Retrieve best_params = study.best_trial.params\n6. Refit final pipeline on the full training set (or a final time-respecting window) using best_params\n7. Use the refit pipeline for inference; keep preprocessing inside the pipeline to avoid leakage.",
+    "key_parameters": {
+      "n_trials": "Number of Bayesian optimization evaluations; typical 50–500 depending on budget and parameter count.",
+      "timeout": "Wall-clock budget for optimization; use when runtime is unpredictable.",
+      "sampler": "Bayesian sampler choice (e.g., TPE); TPE is a strong default for mixed continuous/discrete spaces.",
+      "search_space_ranges": "Bounds for each hyperparameter; keep realistic ranges to reduce wasted trials (e.g., depth 3–12, learning_rate 1e-3–0.3, subsample/colsample 0.5–1.0, regularization 1e-8–10).",
+      "cv_n_splits": "Number of forward-chaining splits; common 3–10. More splits reduce variance but increase runtime.",
+      "group_gap": "Number of time groups between train and validation to mitigate leakage from lagged/windowed features; often 1–20+ depending on feature horizon.",
+      "max_train_group_size": "Caps historical window size for each fold; helps match deployment regime and controls runtime/memory.",
+      "max_valid_group_size": "Controls validation horizon per fold; larger gives stabler estimates but fewer folds/greater compute.",
+      "metric": "Use a proper score for classification (ROC-AUC/PR-AUC/logloss) computed on validation predictions; prefer probabilities over hard labels.",
+      "aggregation": "How to combine fold scores (mean is typical; median is more robust; mean - alpha*std penalizes instability).",
+      "early_stopping": "If supported by the model, use early stopping within each fold (requires a validation set per fold) to speed tuning and reduce overfitting."
+    },
+    "when_to_use": "When data is time-ordered and standard random CV would leak future information; when the model has many interacting hyperparameters (e.g., gradient boosting) and exhaustive grid search is too expensive; when you have enough history to create multiple forward-chaining folds and can afford repeated training runs.",
+    "when_not_to_use": "When the dataset is too small to support multiple time-respecting folds (high variance CV); when time groups are ill-defined or not meaningful; when compute constraints prohibit repeated model fits; when leakage-safe evaluation cannot be defined (e.g., targets depend on future outcomes in a way you cannot purge).",
+    "example_impact": "Not reported in the source notebook (no before/after Optuna CV metric or final score was provided)."
+  },
+  "source": {
+    "notebook_id": "13454583",
+    "notebook_title": "Purged Time Series CV, XGBoost, Optuna 🔪📆",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/marketneutral_purged-time-series-cv-xgboost-optuna/purged-time-series-cv-xgboost-optuna.ipynb",
+    "competition": "Jane Street Market Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Hyperparameter_Tuning",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:14:46.370179",
+  "version": "3.0"
+}

@@ -1,0 +1,104 @@
+{
+  "id": "b8f84c626b8c17eb",
+  "meta_tags": [
+    "rules",
+    "regex",
+    "hybrid_system"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Named_Entity_Recognition",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Other",
+    "path": "NLP/Named_Entity_Recognition/Feature_Engineering/Other"
+  },
+  "preview_card": {
+    "method_name": "Rule-based augmentations for entities with strong lexical patterns",
+    "problem_type": "Model misses rare entities that follow deterministic surface patterns; false negatives dominate for these subtypes",
+    "applicability": "Works well for entity types that can be captured reliably via regex/dictionaries (e.g., emails, URLs, IDs, dates) and when you can robustly align matched character spans back to token indices.",
+    "risk_warning": "Rules can introduce false positives if patterns are too permissive; maintain high precision and add guardrails (boundaries, context checks). Token alignment is easy to get wrong—validate span-to-token mapping carefully.",
+    "expected_improvement": "Targeted recall boost for patterned entities (often 5-30% relative recall on those labels) with minimal overall precision loss if rules are strict",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.05,
+      "compatible_models": [
+        "transformers",
+        "crf",
+        "spacy",
+        "any_sequence_labeler"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Add deterministic detectors for patterned entities and merge them with model outputs; ensure correct mapping from raw-text matches to token indices."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Overly broad rules can reduce precision; keep patterns conservative.",
+      "expected_improvement": "Often improves macro/weighted F1 when patterned entity labels matter; biggest lift comes from recall gains on those labels"
+    },
+    "code_stages": [
+      "post_processing",
+      "feature_engineering"
+    ],
+    "quick_tags": [
+      "high_precision",
+      "pragmatic",
+      "low_compute"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "re",
+      "a tokenizer that provides offsets (e.g., Hugging Face tokenizers)",
+      "optional: spaCy or another tokenizer for rule-match re-tokenization"
+    ],
+    "code_snippet": "import re\n\ndef apply_hybrid_postprocess(tokens, offsets, token_map, text, probs, id2label,\n                             o_threshold=0.98, rules=None, rules_override=True):\n    # 1) model labels with O-gate\n    labels = []\n    for p in probs:  # p: [num_classes]\n        o_prob = float(p[id2label.index('O')]) if hasattr(id2label, 'index') else None\n        argmax = int(p.argmax())\n        if o_prob is not None and o_prob >= o_threshold:\n            labels.append('O')\n        else:\n            labels.append(id2label[argmax])\n\n    # 2) collect model entities (token-level)\n    out = {}\n    for i, lab in enumerate(labels):\n        if lab == 'O':\n            continue\n        # skip unmapped/whitespace positions if token_map provided\n        if token_map is not None and i < len(offsets):\n            s, e = offsets[i]\n            if s == e:\n                continue\n        out[i] = lab\n\n    # 3) apply rule matches -> token indices via offset overlap\n    if rules:\n        for pattern, ent_type in rules:\n            for m in re.finditer(pattern, text):\n                cs, ce = m.span()\n                matched = [ti for ti, (s, e) in enumerate(offsets) if not (e <= cs or s >= ce) and s != e]\n                for k, ti in enumerate(matched):\n                    bio = ('B-' if k == 0 else 'I-') + ent_type\n                    if rules_override or ti not in out:\n                        out[ti] = bio\n\n    return out  # token_index -> label\n",
+    "usage_example": "final_token_labels = apply_hybrid_postprocess(tokens, offsets, token_map, raw_text, token_probs, id2label, rules=[(email_regex,'EMAIL')])",
+    "integration_notes": "Use after model inference and probability calibration/thresholding, but before formatting outputs. Requires access to tokenizer offsets (or a deterministic way to map character spans to token indices). If using ensembling, apply rules after ensembling to avoid repeated work and to ensure consistent conflict resolution.",
+    "strategy_description": "Run a token-level NER model as usual, then apply a secondary high-precision detector (regex/rules/dictionaries) to catch entities the model often misses or confuses. Convert rule matches from raw-text spans back to token indices using an alignment map (offsets/token_map), then merge these rule-based entities with the model’s predictions using a priority scheme (e.g., rules override model for specific entity types). This works because rules can be near-perfect for structured PII patterns (emails/URLs/phones), while the ML model handles ambiguous entities (names/addresses) and context.",
+    "pseudocode": "1. Inputs: tokenized_docs (tokens, offsets, token_map, full_text), model_probs (per-token class probabilities)\n2. Convert model probabilities to labels:\n   a. For each doc: label_pred = argmax(model_probs)\n   b. Optionally enforce an 'O' confidence gate:\n      - if P(O) >= o_threshold: force label='O'\n      - else: pick best non-O label\n3. Extract model-based entities:\n   a. For each doc and each token position:\n      - skip special/padding/whitespace tokens via token_map/offsets\n      - if label not in {O} and not in rule_handled_types: add (doc_id, token_id, label)\n4. Run rule detectors on raw text:\n   a. For each doc:\n      - matches = regex_or_rule_engine(full_text)\n      - for each match_span (char_start, char_end):\n           i. Convert span chars -> token indices:\n              - tokenize matched substring into target_tokens OR\n              - use offsets to find tokens whose char offsets overlap [char_start, char_end)\n          ii. Emit BIO labels across matched token indices\n5. Merge predictions:\n   a. Start with model entity set\n   b. Add rule entities, optionally overriding model labels on overlapping tokens\n   c. Deduplicate by (doc_id, token_id)\n6. Output final token-level predictions in required format",
+    "key_parameters": {
+      "o_threshold": "Confidence gate for predicting 'outside' (O) vs any entity. Higher increases precision (fewer false positives) but may reduce recall. Typical range 0.90–0.995.",
+      "rule_handled_types": "Entity types best handled by rules (e.g., EMAIL/URL/PHONE). Use rules for structured patterns with high precision; keep ML for ambiguous entities.",
+      "merge_policy": "How to resolve conflicts on the same token: 'rules_override', 'model_override', or 'type_priority'. Common: rules_override for structured PII; model for others.",
+      "span_to_token_alignment": "Method to map rule matches back to token indices: 'offset_overlap' (robust) or 're-tokenize_and_find_span' (simple but brittle). Prefer offset_overlap when offsets are available.",
+      "regex_strictness": "Trade precision/recall of patterns. Start strict (avoid false positives), then relax cautiously if recall is low.",
+      "whitespace_handling": "How to treat tokens representing whitespace/special chars. Ensure alignment ignores them to avoid off-by-one token indices."
+    },
+    "when_to_use": "When some entity types have highly regular surface forms (emails, URLs, phone numbers, IDs, dates) and the NER model shows systematic misses or confusions on them. Especially useful under tight precision requirements or when training data is limited/noisy and rules can provide cheap, reliable recall gains.",
+    "when_not_to_use": "Avoid relying on rules when entity patterns are not stable (free-form names, ambiguous short strings) or when the text domain includes many look-alikes that would trigger false positives (e.g., code/log files, synthetic placeholders). Also avoid if you cannot reliably align character spans to token indices (no offsets/token map).",
+    "example_impact": "Reported inference speedup of ~30% to ~200% in the source notebook (primarily from ONNX quantized inference); the hybrid rule+ML post-processing is used to maintain quality with a high 'O' threshold and to recover structured PII via patterns."
+  },
+  "source": {
+    "notebook_id": "54191948",
+    "notebook_title": "📈[0.968 to onnx] 30%-200% speedup PII Inference",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/lavrikovav_0-968-to-onnx-30-200-speedup-pii-inference/0-968-to-onnx-30-200-speedup-pii-inference.ipynb",
+    "competition": "The Learning Agency Lab - PII Data Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Imbalanced_Data",
+    "Noisy_Labels"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:06:20.864109",
+  "version": "3.0"
+}

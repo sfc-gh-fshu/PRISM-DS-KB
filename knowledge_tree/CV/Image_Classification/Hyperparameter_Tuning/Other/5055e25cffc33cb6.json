@@ -1,0 +1,106 @@
+{
+  "id": "5055e25cffc33cb6",
+  "meta_tags": [
+    "dry_run",
+    "profiling",
+    "resource_planning"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Hyperparameter_Tuning",
+    "solution_family": "Other",
+    "path": "CV/Image_Classification/Hyperparameter_Tuning/Other"
+  },
+  "preview_card": {
+    "method_name": "Memory/feasibility scouting via subset + 1-epoch dry runs",
+    "problem_type": "Slow iteration and frequent OOM errors when exploring larger models and input sizes",
+    "applicability": "Useful whenever model feasibility (OOM/timeouts) is uncertain—e.g., when moving from local hardware to a smaller competition GPU, or when scaling resolution/backbone size",
+    "risk_warning": "Subset performance is not representative for accuracy ranking; the goal is feasibility and throughput, not model selection by metric; ensure the subset still exercises the same preprocessing and maximum tensor shapes",
+    "expected_improvement": "Indirect but high leverage: can cut exploration time by 3-10x and prevent wasted training runs",
+    "conditions": {
+      "max_samples": 5000,
+      "min_samples": 50,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.2,
+      "compatible_models": [
+        "pytorch_cnn",
+        "vision_transformer",
+        "timm_models",
+        "fastai_vision_learner"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Run minimal-epoch training/inference on a tiny subset with the same max resolution and augmentations to measure peak memory and runtime before committing."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "iteration_speed"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "fidelity_of_metric_estimates"
+      ],
+      "trade_off_description": "Feasibility scouting does not provide reliable generalization estimates; must validate later on full splits/CV.",
+      "expected_improvement": "Typically enables trying 2-5x more configurations within the same time budget, often leading to better final model choices"
+    },
+    "code_stages": [
+      "hyperparameter_tuning",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "fast",
+      "pragmatic",
+      "scalable"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "gc (Python stdlib)",
+      "a CV training framework (optional, e.g., fastai / pytorch-lightning / timm)"
+    ],
+    "code_snippet": "import gc\nimport torch\n\n@torch.no_grad()\ndef _reset_cuda():\n    gc.collect()\n    if torch.cuda.is_available():\n        torch.cuda.empty_cache()\n        torch.cuda.reset_peak_memory_stats()\n\ndef probe_memory(make_model, make_loader, train_step, cfg, probe_steps=20):\n    _reset_cuda()\n    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')\n    model, optimizer, scaler = make_model(cfg, device)\n    loader = make_loader(cfg)\n\n    model.train()\n    it = iter(loader)\n    for step in range(probe_steps):\n        batch = next(it)\n        train_step(model, optimizer, scaler, batch, cfg)  # does forward/backward; steps optimizer respecting accum\n\n    peak = torch.cuda.max_memory_allocated() if device.type == 'cuda' else 0\n    del model, optimizer, scaler, loader\n    _reset_cuda()\n    return {'cfg': cfg, 'peak_bytes': int(peak)}\n",
+    "usage_example": "result = probe_memory(make_model, make_loader, train_step, cfg={'arch':'X','img_size':224,'batch_size':16,'accum_steps':2,'precision':'fp16'})",
+    "integration_notes": "Fits in the hyperparameter_tuning stage before full training. Use it after defining your preprocessing/transforms and training step (optimizer, precision, loss), but before launching long runs; feed the feasible configurations into the main training_loop and (optionally) ensemble training plan.",
+    "strategy_description": "Run very short training loops (e.g., 10–50 iterations or <1 epoch) on a small data subset to empirically measure peak GPU memory for candidate model architectures, input resolutions, and batch/gradient-accumulation settings. Because activation and optimizer-state memory is primarily driven by model + batch shape (not dataset size), using a tiny subset gives nearly identical memory behavior while being much faster. This quickly maps which configurations fit on the target GPU before committing to full training, reducing trial-and-error OOM failures and wasted time.",
+    "pseudocode": "1. Define candidate configurations:\n   - architectures = [...]\n   - input_sizes = [...]\n   - batch_sizes = [...]\n   - accum_steps = [...]\n   - precision_modes = [fp16/bf16, fp32]\n2. Create a small debug dataset:\n   - sample a small number of training examples (e.g., 1–5% or a fixed N)\n   - build a dataloader with the SAME transforms/preprocessing you plan to use in real training\n3. For each configuration in the grid (optionally coarse-to-fine):\n   a. Clear GPU state (del model, gc.collect, empty_cache)\n   b. Instantiate model with the given architecture\n   c. Set dataloader batch_size = floor(target_effective_batch / accum_steps)\n   d. Enable chosen precision (fp16/bf16 if used in final)\n   e. Run a short loop:\n      - forward + loss + backward for K iterations\n      - if using gradient accumulation, step optimizer every accum_steps\n   f. Record:\n      - peak allocated/reserved GPU memory\n      - runtime per iteration\n      - whether any OOM occurred\n4. If OOM:\n   - increase accum_steps, or reduce batch_size, or reduce input_size, or choose smaller architecture\n   - re-test until stable\n5. Select configurations that:\n   - fit under a safety margin (e.g., <85–95% of GPU memory)\n   - have acceptable throughput\n6. Use the selected configuration(s) for the full training runs / ensembling.",
+    "key_parameters": {
+      "subset_size": "Number/fraction of samples used for probing. Typical: 64–2048 images or 1–5% of data. Must be large enough to avoid dataloader edge-cases but small for speed.",
+      "probe_steps": "How many iterations to run to reach stable peak memory. Typical: 10–50 steps; increase if using heavy augmentations or compilation/warmup effects.",
+      "architecture_candidates": "List of backbones/models to test. Start with a small set; expand after identifying feasible size ranges.",
+      "input_resolution": "Single int or (H,W). Larger resolutions increase activation memory roughly linearly with pixels; test realistic candidates you might use.",
+      "target_effective_batch_size": "Desired effective batch size for optimization. Achieve via batch_size_per_step * accum_steps.",
+      "accum_steps": "Gradient accumulation steps. Typical: 1, 2, 4, 8. Higher reduces memory but slows wall-clock and can change optimization dynamics slightly (esp. with BN).",
+      "precision": "fp16/bf16 vs fp32. Mixed precision often reduces memory substantially; probe with the same precision you will train with.",
+      "optimizer_type": "Some optimizers (e.g., AdamW) require more state memory than SGD; probe with the final optimizer.",
+      "memory_metric": "Use peak allocated/reserved (framework-specific). Track both to understand fragmentation; enforce a safety margin."
+    },
+    "when_to_use": "When training CV models where GPU memory is a constraint and you need to choose between architectures, image resolutions, batch sizes, or mixed precision settings. Especially useful for transfer learning/finetuning, ensembling multiple large models, or deploying the same notebook/code to smaller GPUs than your development machine. Works best when preprocessing and augmentation pipeline is known and you want a fast feasibility map before long experiments.",
+    "when_not_to_use": "Avoid as the sole decision tool when memory is not the bottleneck (e.g., CPU-bound pipelines) or when performance (accuracy) rather than feasibility is the key unknown. Also be cautious if your real training changes memory behavior significantly versus the probe (e.g., different augmentations, different sequence lengths, activation checkpointing enabled later, or additional heads/losses). Not a substitute for validating convergence, stability, or final metric impact.",
+    "example_impact": "Notebook reports that on a ~16GB GPU, increasing gradient accumulation reduced observed GPU memory usage for a short run of the same model/resolution (e.g., ~5GB at accum=1 down to ~4GB at accum=2, and lower at accum=4), enabling larger architectures/resolutions to fit without OOM."
+  },
+  "source": {
+    "notebook_id": "28077898",
+    "notebook_title": "Scaling Up: Road to the Top, Part 3",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/jhoward_scaling-up-road-to-the-top-part-3/scaling-up-road-to-the-top-part-3.ipynb",
+    "competition": "Paddy Doctor: Paddy Disease Classification",
+    "medal": "silver",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Hyperparameter_Tuning",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:08:06.667772",
+  "version": "3.0"
+}

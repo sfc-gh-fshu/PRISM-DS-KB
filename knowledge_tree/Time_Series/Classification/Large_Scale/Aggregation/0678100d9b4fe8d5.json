@@ -1,0 +1,108 @@
+{
+  "id": "0678100d9b4fe8d5",
+  "meta_tags": [
+    "windowing",
+    "aggregation",
+    "variable_length"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Aggregation",
+    "path": "Time_Series/Classification/Large_Scale/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Chunked/sliding-window inference + aggregation",
+    "problem_type": "Variable-length time-series classification when the model expects fixed-size inputs",
+    "applicability": "Works well when raw examples are long sequences (audio, sensor streams, logs) but the classifier is trained on fixed-size windows; especially useful when you need localized detection or per-time-slice predictions",
+    "risk_warning": "Window size/stride choices can cause missed events (too large stride) or excessive compute (too small stride); aggregation choice can bias toward frequent classes; boundary effects can hurt if events occur at window edges",
+    "expected_improvement": "1-5% absolute improvement in F1/mAP versus single-crop (single-window) inference on long sequences",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.5,
+      "compatible_models": [
+        "cnn",
+        "transformer",
+        "rnn",
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use when instances are longer than the model context window; split into fixed-length segments, run inference per segment, then aggregate/emit per-segment outputs."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "More segments can increase false positives unless post-processing/thresholding is tuned",
+      "expected_improvement": "Improves recall on short/rare events by increasing coverage of the sequence"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "robust",
+      "sequence"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "torchaudio or librosa (for audio/time-series resampling + features)",
+      "soundfile (optional, for audio I/O)"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\n\n@torch.no_grad()\ndef sliding_window_infer(x, model, featurize, sr, win_s, step_s,\n                        activation=torch.sigmoid,\n                        agg=None, thresh=None):\n    win = int(win_s * sr); step = int(step_s * sr)\n    probs = []\n    for end in range(win, len(x) + step, step):\n        start = max(0, end - win)\n        seg = x[start:start + win]\n        if len(seg) < win:\n            break  # or pad to win\n        feat = featurize(seg)                  # -> tensor [C,H,W] or [T,F]\n        p = activation(model(feat.unsqueeze(0))).squeeze(0)\n        probs.append(p.cpu())\n    probs = torch.stack(probs) if probs else torch.empty((0,))\n    if agg == \"mean\" and len(probs):\n        probs = probs.mean(0)\n    elif agg == \"max\" and len(probs):\n        probs = probs.max(0).values\n    if thresh is not None and probs.numel():\n        return (probs > thresh).nonzero().flatten().tolist(), probs\n    return probs",
+    "usage_example": "probas = sliding_window_infer(x, model, featurize, sr=target_sr, win_s=5.0, step_s=5.0, activation=torch.sigmoid, agg=None)",
+    "integration_notes": "Data preprocessing: resample/normalize raw sequences and define a feature extractor consistent with training. Inference: segment each sequence into fixed-length windows, run the model per window (batched if possible), then aggregate if a clip-level output is required. Post-processing: apply thresholds/top-k and map window indices to timestamps or output rows, then format predictions for downstream evaluation/consumption.",
+    "strategy_description": "Sliding-window inference converts a variable-length time series (e.g., audio) into multiple fixed-length segments, runs the model on each segment, and aggregates segment-level predictions into an output aligned to time (or a single clip-level output). This works because many models require fixed-size inputs, and segmentation ensures every part of a long recording is evaluated while keeping compute/memory bounded. Overlapping or stepped windows let you trade off temporal resolution, robustness, and speed, and aggregation stabilizes predictions across noisy segments.",
+    "pseudocode": "1. Define window_length_seconds and step_seconds (<= window_length_seconds).\n2. For each input sequence x (variable length):\n   a. If sampling rates differ, resample x to target_sr.\n   b. Compute window_length = window_length_seconds * target_sr and step = step_seconds * target_sr.\n   c. Initialize segments = [].\n   d. For end in range(window_length, len(x) + step, step):\n        start = max(0, end - window_length)\n        segment = x[start : start + window_length]\n        If len(segment) < window_length: break or pad/crop according to policy\n        segments.append(segment)\n   e. For each segment:\n        features = featurize(segment)  # e.g., spectrogram -> normalized tensor\n        logits = model(features)\n        probas = activation(logits)     # sigmoid for multilabel, softmax for multiclass\n        store segment_probas\n   f. Aggregate segment_probas:\n        - If per-window outputs needed: keep as-is (optionally threshold).\n        - If single output needed: aggregate across windows (mean/max/attention/majority vote).\n   g. Post-process:\n        - Apply threshold/top-k rules to convert probabilities into labels.\n        - If producing time-aligned rows, map each window index to a timestamp based on step_seconds.\n3. Return aggregated predictions for all inputs.",
+    "key_parameters": {
+      "window_length_seconds": "Fixed input duration per segment; choose to match model training context (common: 1–10s for audio; longer captures more context but increases compute).",
+      "step_seconds": "Stride between successive windows; smaller => more overlap and smoother/robust outputs, larger => faster inference (typical: window/2 to window).",
+      "pad_or_drop_policy": "How to handle last partial window: 'drop' (fast, avoids artifacts) or 'pad' (covers full recording, may add silence).",
+      "target_sample_rate": "Resampling rate to standardize inputs; must match feature extractor/model expectations.",
+      "feature_extractor_params": "E.g., FFT size, hop length, mel bins, frequency range; must be consistent with training.",
+      "aggregation_method": "How to combine window predictions: 'mean' (stable), 'max' (sensitive to brief events), 'logsumexp' (soft max), or learned pooling.",
+      "activation": "Sigmoid for multi-label, softmax for single-label; must match loss/training.",
+      "decision_rule": "Threshold (e.g., 0.1–0.5) for multi-label or top-k (e.g., k=1–5); optionally class-wise thresholds.",
+      "batch_size": "Number of windows per forward pass; tune for GPU memory/latency."
+    },
+    "when_to_use": "Use when inputs are variable-length sequences but the model expects fixed-size tensors (CNNs/transformers trained on fixed-duration windows). Effective when events of interest can occur anywhere in a long recording and you need either time-localized predictions or robust clip-level predictions via aggregation. Especially useful at large scale where full-sequence processing is infeasible due to memory/latency constraints.",
+    "when_not_to_use": "Avoid when the model natively supports variable-length inputs efficiently (e.g., some RNNs/streaming transformers) or when the target depends on global structure spanning far longer than the chosen window (e.g., long-term trends) unless you use longer windows or hierarchical aggregation. Also less helpful if windowing breaks essential temporal continuity and overlap/aggregation cannot recover it.",
+    "example_impact": "Not reported in the source notebook (no before/after quantitative comparison for this technique)."
+  },
+  "source": {
+    "notebook_id": "16293106",
+    "notebook_title": "Clean Fast & Simple Bird Identifier [Inference]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/kneroma_clean-fast-simple-bird-identifier-inference/clean-fast-simple-bird-identifier-inference.ipynb",
+    "competition": "BirdCLEF 2021 - Birdcall Identification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:56:31.717805",
+  "version": "3.0"
+}

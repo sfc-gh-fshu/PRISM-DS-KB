@@ -1,0 +1,115 @@
+{
+  "id": "ea5407a415445082",
+  "meta_tags": [
+    "faiss",
+    "nearest_neighbor",
+    "open_set",
+    "threshold"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Ranking",
+    "challenge": "Large_Scale",
+    "solution_family": "Threshold_Tuning",
+    "path": "CV/Ranking/Large_Scale/Threshold_Tuning"
+  },
+  "preview_card": {
+    "method_name": "Embedding retrieval with FAISS + validation-calibrated unknown threshold",
+    "problem_type": "Large-scale identification where test items may belong to unseen classes (open-set) and predictions require ranked lists (top-k)",
+    "applicability": "Works when you can represent samples as fixed-length embeddings, compute similarity (cosine/IP) efficiently, and the evaluation expects top-k labels; particularly useful when a 'none-of-the-above' / 'unknown' option exists",
+    "risk_warning": "Thresholds can overfit to a single split; similarity distributions may shift between validation and test; requires careful L2 normalization and consistent similarity metric; ANN indices add engineering complexity and GPU/CPU memory considerations",
+    "expected_improvement": "1-8% relative improvement in map@k/top-k by better ranking and calibrated unknown handling",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 5000,
+      "max_features": 4096,
+      "min_features": 64,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow",
+        "timm",
+        "faiss"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use when you need scalable nearest-neighbor retrieval and/or open-set decisioning from embedding similarities."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map@k",
+        "recall@k"
+      ],
+      "secondary_metrics": [
+        "top_k_accuracy"
+      ],
+      "trade_off_metrics": [
+        "latency",
+        "memory"
+      ],
+      "trade_off_description": "Improves ranking/open-set handling at the cost of heavier inference and potential threshold brittleness.",
+      "expected_improvement": "Better calibrated 'unknown' insertion can yield 2-10% relative gains on ranking metrics when unseen classes exist"
+    },
+    "code_stages": [
+      "validation",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "ann_search",
+      "calibration"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "faiss",
+      "torch"
+    ],
+    "code_snippet": "import numpy as np\nimport faiss\n\ndef l2_normalize(x, eps=1e-12):\n    return x / (np.linalg.norm(x, axis=1, keepdims=True) + eps)\n\ndef ann_rank_with_unknown(gallery_vecs, gallery_labels, query_vecs, top_k=50, top_n=5, th=0.3):\n    G = l2_normalize(gallery_vecs.astype('float32'))\n    Q = l2_normalize(query_vecs.astype('float32'))\n    index = faiss.IndexFlatIP(G.shape[1])\n    index.add(G)\n    scores, idx = index.search(Q, top_k)\n\n    out = []\n    for i in range(len(Q)):\n        # aggregate max score per label\n        best = {}\n        for s, j in zip(scores[i], idx[i]):\n            lab = gallery_labels[j]\n            best[lab] = max(best.get(lab, -1e9), float(s))\n        ranked = sorted(best.items(), key=lambda x: x[1], reverse=True)\n        labs = [lab for lab, _ in ranked]\n        best_score = ranked[0][1] if ranked else -1e9\n        if best_score < th:\n            preds = ['unknown'] + labs\n        else:\n            preds = [labs[0], 'unknown'] + labs[1:]\n        out.append(preds[:top_n])\n    return out\n",
+    "usage_example": "preds = ann_rank_with_unknown(gallery_vecs, gallery_labels, query_vecs, top_k=100, top_n=5, th=best_threshold)",
+    "integration_notes": "Fits after you have a trained embedding model. In validation, compute embeddings and tune the unknown threshold using the same retrieval+aggregation logic you will use at inference. In inference, embed all gallery items once, build the ANN index, embed queries, retrieve top-k, apply thresholded ranking, then format predictions for downstream evaluation or submission.",
+    "strategy_description": "Train or load an embedding model, then perform two-stage inference: (1) compute L2-normalized embeddings for the database (known classes) and queries, and retrieve top-k nearest neighbors via approximate nearest neighbor (ANN) search for scalability; (2) convert neighbor similarities into ranked label predictions and tune a novelty/unknown threshold on a validation split to decide when to insert an \"unknown\" label. This works because metric-learning embeddings make same-identity items cluster in cosine space, and ANN enables fast top-k retrieval over large galleries while the threshold calibrates open-set behavior.",
+    "pseudocode": "1. Split labeled data into train/validation folds (or train/val split) ensuring identities are stratified if possible.\n2. Train an embedding model with a metric-learning objective (e.g., ArcFace/contrastive/triplet) OR load a pretrained embedding checkpoint.\n3. For each stage in {train_gallery, val_queries, test_queries}:\n   a. Run model in inference mode to produce embeddings for all samples in the stage\n   b. L2-normalize embeddings so dot-product equals cosine similarity\n4. Build ANN index over gallery embeddings:\n   a. Choose index type (exact for small N, IVF/HNSW/PQ for large N)\n   b. Add gallery vectors to the index\n5. Retrieve neighbors:\n   a. For each query embedding, search ANN index for top_k neighbors\n   b. Obtain neighbor similarities (scores) and neighbor ids (indices)\n6. Aggregate neighbor results into per-query candidate labels:\n   a. Map neighbor indices -> gallery labels\n   b. For each query and each label, keep the maximum similarity among that label's retrieved neighbors\n   c. Sort labels by aggregated similarity descending\n7. Tune novelty threshold on validation:\n   a. For each candidate threshold t in grid (or optimize continuously):\n      i. For each validation query, if best_similarity < t then rank \"unknown\" first else rank best_label first\n      ii. Fill remaining slots with next-best labels to reach required top-N\n      iii. Compute ranking metric (e.g., MAP@K) on validation\n   b. Select threshold maximizing validation metric (optionally use class-prior weighting for unknown frequency)\n8. Final inference:\n   a. Merge gallery embeddings to include validation gallery if desired\n   b. Rebuild ANN index on full gallery\n   c. Retrieve top_k for test queries\n   d. Convert to ranked predictions using the selected threshold\n9. Post-processing (optional):\n   a. Ensure each query has exactly top_N predictions\n   b. Apply tie-breaking, deduping, or backoff rules if some queries are missing results",
+    "key_parameters": {
+      "embedding_dim": "Dimensionality of the embedding vector. Common: 128–1024; higher can improve accuracy but increases memory/latency.",
+      "normalization": "L2-normalize embeddings before similarity search. Typically required for cosine similarity with inner product index.",
+      "similarity_metric": "Cosine similarity (via inner product on normalized vectors) is common; L2 distance also works if consistent with training.",
+      "index_type": "FAISS IndexFlatIP (exact), IVF (IndexIVFFlat), HNSW, or PQ/IVFPQ. Choose based on gallery size and latency constraints.",
+      "top_k_retrieval": "Number of neighbors retrieved per query before aggregation. Typical: 20–200; larger improves recall but costs time.",
+      "label_aggregation": "How to convert neighbor scores to per-label score (max similarity, mean of top-m, sum with decay). Max is simple and strong.",
+      "unknown_threshold": "Similarity cutoff to decide whether to place 'unknown' ahead of best known label. Tune on validation; typical range 0.0–0.8 for cosine, depending on model.",
+      "threshold_search": "Grid search step size (e.g., 0.01–0.05) or use percentile-based candidates to speed up tuning.",
+      "open_set_prior_weighting": "If unknown prevalence differs between validation and deployment, weight the validation metric by assumed unknown prior.",
+      "top_N_output": "Number of final ranked labels required (e.g., top-5). Ensure post-processing always outputs exactly N labels."
+    },
+    "when_to_use": "Use when you need scalable top-k ranking over many classes/identities (high-cardinality classification) and can represent items with embeddings (images, text, audio, products). Especially effective when exact softmax over all classes is expensive or when you expect new/previously unseen classes at inference time (open-set recognition).",
+    "when_not_to_use": "Avoid when classes are few and closed-set (standard classification with no unknowns), when embeddings are not meaningful (no metric-learning signal), or when gallery/query distributions drift heavily such that similarity scores are not calibratable. Also less useful if latency is not an issue and exact exhaustive scoring is simpler.",
+    "example_impact": "Public leaderboard improved from 0.656 to 0.701 after switching to a stronger backbone and this FAISS + thresholded retrieval pipeline (reported scores: 0.656 -> 0.701)."
+  },
+  "source": {
+    "notebook_id": "25155590",
+    "notebook_title": "🐋🐬 PyTorch ⚡ BackFin ConvNeXt ArcFace",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/clemchris_pytorch-backfin-convnext-arcface/pytorch-backfin-convnext-arcface.ipynb",
+    "competition": "Happywhale - Whale and Dolphin Identification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "High_Cardinality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:08:11.790576",
+  "version": "3.0"
+}

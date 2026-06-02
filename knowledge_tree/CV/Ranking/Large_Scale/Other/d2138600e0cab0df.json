@@ -1,0 +1,113 @@
+{
+  "id": "d2138600e0cab0df",
+  "meta_tags": [
+    "coarse_to_fine",
+    "retrieval_then_verify",
+    "candidate_generation"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Ranking",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Ranking/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Coarse-to-fine candidate shortlisting before expensive pairwise matching",
+    "problem_type": "Quadratic explosion of pairwise comparisons when matching many images/documents/items",
+    "applicability": "Works when you can compute a cheap global embedding per item (image/text/audio) to retrieve a small candidate set, and then apply an expensive but accurate pairwise method on that set",
+    "risk_warning": "If the shortlisting is too strict, true matches are missed and downstream geometry/graph building fails; embeddings may be domain-shifted; requires careful recall vs. compute trade-off",
+    "expected_improvement": "10-100x reduction in compute with similar accuracy; often 1-5% end-metric gain from enabling deeper downstream verification under the same time budget",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 50,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a fast global descriptor (or other cheap signature) to retrieve top-K candidates per item, then run the expensive verification/matching only within those candidates."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Aggressive pruning can reduce recall (and thus downstream robustness); you may need to increase top-K/min_pairs to recover recall",
+      "expected_improvement": "Often improves overall system metric by allowing stronger downstream verification within the same runtime budget"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "fast",
+      "compute_saving"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "opencv-python",
+      "Pillow",
+      "timm (or any global descriptor model library)",
+      "kornia (optional, for local features and matchers)",
+      "h5py (optional, for feature caching)",
+      "pycolmap (optional, for geometric verification / SfM)"
+    ],
+    "code_snippet": "def two_stage_pairs(image_paths, embed_fn, topK=20, dist_th=None, exhaustive_if_small=20):\n    n = len(image_paths)\n    if n <= exhaustive_if_small:\n        return {(i, j) for i in range(n) for j in range(i+1, n)}\n\n    G = [embed_fn(p) for p in image_paths]  # each is (D,) L2-normalized\n    # naive exact search; replace with ANN for scale\n    import numpy as np\n    Gm = np.stack(G)  # (n, D)\n    # cosine distance for L2-normalized vectors\n    D = 1.0 - (Gm @ Gm.T)  # (n, n)\n\n    pairs = set()\n    for i in range(n):\n        order = np.argsort(D[i])\n        cand = [j for j in order[1:topK+1]]\n        if dist_th is not None:\n            cand = [j for j in cand if D[i, j] <= dist_th] or [j for j in order[1:topK+1]]\n        for j in cand:\n            a, b = (i, j) if i < j else (j, i)\n            pairs.add((a, b))\n    return pairs",
+    "usage_example": "pairs = two_stage_pairs(image_paths, embed_fn=compute_global_embedding, topK=50, dist_th=0.4)",
+    "integration_notes": "Fits in inference/post-processing for large-scale matching: run after image loading and (optional) preprocessing, before any expensive pairwise local matching. The output shortlist pairs then gates local feature matching and subsequent geometric verification/SfM.",
+    "strategy_description": "Use a two-stage image matching pipeline to reduce quadratic pairwise costs. First compute a global descriptor per image and use fast similarity search to shortlist likely overlapping image pairs (retrieval). Then run expensive local feature matching and geometric verification only on the shortlisted pairs, which preserves most true matches while drastically cutting runtime and memory compared to exhaustive local matching.",
+    "pseudocode": "Inputs: image_paths\nOutputs: verified_pairs (optionally with relative geometry), or matches for SfM\n\n1. Global retrieval (shortlisting)\n   a. Load a pretrained global descriptor model (CNN/ViT) and preprocessing.\n   b. For each image in image_paths:\n        - Read image\n        - Compute global embedding g_i\n        - L2-normalize g_i\n   c. Build an index over {g_i} (exact matrix, FAISS, ANN, etc.).\n   d. For each image i:\n        - Retrieve candidate set C_i using either:\n            i) topK nearest neighbors, or\n           ii) distance/score threshold, with fallback to topK if too few\n        - Add undirected pairs (i, j) for all j in C_i, i!=j\n   e. Deduplicate pairs across all i to obtain shortlist_pairs.\n\n2. Local feature extraction (optional cache)\n   a. Choose local feature pipeline (detector+descriptor or dense matcher).\n   b. For each image:\n        - Optionally resize (keep aspect) to a target scale\n        - Extract keypoints and descriptors (or prepare for dense matching)\n        - Store to disk/cache for reuse\n\n3. Local matching on shortlist\n   For each (i, j) in shortlist_pairs:\n     a. Load/calc features for image i and j\n     b. Match descriptors (mutual NN, ratio test, or learned matcher)\n     c. Optionally enforce mutual consistency / unique matches\n     d. If number of matches < min_matches: skip\n     e. Geometric verification (RANSAC on F/E/H) to filter outliers\n     f. If inliers >= min_inliers: keep pair and store inlier matches/geometry\n\n4. Downstream (optional)\n   - Feed verified matches into structure-from-motion / pose graph / retrieval reranking.",
+    "key_parameters": {
+      "global_model": "Backbone used for global descriptors (e.g., ViT/ConvNeXt/EfficientNet/NetVLAD-style). Choose based on domain similarity; stronger models improve recall but cost more compute.",
+      "embedding_normalization": "Typically L2 normalization; improves distance comparability for cosine/L2 search.",
+      "similarity_metric": "Cosine similarity or L2 distance; keep consistent with normalization (cosine with L2-normalized embeddings is common).",
+      "shortlist_topK": "Minimum candidates per image when thresholding yields too few. Typical range: 10–100 depending on scene complexity and image count.",
+      "shortlist_threshold": "Similarity/distance cutoff to keep only confident candidates; tune for higher precision (stricter) vs recall (looser). Use with topK fallback.",
+      "exhaustive_if_small_N": "If number of images is small, do exhaustive pairing. Typical threshold: 10–50 images.",
+      "local_feature_type": "Sparse (SIFT/SuperPoint/KeyNet+HardNet/DISK) vs dense (LoFTR). Dense is robust for texture-poor overlap but heavier per pair.",
+      "resize_target": "Resize small edge or max size for local extraction/matching to balance speed vs accuracy. Typical small-edge: 480–800.",
+      "matcher": "Matching rule (mutual NN, ratio test, learned matcher, AdaLAM). Affects precision/recall and robustness to viewpoint changes.",
+      "mutual_filtering": "Enforce mutual nearest neighbors / uniqueness to reduce many-to-one matches; usually improves geometric verification stability.",
+      "min_matches": "Minimum raw matches required to attempt/keep a pair. Typical: 10–50 depending on feature density.",
+      "ransac_model": "Fundamental/essential/homography depending on camera model and scene planarity.",
+      "ransac_iters_and_threshold": "Controls robustness vs runtime; increase for harder scenes, lower for speed. Threshold in pixels depends on image scale."
+    },
+    "when_to_use": "When the number of images is large enough that exhaustive pairwise local matching is too slow (O(N^2) pairs), and when global descriptors can reasonably cluster images with overlap (e.g., multi-view capture, landmarks, indoor scans). Especially effective if you need downstream geometry (SfM/pose estimation) and local matching is the main bottleneck.",
+    "when_not_to_use": "Avoid when global retrieval is unreliable (very repetitive textures, extreme appearance changes, or domains where embeddings are poorly aligned), or when N is already small enough that exhaustive local matching is feasible. Also less helpful if you already have externally provided candidate pairs, or if downstream requires guaranteed recall of all overlaps (shortlisting may drop true pairs).",
+    "example_impact": "Not reported in the source notebook; it prints timing per stage but does not provide a before/after metric or comparison against exhaustive local matching."
+  },
+  "source": {
+    "notebook_id": "37133619",
+    "notebook_title": "imc-2023-submission-example",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/eduardtrulls_imc-2023-submission-example/imc-2023-submission-example.ipynb",
+    "competition": "Image Matching Challenge 2023",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:09:46.240646",
+  "version": "3.0"
+}

@@ -1,0 +1,110 @@
+{
+  "id": "9154e5ebd4727a22",
+  "meta_tags": [
+    "tta",
+    "wbf",
+    "box_fusion"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Object_Detection",
+    "challenge": "Ensemble",
+    "solution_family": "Ensemble_Tricks",
+    "path": "CV/Object_Detection/Ensemble/Ensemble_Tricks"
+  },
+  "preview_card": {
+    "method_name": "TTA + Weighted Boxes Fusion for robust box aggregation",
+    "problem_type": "Noisy and unstable bounding box predictions across augmentations/models in object detection",
+    "applicability": "Works well when predictions from multiple augmentations (flip/rotate/scale) or multiple checkpoints/models are available; especially helpful for dense scenes or when NMS is too aggressive and drops true positives.",
+    "risk_warning": "Extra inference cost; requires correct geometric de-augmentation of boxes; if model outputs are poorly calibrated, fusion can merge false positives into confident boxes unless score thresholds and IoU fusion parameters are tuned.",
+    "expected_improvement": "0.5-3% mAP improvement versus single-pass inference, often higher when combined with pseudo-labeling",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 3.0,
+      "compatible_models": [
+        "yolo",
+        "faster_rcnn",
+        "retinanet",
+        "efficientdet",
+        "detr"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use multiple augmented inference passes and/or multiple models, map boxes back to the original image coordinates, then fuse overlapping boxes using WBF."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Inference time increases roughly linearly with number of TTA passes/models.",
+      "expected_improvement": "Improves mAP primarily by increasing recall and stabilizing localization across augmentations"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "robust",
+      "high_precision",
+      "inference_heavy"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "opencv-python (optional, for image transforms)",
+      "torch or tensorflow or mxnet (any DL framework for the detector)",
+      "ensemble-boxes (Weighted Boxes Fusion implementation)"
+    ],
+    "code_snippet": "def tta_wbf_predict(image, model_list, tta_set, wbf_fn, iou_thr=0.55, skip_thr=0.05, score_thr=0.1):\n    H, W = image.shape[:2]\n    all_boxes, all_scores, all_classes = [], [], []\n\n    for tta in tta_set:\n        img_aug, meta = tta.apply(image)\n        for model in model_list:\n            boxes, scores, classes = model.predict(img_aug)  # boxes in xyxy (pixels)\n            boxes = tta.invert_boxes(boxes, meta)\n            boxes = clip_boxes(boxes, W, H)\n            boxes_n = boxes.copy().astype(float)\n            boxes_n[:, [0, 2]] /= max(W - 1, 1)\n            boxes_n[:, [1, 3]] /= max(H - 1, 1)\n            keep = scores >= skip_thr\n            all_boxes.append(boxes_n[keep].tolist())\n            all_scores.append(scores[keep].tolist())\n            all_classes.append(classes[keep].tolist())\n\n    fb, fs, fc = wbf_fn(all_boxes, all_scores, all_classes, iou_thr=iou_thr, skip_box_thr=skip_thr)\n    fb = np.array(fb)\n    fb[:, [0, 2]] *= max(W - 1, 1)\n    fb[:, [1, 3]] *= max(H - 1, 1)\n    keep = np.array(fs) >= score_thr\n    return fb[keep], np.array(fs)[keep], np.array(fc)[keep]\n",
+    "usage_example": "boxes, scores, classes = tta_wbf_predict(image, model_list, tta_set, weighted_boxes_fusion)",
+    "integration_notes": "Fits in the inference and post-processing stages. Apply after model forward-pass outputs but before final formatting/export. For pseudo-labeling, run this on unlabeled images to generate higher-precision labels, then feed those labels into the training data loader for self-training/finetuning; optionally repeat in multiple rounds.",
+    "strategy_description": "Run inference multiple times per image using strong test-time augmentation (TTA) such as flips and rotations, then merge the resulting bounding boxes across augmentations (and optionally across multiple models) using box-level ensembling like Weighted Boxes Fusion (WBF). This reduces variance from a single forward pass, stabilizes localization by combining consistent boxes, and can produce higher-quality pseudo-labels and final predictions. The fused predictions are typically cleaner (fewer duplicates) and better calibrated than raw NMS outputs from any single augmented view.",
+    "pseudocode": "1. Define a set of deterministic or stochastic TTA transforms for inference (e.g., hflip, vflip, rotations, scale/resize jitter).\n2. For each image in inference_set:\n   a. Initialize lists: all_boxes, all_scores, all_classes.\n   b. For each tta_transform in TTA_SET (or for N random TTA trials):\n      i. x_aug, meta = apply_tta(image, tta_transform)\n      ii. For each model in model_list:\n          - pred_boxes, pred_scores, pred_classes = model.predict(x_aug)\n          - pred_boxes = map_boxes_back(pred_boxes, meta)   # inverse transform\n          - pred_boxes = clip_to_image(pred_boxes)\n          - pred_boxes_norm = normalize_boxes(pred_boxes, image_width, image_height)  # to [0,1]\n          - Append per-model/per-tta predictions to all_boxes/all_scores/all_classes\n   c. fused_boxes_norm, fused_scores, fused_classes = WBF(all_boxes, all_scores, all_classes,\n                                                         iou_thr=..., skip_box_thr=..., conf_type=...)\n   d. fused_boxes = denormalize_boxes(fused_boxes_norm, image_width, image_height)\n   e. Filter fused predictions by score_threshold and valid_class_ids\n   f. If generating pseudo-labels:\n        - Save fused predictions as labels for this image\n      Else:\n        - Save fused predictions as final output\n3. (Optional) Multi-round pseudo-labeling:\n   a. Train/finetune detector on pseudo-labeled set (often mixed with labeled data)\n   b. Re-run steps (1)-(2) with updated model to refresh pseudo-labels\n   c. Repeat for R rounds until validation plateaus",
+    "key_parameters": {
+      "tta_transforms": "Choice/strength of augmentations at inference. Common: horizontal/vertical flip, 90-degree rotations, multi-scale resize. Stronger TTA can help but increases compute and risks artifacts; start with flips + rotations.",
+      "tta_trials (N)": "Number of stochastic TTA samples per image (if using random flips/rotations). Typical: 4–16. More improves stability but increases latency linearly.",
+      "model_list": "Set of independently trained models/checkpoints to ensemble. 1–5 models is common; diversity (different seeds/backbones/training schedules) helps more than more of the same.",
+      "wbf_iou_thr": "IoU threshold for grouping boxes in WBF. Typical 0.45–0.70. Higher merges only near-identical boxes (preserves distinct instances); lower merges more aggressively (risk over-merging crowded objects).",
+      "wbf_skip_box_thr": "Minimum score for a box to be considered by WBF. Typical 0.0–0.2. Set higher to reduce noise in pseudo-labels.",
+      "score_threshold_final": "Post-fusion score filter for outputs/pseudo-labels. Typical 0.05–0.3 depending on detector calibration; pseudo-labeling usually uses a higher threshold than final inference to reduce label noise.",
+      "conf_type": "How WBF computes fused confidence (e.g., average, max, box_and_model_avg depending on implementation). Use averaging for calibration; max if you prefer recall.",
+      "weights_per_model": "Optional weights for models in WBF. Use equal weights initially; tune if some models are clearly stronger on validation.",
+      "box_normalization": "Normalize boxes to [0,1] before WBF and denormalize after. Required by most WBF implementations; ensure consistent coordinate convention (xyxy).",
+      "pseudo_label_rounds (R)": "Number of self-training iterations. Typical 1–3; more rounds can accumulate confirmation bias unless strong regularization/augmentation is used."
+    },
+    "when_to_use": "Effective for object detection when predictions are somewhat unstable across small input perturbations (common with single-stage detectors), when you need higher-quality pseudo-labels for unlabeled data, or when you have multiple decent models/checkpoints. Works best when objects are not extremely tiny relative to image size and when localization errors dominate over classification errors.",
+    "when_not_to_use": "Avoid when inference budget/latency is tight (TTA multiplies compute), when the detector is severely miscalibrated or very low quality (WBF can fuse noise into confident false positives), or in very dense scenes with many overlapping instances where aggressive fusion may merge distinct objects unless carefully tuned. Also avoid heavy geometric TTA if your model is not rotation/flip robust and inverse-mapping is error-prone.",
+    "example_impact": "Not reported in the source notebook (no before/after metric deltas were provided)."
+  },
+  "source": {
+    "notebook_id": "9510350",
+    "notebook_title": "global-wheat-detection-pseudo-labaling",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/ufownl_global-wheat-detection-pseudo-labaling/global-wheat-detection-pseudo-labaling.ipynb",
+    "competition": "Global Wheat Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:17:21.723520",
+  "version": "3.0"
+}

@@ -1,0 +1,104 @@
+{
+  "id": "cd5f667f45968d47",
+  "meta_tags": [
+    "sampling",
+    "truncation",
+    "context_compression"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Ranking",
+    "challenge": "Long_Text",
+    "solution_family": "Aggregation",
+    "path": "NLP/Ranking/Long_Text/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Representative snippet sampling for long-context encoding",
+    "problem_type": "Model input exceeds maximum sequence length, but performance depends on capturing information across the whole context",
+    "applicability": "Useful when you have an ordered list/sequence of related texts (steps in a process, conversation turns, sections) and need a fixed-size subset that preserves coverage (start/middle/end) rather than only the first tokens",
+    "risk_warning": "Sampling may miss rare-but-crucial context; consider increasing sample count, stratifying by heuristic importance, or using multiple passes/ensembling if budget allows.",
+    "expected_improvement": "0.5-3% relative improvement over naive head-only truncation",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "transformers",
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Reduce long ordered context to a fixed number of snippets by sampling roughly evenly across the sequence and ensuring boundary coverage (first/last), then truncate each snippet to a small max length."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "ndcg",
+        "map"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Slightly more preprocessing and potential variance from sampling strategy",
+      "expected_improvement": "Improves robustness vs. losing tail information due to truncation"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "simple",
+      "scalable",
+      "token_budgeting"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "transformers",
+      "torch"
+    ],
+    "code_snippet": "def uniform_sample(segments, k):\n    segments = [str(s).replace('\\\\n', '\\n') for s in segments]\n    if k >= len(segments):\n        return segments\n    step = len(segments) / k\n    idx, chosen = 0.0, []\n    while round(idx) < len(segments) and len(chosen) < k:\n        chosen.append(segments[int(round(idx))])\n        idx += step\n    if chosen and chosen[0] != segments[0]:\n        chosen[0] = segments[0]\n    if chosen and chosen[-1] != segments[-1]:\n        chosen[-1] = segments[-1]\n    return chosen\n\ndef build_packed_input(tokenizer, primary_text, context_segments,\n                       max_total_tokens=512, max_primary_tokens=128,\n                       max_num_chunks=16, max_context_tokens=24):\n    ctx = uniform_sample(context_segments, max_num_chunks)\n    p = tokenizer(primary_text, max_length=max_primary_tokens,\n                  truncation=True, padding='max_length')\n    c = tokenizer(ctx, max_length=max_context_tokens,\n                  truncation=True, padding='max_length')\n    ids, mask = list(p['input_ids']), list(p['attention_mask'])\n    for ci, cm in zip(c['input_ids'], c['attention_mask']):\n        ids += ci[:-1]; mask += cm[:-1]\n    ids, mask = ids[:max_total_tokens], mask[:max_total_tokens]\n    pad_id = tokenizer.pad_token_id\n    ids += [pad_id] * (max_total_tokens - len(ids))\n    mask += [0] * (max_total_tokens - len(mask))\n    return ids, mask",
+    "usage_example": "ids, attn_mask = build_packed_input(tokenizer, primary_text, context_segments, max_total_tokens=512)",
+    "integration_notes": "Apply during data preprocessing / feature engineering right before batching: decide which context segments to include, tokenize with per-part budgets, then pack into a single fixed-length sequence for the transformer. This pairs well with downstream ranking/classification heads and can be combined with lightweight numeric features that summarize context composition.",
+    "strategy_description": "Length-aware context sampling builds a compact, representative context window from long documents so the final serialized input fits within a transformer's fixed token budget. It selects a small set of context chunks (e.g., surrounding passages or other related segments) using a spacing policy that preserves both early and late content, then truncates/pads to the model maximum. This works because many long-text ranking/classification tasks benefit from global context signals, but naïvely concatenating everything causes hard truncation that discards important parts; sampling spreads coverage across the whole source.",
+    "pseudocode": "1. Define token budgets:\n   a. max_total_tokens = model_max_length\n   b. max_primary_tokens = budget for the main text/query/candidate\n   c. max_context_tokens_per_chunk and max_num_chunks for extra context\n2. Preprocess text segments:\n   a. Normalize newlines/whitespace\n   b. Optionally clip each raw segment to a character or token cap (to avoid extreme outliers)\n3. For each example with many context segments (segments[]):\n   a. If len(segments) <= max_num_chunks: keep all\n   b. Else sample indices with approximately uniform spacing over [0, len(segments)-1]\n      - Ensure first segment is included\n      - Ensure last segment is included (replace last chosen if needed)\n   c. selected_segments = segments[selected_indices]\n4. Tokenize primary text to max_primary_tokens (truncation + padding as needed)\n5. Tokenize selected_segments with per-chunk truncation to max_context_tokens_per_chunk\n6. Serialize final input:\n   a. ids = primary_input_ids\n   b. For each chunk_ids in context_ids:\n        append chunk_ids excluding the final special token to avoid duplicate separators\n   c. ids = ids[:max_total_tokens]\n   d. pad ids to max_total_tokens\n   e. Build attention_mask with the same serialization and padding\n7. Feed (ids, attention_mask, optional numeric features) into the model and train/infer as usual",
+    "key_parameters": {
+      "max_total_tokens": "Hard cap from the transformer config (commonly 256/512/1024). Must not exceed model limit.",
+      "max_primary_tokens": "Token budget for the main text (query/candidate). Typical 32–256 depending on task; allocate enough to preserve the core semantics.",
+      "max_num_chunks": "How many context segments to include. Typical 4–64; higher improves coverage but increases compute and risk of truncation.",
+      "max_context_tokens_per_chunk": "Per-segment token cap. Typical 8–64; small values give broader coverage, larger values give deeper per-chunk detail.",
+      "sampling_policy": "How to pick segments when too many exist. Recommended: uniform/stride sampling with forced inclusion of first and last; alternatives: random, recency-biased, importance-based.",
+      "segment_char_cap (optional)": "Pre-tokenization clipping to stabilize runtime (e.g., 200–2000 chars). Use if raw segments can be huge.",
+      "special_token_handling": "Whether to drop the final SEP/EOS when concatenating chunks to avoid repeated special tokens; usually drop trailing special token for each appended chunk."
+    },
+    "when_to_use": "Use when inputs are naturally multi-part or long (documents, conversations, notebooks, threads, multi-field records) and a transformer model has a strict max sequence length. Especially helpful for ranking or classification where signals may appear anywhere in the long context and naive truncation would over-focus on the beginning.",
+    "when_not_to_use": "Avoid when the decisive evidence is almost always near a known location (e.g., first sentence only) where simple head truncation is optimal, or when you can use a long-context architecture without truncation. Also less useful if context segments are highly redundant or if uniform sampling would consistently miss rare but crucial segments (in that case, use importance-based retrieval/sampling).",
+    "example_impact": "Not reported in the source notebook."
+  },
+  "source": {
+    "notebook_id": "27348511",
+    "notebook_title": "Stronger baseline with code cells",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/suicaokhoailang_stronger-baseline-with-code-cells/stronger-baseline-with-code-cells.ipynb",
+    "competition": "Google AI4Code – Understand Code in Python Notebooks",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Long_Text",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:02:00.792379",
+  "version": "3.0"
+}

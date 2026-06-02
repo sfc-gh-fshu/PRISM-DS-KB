@@ -1,0 +1,112 @@
+{
+  "id": "0932a851b2a65f1c",
+  "meta_tags": [
+    "bottleneck_autoencoder",
+    "gaussian_noise",
+    "freeze_encoder"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Neural_Network",
+    "path": "Tabular/Classification/Noisy_Labels/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Frozen bottleneck encoder (denoising representation) + MLP head",
+    "problem_type": "Noisy, high-dimensional numeric features where raw inputs are hard for a classifier to use directly",
+    "applicability": "Works well when you have many correlated continuous features, moderate/large sample size, and suspect noise (measurement noise, missingness artifacts, unstable signals). Especially useful when a compact representation can preserve cross-feature structure while filtering noise.",
+    "risk_warning": "Adds training complexity and compute; if the encoder is too expressive it can learn identity mapping (no denoising) or overfit; if frozen too early it may block task-specific adaptation. Needs careful validation to avoid leakage when pretraining on data that should be out-of-fold.",
+    "expected_improvement": "1-5% AUC improvement",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 50000,
+      "max_features": null,
+      "min_features": 20,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "keras_mlp",
+        "pytorch_mlp"
+      ],
+      "incompatible_models": [
+        "pure_linear_model_without_feature_expansion"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Pretrain an encoder with a bottleneck (often with noise injection and reconstruction loss, optionally with an auxiliary supervised loss), freeze it, and feed encoded (and optionally raw) features into a downstream model."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "Typically increases training time and tuning effort; may not help if features are already clean or if tree models dominate.",
+      "expected_improvement": "1-5% AUC improvement"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "model_definition",
+      "training_loop",
+      "validation"
+    ],
+    "quick_tags": [
+      "representation_learning",
+      "denoising",
+      "tabular_nn"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "tensorflow (keras)",
+      "scikit-learn",
+      "keras-tuner (optional)"
+    ],
+    "code_snippet": "import tensorflow as tf\nfrom tensorflow.keras import layers, Model\n\ndef build_supervised_bottleneck_ae(n_features, n_targets, noise_std=0.1, bottleneck=64):\n    x_in = layers.Input((n_features,))\n    h = layers.BatchNormalization()(x_in)\n    h = layers.GaussianNoise(noise_std)(h)\n    h = layers.Dense(bottleneck, activation='relu')(h)\n    x_recon = layers.Dense(n_features, name='recon')(h)\n    y_hat = layers.Dense(n_targets, activation='sigmoid', name='y')(x_recon)\n    ae = Model(x_in, [x_recon, y_hat])\n    ae.compile(optimizer=tf.keras.optimizers.Adam(1e-3),\n               loss={'recon': 'mse', 'y': 'binary_crossentropy'})\n    encoder = Model(x_in, x_recon)  # denoised feature extractor\n    return ae, encoder\n\ndef build_classifier(n_features, n_targets, frozen_encoder):\n    x_in = layers.Input((n_features,))\n    z = frozen_encoder(x_in)\n    h = layers.Concatenate()([x_in, z])\n    h = layers.BatchNormalization()(h)\n    h = layers.Dropout(0.2)(h)\n    h = layers.Dense(128, activation=tf.nn.swish)(h)\n    y_out = layers.Dense(n_targets, activation='sigmoid')(h)\n    clf = Model(x_in, y_out)\n    clf.compile(optimizer=tf.keras.optimizers.Adam(1e-3),\n                loss=tf.keras.losses.BinaryCrossentropy(label_smoothing=0.05),\n                metrics=[tf.keras.metrics.AUC(name='auc')])\n    return clf",
+    "usage_example": "ae, enc = build_supervised_bottleneck_ae(X_train.shape[1], y_train.shape[1]); ae.fit(X_train, (X_train, y_train)); enc.trainable=False; clf = build_classifier(X_train.shape[1], y_train.shape[1], enc)",
+    "integration_notes": "Fits after basic preprocessing (imputation, scaling/normalization). Stage 1 (supervised autoencoder) is a pretraining step before the main classifier training loop; Stage 2 trains the downstream classifier using the frozen encoder as the first module. Works well with cross-validation and optional hyperparameter tuning on the downstream classifier.",
+    "strategy_description": "Pretrain a supervised bottleneck autoencoder that jointly reconstructs the input features (denoising via injected noise) and predicts the target(s). Then freeze the encoder and reuse it inside a downstream classifier as a fixed feature denoiser/regularizer, optionally concatenating encoded features with raw features. This works by forcing the network to learn robust, task-relevant representations that reduce the impact of noisy/missing features and label noise, while preventing downstream overfitting by keeping the encoder fixed.",
+    "pseudocode": "1. Prepare tabular matrix X (n_samples x n_features) and labels y (binary/multilabel).\n2. Split data with leakage-aware CV if needed (e.g., time/group splits), producing folds.\n3. Define supervised bottleneck autoencoder:\n   a. Input -> normalization/batchnorm\n   b. Add GaussianNoise(noise_std) to input\n   c. Bottleneck Dense layer(s) (small width)\n   d. Decoder head: Dense(n_features) producing X_recon\n   e. Supervised head: from decoder output (or bottleneck), small MLP -> sigmoid/softmax producing y_pred\n   f. Train with combined loss: L = mse(X, X_recon) + bce/ce(y, y_pred)\n4. Fit autoencoder on training data with early stopping on validation loss.\n5. Extract encoder mapping (Input -> reconstructed/encoded features, depending on design) and freeze it (encoder.trainable = False).\n6. Define downstream classifier:\n   a. Input X\n   b. Z = frozen_encoder(X)\n   c. Optionally concatenate [X, Z]\n   d. MLP classifier head with batchnorm + dropout + swish/relu\n   e. Compile with classification loss (optionally label smoothing) and AUC/accuracy metrics\n7. (Optional) Hyperparameter search on the downstream classifier using CV folds.\n8. For each fold:\n   a. Train downstream classifier with early stopping on validation metric\n   b. Save fold model\n9. Inference:\n   a. For prediction, average probabilities across fold models (ensemble) and apply threshold if needed.",
+    "key_parameters": {
+      "noise_std": "Stddev of Gaussian noise injected during autoencoder pretraining; typical 0.01–0.2 (higher for noisier features, lower for clean/standardized data).",
+      "bottleneck_width": "Dimensionality of bottleneck representation; common 16–256 depending on n_features and sample size (smaller = stronger regularization).",
+      "reconstruction_loss_weight": "Weight on MSE reconstruction term vs supervised term; start at 1.0, tune within 0.1–10 to balance denoising vs label learning.",
+      "supervised_head_depth": "Depth/width of supervised head inside autoencoder; keep small (1–2 layers) to encourage encoder to carry signal.",
+      "freeze_encoder": "Whether to keep encoder fixed during classifier training; default True for robustness. Consider partial unfreezing for large datasets.",
+      "concat_raw_and_encoded": "If True, concatenate encoder output with raw X; often improves performance when encoder loses some fine-grained info.",
+      "dropout_rate": "Regularization in classifier head; typical 0.0–0.5 (higher with smaller data / more label noise).",
+      "label_smoothing": "For noisy labels, use 0.0–0.1 to reduce overconfidence and improve calibration.",
+      "optimizer_lr": "Learning rate for classifier training; typical 1e-5–1e-2 (use tuning). For any post-fit fine-tune, reduce by 10–100x.",
+      "batch_size": "Large batches can stabilize training for large tabular data; typical 256–8192 depending on hardware and dataset size.",
+      "early_stopping_patience": "Patience for stopping on validation metric/loss; typical 3–10."
+    },
+    "when_to_use": "Use for tabular classification when (a) features are noisy, partially missing, or heavily preprocessed, (b) labels are noisy or weakly defined (benefits from label smoothing + robust representation), (c) you have enough samples to pretrain a neural model, and (d) you want a denoising representation without relying on purely unsupervised autoencoding. Particularly helpful when distribution shift/noise makes raw-feature MLPs unstable.",
+    "when_not_to_use": "Avoid when data is very small (encoder pretraining will overfit), when features are already low-noise and linear models/tree ensembles dominate, when latency/memory constraints forbid a two-stage training setup, or when the task is highly categorical with minimal numeric signal (unless you also use strong categorical embeddings/encoders).",
+    "example_impact": "Not reported in the source notebook (no before/after metric deltas provided)."
+  },
+  "source": {
+    "notebook_id": "13720461",
+    "notebook_title": "Bottleneck encoder + MLP + Keras Tuner 8601c5",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/aimind_bottleneck-encoder-mlp-keras-tuner-8601c5/bottleneck-encoder-mlp-keras-tuner-8601c5.ipynb",
+    "competition": "Jane Street Market Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels",
+    "High_Dimensionality",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:11:36.973068",
+  "version": "3.0"
+}

@@ -1,0 +1,109 @@
+{
+  "id": "2f141149f6b578ef",
+  "meta_tags": [
+    "mixed_precision",
+    "weight_decay_exclusions",
+    "memory_optimization"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Regression",
+    "challenge": "Overfitting",
+    "solution_family": "Neural_Network",
+    "path": "NLP/Regression/Overfitting/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Resource-aware transformer fine-tuning recipe",
+    "problem_type": "Fine-tuning large pretrained models under GPU memory constraints while maintaining optimization stability",
+    "applicability": "Works well when using pretrained transformers on limited hardware: enable AMP to speed up and reduce memory, use gradient checkpointing to fit longer sequences/larger models, and apply weight decay selectively (exclude biases and LayerNorm) for more stable generalization.",
+    "risk_warning": "Gradient checkpointing increases wall-clock time per step; AMP can introduce inf/nan if learning rates are too high (use GradScaler). Differential weight decay requires correct parameter grouping to avoid accidental regularization of normalization parameters.",
+    "expected_improvement": "Often enables 1.2-2.5x larger effective batch/sequence length on same GPU; metric improvements commonly come from reduced OOM and improved generalization (often ~0.5-3% relative).",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "transformers"
+      ],
+      "incompatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "General recipe for fitting large NLP encoders efficiently and robustly on constrained GPUs"
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Checkpointing trades compute time for memory; benefits depend on whether memory is the bottleneck",
+      "expected_improvement": "Indirect: fewer OOMs and better-tuned regularization typically yield 0.5-3% relative improvement vs unstable baselines"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "amp",
+      "checkpointing",
+      "stable_finetuning"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "transformers",
+      "numpy"
+    ],
+    "code_snippet": "import torch\nfrom transformers import AutoModel, AutoConfig\n\ndef build_optimizer(model, encoder_lr, head_lr, weight_decay):\n    no_decay = (\"bias\", \"LayerNorm.weight\", \"LayerNorm.bias\")\n    enc_named = list(model.encoder.named_parameters())\n    head_named = [(n,p) for n,p in model.named_parameters() if not n.startswith(\"encoder.\")]\n\n    groups = [\n      {\"params\":[p for n,p in enc_named if not any(k in n for k in no_decay)], \"lr\":encoder_lr, \"weight_decay\":weight_decay},\n      {\"params\":[p for n,p in enc_named if any(k in n for k in no_decay)], \"lr\":encoder_lr, \"weight_decay\":0.0},\n      {\"params\":[p for n,p in head_named], \"lr\":head_lr, \"weight_decay\":0.0},\n    ]\n    return torch.optim.AdamW(groups)\n\nscaler = torch.cuda.amp.GradScaler(enabled=True)\nfor batch in train_loader:\n    optimizer.zero_grad(set_to_none=True)\n    with torch.cuda.amp.autocast(enabled=True):\n        preds = model(**batch[0])\n        loss = loss_fn(preds, batch[1])\n    scaler.scale(loss).backward()\n    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)\n    scaler.step(optimizer); scaler.update(); scheduler.step()",
+    "usage_example": "trainer = FineTuner(model, use_amp=True, gradient_checkpointing=True, differential_weight_decay=True)",
+    "integration_notes": "Apply during model_definition (enable gradient checkpointing, set up parameter groups for AdamW) and training_loop (wrap forward pass in autocast, use GradScaler, perform gradient clipping, and step scheduler/optimizer correctly—especially with gradient accumulation). This strategy sits after data loading/tokenization and before/within the main epoch-step optimization loop.",
+    "strategy_description": "Stabilize fine-tuning of large Transformer models by combining (1) mixed-precision training to reduce memory/compute, (2) gradient checkpointing to trade extra compute for much lower activation memory, and (3) differential weight decay to regularize only appropriate parameters (e.g., exclude biases/LayerNorm). Together, these allow larger sequence lengths or batch sizes, reduce out-of-memory errors, and often improve generalization by preventing over-regularization of normalization/bias terms. This is especially useful when fine-tuning pretrained encoders with a small task-specific head.",
+    "pseudocode": "1. Initialize tokenizer and model config; optionally disable dropout for deterministic behavior.\n2. Build model = pretrained_encoder + pooling + task_head.\n3. Enable gradient checkpointing on the encoder (if supported).\n4. Create optimizer parameter groups:\n   a. Encoder params with weight_decay = wd (exclude bias/LayerNorm)\n   b. Encoder params with weight_decay = 0 (bias/LayerNorm)\n   c. Head params with separate lr (often same or slightly higher) and usually weight_decay = 0\n5. Create LR scheduler (linear/cosine) with warmup; optionally step per batch.\n6. Training loop for each epoch:\n   a. model.train(); optimizer.zero_grad()\n   b. For each batch:\n      i. With autocast(fp16/bf16): forward -> loss\n      ii. If grad_accum > 1: loss /= grad_accum\n      iii. scaler.scale(loss).backward()\n      iv. Clip gradients (optional but common for stability)\n      v. Every grad_accum steps:\n         - scaler.step(optimizer); scaler.update(); optimizer.zero_grad()\n         - scheduler.step() if stepping per batch\n7. Validation loop:\n   a. model.eval(); no_grad(); forward -> predictions; compute metric\n8. Save best checkpoint by validation metric.\n9. (Optional) Log loss/LR/metric each step/epoch for monitoring.",
+    "key_parameters": {
+      "mixed_precision_dtype": "Enable AMP for fp16 or bf16 to reduce memory/compute. Values: {fp16, bf16}; fp16 needs GradScaler, bf16 often does not.",
+      "use_amp": "Whether to run autocast. Typically true on modern GPUs; set false for CPU/debug.",
+      "gradient_checkpointing": "Whether to checkpoint encoder layers to reduce activation memory. Values: {true,false}. True helps fit longer sequences/larger batches but slows training (~10–30%).",
+      "encoder_lr": "Learning rate for pretrained encoder. Typical range: 5e-6 to 5e-5 (often 1e-5–3e-5).",
+      "head_lr": "Learning rate for task head. Typical: same as encoder or up to 5–10x higher if head is randomly initialized.",
+      "weight_decay": "L2 regularization for non-bias/non-norm weights. Typical: 0.01 for AdamW; range 0.0–0.1.",
+      "no_decay_patterns": "Parameter name patterns excluded from weight decay (e.g., bias, LayerNorm.weight, LayerNorm.bias).",
+      "grad_accum_steps": "Accumulate gradients to simulate larger batch sizes. Typical: 1–8 depending on memory.",
+      "max_grad_norm": "Gradient clipping threshold for stability. Typical: 0.5–5; larger values clip less aggressively.",
+      "scheduler_type": "LR schedule. Common: cosine or linear with warmup. Cosine often works well for fine-tuning.",
+      "warmup_ratio_or_steps": "Warmup to prevent early instability. Typical: 0–10% of total steps (or a few hundred steps).",
+      "scheduler_step_per_batch": "If true, call scheduler.step() each optimizer step; else step per epoch. Per-batch is common for Transformer fine-tuning.",
+      "dropout_override": "Optionally set dropout probs to 0.0 for reproducibility; generally keep pretrained defaults unless overfitting/instability suggests otherwise."
+    },
+    "when_to_use": "Use when fine-tuning medium/large Transformers where GPU memory is a bottleneck (long sequences, larger batch sizes, multi-target heads) or when training is numerically unstable (loss spikes, NaNs) and you need AMP + gradient scaling. Differential weight decay is broadly beneficial for Transformer fine-tuning to avoid harming normalization and bias parameters, especially with limited data where overfitting is a concern.",
+    "when_not_to_use": "Avoid gradient checkpointing if training speed is the primary constraint and you already fit comfortably in memory. Avoid fp16 AMP on older/unsupported hardware or when you see persistent NaNs/inf despite scaling (consider bf16 or full fp32). Differential weight decay is less critical for small non-Transformer models or when you are using an optimizer/setup that already handles decoupled regularization differently.",
+    "example_impact": "Not explicitly quantified in the source notebook (no before/after metric comparison provided)."
+  },
+  "source": {
+    "notebook_id": "30001073",
+    "notebook_title": "FB3 / Deberta-v3-base baseline [train]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/yasufuminakama_fb3-deberta-v3-base-baseline-train/fb3-deberta-v3-base-baseline-train.ipynb",
+    "competition": "Feedback Prize - English Language Learning",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Overfitting",
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:08:09.842702",
+  "version": "3.0"
+}

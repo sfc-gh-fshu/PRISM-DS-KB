@@ -1,0 +1,101 @@
+{
+  "id": "c5ecc0e3869f2b0f",
+  "meta_tags": [
+    "extractive",
+    "token_offsets",
+    "start_end_head"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Neural_Network",
+    "path": "NLP/Question_Answering/Noisy_Labels/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Extractive span head with start/end token classifiers",
+    "problem_type": "Extracting an exact substring/span from text when supervision is provided as a character-level or substring label",
+    "applicability": "Works well when the target output is a contiguous span inside the input text (e.g., extractive QA, rationale extraction, quote selection) and you can map labels to token offsets",
+    "risk_warning": "Fails when the true answer is non-contiguous or not present verbatim; offset-mapping bugs are common; short texts can cause degenerate spans (end < start) unless constrained",
+    "expected_improvement": "Often 5-20% relative improvement vs. treating the task as whole-text classification when the evaluation rewards exact span overlap",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 3.0,
+      "compatible_models": [
+        "bert",
+        "roberta",
+        "deberta",
+        "electra"
+      ],
+      "incompatible_models": [
+        "pure_tabular_gbdt"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a transformer encoder and predict two distributions over tokens (start and end). Train with cross-entropy against the gold start/end indices derived from char-to-token offsets."
+    },
+    "metric_impact": {
+      "primary_metrics": [],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "",
+      "expected_improvement": ""
+    },
+    "code_stages": [],
+    "quick_tags": []
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "transformers",
+      "tokenizers",
+      "numpy"
+    ],
+    "code_snippet": "import torch\nimport torch.nn as nn\n\nclass SpanModel(nn.Module):\n    def __init__(self, encoder, hidden_size, dropout=0.1, use_last_k=2):\n        super().__init__()\n        self.encoder = encoder\n        self.use_last_k = use_last_k\n        self.drop = nn.Dropout(dropout)\n        self.head = nn.Linear(hidden_size * use_last_k, 2)\n\n    def forward(self, input_ids, attention_mask=None, token_type_ids=None):\n        out = self.encoder(input_ids=input_ids,\n                           attention_mask=attention_mask,\n                           token_type_ids=token_type_ids,\n                           output_hidden_states=True,\n                           return_dict=True)\n        hs = out.hidden_states\n        h = torch.cat([hs[-i] for i in range(1, self.use_last_k + 1)], dim=-1)\n        logits = self.head(self.drop(h))\n        start_logits, end_logits = logits[..., 0], logits[..., 1]\n        return start_logits, end_logits\n\ndef span_loss(start_logits, end_logits, start_idx, end_idx):\n    ce = nn.CrossEntropyLoss()\n    return ce(start_logits, start_idx) + ce(end_logits, end_idx)\n",
+    "usage_example": "start_logits, end_logits = model(input_ids, attention_mask, token_type_ids)",
+    "integration_notes": "Fits after tokenization and label alignment: you must convert substring annotations into token start/end indices using offset mappings before training. During evaluation/inference, convert predicted token indices back to a character span using offsets, then reconstruct the substring for downstream metrics or submission. Optionally wrap training in cross-validation and ensemble logits at inference for stability under noisy span labels.",
+    "strategy_description": "Frame extractive text selection as a span prediction problem: given an input sequence (optionally augmented with auxiliary context like a class label), train a transformer to predict the start and end token indices of the desired substring. This works because start/end token classification converts noisy substring supervision into a structured prediction task that aligns well with transformer token representations and can be optimized with standard cross-entropy losses. Character-to-token offset mapping bridges the gap between substring annotations (character-level) and token-level model outputs, enabling reliable reconstruction of the predicted text span.",
+    "pseudocode": "1. Inputs: raw_texts, target_substrings (char-level), optional_context (e.g., label), tokenizer, max_len\n2. For each example:\n   a. Locate target substring in raw text (find char_start, char_end). If not found, apply fallback rule (e.g., set to full text or skip/repair).\n   b. Build char_targets array of length len(raw_text), mark [char_start:char_end] as 1.\n   c. Tokenize raw_text with offsets -> token_ids, token_offsets (character spans per token).\n   d. Convert char_targets to token-level targets:\n      - target_token_indices = {j | sum(char_targets[offset[j].start:offset[j].end]) > 0}\n      - start_idx = first(target_token_indices), end_idx = last(target_token_indices)\n   e. Construct model input sequence:\n      - Optionally prepend context tokens (e.g., [CLS] context [SEP]) before the text tokens\n      - Create attention_mask, token_type_ids (or segment ids) as needed\n      - Shift start_idx/end_idx by number_of_prepended_tokens\n   f. Pad/truncate to max_len; ensure start/end targets remain valid.\n3. Model:\n   a. Transformer encoder -> hidden states per token\n   b. Optionally combine last k layers (e.g., concat last 2) to improve span localization\n   c. Apply dropout\n   d. Linear head -> 2 logits per token (start_logit, end_logit)\n4. Loss:\n   - start_loss = CrossEntropy(start_logits, start_idx)\n   - end_loss = CrossEntropy(end_logits, end_idx)\n   - total_loss = start_loss + end_loss\n5. Training loop:\n   a. Forward pass -> start/end logits\n   b. Compute loss, backprop, optimizer step, scheduler step\n   c. (Optional) compute span-level metric on-the-fly using argmax start/end and offset reconstruction\n6. Inference:\n   a. Predict start = argmax(start_probs), end = argmax(end_probs)\n   b. If end < start, set end = start (constraint repair)\n   c. Reconstruct predicted substring using token_offsets and original raw_text\n   d. Apply optional post-processing rules (task-dependent)\n7. Evaluation:\n   - Use a span overlap metric (e.g., Jaccard/F1) computed between predicted substring and reference substring.\n8. (Optional) Cross-validation + ensembling:\n   - Train K models on different folds; average start/end logits (or probabilities) at inference.",
+    "key_parameters": {
+      "max_len": "Maximum tokenized sequence length; typical 96–256 depending on text length distribution. Must cover most examples while limiting compute.",
+      "tokenizer_type": "Subword tokenizer with offset mapping support (e.g., WordPiece/BPE); must return (token_ids, offsets) to map tokens back to characters.",
+      "context_injection": "Whether/how to prepend auxiliary context (e.g., label tokens, prompt text). Helps disambiguate spans; keep it short to preserve space for the text.",
+      "num_hidden_layers_to_combine": "How many final transformer layers to use for span head input (e.g., 1 or concat last 2–4). More layers can help but increases head dimension and overfitting risk.",
+      "dropout": "Regularization in span head; typical 0.1–0.3.",
+      "loss_weights": "Weights for start vs end loss (commonly equal). Adjust if one boundary is systematically noisier.",
+      "optimizer_lr": "Learning rate for transformer fine-tuning; typical 1e-5 to 5e-5 with AdamW.",
+      "weight_decay": "L2 regularization for non-bias/LayerNorm params; typical 0.0–0.01.",
+      "scheduler": "Linear decay with warmup; warmup ratio 0–10% often stabilizes early training.",
+      "batch_size": "As large as fits GPU; use gradient accumulation if needed.",
+      "span_constraint": "Repair rule when predicted end < start (set end=start) and optional max_span_len constraint to reduce degenerate spans.",
+      "cv_folds_and_ensemble": "K-fold (e.g., 5) and averaging logits/probabilities across models; improves robustness under noisy labels."
+    },
+    "when_to_use": "Use when the target output is an extractive substring of the input text (or can be approximated as such), especially with free-form text and noisy/ambiguous span boundaries. Works well when you can obtain character-level supervision (start/end positions or substring) and need a model that learns token-level alignment. Particularly effective with transformer encoders and moderate-to-large datasets where fine-tuning is feasible.",
+    "when_not_to_use": "Avoid when the desired output is abstractive (not a contiguous span), when annotations frequently select multiple disjoint spans, or when substring labels are extremely inconsistent such that a single span is a poor representation. Also less suitable if offset mappings are unavailable/reliable tokenization is difficult (e.g., heavy OCR noise without normalization), or when sequence lengths regularly exceed feasible max_len causing systematic truncation of true spans.",
+    "example_impact": "Not reported in the source notebook (no before/after quantitative comparison provided)."
+  },
+  "source": {
+    "notebook_id": "8758093",
+    "notebook_title": "BERT Base Uncased using PyTorch",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/abhishek_bert-base-uncased-using-pytorch/bert-base-uncased-using-pytorch.ipynb",
+    "competition": "Tweet Sentiment Extraction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels",
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:08:28.932239",
+  "version": "3.0"
+}

@@ -1,0 +1,104 @@
+{
+  "id": "082c84fc1b0e9f69",
+  "meta_tags": [
+    "offset_mapping",
+    "subword_to_word",
+    "whitespace_handling"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Named_Entity_Recognition",
+    "challenge": "Long_Text",
+    "solution_family": "Text_Features",
+    "path": "NLP/Named_Entity_Recognition/Long_Text/Text_Features"
+  },
+  "preview_card": {
+    "method_name": "Token–character alignment map for NER inference",
+    "problem_type": "Mismatch between model subword predictions and required word/token-level outputs in token classification",
+    "applicability": "Works well when the dataset provides pre-tokenized words (or requires token-level labels) but the model operates on subword tokenization; especially important when whitespace/newline handling can shift offsets",
+    "risk_warning": "Easy to introduce off-by-one errors around whitespace and special tokens; truncation can silently drop entities; requires careful testing on edge cases (multiple spaces, newlines, empty tokens)",
+    "expected_improvement": "1-5% absolute F1 improvement from fewer mapping/formatting errors and cleaner entity localization",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.05,
+      "compatible_models": [
+        "bert",
+        "roberta",
+        "deberta",
+        "longformer",
+        "xlm-roberta"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Build a deterministic mapping from original tokens to reconstructed raw text positions, then use tokenizer offsets to project subword predictions back to original token indices while skipping whitespace-only spans."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Minimal trade-off; slight extra compute and implementation complexity",
+      "expected_improvement": "Reduced false positives/negatives caused by alignment mistakes; typically 1-5% absolute token-level F1"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "robustness",
+      "alignment",
+      "token_classification"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "transformers",
+      "datasets",
+      "numpy"
+    ],
+    "code_snippet": "def infer_with_alignment(examples, tokenizer, model, max_length=1024):\n    outputs = []\n    for ex in examples:\n        S_parts, char2unit = [], []\n        for i, (unit_text, delim) in enumerate(ex[\"units\"]):  # delim is string of whitespace/newlines\n            S_parts.append(unit_text)\n            char2unit.extend([i] * len(unit_text))\n            if delim:\n                S_parts.append(delim)\n                char2unit.extend([-1] * len(delim))\n        S = \"\".join(S_parts)\n\n        enc = tokenizer(S, return_offsets_mapping=True, truncation=True, max_length=max_length, return_tensors=\"pt\")\n        with torch.no_grad():\n            logits = model(**{k: v for k, v in enc.items() if k != \"offset_mapping\"}).logits[0]\n        pred_ids = logits.argmax(-1).tolist()\n        offsets = enc[\"offset_mapping\"][0].tolist()\n\n        unit_labels = {}\n        for pid, (s, e) in zip(pred_ids, offsets):\n            if s == 0 and e == 0:\n                continue\n            while s < len(char2unit) and char2unit[s] == -1:\n                s += 1\n            if s >= len(char2unit):\n                break\n            uid = char2unit[s]\n            lab = ex[\"id2label\"][pid]\n            if lab != \"O\" and uid not in unit_labels:\n                unit_labels[uid] = lab\n        outputs.append(unit_labels)\n    return outputs",
+    "usage_example": "pred_unit_labels = infer_with_alignment(batch_examples, tokenizer, model, max_length=2048)",
+    "integration_notes": "Fits in data_preprocessing by reconstructing the model input string and building a character-to-original-unit map; in inference by enabling offset mappings and predicting subword labels; and in post_processing by translating subword predictions back to original units with robust whitespace/special-token handling and optional confidence-based filtering.",
+    "strategy_description": "This strategy builds and preserves an explicit mapping from each character position in the reconstructed input string back to the original pre-tokenized unit (e.g., word/token index) so that subword model predictions can be reliably converted into original-token labels. During inference, it uses the tokenizer’s offset mappings (subword-to-character spans) plus a custom character-to-original-token map to transfer predicted labels to the correct original units, handling whitespace and special tokens safely. It works because token classifiers operate on subwords, while evaluation/output is often required at a different granularity; deterministic alignment prevents off-by-one errors and mislabeling caused by normalization, inserted spaces, or truncation.",
+    "pseudocode": "1. Inputs: examples with pre_tokenized_units (list of strings) and spacing info (or a deterministic join rule)\n2. For each example:\n   a. Reconstruct the exact model input string S by concatenating units with the same whitespace/newline rule used in evaluation.\n   b. Build char_to_unit_index array M of length len(S):\n      - For each unit i with text u:\n          * Append u to S\n          * For each character in u: append i to M\n          * Append any delimiter(s) (space/newline) to S\n          * For delimiter characters: append -1 to M\n   c. Tokenize S with return_offsets_mapping=True and truncation/max_length.\n   d. Run token-classification model to get per-subword label probabilities.\n3. Post-process predictions to original units:\n   a. For each subword prediction j with offset (start, end):\n      - Skip if (start,end) corresponds to special tokens (often start=end=0).\n      - If start < len(M) and M[start] == -1, advance start until M[start] != -1 or start reaches len(M).\n      - Optionally skip while the mapped unit text is whitespace-only.\n      - If start >= len(M): break (truncation boundary).\n      - unit_id = M[start]\n      - If predicted_label != 'O' and unit_id != -1:\n          * Record (unit_id, predicted_label) with a chosen aggregation/dedup rule.\n4. If multiple subwords map to the same unit:\n   - Use first-hit, max-probability, or priority rules to assign a single unit label.\n5. Output: list of (example_id, unit_id, label) aligned to the original units.",
+    "key_parameters": {
+      "max_length": "Tokenizer truncation length for long texts; increase until GPU/CPU memory limits (commonly 512–4096). Must match how much context you want while preserving alignment (truncation cuts mapping).",
+      "return_offsets_mapping": "Must be enabled to map subword positions back to character spans; boolean (True).",
+      "join_rule / whitespace_policy": "Deterministic rule for inserting delimiters between pre-tokenized units (e.g., preserve provided trailing whitespace vs. single-space join). Must exactly match how the original text is defined for evaluation.",
+      "delimiter_mapping_value": "Sentinel value in char_to_unit_index for delimiter characters (commonly -1) so they can be skipped during mapping.",
+      "special_token_skip_rule": "How to detect offsets corresponding to special tokens (often offset (0,0)); skip to avoid false mappings.",
+      "unit_label_aggregation": "How to merge multiple subword predictions into one unit label: first non-O, majority vote, max confidence, or BIO-consistent merging.",
+      "confidence_thresholding (optional)": "If using label-vs-O confidence gating, threshold in ~0.5–0.95 depending on calibration; higher reduces false positives."
+    },
+    "when_to_use": "Use for token classification/NER when (1) model uses subword tokenization, (2) inputs are provided as pre-tokenized units or require outputs at a different granularity than subwords, and/or (3) whitespace/newlines/punctuation must be preserved exactly. Especially important for long-text inference with truncation and for tasks where evaluation uses original token indices/character spans.",
+    "when_not_to_use": "Avoid when outputs are already evaluated at subword level, when you can directly predict character spans without needing original token indices, or when the input text is not reproducible deterministically (e.g., heavy normalization that changes characters without tracking). Also less useful if you only need document-level labels rather than span/unit-level outputs.",
+    "example_impact": "The notebook reports a post-processing/alignment-related trick improving leaderboard score from 0.888 to 0.890."
+  },
+  "source": {
+    "notebook_id": "50037365",
+    "notebook_title": "[.915] Deberta3Base Inference",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/valentinwerner_915-deberta3base-inference/915-deberta3base-inference.ipynb",
+    "competition": "The Learning Agency Lab - PII Data Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Long_Text",
+    "Noisy_Labels"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:57:13.938015",
+  "version": "3.0"
+}

@@ -1,0 +1,101 @@
+{
+  "id": "7708585f6228bcbb",
+  "meta_tags": [
+    "grouped_time_series",
+    "purging_gap",
+    "forward_chaining"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Cross_Validation",
+    "solution_family": "Time_Series_CV",
+    "path": "Time_Series/Classification/Cross_Validation/Time_Series_CV"
+  },
+  "preview_card": {
+    "method_name": "Purged Group Rolling Time Series CV (with gap)",
+    "problem_type": "Temporal leakage and overly-optimistic validation in time-dependent data with clustered observations (e.g., multiple samples per timestamp/day/user-session)",
+    "applicability": "Works well when samples are naturally grouped by time blocks (days/weeks/sessions) and features/labels may contain lagged or windowed information; especially when group sizes are uneven and you need validation defined in units of groups (not rows).",
+    "risk_warning": "Reduces effective training data (gap + fixed validation windows) and increases variance with too few groups; poor choices of gap/window sizes can under- or over-estimate performance; implementation errors can silently leak.",
+    "expected_improvement": "1-10% better real-world generalization vs. naive random/standard KFold (validation metric may drop but correlation with leaderboard improves).",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use group-based, forward-chaining splits where validation comes strictly after training, and insert a 'purge gap' of groups between them to mitigate leakage from lag/window feature computation."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Less training data per fold can reduce precision/overall score in CV while improving out-of-sample robustness.",
+      "expected_improvement": "More reliable offline-to-online metric alignment; often reduces CV score but improves leaderboard stability."
+    },
+    "code_stages": [
+      "validation",
+      "hyperparameter_tuning"
+    ],
+    "quick_tags": [
+      "leakage_safe",
+      "time_aware",
+      "robust_validation"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.model_selection import BaseCrossValidator\n\nclass PurgedGroupTimeSeriesSplit(BaseCrossValidator):\n    def __init__(self, n_splits=5, group_gap=0,\n                 max_train_group_size=np.inf, max_valid_group_size=np.inf):\n        self.n_splits = n_splits\n        self.group_gap = group_gap\n        self.max_train_group_size = max_train_group_size\n        self.max_valid_group_size = max_valid_group_size\n\n    def split(self, X, y=None, groups=None):\n        if groups is None:\n            raise ValueError(\"groups is required\")\n        groups = np.asarray(groups)\n        uniq, first_idx = np.unique(groups, return_index=True)\n        ordered_groups = uniq[np.argsort(first_idx)]\n        n_groups = len(ordered_groups)\n        fold_size = min(n_groups // (self.n_splits + 1), int(self.max_valid_group_size))\n        starts = range(n_groups - self.n_splits * fold_size, n_groups, fold_size)\n\n        group_to_rows = {}\n        for i, g in enumerate(groups):\n            group_to_rows.setdefault(g, []).append(i)\n\n        for s in starts:\n            valid_groups = ordered_groups[s:s + fold_size]\n            train_end = max(0, s - self.group_gap)\n            train_start = max(0, train_end - int(self.max_train_group_size))\n            train_groups = ordered_groups[train_start:train_end]\n\n            train_idx = np.concatenate([group_to_rows[g] for g in train_groups]) if len(train_groups) else np.array([], int)\n            valid_idx = np.concatenate([group_to_rows[g] for g in valid_groups]) if len(valid_groups) else np.array([], int)\n            yield np.sort(train_idx), np.sort(valid_idx)\n\n    def get_n_splits(self, X=None, y=None, groups=None):\n        return self.n_splits\n",
+    "usage_example": "cv = PurgedGroupTimeSeriesSplit(n_splits=5, group_gap=2, max_train_group_size=50, max_valid_group_size=10)",
+    "integration_notes": "Use at the validation stage in place of random KFold/StratifiedKFold, and reuse the same splitter inside hyperparameter tuning (GridSearchCV/RandomizedSearchCV/Bayesian optimization). Combine with a preprocessing+model pipeline so that imputation/scaling/encoding are fit only on each training fold, then applied to the corresponding validation fold. Ensure data are sorted by time and that groups represent contiguous time blocks.",
+    "strategy_description": "Use a rolling, group-aware time series cross-validation scheme where each fold trains only on groups strictly earlier in time than the validation groups, and optionally removes a configurable \"gap\" of groups between train and validation. This prevents temporal leakage (including leakage from lag/window-derived features) and ensures that all samples from the same time block (group) stay together, producing a more realistic estimate of out-of-sample performance for time-ordered classification tasks.",
+    "pseudocode": "1. Choose a time-based grouping key (e.g., day/week/session) and create groups array aligned to rows.\n2. Sort data by time, ensuring groups are in chronological order.\n3. Define CV parameters: n_splits, max_train_group_size, max_valid_group_size, group_gap.\n4. Compute ordered unique_groups from groups.\n5. For each fold k from 1..n_splits:\n   a. Select validation groups as the next block of size max_valid_group_size near the end of remaining timeline (rolling forward).\n   b. Define the \"purge\" region: the group_gap groups immediately preceding validation groups.\n   c. Select training groups as the groups before the purge region, limited to the most recent max_train_group_size groups.\n   d. Convert selected train/valid groups into row indices.\n   e. Yield (train_indices, valid_indices).\n6. For model selection:\n   a. For each hyperparameter setting:\n      i. For each fold: fit preprocessing+model on train_indices only, score on valid_indices.\n     ii. Aggregate fold scores (mean/median) to rank hyperparameters.\n7. Refit the chosen pipeline on the full training range you intend to deploy (optionally excluding the most recent holdout period).",
+    "key_parameters": {
+      "n_splits": "Number of validation windows (>=2). Typical: 3–10; fewer for expensive models, more for noisy metrics.",
+      "group_gap": "Number of groups to exclude between train and validation to mitigate leakage from lag/window features. Typical: 0–30 depending on feature lookback horizon; set >= maximum feature lookback in group units when possible.",
+      "max_train_group_size": "Maximum number of past groups used for training per fold (rolling window). Typical: 20–300; smaller adapts to regime shifts, larger improves stability.",
+      "max_test_group_size (max_valid_group_size)": "Number of groups in each validation window. Typical: 5–100; larger reduces metric variance but may reduce number of folds.",
+      "rolling_vs_expanding": "This implementation is effectively rolling with a cap (max_train_group_size). Setting max_train_group_size=inf yields expanding-window behavior.",
+      "cv_score_aggregation": "How to combine fold scores (mean recommended; median if heavy-tailed/unstable)."
+    },
+    "when_to_use": "When samples have a strict time order and the deployment scenario predicts future from past (forecasting-style classification). Especially useful when you have grouped time blocks (e.g., multiple rows per day/session) and/or engineered lag/rolling-window features that can leak information across adjacent time blocks. Also recommended for hyperparameter tuning where standard KFold would be overly optimistic.",
+    "when_not_to_use": "Avoid when data are i.i.d. without temporal dependence, or when the grouping key is unrelated to information flow (unnecessary variance increase). Not suitable if you must randomize across time (e.g., stationary A/B test data) or if you have too few groups to support n_splits + 1 distinct folds. If leakage comes from entity overlap (users/items) rather than time adjacency, prefer entity-based group splits (or combine entity+time strategies).",
+    "example_impact": "Not quantified in the source notebook (no before/after metric reported); the notebook demonstrates leakage-resistant CV setup and its use in GridSearchCV/Optuna rather than reporting a numeric improvement."
+  },
+  "source": {
+    "notebook_id": "13454583",
+    "notebook_title": "Purged Time Series CV, XGBoost, Optuna 🔪📆",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/marketneutral_purged-time-series-cv-xgboost-optuna/purged-time-series-cv-xgboost-optuna.ipynb",
+    "competition": "Jane Street Market Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:13:51.621027",
+  "version": "3.0"
+}

@@ -1,0 +1,102 @@
+{
+  "id": "44ce51dbb8de2822",
+  "meta_tags": [
+    "feature_bookkeeping",
+    "array_inference",
+    "compute_budget"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Tabular/Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Feature-subset + array-based fast inference",
+    "problem_type": "Tight inference time/memory constraints with heavy feature engineering and many models",
+    "applicability": "Useful when (a) features are expensive to compute, (b) different models use different feature subsets, and/or (c) serving/inference is constrained (competitions with iterated test API or production SLAs)",
+    "risk_warning": "Requires strict feature bookkeeping to avoid mismatched columns/order; dtype differences can change model behavior; precomputing subsets can introduce bugs if not validated against a reference pipeline",
+    "expected_improvement": "2-10x inference speedup; enables larger ensembles within the same runtime budget",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": 50,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.3,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Avoid computing unused features and feed models using fast array/NumPy interfaces (and consistent float dtypes) to reduce overhead from DataFrame column handling."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "No metric trade-off expected if feature parity is maintained; primary risk is implementation mismatch.",
+      "expected_improvement": "Usually neutral for metric directly, but indirectly improves by allowing more folds/models/features under runtime limits"
+    },
+    "code_stages": [
+      "inference",
+      "feature_engineering"
+    ],
+    "quick_tags": [
+      "fast",
+      "runtime_budget",
+      "serving"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "catboost (or similar tabular model library)"
+    ],
+    "code_snippet": "def fast_predict(models, feature_map, context_fn, raw_batch):\n    # context_fn: builds only features needed for a given context\n    context_id = context_fn.get_context_id(raw_batch)\n\n    # Compute shared/base features once\n    feat_table = context_fn.compute_base_features(raw_batch)\n\n    preds = {}\n    for model_id, model in models[context_id].items():\n        needed = feature_map[model_id]  # ordered\n        feat_table = context_fn.ensure_features(feat_table, raw_batch, needed, context_id)\n\n        X = feat_table[needed].to_numpy(dtype=\"float32\", copy=False)\n        X = __import__(\"numpy\").ascontiguousarray(X)\n\n        proba = model.predict_proba(X)\n        preds[model_id] = proba[:, 1] if proba.ndim == 2 else proba\n\n    return preds\n",
+    "usage_example": "preds = fast_predict(models, feature_map, context_feature_engineer, raw_batch)",
+    "integration_notes": "Fits in the inference and feature_engineering stages: after loading models and defining preprocessing/feature builders, but before calling model.predict/predict_proba. Requires that training-time preprocessing decisions (NA fills, dtype casting, feature naming, and ordering) are reproduced exactly; store per-model feature lists during training/export and reuse them at inference.",
+    "strategy_description": "Optimize tabular model inference by (1) computing only the feature subset actually used by each model/context (e.g., per segment, per target, per fold) instead of generating a full global feature set, and (2) passing a contiguous numeric matrix (NumPy array) to the predictor to avoid dataframe overhead and column alignment costs. This reduces CPU time and memory pressure by eliminating unnecessary feature engineering work and minimizing data conversion/validation inside the model’s predict function. The approach is especially effective when feature engineering is heavy (many aggregations/encodings) and different models use different feature subsets.",
+    "pseudocode": "1. Preload all trained models into memory (optionally by context/segment).\n2. For each model (or model group), store the exact ordered list of feature names it expects: model_feature_map[model_id] = [f1, f2, ...].\n3. If inference depends on context (e.g., segment/group), define context_feature_engineers that compute ONLY features needed for that context.\n4. For each incoming batch/row-group during inference:\n   a. Determine context_id for the batch.\n   b. Compute base features shared across contexts (cheap/common transforms).\n   c. For each target/model_id required in this context:\n      i. needed = model_feature_map[model_id]\n      ii. If not already computed, compute only the additional engineered features needed for 'needed'.\n      iii. Assemble X = feature_table[needed] in the correct order.\n      iv. Convert to contiguous float array: X_mat = as_contiguous_float32(X)\n      v. pred = model.predict_proba(X_mat) (or predict)\n   d. Aggregate/ensemble predictions if needed.\n5. Output predictions in required format.\n\nHelper: as_contiguous_float32(X)\n- Convert to NumPy\n- Ensure dtype float32/float64 as required\n- Ensure contiguous memory layout (C-order)\n- Avoid copying unless necessary",
+    "key_parameters": {
+      "feature_subset_granularity": "Defines how feature subsets are partitioned (per model, per target, per segment/context, per fold). Use the finest granularity that materially reduces feature work without creating too much orchestration overhead.",
+      "feature_name_ordering": "Must match the model’s training-time feature order. Store explicit ordered lists per model; never rely on dataframe column sorting.",
+      "numeric_dtype": "float32 is typically fastest and smallest; use float64 only if the model/library requires it. Recommended: float32 for most tree models.",
+      "contiguous_array": "Ensure C-contiguous arrays to reduce internal copying. Recommended: np.ascontiguousarray(matrix).",
+      "shared_vs_context_features": "Decide which features are computed once globally vs per context. Put expensive/rare features behind context gates; keep cheap common transforms shared.",
+      "batch_size": "Larger batches amortize overhead of feature selection and conversion; too large can increase latency/memory. Typical range: 256–50k rows depending on feature cost.",
+      "cache_policy": "Whether to cache computed feature blocks keyed by (context_id, model_id) within an inference step. Useful when many models reuse the same subset; avoid unbounded caching.",
+      "missing_value_handling": "Standardize NA filling/casting consistently with training. Incorrect NA strategy can break feature alignment or change model behavior."
+    },
+    "when_to_use": "Use when inference time is dominated by feature engineering and/or dataframe-to-model overhead; when you have many engineered features but each model uses only a subset; when models differ by context/segment/target; when you need to fit strict latency budgets (online/iterative inference) or want to enable ensembling more models within the same time limit.",
+    "when_not_to_use": "Avoid if feature engineering is already minimal; if all models use nearly identical feature sets (subset savings negligible); if the model API strictly requires a dataframe with column metadata and cannot accept raw matrices; if you cannot reliably preserve feature ordering and consistent preprocessing (risk of silent accuracy drops).",
+    "example_impact": "Reduced end-to-end test inference time from 5.282644 s to 1.712979 s by passing contiguous values to predict_proba, and further to 1.145301 s by computing only context-applicable features."
+  },
+  "source": {
+    "notebook_id": "37217013",
+    "notebook_title": "Speed Improve CatBoost Baseline Inference",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/danielphalen_speed-improve-catboost-baseline-inference/speed-improve-catboost-baseline-inference.ipynb",
+    "competition": "Predict Student Performance from Game Play",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Feature_Selection"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:11:01.024840",
+  "version": "3.0"
+}

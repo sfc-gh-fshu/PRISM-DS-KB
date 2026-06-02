@@ -1,0 +1,104 @@
+{
+  "id": "0803d00ec92af4f1",
+  "meta_tags": [
+    "downcasting",
+    "label_encoding",
+    "pruning",
+    "oom_prevention"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Time_Series/Forecasting/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Memory-aware feature table construction",
+    "problem_type": "Modeling with very large, wide raw tables that would otherwise exceed RAM during joins/reshaping",
+    "applicability": "Works well when raw data requires expensive reshaping (e.g., wide-to-long), multiple joins, and includes high-cardinality categoricals; especially useful in notebook/limited-memory environments",
+    "risk_warning": "Aggressive downcasting can overflow if ranges are misestimated; label encoding before splitting can leak category presence (usually acceptable for pure identifiers but still a consideration); pruning columns may remove predictive signals",
+    "expected_improvement": "Enables training/inference that would otherwise OOM; often indirectly improves iteration speed by 2-10x",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.5,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use dtype downcasting for numerics, encode categoricals before large merges, and drop derivable/redundant columns prior to joins/feature generation to stay within memory limits."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Main trade-off is potential precision loss from float16/float32 and risk of removing useful columns.",
+      "expected_improvement": "0-2% metric gain (mostly neutral); large gains in feasibility/iteration speed"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "feature_engineering"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "scalable",
+      "fast"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "scikit-learn"
+    ],
+    "code_snippet": "def memory_aware_preprocess(df, cat_cols=None, drop_cols=None, missing_token='__MISSING__'):\n    import numpy as np\n    import pandas as pd\n    from sklearn.preprocessing import LabelEncoder\n\n    df = df.copy()\n    if drop_cols:\n        df.drop(columns=[c for c in drop_cols if c in df.columns], inplace=True)\n\n    if cat_cols is None:\n        cat_cols = [c for c in df.columns if df[c].dtype == 'object' or str(df[c].dtype).startswith('category')]\n\n    for c in cat_cols:\n        le = LabelEncoder()\n        s = df[c].astype('object').fillna(missing_token)\n        df[c] = le.fit_transform(s).astype(np.int32)\n\n    for c in df.columns:\n        if pd.api.types.is_integer_dtype(df[c]):\n            mn, mx = df[c].min(), df[c].max()\n            for dt in (np.int8, np.int16, np.int32, np.int64):\n                if mn >= np.iinfo(dt).min and mx <= np.iinfo(dt).max:\n                    df[c] = df[c].astype(dt)\n                    break\n        elif pd.api.types.is_float_dtype(df[c]):\n            mn, mx = df[c].min(), df[c].max()\n            for dt in (np.float16, np.float32, np.float64):\n                if mn >= np.finfo(dt).min and mx <= np.finfo(dt).max:\n                    df[c] = df[c].astype(dt)\n                    break\n\n    return df",
+    "usage_example": "X = memory_aware_preprocess(X, cat_cols=categorical_cols, drop_cols=unused_cols)",
+    "integration_notes": "Apply immediately after data loading and before any large joins/reshapes (data_preprocessing), then re-apply after feature engineering to downcast newly created columns. Column pruning should happen before merges; early categorical encoding should happen before merges on string keys; downcasting should be repeated after any operation that creates float64 defaults (rolling, groupby-transform, arithmetic).",
+    "strategy_description": "This strategy prevents out-of-memory errors and speeds up preprocessing on large tabular/time-series datasets by (1) downcasting numeric dtypes to the smallest safe type, (2) encoding categorical columns early into compact integer codes, and (3) pruning columns/rows as early as possible to avoid expensive merges and feature engineering on unused data. It works because memory footprint and join/shuffle costs dominate runtime at scale; shrinking dtypes and reducing width/height early reduces both peak RAM and downstream compute.",
+    "pseudocode": "1. Load raw tables with minimal parsing (avoid unnecessary dtype inference / parsing dates yet).\n2. Column pruning (early):\n   a. Drop columns known to be derivable later (e.g., redundant time parts) or unused in modeling.\n   b. If only a recent window is needed, filter rows/time range before reshaping/merging.\n3. Early categorical encoding:\n   a. Identify categorical columns (object/category) and optionally “high-cardinality” columns.\n   b. For each categorical column:\n      - Fill missing with a sentinel token.\n      - Fit an encoder on the union of all splits you will need consistent mapping for (or fit on train and handle unknowns).\n      - Transform to integer codes.\n4. Numeric downcasting:\n   a. For each numeric column:\n      - Compute min/max.\n      - Cast to the smallest integer/float dtype that can represent the range.\n   b. (Optional) Convert booleans to int8.\n5. Reshape operations (if time-series wide->long needed):\n   a. Apply reshape (e.g., melt/stack) only after steps 2–4.\n   b. Immediately filter out rows that are irrelevant (e.g., all-missing segments).\n6. Join/merge:\n   a. Merge tables after pruning + encoding to reduce join key memory and intermediate size.\n   b. Prefer merging on integer keys (encoded categories) rather than strings.\n7. After feature engineering, run a second downcast pass (new features often default to float64).\n8. Aggressively delete large intermediates and trigger garbage collection where needed.\n9. Proceed to train/validation split and modeling.",
+    "key_parameters": {
+      "int_dtypes_order": "Candidate integer dtypes to try in increasing capacity (e.g., int8→int16→int32→int64). Use signed/unsigned based on whether negatives occur.",
+      "float_dtypes_order": "Candidate float dtypes (float16→float32→float64). Prefer float32 when float16 precision/range is risky.",
+      "categorical_cols": "Which columns to encode early. Usually all object/category columns and join keys; consider excluding free-text columns.",
+      "missing_category_token": "Sentinel used before encoding (e.g., '__MISSING__'). Must be consistent across tables/splits.",
+      "encoding_scope": "Where to fit encoders: 'global' (train+future tables) for stable IDs, or 'train_only' with unknown handling for strict leakage control.",
+      "high_cardinality_threshold": "If you branch logic by cardinality (e.g., label encode high-cardinality; one-hot low-cardinality). Typical: 20–100 unique values.",
+      "early_row_filtering_rule": "How to reduce rows early (e.g., last N time steps, subset of entities). Choose based on compute budget and modeling objective.",
+      "columns_to_drop_early": "Redundant/unused columns to drop before merges (derive later from a timestamp, remove identifiers not used as features).",
+      "post_feature_downcast": "Whether to re-run downcasting after feature creation (recommended: true)."
+    },
+    "when_to_use": "Use when working with large tabular/time-series data where reshaping (wide↔long), merges, and rolling/lag feature engineering create huge intermediate DataFrames; when categorical join keys are strings; when you hit RAM limits or notebook crashes; and when model training is not the only bottleneck (preprocessing dominates wall time).",
+    "when_not_to_use": "Avoid overly aggressive float downcasting (especially to float16) when small numeric differences matter (financial/physics signals) or when downstream algorithms are numerically sensitive. Avoid fitting encoders on future/unseen splits if strict temporal validation is required and the presence/absence of categories itself could leak information; in that case, fit on train only and map unknowns to a reserved code.",
+    "example_impact": "Not quantified numerically in the source notebook; the stated impact is preventing crashes/out-of-memory during full-dataset merges by encoding categoricals before merging and reducing memory usage via downcasting."
+  },
+  "source": {
+    "notebook_id": "8436261",
+    "notebook_title": "for_Japanese_beginner(with WRMSSE in LGBM))",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/girmdshinsei_for-japanese-beginner-with-wrmsse-in-lgbm/for-japanese-beginner-with-wrmsse-in-lgbm.ipynb",
+    "competition": "M5 Forecasting - Accuracy",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "High_Cardinality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:15:56.564424",
+  "version": "3.0"
+}

@@ -1,0 +1,112 @@
+{
+  "id": "6f97b8da0ec24cba",
+  "meta_tags": [
+    "fixed_shape",
+    "depth_sampling",
+    "resizing"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "High_Dimensionality",
+    "solution_family": "Other",
+    "path": "CV/Segmentation/High_Dimensionality/Other"
+  },
+  "preview_card": {
+    "method_name": "Fixed-shape volume construction (depth sampling + spatial resize)",
+    "problem_type": "3D (or sequential slice) segmentation where each sample has a different number of slices/frames and varying spatial resolution",
+    "applicability": "Works well when downstream models require fixed tensor shapes (e.g., 3D CNNs/UNets) and when compute/memory constraints require aggressive standardization; also useful when slice counts vary widely across studies/videos",
+    "risk_warning": "Depth sampling can drop small structures or miss rare events if too aggressive; resizing may blur fine boundaries; pick depth/resize based on smallest objects of interest and memory limits",
+    "expected_improvement": "1-5% Dice/IoU improvement vs. naïve truncation/padding; often larger gains in training stability and throughput",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 50,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "3d_unet",
+        "3d_cnn",
+        "2.5d_cnn",
+        "transformer_segmentation"
+      ],
+      "incompatible_models": [
+        "fixed_length_tabular_models"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use quantile/linspace sampling across the slice/frame axis to get a fixed depth, then resize spatially to a fixed cube/rectangle so batching and augmentation are consistent."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "dice",
+        "iou"
+      ],
+      "secondary_metrics": [
+        "training_stability"
+      ],
+      "trade_off_metrics": [
+        "boundary_f1"
+      ],
+      "trade_off_description": "Smaller input sizes speed training but can reduce detection of tiny structures.",
+      "expected_improvement": "Typically 1-5% Dice/IoU with better convergence; may reduce boundary fidelity if downsampled too much"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "throughput",
+      "stability"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "opencv-python (or PIL/skimage for resize)",
+      "torch",
+      "torch.utils.data",
+      "monai (optional, for 3D Resize/Compose)",
+      "pydicom/nibabel (optional, for medical formats)"
+    ],
+    "code_snippet": "import numpy as np\nimport cv2\n\ndef standardize_volume(slices, target_hw=(128, 128), target_d=128):\n    # slices: list of 2D arrays (H,W) in correct order\n    n = len(slices)\n    idx = np.linspace(0, n - 1, target_d)\n    idx = np.clip(np.round(idx).astype(int), 0, n - 1)\n\n    vol = []\n    for i in idx:\n        img = slices[i]\n        img = cv2.resize(img, target_hw, interpolation=cv2.INTER_LINEAR)\n        vol.append(img)\n\n    vol = np.stack(vol, axis=-1)  # (H,W,D)\n    vol = vol.astype(np.float32)\n    vol -= vol.min()\n    vol /= (vol.max() + 1e-6)\n    return vol  # caller can add channels / torch conversion\n\n\ndef standardize_mask(mask_slices, target_hw=(128, 128), target_d=128):\n    n = len(mask_slices)\n    idx = np.clip(np.round(np.linspace(0, n - 1, target_d)).astype(int), 0, n - 1)\n    vol = [cv2.resize(mask_slices[i], target_hw, interpolation=cv2.INTER_NEAREST) for i in idx]\n    return np.stack(vol, axis=-1).astype(np.uint8)\n",
+    "usage_example": "X_fixed = standardize_volume(sequence_frames, target_hw=(H_target, W_target), target_d=D_target)",
+    "integration_notes": "Place in data_loading/data_preprocessing: after reading raw slices/frames (and masks, if any) and before augmentations that assume fixed tensor shapes. Ensure the same sampling+resize logic is applied consistently in training, validation, and inference; apply paired transforms to image and mask together for segmentation.",
+    "strategy_description": "Convert variable-length 3D volumes or frame sequences into a fixed-size tensor by selecting a consistent number of slices/frames (depth) and resizing spatial dimensions to a uniform resolution. This standardization stabilizes batching, enables use of fixed-architecture 3D/sequence models, and reduces training variance caused by differing acquisition lengths and pixel spacing. Depth sampling (often via evenly spaced indices) preserves global context while keeping compute predictable.",
+    "pseudocode": "1. Define target_shape = (C, H_target, W_target, D_target) for volumes (or (T_target, H_target, W_target) for sequences).\n2. For each sample (folder of slices, list of frames, or a 3D array):\n   a. Load all slices/frames in correct order (sorted by index/metadata).\n   b. Let N = number of available slices/frames.\n   c. Compute D_target indices using an even-spacing rule:\n      - indices = round( linspace(0, N-1, D_target) )\n      - Optionally use quantiles to reduce sensitivity to outliers.\n   d. Select the subset at those indices.\n   e. For each selected slice/frame:\n      - Resize to (H_target, W_target) with appropriate interpolation.\n   f. Stack resized slices/frames to form a tensor with depth D_target.\n   g. Normalize intensities (e.g., min-max, z-score, clipping + scaling) consistently.\n3. (If segmentation) Resize the mask to target spatial/depth shape using nearest-neighbor interpolation; keep label integrity.\n4. Return standardized (image_tensor, optional_mask_tensor) so DataLoader can batch without padding.\n5. Apply augmentations after standardization (or jointly on image+mask) and convert to model dtype/format.",
+    "key_parameters": {
+      "D_target (target_depth)": "Number of slices/frames after sampling. Common values: 32–256 for 3D medical volumes; 8–64 for short video clips. Larger preserves detail but increases VRAM/compute.",
+      "H_target, W_target (spatial_size)": "Spatial resolution after resizing (e.g., 128–512). Choose based on anatomy/object size and GPU budget.",
+      "sampling_method": "How to pick depth indices. Options: 'linspace/quantile' (deterministic, preserves global coverage), 'random_uniform' (adds stochasticity), 'center_crop' (focuses on central region), 'stratified_by_metadata' (if spacing varies).",
+      "interpolation_image": "Resize interpolation for images (e.g., linear/bilinear/cubic). Linear is a common default.",
+      "interpolation_mask": "Resize interpolation for masks/labels: nearest-neighbor only to avoid label mixing.",
+      "intensity_normalization": "Min-max to [0,1], z-score, or clipped HU/windowing for CT/MRI. Must be consistent across train/val/test.",
+      "channel_handling": "How to handle channels for models expecting fixed C: replicate single-channel to 3, or keep as 1 and adjust model input.",
+      "ordering_rule": "How to ensure correct slice/frame order (filename index, DICOM InstanceNumber, timestamp). Incorrect order can severely hurt performance."
+    },
+    "when_to_use": "Use when inputs are sequences or 3D volumes with variable length/depth (different number of slices/frames) and you need fixed-size batches for CNN/Transformer training. Especially effective when global context matters and you want deterministic, reproducible preprocessing with predictable memory usage.",
+    "when_not_to_use": "Avoid when fine-grained alignment along depth is critical and uniform sampling would skip small structures (e.g., very thin lesions) unless you increase D_target or use smarter sampling. Also avoid if physical spacing varies greatly and you cannot resample to a common voxel spacing—pure index-based sampling may distort anatomy; consider spacing-aware resampling instead. If you already use models supporting variable-length inputs (e.g., RNNs with packing) and batching is not an issue, this may be unnecessary.",
+    "example_impact": "Not reported numerically in the source notebook; the notebook uses fixed 3D input sizing (uniform depth and spatial resize) as a core prerequisite for stable 3D segmentation training."
+  },
+  "source": {
+    "notebook_id": "31788937",
+    "notebook_title": "RSNA-2022-1st-Place-Solution-Train-Stage1",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/haqishen_rsna-2022-1st-place-solution-train-stage1/rsna-2022-1st-place-solution-train-stage1.ipynb",
+    "competition": "RSNA 2022 Cervical Spine Fracture Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "High_Dimensionality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:13:49.572135",
+  "version": "3.0"
+}

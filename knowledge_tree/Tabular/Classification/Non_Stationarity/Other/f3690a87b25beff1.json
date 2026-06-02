@@ -1,0 +1,107 @@
+{
+  "id": "f3690a87b25beff1",
+  "meta_tags": [
+    "slice_metrics",
+    "trend_penalty",
+    "robustness"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Non_Stationarity",
+    "solution_family": "Other",
+    "path": "Tabular/Classification/Non_Stationarity/Other"
+  },
+  "preview_card": {
+    "method_name": "Stability-regularized metric evaluation across time/groups",
+    "problem_type": "Non-stationary data where model quality varies over time or across groups, and the target metric rewards stable performance rather than peak performance",
+    "applicability": "Applicable when predictions are consumed in changing environments (time drift, cohort effects, region/customer segments) and you can define an ordered axis (time) or meaningful groups. Useful when the official metric explicitly penalizes degradation or volatility across slices.",
+    "risk_warning": "Choosing stability penalties can be subjective; overly strong penalties can sacrifice overall discriminative power. Requires enough samples per time/group slice to produce reliable per-slice metrics.",
+    "expected_improvement": "1-4% relative leaderboard metric gain in drifted settings; may be neutral if data is stationary",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost",
+        "catboost",
+        "sklearn"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Most useful when you can compute metrics by ordered slices (time) or groups and the deployment/competition objective values stability."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "logloss"
+      ],
+      "trade_off_description": "Stability constraints can reduce peak AUC on certain slices in exchange for better worst-slice performance.",
+      "expected_improvement": "Reduced metric volatility across slices; improved stability-aware leaderboard score"
+    },
+    "code_stages": [
+      "validation",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "drift_aware",
+      "metric_design",
+      "reliable_cv"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "scipy"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.metrics import roc_auc_score\nfrom scipy.optimize import minimize\n\ndef stability_score(y_true, y_pred, group, w_trend=50.0, w_var=-1.0):\n    groups = np.unique(group)\n    groups = groups[np.argsort(groups)]\n    per_g = []\n    for g in groups:\n        m = (group == g)\n        per_g.append(2 * roc_auc_score(y_true[m], y_pred[m]) - 1)\n    per_g = np.asarray(per_g)\n    x = np.arange(len(per_g))\n    a, b = np.polyfit(x, per_g, 1)\n    resid = per_g - (a * x + b)\n    return per_g.mean() + w_trend * min(0.0, a) + w_var * resid.std()\n\ndef optimize_blend(oof_preds, y_true, group, w_trend=50.0, w_var=-1.0):\n    n = oof_preds.shape[1]\n    def obj(w):\n        w = np.clip(w, 0, 1); w = w / (w.sum() + 1e-12)\n        pred = oof_preds @ w\n        return 1.0 - stability_score(y_true, pred, group, w_trend, w_var)\n    w0 = np.ones(n) / n\n    res = minimize(obj, w0, method='Nelder-Mead')\n    w = np.clip(res.x, 0, 1); return w / (w.sum() + 1e-12)\n",
+    "usage_example": "weights = optimize_blend(oof_pred_matrix, y_train, group_ids, w_trend=80.0, w_var=-0.5)",
+    "integration_notes": "Use during validation/model selection after generating out-of-fold predictions, and during ensemble construction (weight optimization) before final inference. Replace or complement standard CV metrics with the stability-aware score; keep standard metrics (AUC/logloss) as secondary checks to avoid overly sacrificing global discrimination.",
+    "strategy_description": "Replace single-number model evaluation (e.g., global AUC) with a stability-aware metric that rewards consistent performance across time or other groups. Compute the base metric within each ordered group, then penalize (1) negative performance trend over the group order and (2) high residual variability around the trend. This aligns model selection and ensemble weighting with non-stationary deployment realities where stable performance over time/cohorts matters as much as average discrimination.",
+    "pseudocode": "1. Choose a grouping variable g (e.g., time period, cohort, region) with a natural order.\n2. For each candidate model m:\n   a. Generate out-of-fold predictions p_oof_m for all training rows.\n   b. For each group value t in sorted unique(g):\n      i. Compute metric_t = metric(y[g==t], p_oof_m[g==t])  # e.g., Gini or AUC\n   c. Fit a linear trend line over ordered groups: metric_t ≈ a * idx_t + b\n   d. Compute residuals r_t = metric_t - (a*idx_t + b)\n   e. Compute stability_score_m = mean(metric_t)\n                          + w_trend * min(0, a)            # penalize only falling trends\n                          + w_var   * std(r_t)              # penalize volatility (w_var typically negative)\n3. Model selection: rank models by stability_score (higher is better).\n4. Ensemble weighting (optional):\n   a. Define an objective Loss(weights) = 1 - stability_score of weighted OOF predictions.\n   b. Optimize weights subject to constraints (e.g., weights in [0,1], sum to 1).\n5. Train final models on full data (or keep trained models) and predict test.\n6. Blend test predictions using optimized weights.\n7. (Optional) If post-processing is allowed, apply a small monotonic adjustment by group to reduce known trend penalties, then clip to [0,1].",
+    "key_parameters": {
+      "base_metric": "Discrimination metric computed per group (AUC or Gini). Use AUC for probabilistic classifiers; Gini = 2*AUC-1 if needed.",
+      "group_key": "Column defining evaluation groups (time/cohort). Must exist for train/OOF rows; should have enough samples per group (rule of thumb: >=200 positives+negatives total per group).",
+      "group_order": "Ordering of groups (e.g., chronological). If unknown, do not use trend penalty; use only variability penalty.",
+      "w_trend": "Penalty/bonus strength for negative trend slope. Typical range: 10–200 depending on metric scale and number of groups. Larger => more emphasis on avoiding degradation.",
+      "w_var": "Penalty strength for residual std around trend. Typically negative (e.g., -0.1 to -5). Larger magnitude => smoother performance favored.",
+      "trend_model": "Trend estimator; default linear regression/polyfit degree 1. Consider robust regression if per-group metrics are noisy.",
+      "optimizer": "Method for ensemble weight search (e.g., Nelder-Mead for non-smooth objectives, SLSQP for constrained smooth).",
+      "weight_bounds": "Constraints for blending weights, commonly (0,1) per model with normalization to sum=1.",
+      "min_group_size": "Minimum rows per group to compute stable metrics; below this, merge adjacent groups or smooth per-group metric (e.g., Bayesian shrinkage)."
+    },
+    "when_to_use": "Use when data are non-stationary or segmented (time periods, cohorts, geographies) and the deployed distribution may drift, making average CV performance insufficient. Especially effective when leaderboard/production metric implicitly rewards stability, or when your business requires consistent performance over time. Works well for tabular classification with enough samples to estimate per-group metrics reliably.",
+    "when_not_to_use": "Avoid when there is no meaningful grouping/ordering, when groups are too small (per-group AUC becomes noisy), or when the true objective is strictly global (no drift concerns). Also avoid heavy trend penalties if the group order is arbitrary or if you expect legitimate improvements over time that you do not want to penalize.",
+    "example_impact": "Public score improved from 0.575 to 0.605 (~+0.03) after applying the stability-aware metric trick and related blending/post-processing."
+  },
+  "source": {
+    "notebook_id": "50774372",
+    "notebook_title": "Metric trick + Home Credit: baseline - Inference",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/kononenko_metric-trick-home-credit-baseline-inference/metric-trick-home-credit-baseline-inference.ipynb",
+    "competition": "Home Credit - Credit Risk Model Stability",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Non_Stationarity",
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:07:51.544900",
+  "version": "3.0"
+}

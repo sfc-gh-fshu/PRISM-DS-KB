@@ -1,0 +1,115 @@
+{
+  "id": "873434c98f15da1e",
+  "meta_tags": [
+    "dynamic_masking",
+    "sequence_packing",
+    "accelerate"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Regression",
+    "challenge": "Large_Scale",
+    "solution_family": "Neural_Network",
+    "path": "NLP/Regression/Large_Scale/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Production-style MLM pipeline (dynamic masking + block packing + accelerated training)",
+    "problem_type": "Need to do continued pretraining/further pretraining efficiently without wasting tokens/padding or writing fragile multi-GPU code",
+    "applicability": "Useful whenever you run MLM continued-pretraining: (1) concatenate and pack tokens into fixed-length blocks to maximize token utilization, (2) use dynamic masking collators to avoid static masked datasets, and (3) use an accelerator/launcher abstraction to scale from 1 GPU to many with minimal code changes.",
+    "risk_warning": "Block packing (concatenate then chunk) can mix document boundaries; may hurt tasks sensitive to discourse boundaries. For such tasks, prefer line-by-line mode or add separators. Also ensure max_seq_length is set to a value that fits memory.",
+    "expected_improvement": "Often 10-40% faster throughput vs naive padding-heavy batching; metric gains are indirect (enables more steps/experiments within budget)",
+    "conditions": {
+      "max_samples": 100000000,
+      "min_samples": 100,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.7,
+      "compatible_models": [
+        "transformers MLM models",
+        "PyTorch training loops"
+      ],
+      "incompatible_models": [
+        "classical ML models"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Improves training efficiency and scalability for continued pretraining; especially valuable when compute/time is constrained."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "training_time",
+        "tokens_per_second"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "faithfulness_to_document_structure"
+      ],
+      "trade_off_description": "Packing may reduce document coherence; may require separators or alternative batching for certain objectives.",
+      "expected_improvement": "10-40% training throughput improvement; enables more steps and better final downstream performance under fixed budget"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "scalable",
+      "throughput",
+      "reproducible"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "transformers",
+      "datasets",
+      "accelerate",
+      "tqdm",
+      "numpy",
+      "pandas"
+    ],
+    "code_snippet": "from accelerate import Accelerator\nfrom datasets import load_dataset\nfrom transformers import AutoTokenizer, AutoModelForMaskedLM, DataCollatorForLanguageModeling\nfrom transformers import AdamW, get_scheduler\nfrom torch.utils.data import DataLoader\nimport math, torch\n\ndef run_mlm_pretrain(text_files, pretrained_ckpt, out_dir, block_size=256, p_mask=0.15,\n                     bs=8, grad_accum=1, lr=5e-5, epochs=1, warmup=0):\n    accelerator = Accelerator()\n    ds = load_dataset(\"text\", data_files=text_files)\n    tok = AutoTokenizer.from_pretrained(pretrained_ckpt, use_fast=True)\n    model = AutoModelForMaskedLM.from_pretrained(pretrained_ckpt)\n\n    def tok_fn(batch):\n        return tok(batch[\"text\"], return_special_tokens_mask=True)\n    ds_tok = ds.map(tok_fn, batched=True, remove_columns=ds[\"train\"].column_names)\n\n    def group_fn(batch):\n        cat = {k: sum(batch[k], []) for k in batch}\n        L = (len(cat[\"input_ids\"]) // block_size) * block_size\n        return {k: [cat[k][i:i+block_size] for i in range(0, L, block_size)] for k in cat}\n    ds_blk = ds_tok.map(group_fn, batched=True)\n\n    collator = DataCollatorForLanguageModeling(tok, mlm_probability=p_mask)\n    train_dl = DataLoader(ds_blk[\"train\"], shuffle=True, batch_size=bs, collate_fn=collator)\n\n    optim = AdamW(model.parameters(), lr=lr)\n    steps = epochs * math.ceil(len(train_dl) / grad_accum)\n    sched = get_scheduler(\"linear\", optim, warmup, steps)\n\n    model, optim, train_dl, sched = accelerator.prepare(model, optim, train_dl, sched)\n    model.train(); done = 0\n    for _ in range(epochs):\n        for i, batch in enumerate(train_dl):\n            loss = model(**batch).loss / grad_accum\n            accelerator.backward(loss)\n            if (i + 1) % grad_accum == 0:\n                optim.step(); sched.step(); optim.zero_grad(); done += 1\n                if done >= steps: break\n\n    accelerator.wait_for_everyone()\n    accelerator.unwrap_model(model).save_pretrained(out_dir, save_function=accelerator.save)\n    tok.save_pretrained(out_dir)\n",
+    "usage_example": "run_mlm_pretrain(text_files={\"train\": \"train.txt\"}, pretrained_ckpt=\"your-mlm-checkpoint\", out_dir=\"mlm_adapted/\")",
+    "integration_notes": "Fits before supervised fine-tuning: after basic text collection/cleaning, run MLM continued pretraining to produce an adapted checkpoint; then initialize your downstream model from this checkpoint and train on labeled data. Data preprocessing includes tokenization + optional token grouping; training loop uses dynamic masking via a collator and accelerator-based stepping for scalability.",
+    "strategy_description": "Perform efficient masked language model (MLM) continued pretraining on your domain/task text to adapt a pretrained transformer’s representations before downstream fine-tuning (e.g., regression/classification). The setup scales by (1) tokenizing once with special-token masks, (2) concatenating and chunking tokens into fixed-length blocks to minimize padding waste, (3) applying dynamic masking at batch time, and (4) using an accelerator-enabled training loop for multi-GPU/TPU/mixed-precision without a high-level Trainer. This typically improves downstream performance when your target text distribution differs from the model’s original pretraining corpus.",
+    "pseudocode": "1. Prepare unlabeled text corpus from available in-domain/task text (can be train-only or train+extra).\n2. Load raw_text_dataset from files/memory.\n3. Initialize tokenizer and masked-LM model from a pretrained checkpoint.\n4. Tokenize texts:\n   a. tokenized = dataset.map(tokenize(text), batched=True, add_special_tokens_mask=True)\n   b. remove original text columns\n5. Group tokens into fixed-length blocks (optional but recommended for efficiency):\n   a. concatenate token lists per batch\n   b. drop remainder to fit multiples of block_size\n   c. split into chunks of length block_size\n6. Create data collator with dynamic masking (mlm_probability p):\n   a. On each batch, randomly mask tokens according to p\n   b. Create labels with -100 for unmasked positions\n7. Build DataLoaders for train and eval.\n8. Create optimizer with weight-decay applied only to non-bias/non-norm parameters.\n9. Create LR scheduler and compute total training steps (respecting gradient accumulation).\n10. Wrap model/optimizer/dataloaders with an Accelerator for device placement + distributed + AMP.\n11. Training loop:\n   for epoch in epochs:\n     model.train()\n     for batch in train_loader:\n       loss = model(batch).loss / grad_accum\n       accelerator.backward(loss)\n       if should_step:\n         optimizer.step(); scheduler.step(); optimizer.zero_grad()\n     model.eval(); compute eval loss across processes; report perplexity\n12. Save the unwrapped model/tokenizer to output_dir.\n13. Use the continued-pretrained checkpoint for downstream supervised fine-tuning.",
+    "key_parameters": {
+      "pretrained_checkpoint": "Base MLM checkpoint to start from (e.g., any BERT/RoBERTa/DeBERTa MLM). Choose one aligned with your downstream model family.",
+      "block_size": "Sequence length for chunking after concatenation. Typical: 128–512 (up to model max). Larger increases context but costs memory/time.",
+      "mlm_probability": "Fraction of tokens selected for masking. Common default: 0.15; consider 0.10–0.20 depending on corpus size and noise.",
+      "dynamic_masking": "Whether masking happens on-the-fly in the collator (recommended). Keeps training stochastic and avoids storing multiple masked copies.",
+      "batch_size_per_device": "Per-device batch size; tune to GPU memory. Effective batch size = batch_size * num_devices * grad_accum.",
+      "gradient_accumulation_steps": "Steps to accumulate gradients before optimizer step. Use to reach a stable effective batch size (e.g., 2–32).",
+      "learning_rate": "MLM continued-pretraining LR. Often 1e-5 to 5e-5 for large pretrained transformers; smaller if corpus is tiny.",
+      "weight_decay": "Regularization for non-bias/non-norm params. Typical 0.0–0.1; many setups use ~0.01.",
+      "lr_scheduler_type": "Scheduler shape (e.g., linear, cosine, constant_with_warmup). Warmup often helps stability.",
+      "num_warmup_steps": "Warmup steps (0–10% of total steps).",
+      "max_train_steps / num_train_epochs": "Train for a limited number of steps/epochs; small corpora benefit from few epochs to avoid overfitting.",
+      "mixed_precision": "fp16/bf16 via Accelerator to speed up and reduce memory; depends on hardware support.",
+      "preprocessing_num_workers": "Parallelism for tokenization/grouping. Increase until I/O or CPU saturates."
+    },
+    "when_to_use": "Use when you have domain- or task-specific text that differs from the model’s original pretraining distribution (specialized vocabulary, style, reading level, jargon), and you plan to fine-tune on a supervised NLP task. Especially helpful when labeled data is limited but you still have enough raw text (even just the task texts) to do a short continued-pretraining run.",
+    "when_not_to_use": "Avoid when you have extremely little text (so continued pretraining will overfit), when compute/time is very constrained, or when your downstream model is not an MLM-style encoder (e.g., pure decoder LM without MLM objective). Also less useful if your data distribution already closely matches the original pretraining corpus and you have ample labeled data for direct fine-tuning.",
+    "example_impact": "Not reported in the source notebook (no downstream metric comparison provided; only MLM perplexity logging)."
+  },
+  "source": {
+    "notebook_id": "17133150",
+    "notebook_title": "CommonLit Readability Prize - RoBERTa Torch|ITPT",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/rhtsingh_commonlit-readability-prize-roberta-torch-itpt/commonlit-readability-prize-roberta-torch-itpt.ipynb",
+    "competition": "CommonLit Readability Prize",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:09:01.694210",
+  "version": "3.0"
+}

@@ -1,0 +1,106 @@
+{
+  "id": "7da81633d2ee50d8",
+  "meta_tags": [
+    "online_learning",
+    "sliding_window",
+    "retraining_schedule"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "Non_Stationarity",
+    "solution_family": "Other",
+    "path": "Time_Series/Forecasting/Non_Stationarity/Other"
+  },
+  "preview_card": {
+    "method_name": "Scheduled online retraining with sliding-window cache",
+    "problem_type": "Concept drift / non-stationary data where the optimal model changes over time, but predictions must be produced under tight latency constraints",
+    "applicability": "Works well when data arrives in discrete batches (e.g., days/weeks/sessions), labels arrive with delay, and you can afford occasional retraining but not continuous training; especially useful for tabular time-series with drift",
+    "risk_warning": "Retraining too frequently can exceed latency budgets; using delayed or misaligned labels can silently corrupt training; small buffers can overfit recent noise while large buffers can dilute drift and blow memory/time",
+    "expected_improvement": "1-5% relative metric improvement on drifting validation periods (high variance depending on drift strength)",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 5000,
+      "max_features": 2000,
+      "min_features": 10,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when you can store a recent-window cache (or subsample history), retrain on a schedule (every N batches), and keep training bounded by a fixed window size."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Increased compute and potential instability if drift is weak or retrain cadence is poorly chosen",
+      "expected_improvement": "0.5-3% RMSE reduction on late/shifted time segments"
+    },
+    "code_stages": [
+      "training_loop",
+      "inference"
+    ],
+    "quick_tags": [
+      "drift_robust",
+      "bounded_memory",
+      "latency_aware"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "lightgbm (or another fast incremental-friendly model)",
+      "a streaming/inference framework (optional)"
+    ],
+    "code_snippet": "import time\nfrom collections import deque\nimport numpy as np\nimport lightgbm as lgb\n\nclass OnlineRetrain:\n    def __init__(self, base_model, params, buffer_max=200000, retrain_every=4, w_online=0.7):\n        self.base = base_model\n        self.params = params\n        self.bufX, self.bufy = deque(), deque()\n        self.buffer_max = buffer_max\n        self.retrain_every = retrain_every\n        self.w_online = w_online\n        self.online = None\n        self.step = 0\n\n    def update_buffer(self, X_labeled, y_labeled):\n        for x, y in zip(X_labeled, y_labeled):\n            self.bufX.append(x); self.bufy.append(y)\n        while len(self.bufX) > self.buffer_max:\n            self.bufX.popleft(); self.bufy.popleft()\n\n    def maybe_retrain(self):\n        if len(self.bufX) < 1000: return\n        if self.step % self.retrain_every != 0: return\n        X = np.asarray(self.bufX); y = np.asarray(self.bufy)\n        dtrain = lgb.Dataset(X, label=y)\n        self.online = lgb.train(self.params, dtrain, num_boost_round=50)\n\n    def predict(self, X_batch):\n        self.step += 1\n        self.maybe_retrain()\n        y_base = self.base.predict(X_batch)\n        if self.online is None:\n            return y_base\n        y_on = self.online.predict(X_batch)\n        return self.w_online * y_on + (1 - self.w_online) * y_base\n",
+    "usage_example": "y_pred = online_retrainer.predict(X_batch)",
+    "integration_notes": "Fits in the inference stage of a streaming pipeline: (1) build batch features (including any delayed/context joins), (2) emit predictions, (3) as labels arrive later, add newly labeled rows to a bounded replay buffer, and (4) periodically retrain within a strict time budget. Typically follows offline pretraining and feature engineering; precedes any post-processing such as clipping/calibration and submission/serving formatting.",
+    "strategy_description": "Maintain a bounded replay buffer of recent labeled data in a streaming setting, and periodically retrain (or fine-tune) a fast model within strict inference-time constraints. This adapts to non-stationarity by emphasizing recent regimes while keeping training time predictable via buffer limits, sampling, and infrequent updates. Optionally ensemble the original “base” model with the freshly retrained model to reduce variance and avoid catastrophic drift from noisy short-term data.",
+    "pseudocode": "Initialize base_model (offline trained)\nInitialize online_model = None\nInitialize replay_buffer = empty\nInitialize pending_features = empty (unlabeled batches awaiting labels)\nInitialize label_store = empty\n\nFor each incoming batch (X_batch, metadata, labels_info):\n  1) If labels_info is present (e.g., delayed labels for prior batches):\n       a) Extract (keys, y_delayed) from labels_info\n       b) Add to label_store\n  2) Build features for inference:\n       a) If delayed-context features exist (e.g., previous-step signals), join/merge them into X_batch\n       b) Else, fill missing context features with defaults\n  3) If online retraining is enabled:\n       a) Append (keys, X_batch_features) to pending_features\n       b) When label_store contains labels matching some pending_features:\n             i) Materialize labeled rows (X_labeled, y_labeled)\n            ii) Add (X_labeled, y_labeled) to replay_buffer\n           iii) Remove those rows from pending_features\n       c) Enforce bounded buffer:\n             - Keep only last K time windows OR last N samples OR reservoir-sample to size N\n  4) Periodic retraining condition (time-based or event-based):\n       If should_retrain(now) and replay_buffer has enough labels:\n           a) Sample training subset from replay_buffer (optional)\n           b) Train online_model starting from scratch or warm-start\n           c) Reset retrain trigger/counters\n  5) Predict:\n       a) y_base = base_model.predict(X_batch_features)\n       b) If online_model exists:\n             y_online = online_model.predict(X_batch_features)\n             y_pred = blend(y_online, y_base; weight=w_online)\n          Else:\n             y_pred = y_base\n       c) Clip/validate predictions if required by problem constraints\n  6) Return y_pred within latency budget",
+    "key_parameters": {
+      "buffer_size": "Maximum number of samples or time windows stored for replay (e.g., 10k–5M samples depending on latency/memory). Smaller = faster retrains, larger = more stable.",
+      "buffer_policy": "How to bound the buffer: last-K windows (recency), FIFO on samples, stratified by entity, or reservoir sampling (maintains diversity).",
+      "retrain_frequency": "How often to retrain (e.g., every 1–10 time windows, or every M batches). Higher frequency adapts faster but risks latency overruns/overfitting.",
+      "min_labeled_samples_to_retrain": "Minimum labeled rows required before retraining (e.g., 5k–100k). Prevents training on too little/noisy data.",
+      "training_budget_seconds": "Hard cap on retraining time to respect inference constraints (e.g., 5–30s per retrain).",
+      "online_num_boost_rounds_or_epochs": "Training intensity per retrain (e.g., 10–200 trees or 1–5 epochs). Keep small for speed.",
+      "subsample_fraction": "Optional fraction of buffer used per retrain (e.g., 0.01–0.5) to reduce compute while retaining recency.",
+      "warm_start": "Whether to initialize from previous online model or train from scratch. Warm-start is faster but can accumulate bias/drift.",
+      "blend_weight_online": "Ensemble weight for online model vs base model (e.g., 0.5–0.9 online). Higher weight increases adaptivity but may amplify noise.",
+      "feature_context_handling": "How to handle delayed/context features (join by keys, forward-fill, default-fill). Incorrect alignment can harm both inference and retraining."
+    },
+    "when_to_use": "Use when data distribution drifts over time (non-stationarity), labels arrive with delay, and you must serve predictions under strict latency while still benefiting from adaptation. Especially effective for tabular/time-series forecasting or regression/classification with recurring entities (e.g., per instrument/user/device) where recent behavior is predictive and older data becomes stale.",
+    "when_not_to_use": "Avoid when the process is stationary (offline model sufficient), when labels are not available (or too delayed to be useful), when retraining cost cannot fit within latency/compute limits, or when label noise is so high that short-horizon retraining causes instability. Also avoid if feature/label alignment in streaming is unreliable (can silently poison the buffer).",
+    "example_impact": "Not quantified in the source notebook; author notes the current implementation did not improve the score over the single offline model."
+  },
+  "source": {
+    "notebook_id": "72660774",
+    "notebook_title": "Online retrain (POC)",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/simonedegasperis_online-retrain-poc/online-retrain-poc.ipynb",
+    "competition": "Jane Street Real-Time Market Data Forecasting",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Non_Stationarity",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:59:38.813698",
+  "version": "3.0"
+}

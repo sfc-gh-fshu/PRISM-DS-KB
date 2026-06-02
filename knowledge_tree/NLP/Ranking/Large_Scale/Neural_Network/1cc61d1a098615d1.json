@@ -1,0 +1,113 @@
+{
+  "id": "1cc61d1a098615d1",
+  "meta_tags": [
+    "4bit",
+    "lora",
+    "throughput-optimization"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Ranking",
+    "challenge": "Large_Scale",
+    "solution_family": "Neural_Network",
+    "path": "NLP/Ranking/Large_Scale/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Quantized transformer embeddings + adapter fine-tuning for cheap recall",
+    "problem_type": "Generating embeddings for many queries/candidates under tight GPU memory or runtime constraints",
+    "applicability": "Works well when you need transformer-quality embeddings but must fit on limited GPUs; LoRA enables task adaptation without full fine-tuning; length-sorted batching reduces padding waste",
+    "risk_warning": "Quantization can degrade embedding quality; adapter weights must match the base model; pooling choice (last token vs mean) matters and can silently hurt; ensure L2 normalization for cosine similarity",
+    "expected_improvement": "Often 2-10x lower VRAM usage and 1.2-2x faster throughput; quality maintained or slightly improved with adapters",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 100,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.7,
+      "compatible_models": [
+        "transformers",
+        "bitsandbytes",
+        "peft"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use 4-bit quantization to load large embedding-capable LMs, apply LoRA adapters for domain/task alignment, and run efficient batching (length sort + truncation) with consistent pooling and L2 normalization."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map@k",
+        "recall@k"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Potential slight quality loss from quantization; careful validation required",
+      "expected_improvement": "Enables using stronger models within hardware limits, indirectly improving retrieval metrics when weaker models would be required otherwise"
+    },
+    "code_stages": [
+      "model_definition",
+      "inference"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "gpu",
+      "scalable"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "transformers",
+      "bitsandbytes",
+      "peft",
+      "numpy"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\nimport torch.nn.functional as F\nfrom transformers import AutoTokenizer, AutoModel, BitsAndBytesConfig\nfrom peft import LoraConfig, get_peft_model\n\ndef embed_texts(texts, model, tokenizer, device, batch_size=16, max_length=512):\n    order = np.argsort([-len(t) for t in texts])\n    texts_sorted = [texts[i] for i in order]\n    embs = []\n    for s in range(0, len(texts_sorted), batch_size):\n        batch = texts_sorted[s:s+batch_size]\n        feats = tokenizer(batch, padding=True, truncation=True, max_length=max_length, return_tensors='pt').to(device)\n        with torch.no_grad():\n            out = model(**feats)\n            idx = (feats['attention_mask'].sum(1) - 1).long()\n            pooled = out.last_hidden_state[torch.arange(out.last_hidden_state.size(0), device=device), idx]\n            pooled = F.normalize(pooled, p=2, dim=-1)\n        embs.append(pooled.cpu())\n    embs = torch.cat(embs, 0)\n    inv = np.argsort(order)\n    return embs[torch.as_tensor(inv)]\n\n# similarity = (Q @ D.T) after L2 normalization",
+    "usage_example": "topk_ids = torch.topk(embed_texts(query_texts, model, tok, dev) @ embed_texts(doc_texts, model, tok, dev).T, k=top_k, dim=1).indices",
+    "integration_notes": "Fits in the inference stage of a retrieval pipeline: after text preprocessing/prompt formatting and model loading, compute query/document embeddings, then perform similarity-based ranking (optionally followed by a second-stage reranker or task-specific postprocessing). Document embeddings can be cached for repeated querying.",
+    "strategy_description": "Use a large language model as a bi-encoder to embed queries and candidate texts, then rank candidates via cosine similarity. To make inference feasible on limited GPU memory, load the base model with 4-bit quantization and attach LoRA adapters for task specialization. Improve throughput and stability by batching with length-sorted inputs, pooling a single token representation (e.g., last non-pad token), and L2-normalizing embeddings to enable fast dot-product similarity.",
+    "pseudocode": "1. Define retrieval inputs:\n   a. Build query_texts = [format_query(raw_query_i) for i in items]\n   b. Build doc_texts   = [format_doc(raw_doc_j) for j in candidates]\n2. Load tokenizer\n3. Load base transformer with 4-bit quantization (nf4 + double quant) and bfloat16 compute\n4. Attach LoRA configuration targeting attention + MLP projection layers\n5. Load LoRA adapter weights; set model.eval()\n6. Define embedding_fn(text_list):\n   a. Sort indices by descending text length (to reduce padding)\n   b. For each batch in sorted texts:\n      i. Tokenize with truncation and padding to max_length\n      ii. Move tensors to device\n      iii. Forward pass (no_grad)\n      iv. Pool sequence into a fixed vector (e.g., last non-pad token or mean pooling)\n      v. L2-normalize embeddings\n      vi. Collect embeddings in original order\n   c. Return embeddings_matrix (N x D)\n7. Compute query_embeddings = embedding_fn(query_texts)\n8. Compute doc_embeddings   = embedding_fn(doc_texts)\n9. Rank:\n   a. similarity = query_embeddings @ doc_embeddings.T  (dot-product equals cosine after normalization)\n   b. For each query i: take top_k indices by similarity[i]\n10. Output ranked candidate ids per query",
+    "key_parameters": {
+      "load_in_4bit": "Enable 4-bit quantized weights to reduce VRAM; typically true for large embedding models on 1 GPU.",
+      "bnb_4bit_quant_type": "Quantization scheme; 'nf4' is a common strong default for LLMs.",
+      "bnb_4bit_use_double_quant": "Second-stage quantization to further reduce memory; usually true.",
+      "bnb_4bit_compute_dtype": "Compute type during matmuls; bfloat16 (or float16) depending on hardware support.",
+      "lora_r": "LoRA rank (adapter capacity); common range 8–128; higher can improve quality but increases memory/latency.",
+      "lora_alpha": "LoRA scaling; common range 16–256; often ~2x*r as a starting point.",
+      "lora_dropout": "Regularization in adapters; typical 0.0–0.1 at inference (kept from training).",
+      "target_modules": "Which linear layers receive LoRA (e.g., attention q/k/v/o and MLP up/down/gate); more modules = more capacity but more overhead.",
+      "pooling_method": "How to convert token states to a vector: last non-pad token (fast), mean pooling (robust), or CLS (model-dependent).",
+      "normalize_embeddings": "L2-normalize embeddings (true) to make dot-product equivalent to cosine similarity and stabilize ranking.",
+      "max_length": "Tokenizer truncation length; 128–1024 depending on task and context needs; larger increases compute and may dilute signal.",
+      "batch_size": "Inference batch size; tune to GPU memory (often 4–64).",
+      "length_sorted_batching": "Whether to sort by sequence length before batching to reduce padding and improve throughput; typically true.",
+      "top_k": "Number of candidates returned per query; common 10–200 depending on downstream reranking/recall needs."
+    },
+    "when_to_use": "When you need large-scale semantic retrieval or ranking (bi-encoder) with a transformer embedder, especially when GPU memory is constrained and you still want task-adapted embeddings (via LoRA). Effective for many queries/candidates where precomputing document embeddings and using fast similarity search is beneficial.",
+    "when_not_to_use": "Avoid if you need exact reasoning over query-document pairs (cross-encoder needed), if texts are extremely long such that truncation loses critical information, or if you already have sufficient memory and prefer full-precision for maximum fidelity. Also not ideal when the candidate set is tiny (pairwise scoring may be simpler).",
+    "example_impact": "Not reported in the notebook (no before/after memory, speed, or retrieval metric deltas provided)."
+  },
+  "source": {
+    "notebook_id": "69371372",
+    "notebook_title": "Use LLM Embedding Recall Infer",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/sayoulala_use-llm-embedding-recall-infer/use-llm-embedding-recall-infer.ipynb",
+    "competition": "Eedi - Mining Misconceptions in Mathematics",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:12:30.987479",
+  "version": "3.0"
+}

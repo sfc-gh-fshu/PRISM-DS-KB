@@ -1,0 +1,117 @@
+{
+  "id": "43724002142da22f",
+  "meta_tags": [
+    "tiling",
+    "multi-crop",
+    "scale_normalization"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Object_Detection",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Object_Detection/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Adaptive image tiling with overlap",
+    "problem_type": "Small objects vary widely in apparent size across images, causing detector feature-map resolution mismatch",
+    "applicability": "Works well when images are high-resolution and contain many small instances whose sizes differ by image; especially effective for anchor-free detectors or fixed-output heatmaps where minimal detectable object size is constrained by stride",
+    "risk_warning": "Inference cost grows roughly with number of tiles; needs careful coordinate remapping and deduplication (NMS/merge). Too much overlap can explode compute; too little overlap can miss objects on tile borders",
+    "expected_improvement": "3-15% mAP (or recall-driven leaderboard metrics) depending on baseline and scale variance",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "yolo",
+        "ssd",
+        "fasterrcnn",
+        "retinanet",
+        "centernet",
+        "detr"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use per-image (or per-batch) rules/model estimates to choose tile count/size; run detection per tile; remap boxes to original coordinates; then deduplicate globally."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map",
+        "f1"
+      ],
+      "secondary_metrics": [
+        "recall"
+      ],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "May increase inference time by 1.5-4× due to multiple forward passes",
+      "expected_improvement": "5-20% improvement in recall for small objects"
+    },
+    "code_stages": [
+      "eda",
+      "data_preprocessing",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "small_objects",
+      "compute_tradeoff"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "Pillow",
+      "opencv-python",
+      "torch or tensorflow (any detector framework)",
+      "tqdm (optional)"
+    ],
+    "code_snippet": "import numpy as np\n\ndef generate_tiles(img_h, img_w, splits_h, splits_w, overlap=0.25):\n    splits_h, splits_w = int(max(1, splits_h)), int(max(1, splits_w))\n    tile = int(min(img_h / (splits_h - (splits_h - 1) * overlap),\n                   img_w / (splits_w - (splits_w - 1) * overlap)))\n    tile = max(1, min(tile, img_h, img_w))\n\n    def offsets(L, n):\n        if n == 1: return [0]\n        stride = int((tile * n - L) / (n - 1))\n        return [i * stride for i in range(n - 1)] + [L - tile]\n\n    tops = offsets(img_h, splits_h)\n    lefts = offsets(img_w, splits_w)\n    return [(t, l, t + tile, l + tile) for t in tops for l in lefts]\n\ndef merge_global_nms(dets, iou_thr=0.5):\n    # dets: [N, 6] = (score, y1, x1, y2, x2, cls) or similar\n    # Implement or call your framework NMS here.\n    return dets\n\ndef tiled_inference(detector, image, splits_h, splits_w, overlap=0.25, score_thr=0.3):\n    H, W = image.shape[:2]\n    all_dets = []\n    for (y1, x1, y2, x2) in generate_tiles(H, W, splits_h, splits_w, overlap):\n        tile = image[y1:y2, x1:x2]\n        dets = detector(tile)  # returns (score, y1, x1, y2, x2, cls) in tile coords\n        dets = dets[dets[:, 0] >= score_thr]\n        dets[:, 1:5] += np.array([y1, x1, y1, x1])\n        all_dets.append(dets)\n    if not all_dets: return np.zeros((0, 6), dtype=np.float32)\n    return merge_global_nms(np.concatenate(all_dets, axis=0))\n",
+    "usage_example": "final_dets = tiled_inference(detector, image, splits_h=3, splits_w=2, overlap=0.3, score_thr=0.25)",
+    "integration_notes": "EDA: measure object-size distribution and per-image variability to justify adaptive tiling. Data preprocessing: optionally train a scale regressor and implement adaptive random cropping that updates labels/targets. Inference: run detector per tile using recommended splits and map detections back to full-image coordinates. Post-processing: perform global merging (NMS/WBF) across all tiles and apply final filtering.",
+    "strategy_description": "Adaptive tiling/cropping normalizes object scale for small-object detection by dynamically choosing crop (tile) sizes and overlap per image so that objects occupy a consistent fraction of the detector’s input resolution. This improves recall for tiny instances because the detector sees each object at a larger effective scale while keeping GPU memory bounded. Predictions from all tiles are mapped back to global coordinates and merged with global NMS/WBF to remove duplicates from overlapping tiles.",
+    "pseudocode": "1. (Optional but recommended) Estimate per-image object scale indicator:\n   a. If training annotations exist: compute object_area_ratio = mean(box_area / image_area) per image.\n   b. Else: train a lightweight regressor (CNN or classical) to predict log(object_area_ratio) from a resized image.\n2. Convert scale indicator to recommended tiling factors:\n   a. target_objects_per_tile ~ constant (based on detector output resolution)\n   b. tile_split_h, tile_split_w = f(aspect_ratio, predicted_scale, target_density)\n   c. Clamp splits to [1, max_splits].\n3. Generate tiles with overlap:\n   a. Choose tile_size so each tile is square (or fixed aspect) and fits within image.\n   b. Compute stride = tile_size * (1 - overlap).\n   c. Enumerate tile top-left offsets covering the full image, ensuring last tile reaches boundary.\n4. Training-time augmentation (adaptive random cropping):\n   a. For each training image, sample a random tile_size in [min_scale * recommended_tile_size, recommended_tile_size].\n   b. Sample a random tile offset; crop; resize to detector_input_size.\n   c. Transform labels into tile coordinates; discard boxes mostly outside the crop; optionally clip remaining boxes.\n   d. Build detector targets (e.g., heatmap/offset/size for keypoint detectors or boxes for anchor-based).\n5. Inference:\n   a. For each image, compute recommended splits (or use a heuristic if no scale model).\n   b. Run detector on each tile; convert tile detections back to global coordinates.\n   c. Merge all detections across tiles using global NMS (or WBF), optionally class-wise.\n6. Post-processing:\n   a. Filter by score threshold and min/max box size.\n   b. Apply final NMS/WBF on the full-image coordinate system.\n   c. Return merged detections.",
+    "key_parameters": {
+      "detector_input_size": "Model input resolution for each tile (e.g., 512–1024 for CNN detectors). Larger helps small objects but costs compute.",
+      "detector_output_stride": "Downsampling factor (e.g., 4, 8, 16) used to reason about minimum resolvable object size; smaller stride helps small objects.",
+      "scale_indicator": "Per-image signal for object scale (e.g., log(mean(box_area/image_area)) or a proxy predicted by a regressor).",
+      "base_object_density": "Target number of objects per tile (or per heatmap) used to pick split counts; tune to avoid overcrowding (typ. 10–50 depending on output resolution).",
+      "max_splits": "Upper bound on split count per dimension to cap compute (typ. 2–8).",
+      "tile_overlap": "Fractional overlap between neighboring tiles to avoid boundary misses (typ. 0.15–0.5).",
+      "min_random_crop_scale": "Lower bound for random tile size as a fraction of recommended size during training (typ. 0.5–0.9).",
+      "box_visibility_threshold": "Minimum fraction of a box area that must lie inside a crop to keep it (typ. 0.1–0.5).",
+      "score_threshold": "Per-tile detection score filter before merge (typ. 0.1–0.5).",
+      "merge_iou_threshold": "IoU threshold for global NMS/WBF to deduplicate overlapping-tile detections (typ. 0.3–0.6).",
+      "tile_batching": "Number of tiles processed per forward pass to maximize throughput (depends on VRAM)."
+    },
+    "when_to_use": "Use when objects are small relative to the full image, object scale varies substantially across images, images are high-resolution with many instances, or the detector’s output stride/resolution makes tiny objects hard to localize. Especially effective for dense scenes and keypoint/heatmap detectors where each output cell can represent limited detail.",
+    "when_not_to_use": "Avoid when objects are already large and well-resolved at the native detector input size, when there are very few objects per image (tiling adds overhead), when global context is essential for correct detection (e.g., very large objects spanning most of the image), or when latency/compute budget is strict and cannot accommodate multiple tiles per image.",
+    "example_impact": "Not quantified numerically in the source notebook; qualitative note indicates detection score/quality improved after splitting images into multiple parts and merging with NMS."
+  },
+  "source": {
+    "notebook_id": "5157970",
+    "notebook_title": "CenterNet -Keypoint Detector-",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/kmat2019_centernet-keypoint-detector/centernet-keypoint-detector.ipynb",
+    "competition": "Kuzushiji Recognition",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:05:48.300781",
+  "version": "3.0"
+}

@@ -1,0 +1,114 @@
+{
+  "id": "6fa4f258f820a028",
+  "meta_tags": [
+    "tiling",
+    "overlap",
+    "seam_reduction"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Segmentation/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Overlapping tiled inference for large images",
+    "problem_type": "Running dense prediction (segmentation) on images too large to fit into GPU/CPU memory at once",
+    "applicability": "When inference images are high-resolution (or gigapixel) and the model was trained on fixed-size patches; also useful when edge artifacts appear if you predict on non-overlapping tiles",
+    "risk_warning": "Tile boundaries can create seams if overlap is too small or if blending/aggregation is naive; runtime scales with number of tiles and overlap; careful coordinate bookkeeping is required",
+    "expected_improvement": "1-5% Dice/IoU improvement vs non-overlapping tiles (often larger qualitative improvement by removing seams)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "unet",
+        "fpn",
+        "deeplabv3+",
+        "segformer",
+        "any_fully_convolutional_segmentation_model"
+      ],
+      "incompatible_models": [
+        "models requiring full-image global context at native resolution without tiling support"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a grid of overlapping windows, run model on each tile, and aggregate predictions back into full-resolution space via averaging or vote-counting."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "dice",
+        "iou"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "More overlap increases compute time roughly linearly with the number of evaluated pixels.",
+      "expected_improvement": "Reduced boundary artifacts; 1-5% improvement in Dice/IoU is common when seams were previously harming scores"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing",
+      "data_loading"
+    ],
+    "quick_tags": [
+      "scalable",
+      "memory_efficient",
+      "large_images"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "opencv-python (or skimage for resizing)",
+      "a windowed large-image reader (e.g., rasterio, tifffile, openslide)",
+      "a deep learning framework (e.g., tensorflow/keras or pytorch)"
+    ],
+    "code_snippet": "import numpy as np\n\ndef tiled_inference(read_window, model_predict, H, W, tile, overlap, thr=0.5):\n    stride = tile - overlap\n    prob_sum = np.zeros((H, W), np.float32)\n    w_sum = np.zeros((H, W), np.float32)\n\n    xs = list(range(0, max(H - tile, 0) + 1, stride))\n    ys = list(range(0, max(W - tile, 0) + 1, stride))\n    if xs[-1] != H - tile: xs.append(H - tile)\n    if ys[-1] != W - tile: ys.append(W - tile)\n\n    for x in xs:\n        for y in ys:\n            img = read_window(x, x + tile, y, y + tile)  # (tile,tile,C)\n            pred = model_predict(img)                    # (tile,tile) prob\n            prob_sum[x:x+tile, y:y+tile] += pred\n            w_sum[x:x+tile, y:y+tile] += 1.0\n\n    full_prob = prob_sum / np.maximum(w_sum, 1e-6)\n    return (full_prob > thr).astype(np.uint8)\n",
+    "usage_example": "mask = tiled_inference(read_window_fn, predict_fn, H, W, tile=512, overlap=64, thr=0.4)",
+    "integration_notes": "Fits in the inference stage after model training and checkpoint selection. Requires a data-loading component capable of reading image subwindows efficiently (to avoid loading the full image). Post-processing (thresholding, component filtering) is applied after stitching to produce the final segmentation mask for evaluation or export.",
+    "strategy_description": "Sliding-window (tiled) inference runs a segmentation model on overlapping crops of a very large image and then stitches the per-tile predictions back into a full-resolution mask. It works because it keeps GPU/CPU memory bounded while preserving local context, and overlap reduces boundary artifacts that occur when objects cross tile edges. The final mask is produced by aggregating overlapping predictions (e.g., averaging probabilities or voting) and then applying post-processing such as thresholding or morphology.",
+    "pseudocode": "1. Inputs: large_image_reader, segmentation_model (or ensemble), tile_size, stride (or overlap), resize_strategy, aggregation_method\n2. Build a grid of tile coordinates covering (H, W):\n   a. Choose stride = tile_size - overlap\n   b. For x from 0 to H-tile_size step stride, and y from 0 to W-tile_size step stride:\n      - Add tile window (x, x+tile_size, y, y+tile_size)\n   c. Ensure last tiles touch the right/bottom borders (shift final window to end exactly)\n3. Initialize accumulators:\n   - prob_sum = zeros(H, W)   (float)\n   - weight_sum = zeros(H, W) (float)  OR vote_count = zeros(H, W) (int)\n4. For each tile window (x1,x2,y1,y2):\n   a. Read tile_pixels from disk using a windowed reader (avoid loading whole image)\n   b. If needed: resize tile_pixels to model_input_size; normalize; convert channel order\n   c. Predict per-pixel probability with model(s):\n      - Optionally apply test-time augmentation (e.g., flips/rotations)\n      - Optionally ensemble multiple checkpoints/models\n      - Combine TTA/model outputs by averaging probabilities\n   d. Resize prediction back to tile window size (if resized earlier)\n   e. Aggregate into full image:\n      - If averaging: prob_sum[x1:x2,y1:y2] += pred; weight_sum[x1:x2,y1:y2] += 1 (or a blending mask)\n      - If voting: vote_count[x1:x2,y1:y2] += (pred > tile_threshold)\n5. Finalize full-resolution probability/mask:\n   a. If averaging: full_prob = prob_sum / max(weight_sum, eps)\n   b. Convert to binary mask: full_mask = (full_prob > global_threshold)\n      - If voting: full_mask = (vote_count >= voters_required)\n6. Optional post-processing:\n   - Remove small connected components, fill holes, smooth edges, etc.\n7. Return full_mask (and/or encoded form for storage).",
+    "key_parameters": {
+      "tile_size": "Spatial size of each crop processed by the model. Choose based on model receptive field and memory; common values: 256–1024 pixels (or match training patch size).",
+      "overlap": "Amount of overlap between adjacent tiles (or use stride). Typical: 10–50% of tile_size; more overlap reduces seams but increases compute.",
+      "stride": "Step between tiles; stride = tile_size - overlap. Larger stride is faster but increases boundary artifacts.",
+      "model_input_size": "Input resolution expected by the network. If different from tile_size, define a consistent resize policy and resize predictions back before stitching.",
+      "aggregation_method": "How to combine overlaps: mean of probabilities (most common), weighted blending (e.g., cosine/Hann window), or hard voting.",
+      "global_threshold": "Probability cutoff to binarize the final stitched probability map; typical 0.3–0.7, tuned on validation.",
+      "voters_required": "If using voting: minimum number of overlapping tiles/models/TTAs that must predict positive; typical 1..N depending on overlap/ensemble strength.",
+      "tta_transforms": "Set of simple label-preserving transforms (horizontal/vertical flips, rotations). More TTA improves stability but multiplies runtime.",
+      "ensemble_models": "Number and diversity of models/checkpoints used at inference; improves robustness but increases memory/time.",
+      "blending_weights": "If using weighted stitching, define edge-downweighting to reduce seams; e.g., 2D Hann window weights per tile.",
+      "batching": "Number of tiles processed per forward pass. Improves throughput if reader and GPU memory allow; keep small if memory constrained.",
+      "post_processing": "Connected-component filtering, hole filling, morphological ops; parameters depend on expected object sizes and noise."
+    },
+    "when_to_use": "Use when images are too large to process in one pass (memory limits), but the task is local/translation-invariant (semantic/instance segmentation). Especially effective when objects span large regions and you need full-resolution output, and when edge artifacts from patch-based models can be mitigated by overlap + aggregation.",
+    "when_not_to_use": "Avoid when the label depends heavily on global context not present in tiles (e.g., requires entire-image reasoning), or when downscaling the whole image would be acceptable without losing required detail. Also less useful if the model was trained on full images and cannot generalize to crops, or if runtime constraints prohibit processing many overlapping tiles/TTAs.",
+    "example_impact": "Not reported in the source notebook (no quantitative before/after metric provided)."
+  },
+  "source": {
+    "notebook_id": "13292572",
+    "notebook_title": "Kidney Unet model (keras) inference",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/vgarshin_kidney-unet-model-keras-inference/kidney-unet-model-keras-inference.ipynb",
+    "competition": "HuBMAP - Hacking the Kidney",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:04:33.889576",
+  "version": "3.0"
+}

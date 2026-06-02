@@ -1,0 +1,104 @@
+{
+  "id": "4220a0962fa186c6",
+  "meta_tags": [
+    "mixup",
+    "modality_dropout",
+    "soft_labels"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Overfitting",
+    "solution_family": "Neural_Network",
+    "path": "Time_Series/Classification/Overfitting/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "MixUp augmentation for multivariate sequences (plus sensor/modality masking)",
+    "problem_type": "Overfitting in deep neural networks on limited/noisy time-series data",
+    "applicability": "Works well when labels are somewhat noisy or classes overlap, and when linear interpolations in feature space are plausible; modality masking is especially useful when some sensor channels may be missing or unreliable at test time.",
+    "risk_warning": "MixUp can hurt if classes are defined by sharp non-linear boundaries or rare spike events; modality masking must match plausible test-time missingness; requires tuning alpha and masking probability.",
+    "expected_improvement": "1-6% relative improvement in generalization metrics on small/medium datasets",
+    "conditions": {
+      "max_samples": 500000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": 5,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Apply MixUp at the batch level by convex-combining two sequences and their one-hot labels; optionally zero-out entire feature groups/channels with some probability to force robustness to missing modalities."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "auc"
+      ],
+      "trade_off_description": "Soft labels can reduce peak confidence; may slightly reduce AUC if strong ordering of logits is important and MixUp over-smooths.",
+      "expected_improvement": "Often improves macro-F1 and reduces validation gap; calibration may worsen slightly without temperature scaling"
+    },
+    "code_stages": [
+      "training_loop",
+      "data_preprocessing",
+      "validation"
+    ],
+    "quick_tags": [
+      "regularization",
+      "easy_to_add",
+      "robustness"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "tensorflow (or pytorch)",
+      "scikit-learn (for scaling/splitting)"
+    ],
+    "code_snippet": "import numpy as np\nimport tensorflow as tf\n\nclass MixupSequence(tf.keras.utils.Sequence):\n    def __init__(self, X, y, batch_size, alpha=0.4, mod_drop_p=0.0, mod_slices=None):\n        self.X, self.y = X, y\n        self.bs, self.alpha = batch_size, alpha\n        self.mod_drop_p, self.mod_slices = mod_drop_p, (mod_slices or [])\n        self.idx = np.arange(len(X))\n\n    def __len__(self):\n        return int(np.ceil(len(self.X) / self.bs))\n\n    def __getitem__(self, i):\n        b = self.idx[i*self.bs:(i+1)*self.bs]\n        Xb, yb = self.X[b].copy(), self.y[b].copy()\n        if self.mod_drop_p > 0 and self.mod_slices:\n            for j in range(len(Xb)):\n                if np.random.rand() < self.mod_drop_p:\n                    sl = self.mod_slices[np.random.randint(len(self.mod_slices))]\n                    Xb[j, :, sl] = 0.0\n        lam = np.random.beta(self.alpha, self.alpha) if self.alpha > 0 else 1.0\n        p = np.random.permutation(len(Xb))\n        return lam*Xb + (1-lam)*Xb[p], lam*yb + (1-lam)*yb[p]\n\n    def on_epoch_end(self):\n        np.random.shuffle(self.idx)\n",
+    "usage_example": "train_gen = MixupSequence(X_train, y_train_1hot, batch_size=64, alpha=0.4, mod_drop_p=0.2, mod_slices=[slice(d0, d1)])",
+    "integration_notes": "Fit scalers/normalizers on training data before MixUp so mixed samples stay in a consistent standardized space. Apply MixUp and modality dropout only in the training data loader/generator; keep validation/test preprocessing deterministic and augmentation-free. If using grouped CV (e.g., by subject/session), perform MixUp within each training fold only and evaluate on the untouched validation fold.",
+    "strategy_description": "Apply MixUp regularization during training by linearly interpolating pairs of time-series samples (and their labels) to create synthetic training examples. This encourages the model to learn smoother decision boundaries and reduces overfitting, which often improves robustness under distribution shift (e.g., new subjects/devices/sessions). Optionally add modality/channel dropout (masking an entire sensor stream) so the model cannot over-rely on one modality and learns redundant, more generalizable representations.",
+    "pseudocode": "1. Prepare dataset\n   a. Split into train/validation with leakage-safe grouping if needed (e.g., by subject/session)\n   b. Fit scaler/normalizer on train only; transform train and validation\n   c. Pad/truncate sequences to a fixed length; create masks if the model uses them\n   d. One-hot encode labels for classification\n\n2. Define MixUp batch sampler (or collate_fn)\n   For each batch:\n     - Sample mixing coefficient lambda ~ Beta(alpha, alpha)\n     - Permute batch indices to form pairs\n     - X_mix = lambda * X + (1 - lambda) * X[perm]\n     - y_mix = lambda * y + (1 - lambda) * y[perm]\n\n3. (Optional) Modality dropout inside the same sampler\n   For each sample in batch with probability p_mod_drop:\n     - Choose one modality (or a set) to drop\n     - Replace that modality slice with zeros (or a learned/constant missing-value token)\n     - If using an auxiliary gate/head, set a supervision target indicating modality-present vs modality-missing\n\n4. Train loop\n   For epoch in 1..max_epochs:\n     For (X_mix, y_mix) in MixUpSampler(train_data):\n       - Forward pass\n       - Compute loss with soft labels (e.g., cross-entropy supporting probabilities)\n       - Backprop + optimizer step\n     - Validate on un-augmented validation data (no MixUp, no modality dropout)\n     - Early stop on validation metric; save best checkpoint\n\n5. Inference\n   - Use the clean preprocessing pipeline (scaler + padding)\n   - Predict probabilities; optionally ensemble multiple folds/models by averaging/median",
+    "key_parameters": {
+      "mixup_alpha": "Beta distribution concentration for MixUp. 0 disables MixUp; typical 0.1–0.8 for time-series, often 0.2–0.5 as a strong regularizer.",
+      "mixup_probability": "Probability of applying MixUp per batch (or per sample). Defaults to 1.0 if using a dedicated MixUp generator; consider 0.5–1.0 if also using other heavy augmentations.",
+      "modality_dropout_p": "Probability of masking an entire modality/stream in a sample to improve robustness to missing/noisy sensors. Typical 0.05–0.3 depending on how often sensors are unreliable at test time.",
+      "modality_fill_value": "Value used when masking a modality (0, per-feature mean, or a special sentinel). Use 0 if inputs are standardized; otherwise use a consistent missing token.",
+      "label_format": "Use one-hot/probabilistic labels (soft targets) so mixed labels are valid. Ensure loss supports soft labels (categorical cross-entropy with probabilities).",
+      "batch_size": "Larger batches improve MixUp pairing diversity; typical 32–256 depending on sequence length and memory.",
+      "early_stopping_patience": "Patience for early stopping on validation metric; typical 10–50 epochs depending on max_epochs and noise.",
+      "weight_decay_l2": "L2/weight decay pairs well with MixUp for overfitting control; typical 1e-5–1e-2 for deep sequence models."
+    },
+    "when_to_use": "Use for deep time-series classification when (a) training set is moderate/small relative to model capacity, (b) labels are noisy or boundaries are complex, (c) you expect distribution shift across users/devices/environments, or (d) multi-modal inputs may be missing or degraded at inference. Especially helpful for CNN/RNN/Transformer encoders trained on padded fixed-length sequences.",
+    "when_not_to_use": "Avoid or weaken MixUp when (a) labels are not linearly mixable (e.g., strict event detection with very localized signatures) unless you mix only within similar subclasses, (b) you require highly calibrated probabilities without additional calibration, (c) dataset is extremely large and already strongly regularized, or (d) mixing across very different sequence lengths/alignments creates unrealistic samples (consider alignment-aware mixing or segment-level MixUp).",
+    "example_impact": "Notebook reports leaderboard scores improving from ~0.820–0.835 (individual solutions) to ~0.853–0.855 (with MixUp-enabled models included in the ensemble)."
+  },
+  "source": {
+    "notebook_id": "89994681",
+    "notebook_title": "CMI - Detect Behavior with Sensor Data",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/nina2025_cmi-detect-behavior-with-sensor-data/cmi-detect-behavior-with-sensor-data.ipynb",
+    "competition": "CMI - Detect Behavior with Sensor Data",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Overfitting",
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:12:48.552896",
+  "version": "3.0"
+}

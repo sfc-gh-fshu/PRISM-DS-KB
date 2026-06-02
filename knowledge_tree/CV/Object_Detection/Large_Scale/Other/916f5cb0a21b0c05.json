@@ -1,0 +1,112 @@
+{
+  "id": "916f5cb0a21b0c05",
+  "meta_tags": [
+    "dynamic_batching",
+    "fp16",
+    "async_io",
+    "layer_fusion"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Object_Detection",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Object_Detection/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "End-to-end inference acceleration (batch sizing + FP16 + fused layers + async I/O)",
+    "problem_type": "Large-scale inference where runtime/memory limits constrain use of TTA/ensembles or high-resolution inputs",
+    "applicability": "Works when GPU is available and inference dominates wall time; especially helpful for many files/images or high-resolution inputs; also useful when competition notebooks have strict timeouts",
+    "risk_warning": "FP16 can reduce numerical stability for some models; dynamic batching needs guardrails to avoid OOM; multithreading/streams add complexity and can hurt performance if misused",
+    "expected_improvement": "1.5-5x faster inference throughput, enabling heavier post-processing or TTA within time limits",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.5,
+      "compatible_models": [
+        "pytorch_cnn",
+        "yolo_family",
+        "torchvision_detectors",
+        "timm_models"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Maximize GPU utilization by selecting batch size from free memory, using mixed precision, fusing layers when supported, and overlapping disk I/O with compute."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "latency"
+      ],
+      "secondary_metrics": [
+        "throughput"
+      ],
+      "trade_off_metrics": [
+        "numerical_stability"
+      ],
+      "trade_off_description": "Possible small accuracy drop with FP16 or aggressive optimizations if not validated",
+      "expected_improvement": "Enables more compute-heavy inference (TTA/ensembles) under fixed time budgets, indirectly improving accuracy"
+    },
+    "code_stages": [
+      "inference",
+      "data_loading"
+    ],
+    "quick_tags": [
+      "gpu_optimization",
+      "scalable",
+      "production_like"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "numpy",
+      "opencv-python (or PIL for image I/O)",
+      "concurrent.futures / threading (standard library)"
+    ],
+    "code_snippet": "import time\nimport threading\nimport torch\n\n\ndef choose_batch_size(free_gb, min_bs=8, max_bs=64, imgs_per_gb=4, safety=0.8):\n    est = int(free_gb * safety * imgs_per_gb)\n    return max(min_bs, min(max_bs, est))\n\n\ndef preload(paths, loader_fn, out_dict, key):\n    out_dict[key] = [loader_fn(p) for p in paths]\n\n\ndef run_fast_inference(model, all_paths, loader_fn, device=\"cuda\", min_bs=8, max_bs=64):\n    model.eval().to(device)\n    if device.startswith(\"cuda\"):\n        torch.backends.cudnn.benchmark = True\n        torch.backends.cuda.matmul.allow_tf32 = True\n        torch.backends.cudnn.allow_tf32 = True\n        try:\n            model = model.fuse()  # if supported\n        except Exception:\n            pass\n    free_gb = (torch.cuda.get_device_properties(0).total_memory - torch.cuda.memory_allocated(0)) / 1e9 if device.startswith(\"cuda\") else 0\n    bs = choose_batch_size(free_gb, min_bs=min_bs, max_bs=max_bs)\n\n    cache, t = {}, None\n    results = []\n    for i in range(0, len(all_paths), bs):\n        batch_paths = all_paths[i:i+bs]\n        next_paths = all_paths[i+bs:i+2*bs]\n        if next_paths:\n            t = threading.Thread(target=preload, args=(next_paths, loader_fn, cache, \"next\"))\n            t.start()\n        batch_imgs = cache.pop(\"next\", None) if \"next\" in cache else [loader_fn(p) for p in batch_paths]\n        with torch.inference_mode(), (torch.autocast(\"cuda\", dtype=torch.float16) if device.startswith(\"cuda\") else torch.no_grad()):\n            preds = model(batch_imgs)\n        results.extend(preds)\n        if t is not None:\n            t.join()\n    return results\n",
+    "usage_example": "preds = run_fast_inference(model, input_paths, loader_fn=read_image_fn, device=\"cuda\")",
+    "integration_notes": "Fits in the inference + data_loading stages: after model training/export and before final formatting of predictions. Apply model fusion and precision configuration immediately after loading weights and switching to eval mode. Implement prefetching/pipelined I/O inside the inference loop (or via a DataLoader) so CPU decode and GPU compute overlap; keep postprocessing close to the device to reduce transfer overhead.",
+    "strategy_description": "Optimize end-to-end inference throughput by (1) dynamically choosing batch size based on available device memory, (2) enabling mixed precision (FP16/TF32) and fusing inference-time layers to reduce compute and memory bandwidth, and (3) overlapping I/O (image decode/load) with GPU execution via a simple pipeline. This works because modern accelerators are most efficient when kept saturated with sufficiently large batches and when CPU-side loading/decoding is hidden behind GPU compute, while fusion and lower precision reduce kernel count and memory traffic.",
+    "pseudocode": "1. Select device (GPU if available) and enable backend optimizations (benchmarking, TF32 where safe).\n2. Estimate available device memory and set batch_size dynamically within safe bounds.\n3. Load model once:\n   a. Move to device\n   b. Switch to eval mode\n   c. Fuse inference layers (e.g., conv+bn) if supported\n   d. Enable mixed precision (fp16/bf16) if supported and numerically acceptable\n4. Build an inference loop over input items:\n   a. Partition inputs into batches of size batch_size\n   b. Start asynchronous preload of the NEXT batch on CPU (thread/process)\n   c. Run GPU inference on CURRENT batch under autocast context\n   d. Postprocess outputs (e.g., NMS) on GPU if possible; otherwise minimize CPU transfers\n   e. Synchronize only when needed (before consuming results)\n5. (Optional) If processing independent groups (e.g., sequences/volumes), parallelize at the group level with a small number of workers, ensuring you do not oversubscribe the GPU.\n6. Periodically clear caches / reuse buffers to avoid fragmentation and repeated allocations.\n7. Collect predictions and write output.",
+    "key_parameters": {
+      "min_batch_size": "Lower bound for dynamic batching to avoid underutilization; typical 4–16 depending on model and input size.",
+      "max_batch_size": "Upper bound to prevent OOM; typical 16–128, constrained by memory and latency requirements.",
+      "memory_safety_factor": "Fraction of estimated free memory to target (e.g., 0.7–0.9) to reduce OOM risk from fragmentation/peaks.",
+      "mixed_precision_mode": "Precision policy: fp16 (fastest on many GPUs), bf16 (more stable on Ampere+), or fp32 (safest).",
+      "enable_tf32": "Boolean; enables TF32 matmul/conv on Ampere+ for speed with small accuracy impact (often True for detection).",
+      "model_fusion": "Boolean; fuse compatible layers (e.g., Conv+BN) for fewer kernels and faster inference (True if supported).",
+      "num_io_workers": "Threads/processes for CPU decode/loading; typical 1–8 depending on storage speed and CPU cores.",
+      "prefetch_depth": "How many future batches to preload; typical 1–2 to hide I/O without inflating RAM use.",
+      "num_cuda_streams": "Number of CUDA streams to overlap work; typical 1–8, only helpful if kernels and host work can overlap.",
+      "postprocess_on_gpu": "Whether to run NMS/postprocessing on GPU to avoid device↔host copies; prefer True when available.",
+      "pin_memory": "Use pinned host memory for faster H2D transfer; True when using DataLoader-like pipelines."
+    },
+    "when_to_use": "Effective when inference is a bottleneck (large test sets, many frames/slices, or high-resolution images) and you have GPU acceleration. Particularly beneficial when CPU image decode/augmentation or disk I/O is non-trivial and can be overlapped with GPU compute. Also useful for models that support layer fusion and mixed precision without unacceptable accuracy loss.",
+    "when_not_to_use": "Avoid or limit mixed precision when the model is numerically sensitive (e.g., very small objects with unstable logits) or when FP16 causes NaNs/overflows. Dynamic batching provides little value when latency per sample must be strictly bounded (real-time single-item serving) or when inputs are highly variable in shape and require expensive padding. Multi-worker group-level parallelism can hurt if it oversubscribes a single GPU (contention) or if I/O is already negligible (all data in RAM).",
+    "example_impact": "Not quantified in the source notebook (no before/after throughput or metric delta reported)."
+  },
+  "source": {
+    "notebook_id": "80487346",
+    "notebook_title": "LB0.81-MHAFYOLO -tta-wbf-Submission Notebook",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/playwithme_lb0-81-mhafyolo-tta-wbf-submission-notebook/lb0-81-mhafyolo-tta-wbf-submission-notebook.ipynb",
+    "competition": "BYU - Locating Bacterial Flagellar Motors 2025",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Ensemble"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:56:17.245088",
+  "version": "3.0"
+}

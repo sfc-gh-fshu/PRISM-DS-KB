@@ -1,0 +1,106 @@
+{
+  "id": "ba9e437a3fea6c59",
+  "meta_tags": [
+    "wrappers",
+    "preprocessing_consistency",
+    "deployment"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Classification",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Other",
+    "path": "Multimodal/Classification/Feature_Engineering/Other"
+  },
+  "preview_card": {
+    "method_name": "Observation adapter/wrapper for inference-time compatibility",
+    "problem_type": "Mismatch between environment-provided observations/actions and a trained model’s required input/output signatures",
+    "applicability": "Useful whenever you train using one framework/spec (e.g., a research RL framework) but must deploy/evaluate in another runtime (competition environment, production simulator, different API), especially with structured observations that require reshaping, stacking, normalization, or type conversion",
+    "risk_warning": "Adapter bugs can invalidate evaluation (wrong channels/order, stale frame stacking, action mapping errors); needs unit tests with known trajectories and checksum-style shape/value assertions",
+    "expected_improvement": "Can prevent catastrophic performance loss (often >50% relative) due to silent preprocessing mismatches; small correctness fixes can yield large jumps in win-rate/return",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "tensorflow_savedmodel",
+        "pytorch_scriptmodule",
+        "onnx_runtime"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Any time train-time preprocessing differs from inference-time interfaces; create a single adapter that deterministically reproduces train-time transforms."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "episode_return",
+        "win_rate"
+      ],
+      "secondary_metrics": [
+        "latency"
+      ],
+      "trade_off_metrics": [
+        "engineering_time"
+      ],
+      "trade_off_description": "Adds an extra layer to maintain; must be kept in sync with model checkpoints and preprocessing versions.",
+      "expected_improvement": "Often turns a non-functional agent into a functional one; correctness can yield very large improvements (10-100% relative) compared with mismatched pipelines"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "robust",
+      "deployment",
+      "interface_contract"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "tensorflow (or relevant deep learning framework)"
+    ],
+    "code_snippet": "import numpy as np\n\nclass IOAdapter:\n    def __init__(self, input_spec, action_map=None, frame_stack=1):\n        self.input_spec = input_spec\n        self.action_map = action_map or (lambda a: a)\n        self.frame_stack = frame_stack\n        self._frames = []\n\n    def preprocess(self, obs_raw):\n        x = self._extract(obs_raw)\n        x = self._cast_and_scale(x)\n        x = self._stack_frames(x)\n        return self._to_signature(x)\n\n    def postprocess(self, model_out, info=None, action_mask=None):\n        logits = model_out[\"logits\"]\n        if action_mask is not None:\n            logits = np.where(action_mask, logits, -1e9)\n        action_id = int(np.argmax(logits, axis=-1))\n        return self.action_map(action_id)\n\n    def reset(self):\n        self._frames = []\n\n    def _extract(self, obs_raw):\n        return {k: obs_raw.get(k, 0) for k in self.input_spec}\n\n    def _cast_and_scale(self, x):\n        return {k: np.asarray(v, dtype=np.float32) for k, v in x.items()}\n\n    def _stack_frames(self, x):\n        self._frames.append(x)\n        self._frames = self._frames[-self.frame_stack:]\n        return self._frames[-1] if self.frame_stack == 1 else {\n            k: np.concatenate([f[k] for f in self._frames], axis=-1) for k in x\n        }\n\n    def _to_signature(self, x):\n        return x  # add reshape/pad to match self.input_spec as needed\n",
+    "usage_example": "env_action = adapter.postprocess(policy(adapter.preprocess(obs_raw)), action_mask=info.get('action_mask'))",
+    "integration_notes": "Place the observation adapter in data_preprocessing right after receiving raw observations and before calling the policy network. Place the action adapter in post_processing right after obtaining model outputs and before stepping the environment. Use the same adapter implementation during inference to guarantee identical preprocessing to training.",
+    "strategy_description": "Create an explicit adapter layer that converts environment observations into the exact tensor structure (shapes, dtypes, normalization, and modality packing) expected by a policy/value network, and converts the network outputs back into environment actions. This works by decoupling environment-specific I/O quirks from the model, making training/inference stable (fewer silent shape/dtype bugs), enabling reuse of the same network across different wrappers, and making it easy to add feature engineering (stacking, masking, scaling) without touching core model code.",
+    "pseudocode": "1. Inspect environment interface:\n   a. Read observation spec (keys/modalities, shapes, dtypes, ranges)\n   b. Read action spec (discrete/continuous, bounds, masks)\n2. Inspect model interface:\n   a. Define expected input signature (tensor names, shapes, dtypes)\n   b. Define expected output signature (logits/params/value, action format)\n3. Implement ObservationAdapter:\n   a. preprocess(obs_raw):\n      - Extract required fields from obs_raw\n      - Convert types (e.g., to float32/int32)\n      - Normalize/scale numeric features\n      - Encode categorical fields (e.g., one-hot/embedding ids)\n      - Handle missing fields with defaults\n      - Apply padding/truncation to fixed shapes\n      - Optionally stack frames / maintain temporal state\n      - Build and return model_inputs dict/tensor(s)\n4. Implement ActionAdapter:\n   a. postprocess(model_outputs, info):\n      - Convert logits/parameters to an action (argmax/sample)\n      - Apply action masks/constraints from env (if any)\n      - Map model action index/params to env action format\n      - Return env_action\n5. Training loop integration (data_preprocessing stage):\n   a. For each environment step:\n      model_inputs = obs_adapter.preprocess(obs_raw)\n      model_outputs = policy(model_inputs)\n      env_action = action_adapter.postprocess(model_outputs, info)\n      obs_raw, reward, done, info = env.step(env_action)\n6. Inference integration (inference stage):\n   a. Load trained model\n   b. Use the same adapters to ensure identical preprocessing\n7. Cleanup (post_processing stage):\n   a. Reset adapter temporal state on episode end\n   b. Log adapter diagnostics (shape checks, range checks) for debugging",
+    "key_parameters": {
+      "input_signature": "Mapping of model input names to (shape, dtype). Must exactly match exported model signature; validate at startup.",
+      "normalization_method": "How to scale numeric inputs (e.g., none, fixed min-max, running mean/std). Use fixed scalers for reproducible inference; running stats for nonstationary streams.",
+      "frame_stack": "Number of past observations to concatenate/stack for temporal context. Typical values: 1 (no stack) to 4–16 depending on latency/memory.",
+      "padding_strategy": "How to handle variable-length entities (pad/truncate, mask). Common: pad to max_entities with zeros and provide entity_mask.",
+      "action_selection": "How to turn policy outputs into actions (argmax, stochastic sampling, temperature). Temperature in [0.1, 2.0] typical; 0 for greedy.",
+      "action_masking": "Whether/how to apply invalid-action masks (hard mask by -inf logits, or renormalize probabilities). Recommended: hard mask for discrete actions.",
+      "dtype_policy": "Consistent dtypes (float32 for features; int32 for ids). Avoid implicit float64 conversions for speed and compatibility.",
+      "range_checks": "Enable assertions/clipping for numerical stability (e.g., clip normalized values to [-5, 5]). Useful during development; can disable for speed."
+    },
+    "when_to_use": "Use when the environment observation format differs from the model’s expected tensors (multimodal dicts, variable-length entities, mixed dtypes), when exporting a trained policy to a separate runtime, or when you need reproducible, identical preprocessing across training and inference. Especially effective in RL/online inference where silent shape/dtype mismatches or inconsistent normalization can severely degrade performance.",
+    "when_not_to_use": "Avoid if the environment and model already share a standardized, strongly-typed interface (e.g., a framework-enforced observation spec with automatic preprocessing) and no feature engineering or modality packing is needed. Also avoid over-engineering for trivial single-tensor observations where a simple casting/reshape in-place is sufficient.",
+    "example_impact": "Not reported in the source notebook (no quantitative before/after metric provided)."
+  },
+  "source": {
+    "notebook_id": "11873249",
+    "notebook_title": "GFootball - train SEED RL agent",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/piotrstanczyk_gfootball-train-seed-rl-agent/gfootball-train-seed-rl-agent.ipynb",
+    "competition": "Google Research Football with Manchester City F.C.",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:17:37.294079",
+  "version": "3.0"
+}

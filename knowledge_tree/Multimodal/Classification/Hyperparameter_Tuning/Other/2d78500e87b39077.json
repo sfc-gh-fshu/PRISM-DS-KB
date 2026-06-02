@@ -1,0 +1,112 @@
+{
+  "id": "2d78500e87b39077",
+  "meta_tags": [
+    "warmup",
+    "cosine_decay",
+    "label_smoothing",
+    "radam",
+    "lookahead"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Classification",
+    "challenge": "Hyperparameter_Tuning",
+    "solution_family": "Other",
+    "path": "Multimodal/Classification/Hyperparameter_Tuning/Other"
+  },
+  "preview_card": {
+    "method_name": "Stabilized Transformer training via scheduling + smoothing + optimizer stacking",
+    "problem_type": "Unstable or slow convergence in deep attention models with noisy targets and long training horizons",
+    "applicability": "Useful when training Transformers/large neural nets where early training is sensitive to LR, targets are somewhat noisy/ambiguous, or overconfidence harms generalization",
+    "risk_warning": "Too much label smoothing can hurt exact-match tasks; cosine schedules require selecting sensible max LR and warmup length; optimizer stacking increases complexity and can mask bugs",
+    "expected_improvement": "1-5% relative metric improvement and/or fewer divergence runs",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.0,
+      "compatible_models": [
+        "transformers",
+        "cnn",
+        "rnn"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use LR warmup then cosine decay, apply moderate label smoothing for classification logits, and consider RAdam/Lookahead to reduce variance and improve step quality in early training."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "logloss",
+        "accuracy"
+      ],
+      "secondary_metrics": [
+        "f1"
+      ],
+      "trade_off_metrics": [
+        "calibration"
+      ],
+      "trade_off_description": "Label smoothing can slightly reduce peak accuracy on perfectly clean labels but often improves robustness",
+      "expected_improvement": "More stable loss curves, improved generalization, fewer NaNs/divergence episodes"
+    },
+    "code_stages": [
+      "training_loop",
+      "hyperparameter_tuning",
+      "validation"
+    ],
+    "quick_tags": [
+      "training_stability",
+      "lr_schedule",
+      "regularization"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "tensorflow",
+      "tensorflow-addons"
+    ],
+    "code_snippet": "import math\nimport tensorflow as tf\nimport tensorflow_addons as tfa\n\ndef make_lr_schedule(total_steps, warmup_steps, lr_max, cycles=0.5):\n    def lr(step):\n        step = tf.cast(step, tf.float32)\n        if step < warmup_steps:\n            return lr_max * (step / tf.cast(warmup_steps, tf.float32))\n        p = (step - warmup_steps) / tf.cast(tf.maximum(1, total_steps - warmup_steps), tf.float32)\n        return lr_max * 0.5 * (1.0 + tf.cos(math.pi * 2.0 * cycles * p))\n    return lr\n\nclass WdFromLr(tf.keras.callbacks.Callback):\n    def __init__(self, wd_ratio): self.wd_ratio = wd_ratio\n    def on_train_batch_begin(self, batch, logs=None):\n        opt = self.model.optimizer\n        if hasattr(opt, 'weight_decay'):\n            opt.weight_decay = opt.learning_rate * self.wd_ratio\n\ndef compile_with_stabilizers(model, total_steps, warmup_steps, lr_max=1e-3, wd_ratio=0.05, ls=0.1):\n    lr = make_lr_schedule(total_steps, warmup_steps, lr_max)\n    base = tfa.optimizers.RectifiedAdam()\n    opt = tfa.optimizers.Lookahead(base, sync_period=5)\n    model.compile(optimizer=opt,\n                  loss=tf.keras.losses.CategoricalCrossentropy(from_logits=True, label_smoothing=ls))\n    return tf.keras.callbacks.LearningRateScheduler(lambda s: lr(s), verbose=0), WdFromLr(wd_ratio)\n",
+    "usage_example": "lr_cb, wd_cb = compile_with_stabilizers(model, total_steps=steps, warmup_steps=int(0.1*steps)); model.fit(train_ds, validation_data=val_ds, callbacks=[lr_cb, wd_cb])",
+    "integration_notes": "Apply during model training/finetuning after defining the model and data pipeline but before calling fit/train loop. Label smoothing belongs in the loss definition; LR schedule and weight-decay update are callbacks or step-wise updates in a custom loop; optimizer choice (RAdam + Lookahead) is set at compile/init. Validate each epoch to ensure the schedule and smoothing are not underfitting.",
+    "strategy_description": "Use a training-stabilization stack that combines (1) a warmup + cosine-decay learning-rate schedule to prevent early divergence and encourage smooth convergence, (2) label smoothing to reduce overconfidence and improve generalization, and (3) robust adaptive optimizers (RAdam) optionally wrapped with Lookahead to reduce sensitivity to noisy gradients and sharp minima. Together, these components make training large or deep neural networks more stable across batch sizes, architectures, and data regimes, typically reducing loss spikes and improving validation performance consistency.",
+    "pseudocode": "1. Choose base optimizer = RAdam (or AdamW) and optionally wrap with Lookahead.\n2. Define total_epochs (or total_steps) and warmup_epochs (or warmup_steps).\n3. Build LR schedule:\n   a. For step < warmup_steps: increase LR from lr_start to lr_max (linear or exponential warmup)\n   b. For step >= warmup_steps: apply cosine decay from lr_max down to lr_min (often 0)\n4. (Optional) If using decoupled weight decay: set weight_decay = wd_ratio * current_lr each epoch/step.\n5. Define loss with label_smoothing > 0 (classification):\n   - For multiclass: cross_entropy(one_hot(y), logits, label_smoothing=eps)\n   - Ensure masking for padded/ignored labels if sequence tasks.\n6. Training loop:\n   For epoch in 1..total_epochs:\n     - Update optimizer learning_rate from schedule(epoch or step)\n     - Update weight_decay if used\n     - Train on mini-batches, apply gradients\n     - Validate each epoch; monitor val loss/metric\n7. Hyperparameter tuning:\n   - Sweep lr_max, warmup_fraction, label_smoothing, wd_ratio, Lookahead sync_period\n   - Select best config by validation metric stability + peak performance.",
+    "key_parameters": {
+      "lr_max": "Peak learning rate after warmup; typical range 1e-4 to 3e-3 (depends on batch size/model). Start with 1e-3 for Adam-like optimizers and scale with batch size.",
+      "warmup_steps_or_fraction": "Warmup duration; 3% to 20% of total training steps/epochs. Longer warmup helps very deep Transformers or small datasets.",
+      "warmup_shape": "How LR ramps up: 'linear' is common; 'exponential/log' warmup can be gentler early. Choose linear unless you see early instability.",
+      "cosine_cycles": "Number of cosine cycles; usually 0.5 (single decay) or 1.0. More cycles can help exploration but complicate tuning.",
+      "lr_min": "Final LR floor; 0 to 1e-6. Nonzero floor can help continue learning late in training.",
+      "label_smoothing": "Smoothing epsilon; typical 0.05 to 0.2 for standard multiclass; can go higher (0.2–0.3) for noisy labels or heavy augmentation but may hurt calibration/peak accuracy.",
+      "optimizer": "RAdam reduces variance in adaptive learning rates early; good default when Adam is unstable. Alternative: AdamW for decoupled weight decay.",
+      "lookahead_sync_period": "How often slow weights are updated (k); typical 5 to 10. Smaller k = more smoothing, potentially slower adaptation.",
+      "lookahead_alpha": "Interpolation factor for slow weights; typical 0.4 to 0.8 (0.5 common).",
+      "wd_ratio": "If coupling weight decay to LR: weight_decay = wd_ratio * lr; common 0.01 to 0.2. If using AdamW, set weight_decay directly (1e-6 to 1e-2) and do not tie to LR unless desired.",
+      "gradient_clipping": "Optional stabilizer; global norm 0.5 to 5.0 if you see gradient spikes (especially in sequence models)."
+    },
+    "when_to_use": "Effective for deep neural networks (e.g., Transformers, ConvNets, RNNs) where optimization is sensitive and early training can diverge; for noisy labels or strong augmentation where overconfidence harms generalization; for sequence/classification tasks with padding/masking; and when you need stable validation curves across seeds and batch sizes.",
+    "when_not_to_use": "Avoid or reduce label smoothing when you require highly calibrated probabilities or sharp decision boundaries (e.g., some cost-sensitive settings) and labels are very clean; warmup/cosine adds complexity for small shallow models where constant LR works fine; Lookahead may be unnecessary if training is already stable and can slow iteration speed; LR-tied weight decay is not appropriate if you are already using decoupled weight decay with a fixed schedule and have a well-tuned regularization regime.",
+    "example_impact": "Not quantitatively reported in the source notebook (no before/after metric comparison provided)."
+  },
+  "source": {
+    "notebook_id": "39056322",
+    "notebook_title": "aslfr-transformer",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/irohith_aslfr-transformer/aslfr-transformer.ipynb",
+    "competition": "Google - American Sign Language Fingerspelling Recognition",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Hyperparameter_Tuning",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:08:39.683223",
+  "version": "3.0"
+}

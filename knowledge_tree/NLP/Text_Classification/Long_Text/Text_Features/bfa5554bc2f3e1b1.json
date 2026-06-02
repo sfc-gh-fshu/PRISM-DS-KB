@@ -1,0 +1,108 @@
+{
+  "id": "bfa5554bc2f3e1b1",
+  "meta_tags": [
+    "tokenization",
+    "amp",
+    "throughput"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Long_Text",
+    "solution_family": "Text_Features",
+    "path": "NLP/Text_Classification/Long_Text/Text_Features"
+  },
+  "preview_card": {
+    "method_name": "Pre-tokenization + batched AMP inference",
+    "problem_type": "Slow inference caused by per-batch tokenization overhead and inefficient GPU utilization with long sequences",
+    "applicability": "Works well when inputs are long and tokenization is expensive, and when you can store token IDs/attention masks (even temporarily) to feed the model efficiently. Particularly useful for transformer-based classifiers where throughput depends heavily on sequence length and batch sizing.",
+    "risk_warning": "Storing full tokenized arrays can increase RAM usage; consider chunking or memory-mapped formats for very large datasets. AMP can change numerical behavior slightly; validate that outputs remain stable (especially for very small logits differences).",
+    "expected_improvement": "1.2-2.5x faster end-to-end inference depending on how dominant tokenization/CPU overhead was",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.7,
+      "compatible_models": [
+        "transformers_llm_sequence_classification",
+        "bert_like_classifiers"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Tokenize once, store input_ids/attention_mask, then run batched GPU inference under autocast/mixed precision for better throughput."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "logloss",
+        "accuracy"
+      ],
+      "secondary_metrics": [
+        "f1"
+      ],
+      "trade_off_metrics": [
+        "runtime"
+      ],
+      "trade_off_description": "More aggressive batching/max_length may increase truncation risk if not tuned.",
+      "expected_improvement": "0% direct metric gain; enables larger max_length or more robust batching which can indirectly improve accuracy on long texts"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "fast",
+      "amp",
+      "batching"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "transformers",
+      "numpy",
+      "pandas"
+    ],
+    "code_snippet": "import torch\nfrom torch.utils.data import DataLoader, TensorDataset\nfrom torch.cuda.amp import autocast\n\ndef batched_infer(texts, tokenizer, model, device, max_len=1024, batch_size=8):\n    enc = tokenizer(texts, truncation=True, padding='max_length', max_length=max_len, return_tensors='pt')\n    ds = TensorDataset(enc['input_ids'], enc['attention_mask'])\n    dl = DataLoader(ds, batch_size=batch_size, shuffle=False, pin_memory=True)\n\n    model.eval().to(device)\n    preds = []\n    with torch.no_grad():\n        for input_ids, attn in dl:\n            input_ids = input_ids.to(device, non_blocking=True)\n            attn = attn.to(device, non_blocking=True)\n            with autocast():\n                logits = model(input_ids=input_ids, attention_mask=attn).logits\n            probs = torch.softmax(logits, dim=-1).float().cpu()\n            preds.append(probs)\n    return torch.cat(preds, dim=0)\n",
+    "usage_example": "probs = batched_infer(text_list, tokenizer, clf_model, device=cuda_device, max_len=MAX_LEN, batch_size=BATCH)",
+    "integration_notes": "Fits in the inference stage after text normalization/formatting and before post-processing/thresholding. Pre-tokenization can be done once per dataset (or cached to disk) and reused across multiple model runs; batching and mixed precision are applied during the forward pass.",
+    "strategy_description": "Pre-tokenize all long texts once, store fixed-length token IDs and attention masks, then run batched GPU inference under mixed precision to minimize Python/tokenizer overhead and keep GPU utilization stable. This is especially effective for long-context text classification where tokenization cost and per-sample launch overhead can dominate runtime. Optionally, shard the dataset and run inference concurrently across multiple GPUs to further increase throughput without changing model outputs.",
+    "pseudocode": "1. Load tokenizer and set padding/truncation policy for long-text classification\n2. Pre-tokenize all texts:\n   a. tokens = tokenizer(texts, truncation=True, padding='max_length' or 'longest', max_length=MAX_LEN)\n   b. Store input_ids and attention_mask (e.g., in arrays, memmap, or on-disk cache)\n3. Build a batched inference dataloader over the pre-tokenized tensors\n4. (Optional multi-GPU) Split tokenized dataset into N shards, one per GPU\n5. For each shard/device in parallel:\n   a. Move model to device, set eval(), disable grad\n   b. For each batch:\n      i. Move batch tensors to device (non_blocking if pinned memory)\n      ii. Run forward pass under autocast/mixed precision\n      iii. Convert logits -> probabilities (softmax/sigmoid as appropriate)\n      iv. Append predictions to output buffer\n6. Concatenate shard outputs in original order and write final predictions",
+    "key_parameters": {
+      "max_length": "Maximum token length per example; set based on model context and latency budget (e.g., 512–4096). Longer improves recall of late text but increases compute/memory.",
+      "batch_size": "Inference batch size per GPU; choose the largest that fits memory for stable utilization (commonly 2–32 for long sequences).",
+      "padding_strategy": "Use 'max_length' for fixed-shape kernels and predictable memory; use 'longest' (dynamic padding) to reduce wasted tokens when lengths vary widely.",
+      "mixed_precision_dtype": "Autocast dtype (fp16 or bf16). fp16 is widely supported; bf16 is safer numerically on newer GPUs.",
+      "quantization": "Optional 8-bit/4-bit weight loading to fit larger models or increase batch size; can slightly affect numerics but usually preserves ranking for classification.",
+      "num_workers": "Dataloader workers for CPU-side batching; increase if host becomes bottleneck (e.g., 2–8).",
+      "pin_memory": "Enable to speed H2D transfers when using CUDA; recommended True.",
+      "multi_gpu_shards": "Number of dataset shards / GPUs used; typically equals available GPUs.",
+      "output_activation": "softmax for single-label multi-class; sigmoid for multi-label; none if consuming raw logits."
+    },
+    "when_to_use": "Use when performing inference (or evaluation) on large volumes of long text where tokenizer/runtime overhead is significant, GPU utilization is spiky, or end-to-end latency is dominated by per-sample processing. Especially helpful for transformer-based sequence classification with long context windows and when batching is limited by sequence length.",
+    "when_not_to_use": "Avoid if texts are very short (tokenization overhead is small), dataset is tiny (pre-tokenization caching overhead outweighs gains), or if strict per-request real-time serving requires streaming tokenization without precomputing. Also be cautious if dynamic sequence lengths are required and fixed max_length padding would waste excessive compute.",
+    "example_impact": "End-to-end inference reported to complete in ~4.5 hours on a large test set using batched mixed-precision inference with parallelism across two GPUs (no baseline timing provided)."
+  },
+  "source": {
+    "notebook_id": "57500335",
+    "notebook_title": "Inference - llama-3 8b",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/kishanvavdara_inference-llama-3-8b/inference-llama-3-8b.ipynb",
+    "competition": "LMSYS - Chatbot Arena Human Preference Predictions",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Long_Text",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:00:42.297881",
+  "version": "3.0"
+}

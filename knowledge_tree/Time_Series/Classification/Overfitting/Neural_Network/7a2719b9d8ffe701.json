@@ -1,0 +1,104 @@
+{
+  "id": "7a2719b9d8ffe701",
+  "meta_tags": [
+    "dilated_cnn",
+    "sequence_labeling",
+    "swa",
+    "lr_schedule"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Overfitting",
+    "solution_family": "Neural_Network",
+    "path": "Time_Series/Classification/Overfitting/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Dilated CNN sequence model + SWA stabilization",
+    "problem_type": "Per-timestep classification on sequences where long-range dependencies matter and RNNs may be slow/unstable",
+    "applicability": "Effective for long 1D sequences (signals, sensor streams, event sequences) where capturing multi-scale context is important; dilations expand receptive field efficiently",
+    "risk_warning": "Compute/memory can be high for long sequences and many channels; careful about padding/causality if needed. SWA requires enough epochs and a sensible LR schedule; otherwise it may not help.",
+    "expected_improvement": "Often 1-5 macro-F1 points vs. shallow CNNs; SWA commonly adds 0.2-1.0 points and improves fold-to-fold stability",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 1000,
+      "max_features": 500,
+      "min_features": 1,
+      "requires_gpu": true,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "tensorflow",
+        "pytorch"
+      ],
+      "incompatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Stack dilated Conv1D residual blocks to capture long context; use LR scheduling and optionally SWA to reduce overfitting and smooth convergence."
+    },
+    "metric_impact": {
+      "primary_metrics": [],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "",
+      "expected_improvement": ""
+    },
+    "code_stages": [],
+    "quick_tags": []
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "tensorflow",
+      "tensorflow-addons",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport tensorflow as tf\nimport tensorflow_addons as tfa\n\ndef build_wavenet(num_features, num_classes, filters=64, kernel_size=3, dilation_depth=8, blocks=4, dropout=0.2, lr=1e-3):\n    inp = tf.keras.Input(shape=(None, num_features))\n    x = tf.keras.layers.Conv1D(filters, 7, padding=\"same\")(inp)\n    x = tf.keras.layers.BatchNormalization()(x)\n    x = tf.keras.layers.Activation(\"relu\")(x)\n\n    for _ in range(blocks):\n        res = tf.keras.layers.Conv1D(filters, 1, padding=\"same\")(x)\n        for i in range(dilation_depth):\n            d = 2 ** i\n            t = tf.keras.layers.Conv1D(filters, kernel_size, padding=\"same\", dilation_rate=d, activation=\"tanh\")(x)\n            s = tf.keras.layers.Conv1D(filters, kernel_size, padding=\"same\", dilation_rate=d, activation=\"sigmoid\")(x)\n            g = tf.keras.layers.Multiply()([t, s])\n            x = tf.keras.layers.Conv1D(filters, 1, padding=\"same\")(g)\n            res = tf.keras.layers.Add()([res, x])\n        x = tf.keras.layers.BatchNormalization()(res)\n\n    x = tf.keras.layers.Dropout(dropout)(x)\n    out = tf.keras.layers.Dense(num_classes, activation=\"softmax\")(x)\n    opt = tfa.optimizers.SWA(tf.keras.optimizers.Adam(learning_rate=lr))\n    model = tf.keras.Model(inp, out)\n    model.compile(optimizer=opt, loss=\"categorical_crossentropy\")\n    return model\n",
+    "usage_example": "model = build_wavenet(num_features=X_train.shape[-1], num_classes=num_classes)",
+    "integration_notes": "Fits after basic preprocessing (windowing/segmentation, normalization, optional lag features) and before ensembling/post-processing. Use group-aware cross-validation during training to prevent leakage between adjacent windows/segments. Pair with an LR scheduler callback during model.fit; enable SWA in the optimizer and ensure LR decays in late training so the SWA average is formed near a stable region.",
+    "strategy_description": "Train a WaveNet-style 1D convolutional sequence labeling model that uses dilated causal/same-padding convolutions (often with gated activations and residual connections) to capture long temporal context efficiently. Improve optimization stability and generalization by combining learning-rate scheduling (step decay or similar) with Stochastic Weight Averaging (SWA), which averages weights across late training to land in flatter minima and reduce overfitting/variance. This is especially effective when per-timestep labels depend on patterns spanning many timesteps and when recurrent models are unstable or slow.",
+    "pseudocode": "1. Prepare data for sequence labeling:\n   a. Split the continuous series into fixed-length segments (groups/windows) to form a 3D tensor X: (num_segments, seq_len, num_features).\n   b. Create y as per-timestep class labels and one-hot encode to shape (num_segments, seq_len, num_classes).\n2. (Optional) Add simple context features:\n   a. For each segment, create lag/lead shifted versions of key signals (e.g., shifts of 1..k) and simple nonlinear transforms (e.g., square).\n   b. Normalize continuous features using train statistics only.\n3. Cross-validation:\n   a. Use group-aware splits so that entire segments/groups stay within a single fold.\n4. Build WaveNet-style model:\n   a. Input: (seq_len, num_features) with seq_len possibly variable.\n   b. Stem: Conv1D + BatchNorm + ReLU.\n   c. Stack multiple wave blocks:\n      - For each block, apply a 1x1 projection to desired filters.\n      - For dilation in {1,2,4,...,2^(n-1)}:\n         i. tanh_conv = Conv1D(filters, kernel_size, dilation=d, activation='tanh')\n         ii. sigm_conv = Conv1D(filters, kernel_size, dilation=d, activation='sigmoid')\n         iii. gated = tanh_conv * sigm_conv\n         iv. pointwise = Conv1D(filters, 1)\n         v. residual = residual + pointwise\n   d. Head: Dropout + Dense(num_classes, softmax) applied per timestep.\n5. Optimize with stability techniques:\n   a. Use Adam (or similar) wrapped with SWA.\n   b. Apply a learning-rate schedule that decays after warmup/early epochs.\n6. Train per fold:\n   a. Fit model with LR scheduler callback.\n   b. Evaluate with macro-F1 (or task metric) on validation sequences (flatten timesteps).\n   c. Store out-of-fold predictions and average test predictions across folds.\n7. Inference:\n   a. Predict per timestep probabilities and take argmax class per timestep.\n   b. (Optional) Calibrate/ensemble with other models if needed.",
+    "key_parameters": {
+      "window_length (seq_len)": "Length of each segment/window. Typical: 1k–20k timesteps depending on memory; should cover expected dependency horizon.",
+      "num_wave_blocks": "Number of stacked WaveNet blocks. Typical: 3–8; more blocks increase receptive field and capacity.",
+      "dilation_depth (n)": "Number of dilation levels per block (dilations = 2^i). Typical: 4–12; receptive field grows exponentially with n.",
+      "kernel_size": "Temporal kernel size in dilated convs. Typical: 2–5; larger increases receptive field per layer but adds compute.",
+      "filters": "Channel width per block. Typical: 16–256; increase for harder tasks, reduce for small data.",
+      "residual/skip design": "Whether to use residual additions (recommended) and optional skip connections to the head for better gradient flow.",
+      "dropout": "Regularization before the head or within blocks. Typical: 0.1–0.5; tune up when overfitting.",
+      "normalization": "BatchNorm or LayerNorm. BatchNorm often works well; LayerNorm may be better for small batch sizes.",
+      "optimizer": "Adam/AdamW commonly; if using AdamW, weight_decay ~1e-6–1e-3.",
+      "base_learning_rate": "Initial LR. Typical: 1e-4–3e-3 (depends on batch size and model width).",
+      "lr_schedule": "Step decay or cosine decay; ensure significant decay in later epochs to stabilize SWA averaging.",
+      "swa_start": "Epoch/step to begin SWA averaging. Typical: after 60–80% of training (or when val metric plateaus).",
+      "batch_size": "Sequences per batch. Typical: 4–64 depending on seq_len and GPU memory; smaller batches may require LayerNorm/grad accumulation.",
+      "group_aware_cv": "Use GroupKFold/blocked CV to avoid leakage across contiguous windows; number of folds often 5–10.",
+      "loss": "Categorical cross-entropy for one-hot labels; sparse categorical cross-entropy for integer labels."
+    },
+    "when_to_use": "Use when labels are defined per timestep (sequence labeling) and predictions benefit from long-range context (hundreds to thousands of timesteps). Works well for 1D sensor/telemetry/ECG/EEG/industrial signals, especially when you want parallelizable convolutions instead of RNNs/Transformers. Particularly helpful when training is noisy/unstable or overfits, where LR scheduling + SWA can smooth convergence and improve generalization.",
+    "when_not_to_use": "Avoid when the task has little temporal dependency (simple pointwise classification), when sequences are extremely short (no need for dilation), or when you cannot form leak-free windows/groups (high risk of contamination across folds). Also less suitable when the data requires explicit global attention across very long sequences that exceed the receptive field unless you substantially increase dilation depth or use attention-based models.",
+    "example_impact": "Not reported in the source notebook (no baseline vs improved metric numbers provided)."
+  },
+  "source": {
+    "notebook_id": "9019866",
+    "notebook_title": "Wavenet with SHIFTED-RFC Proba and CBR",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/nxrprime_wavenet-with-shifted-rfc-proba-and-cbr/wavenet-with-shifted-rfc-proba-and-cbr.py",
+    "competition": "University of Liverpool - Ion Switching",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Overfitting",
+    "Hyperparameter_Tuning"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:18:47.427180",
+  "version": "3.0"
+}

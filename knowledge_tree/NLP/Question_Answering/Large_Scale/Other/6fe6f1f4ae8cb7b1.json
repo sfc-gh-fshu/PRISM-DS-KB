@@ -1,0 +1,108 @@
+{
+  "id": "6fe6f1f4ae8cb7b1",
+  "meta_tags": [
+    "batching",
+    "precision",
+    "token-budget"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "NLP/Question_Answering/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Throughput-optimized LLM inference under strict runtime constraints",
+    "problem_type": "Batch QA where total runtime limits require trading off per-item compute vs. coverage",
+    "applicability": "Applies when you must answer many queries within a global deadline (or per-query SLA) and can control generation length, number of samples, batching/max concurrency, and numeric precision",
+    "risk_warning": "Over-aggressive truncation or too-low sampling diversity can reduce accuracy; high GPU utilization settings can cause OOM/instability; changes in precision may alter outputs",
+    "expected_improvement": "Often 10-50% more items completed within the same wall-clock budget (net score gain depends on scoring)",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.7,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use when inference (not training) is the bottleneck and the evaluation rewards completing more queries accurately within fixed compute/time."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "If sampling count or max tokens are reduced too much, accuracy may drop on hard cases",
+      "expected_improvement": "Higher overall evaluation score via better coverage/latency while maintaining similar per-question accuracy"
+    },
+    "code_stages": [
+      "inference"
+    ],
+    "quick_tags": [
+      "throughput",
+      "runtime_budget",
+      "scalable"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "time",
+      "re",
+      "collections",
+      "torch (optional, for GPU memory management)",
+      "an LLM inference engine supporting batching/parallelism (e.g., vLLM / TGI / TensorRT-LLM / transformers generation)"
+    ],
+    "code_snippet": "import time, re\nfrom collections import Counter\n\ndef solve_with_budget(model, tokenizer, items, deadline_s, profiles):\n    t0 = time.time()\n    results = []\n    for i, question in enumerate(items):\n        if time.time() - t0 > deadline_s:\n            results.append(None)\n            continue\n        remaining = deadline_s - (time.time() - t0)\n        per_item = remaining / max(1, (len(items) - i))\n        prof = profiles[\"fast\"] if per_item < profiles[\"switch_s\"] else profiles[\"default\"]\n\n        prompts = [prof[\"prompt_fn\"](question, k) for k in range(prof[\"num_samples\"])]\n        texts = model.generate(prompts, max_new_tokens=prof[\"max_new_tokens\"], temperature=prof[\"temperature\"])\n\n        answers = []\n        for txt in texts:\n            m = re.findall(prof[\"answer_regex\"], txt)\n            if m: answers.append(m[-1])\n        if answers:\n            results.append(Counter(answers).most_common(1)[0][0])\n        else:\n            results.append(None)\n    return results\n",
+    "usage_example": "preds = solve_with_budget(model, tokenizer, items, deadline_s=18000, profiles=decoding_profiles)",
+    "integration_notes": "Fits in the inference stage after model loading and prompt/template setup. Typically paired with (1) structured answer extraction, (2) majority voting across samples, and (3) dynamic decoding profile selection based on remaining time. Run offline profiling first to choose batch size, max_new_tokens, and num_samples that maximize solved items per hour on your hardware.",
+    "strategy_description": "Inference budget management allocates a fixed wall-clock time across many items by tuning decoding length, sampling, and parallelism so more items finish with usable answers. It works by (1) reducing wasted generation (overlong outputs, redundant samples), (2) batching/parallelizing requests to maximize GPU throughput, and (3) early-stopping per item once a confident answer is extracted. The result is higher total solved count under a hard deadline, often outperforming “best-effort per item” decoding.",
+    "pseudocode": "1. Define global_time_budget_seconds and per_item_soft_budget_seconds\n2. Initialize model with throughput-oriented settings:\n   a. tensor_parallel_size / device_map\n   b. max_batch_size (max concurrent sequences)\n   c. max_context_length (only as large as needed)\n3. Define decoding profiles (fast, default, fallback):\n   - fast: low max_new_tokens, low temperature\n   - default: moderate max_new_tokens, constrained sampling\n   - fallback: slightly higher max_new_tokens or alternate prompt\n4. For each item in stream:\n   a. If now() > deadline: return a safe default answer\n   b. Create N prompt variants (small N) for self-consistency\n   c. Run batched generation for all variants\n   d. Parse outputs for a final answer pattern\n   e. If enough answers found:\n        i. aggregate via majority vote / confidence heuristic\n        ii. return answer (early stop)\n      Else:\n        i. optionally run one more round using fallback profile\n        ii. re-parse and aggregate\n5. Continuously adapt N and max_new_tokens based on remaining_time / remaining_items:\n   - if behind schedule: reduce N and/or max_new_tokens\n   - if ahead: increase N slightly for hard items\n6. Log latency and solved-rate to tune parameters offline.",
+    "key_parameters": {
+      "global_time_budget_seconds": "Hard wall-clock cap for the entire run; set from platform limits. Use to compute a per-item budget (e.g., remaining_time / remaining_items).",
+      "per_item_soft_budget_seconds": "Target average time per item to finish all items; typically global_budget / num_items with a safety margin (e.g., 10–25%).",
+      "num_samples (N)": "Number of parallel prompt variants / self-consistency samples. Typical 3–8; increase raises accuracy but reduces throughput.",
+      "max_new_tokens": "Upper bound on generated tokens. Set as low as possible while still allowing reasoning to complete; common 512–4096 depending on task complexity.",
+      "temperature": "Randomness for sampling; low values (0–0.3) for deterministic math/QA, higher (0.7–1.0) for creative tasks. Lower temperature reduces variance so fewer samples may be needed.",
+      "top_p / top_k / min_p": "Sampling truncation to control diversity and reduce rambling. Use moderate constraints (e.g., top_p 0.8–0.95, top_k 20–100) if sampling is enabled.",
+      "repetition_penalty": "Discourages loops; common 1.0–1.2. Too high can hurt correctness.",
+      "batch_size / max_concurrent_sequences": "How many requests to run in parallel. Increase until GPU utilization is high without OOM; key for throughput under deadlines.",
+      "tensor_parallel_size": "Number of GPUs used for one model replica. Improves feasibility of large models; too large can reduce throughput if communication dominates.",
+      "gpu_memory_utilization": "Allocator target (when supported). Push high (e.g., 0.85–0.98) to fit longer contexts/bigger batches; lower if fragmentation/OOM occurs.",
+      "max_context_length": "Context window limit. Larger increases memory and can reduce speed; set to the smallest value covering prompts + expected output.",
+      "early_stop_policy": "Rule to stop additional rounds/samples once an answer is confidently extracted (e.g., majority reached, or any valid answer found when time is low)."
+    },
+    "when_to_use": "Use when you must process many independent inference queries under a fixed time limit (batch scoring, streaming evaluation, multi-question QA). Especially effective for large LLMs where decoding dominates cost, and where answers can be programmatically extracted/validated (boxed answer, JSON schema, regex). Also useful when self-consistency helps but sample count must be capped to finish the full workload.",
+    "when_not_to_use": "Avoid when you only have a single/few items where maximizing per-item accuracy matters more than throughput, or when answers cannot be reliably parsed/validated (no structured output). Less helpful if the model is already extremely fast, or if the platform enforces strict per-request limits that prevent batching/parallelism adjustments.",
+    "example_impact": "Notebook description reports improving a public score from 16 to 20 by optimizing inference settings and reducing inefficient sampling to fit within the overall runtime budget."
+  },
+  "source": {
+    "notebook_id": "71962507",
+    "notebook_title": "QWQ-32B-preview",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/shili10_qwq-32b-preview/qwq-32b-preview.ipynb",
+    "competition": "AI Mathematical Olympiad - Progress Prize 2",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:06:14.416856",
+  "version": "3.0"
+}

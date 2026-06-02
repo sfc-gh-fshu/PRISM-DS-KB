@@ -1,0 +1,114 @@
+{
+  "id": "c5e21cdce4808875",
+  "meta_tags": [
+    "cnn",
+    "gnn",
+    "attention"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Regression",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Neural_Network",
+    "path": "Multimodal/Regression/Feature_Engineering/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Multi-scale encoder (CNN + neighborhood aggregation + self-attention)",
+    "problem_type": "Inputs with both local patterns and long-range interactions that a single inductive bias (pure CNN or pure attention) may miss",
+    "applicability": "Useful when data exhibits (a) strong local motifs, (b) known or learnable relational structure (graphs/adjacency), and (c) long-range dependencies. Common in sequences with interactions, spatiotemporal graphs, recommender graphs, and any structured signal with both local and global effects.",
+    "risk_warning": "Model complexity can overfit small datasets; compute/memory can be high due to attention and adjacency operations (often O(L^2)). Requires careful regularization and dimension choices.",
+    "expected_improvement": "2-10% relative error reduction versus single-family baselines when both local and global signals matter",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 3.0,
+      "compatible_models": [
+        "transformer",
+        "gnn",
+        "cnn"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when capturing local motifs and non-local interactions are both necessary; adjacency can be given or derived."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "mae"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency",
+        "memory"
+      ],
+      "trade_off_description": "Higher inference cost; may require sequence length truncation, sparse attention, or adjacency sparsification at scale.",
+      "expected_improvement": "Often yields a meaningful lift over pure CNN or pure attention by reducing both bias (missing interactions) and variance (better inductive bias)"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "model_definition",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "multi_scale",
+      "hybrid_model",
+      "structured_data"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "tensorflow",
+      "tensorflow-addons (optional)",
+      "scikit-learn"
+    ],
+    "code_snippet": "import tensorflow as tf\nfrom tensorflow.keras import layers as L\n\nclass HybridEncoder(tf.keras.Model):\n    def __init__(self, d=128, heads=4, kernels=(3,7,15), relations=4):\n        super().__init__()\n        self.cnn = [L.Conv1D(d//2, k, padding='same') for k in kernels]\n        self.norm = L.LayerNormalization()\n        self.attn = L.MultiHeadAttention(num_heads=heads, key_dim=d//heads)\n        self.ffn = tf.keras.Sequential([L.Dense(d, activation='relu'), L.Dense(d)])\n        self.relations = relations\n\n    def call(self, x, A, training=False):\n        h = tf.concat([tf.nn.leaky_relu(conv(x)) for conv in self.cnn], axis=-1)\n        # message passing over each relation channel: A[..., r] @ h\n        mp = []\n        for r in range(self.relations):\n            Ar = A[..., r]\n            mp.append(tf.matmul(Ar, h))\n        h = tf.concat(mp + [h], axis=-1)\n        h = L.Dense(h.shape[-1]//2)(h)\n        # global self-attention + residual\n        a = self.attn(h, h, training=training)\n        h = self.norm(h + a)\n        h = self.norm(h + self.ffn(h))\n        return h\n\ndef build_regressor(node_dim, target_dim, relations):\n    x_in = L.Input((None, node_dim))\n    A_in = L.Input((None, None, relations))\n    enc = HybridEncoder(relations=relations)(x_in, A_in)\n    out = L.Dense(target_dim)(enc)\n    return tf.keras.Model([x_in, A_in], out)\n",
+    "usage_example": "model = build_regressor(node_dim=X_train.shape[-1], target_dim=y_train.shape[-1], relations=A_train.shape[-1])",
+    "integration_notes": "Feature engineering: construct node features and one/more adjacency channels (including optional distance/learned relations) before modeling. Model definition: shared encoder with CNN + message passing + self-attention, optionally wrapped in a denoising autoencoder for pretraining. Training loop: pretrain encoder (optional), then fine-tune with masked regression loss under cross-validation and ensemble fold predictions at inference.",
+    "strategy_description": "Build a hybrid neural architecture for sequence/graph regression that captures (1) local patterns via 1D convolutions, (2) relational/neighborhood effects via message passing over one or more adjacency matrices, and (3) long-range global dependencies via multi-head self-attention. Optionally pretrain the shared encoder as a denoising autoencoder on unlabeled + labeled inputs to improve representations, then fine-tune for supervised regression. This works well when targets depend on both short motifs and non-local interactions that can be expressed as edges or affinities.",
+    "pseudocode": "1. Prepare inputs\n   a. Create node features: X_nodes shape = [N, L, F] (e.g., one-hot/embeddings + engineered categorical interactions)\n   b. Create one or more adjacency tensors: A shape = [N, L, L, R]\n      - R can include observed affinities, rule-based edges, learned edges, distance kernels, etc.\n   c. Prepare regression targets Y shape = [N, L, T] (optionally mask positions not scored)\n\n2. Define shared encoder (Base)\n   a. Local CNN tower: apply several Conv1D blocks with different kernel sizes to X_nodes; concatenate multi-scale outputs\n   b. Build adjacency set: concatenate provided adjacencies with an additional learned adjacency channel (e.g., Dense/ReLU over A)\n   c. For each GNN/Attention stage:\n      - For each relation r in adjacency channels:\n          i. Transform node states with a Conv/Dense block\n         ii. Aggregate: H_r = A_r @ H (message passing)\n      - Combine relation-specific outputs + a parallel large-kernel Conv1D path\n      - Fuse with another transform block\n      - Apply multi-head self-attention with residual + normalization\n   d. Concatenate skip connections from earlier representations\n   e. Output encoded sequence features Z shape = [N, L, D]\n\n3. (Optional) Pretrain encoder as denoising autoencoder\n   a. Corrupt node features: X_corrupt = Spatial/Feature dropout(X_nodes)\n   b. Z = Base(X_corrupt, A)\n   c. Reconstruct: X_hat = Dense(sigmoid)(Transform(Z))\n   d. Optimize reconstruction loss (e.g., weighted BCE for sparse one-hot features)\n   e. Save Base weights\n\n4. Supervised fine-tuning for regression\n   a. Initialize Base; load pretrained weights if available\n   b. Z = Base(X_nodes, A)\n   c. Head: Transform(Z) -> Dense(T) to predict per-position targets\n   d. Loss: masked multi-target RMSE (or task-specific regression loss) over valid positions\n\n5. Training loop\n   a. Use K-fold cross-validation if labels are limited\n   b. Train with a schedule that increases batch size and decreases epochs across phases (or use LR scheduling)\n   c. Save fold models; optionally ensemble predictions across folds\n\n6. Inference\n   a. Predict for each fold model\n   b. Average predictions across folds (and across input-length groups if variable length is supported)\n   c. Apply any masking/postprocessing required by the evaluation protocol",
+    "key_parameters": {
+      "conv_kernel_sizes": "Kernel sizes for multi-scale local pattern capture; e.g., [3, 7, 15, 31] depending on sequence length and motif scale.",
+      "conv_channels": "Number of filters per CNN block; common range 32–256. Larger improves capacity but raises compute.",
+      "num_gnn_stages": "How many times to alternate message passing and attention; typically 1–4.",
+      "num_relations_R": "Number of adjacency channels (edge types); 1–10+. More relations help if they encode distinct interaction types.",
+      "message_passing_steps_per_relation": "Repeated A@H applications per stage; typically 1–3. More steps increase receptive field but can oversmooth.",
+      "attention_heads": "Multi-head self-attention heads; typically 2–8. Must divide model dimension cleanly if using head-splitting.",
+      "model_dim_D": "Hidden size for attention/FFN blocks; typically 64–256.",
+      "dropout_node_corruption": "Denoising autoencoder corruption (SpatialDropout/feature dropout); typically 0.1–0.5.",
+      "dropout_train": "Dropout in supervised model; typically 0.0–0.5 depending on dataset size.",
+      "learned_adjacency": "Whether to add a learned adjacency channel derived from A (e.g., Dense(1)+ReLU); boolean, often helpful when raw A is noisy.",
+      "reconstruction_loss_weighting": "Weights for positive vs negative classes in BCE when reconstructing sparse one-hot; start with positive weight 5–50.",
+      "batch_size_schedule": "Progressively increase batch size during training (e.g., [8,16,32,64,128]) to stabilize early learning then improve throughput.",
+      "optimizer": "Adam is a strong default; consider RAdam/Lookahead for stability on small batches.",
+      "masked_loss": "Use masks to exclude non-target positions; required when labels exist only for part of the sequence."
+    },
+    "when_to_use": "Use for sequence-structured regression (or classification) where outcomes depend on both local motifs and long-range interactions, especially when you can define adjacency/affinity matrices (graphs, contact maps, similarity kernels, co-occurrence edges). Particularly effective with moderate data sizes where pretraining on unlabeled or auxiliary inputs can improve generalization.",
+    "when_not_to_use": "Avoid when data lacks meaningful relational structure (no useful edges/adjacencies) or when the task is purely local and can be solved with a small CNN/RNN. Also avoid if compute/memory is highly constrained, since attention and multi-relation message passing scale poorly with sequence length (O(L^2) for dense attention/adjacency).",
+    "example_impact": "Not reported in the source notebook (no baseline-vs-improved metric deltas provided)."
+  },
+  "source": {
+    "notebook_id": "11935941",
+    "notebook_title": "[covid] AE pretrain + GNN + Attn + CNN",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/mrkmakr_covid-ae-pretrain-gnn-attn-cnn/covid-ae-pretrain-gnn-attn-cnn.ipynb",
+    "competition": "OpenVaccine: COVID-19 mRNA Vaccine Degradation Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:18:40.853074",
+  "version": "3.0"
+}

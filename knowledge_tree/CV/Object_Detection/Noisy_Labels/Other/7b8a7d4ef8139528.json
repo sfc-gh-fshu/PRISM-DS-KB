@@ -1,0 +1,97 @@
+{
+  "id": "7b8a7d4ef8139528",
+  "meta_tags": [
+    "bbox_conversion",
+    "clipping",
+    "format_validation"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Object_Detection",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Other",
+    "path": "CV/Object_Detection/Noisy_Labels/Other"
+  },
+  "preview_card": {
+    "method_name": "BBox format hygiene (xyxy↔xywh) with image-aware clipping",
+    "problem_type": "Object detection pipelines where model outputs and evaluation require different bounding-box conventions and invalid boxes can silently degrade metrics",
+    "applicability": "Use whenever your detector outputs one format (e.g., corner coords) but the evaluator expects another (e.g., COCO xywh), especially when resizing, padding, or augmentations are involved.",
+    "risk_warning": "Rounding too early, swapping width/height, forgetting to clip to image bounds, or applying conversions with wrong image dimensions can cause boxes to shift or become negative/out-of-frame, reducing IoU and recall.",
+    "expected_improvement": "1-5% mAP/F-score improvement from eliminating coordinate/format bugs; larger if the pipeline previously had systematic conversion errors.",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.02,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best practice for any detection task that involves multiple libraries/tools (YOLO/COCO/VOC) or custom evaluation schemas."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Minimal; slightly more post-processing code and unit tests recommended.",
+      "expected_improvement": "Improves recall/IoU stability by preventing invalid boxes; reduces false negatives from formatting mistakes"
+    },
+    "code_stages": [
+      "post_processing",
+      "inference",
+      "validation"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "low_cost",
+      "bug_prevention"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy"
+    ],
+    "code_snippet": "import numpy as np\n\nFORMATS = {\"xyxy_abs\", \"xywh_abs\"}\n\ndef to_xyxy_abs(boxes, fmt, h, w):\n    boxes = np.asarray(boxes, dtype=np.float32).reshape(-1, 4)\n    if fmt == \"xyxy_abs\":\n        x1, y1, x2, y2 = boxes.T\n    elif fmt == \"xywh_abs\":\n        x1, y1, bw, bh = boxes.T\n        x2, y2 = x1 + bw, y1 + bh\n    else:\n        raise ValueError(\"Unsupported format\")\n    out = np.stack([x1, y1, x2, y2], axis=1)\n    return clip_xyxy_abs(out, h, w)\n\ndef clip_xyxy_abs(xyxy, h, w):\n    xyxy = np.asarray(xyxy, dtype=np.float32)\n    xyxy[:, [0, 2]] = np.clip(xyxy[:, [0, 2]], 0, w)\n    xyxy[:, [1, 3]] = np.clip(xyxy[:, [1, 3]], 0, h)\n    # drop invalid\n    keep = (xyxy[:, 2] > xyxy[:, 0]) & (xyxy[:, 3] > xyxy[:, 1])\n    return xyxy[keep]\n\ndef from_xyxy_abs(xyxy, fmt):\n    x1, y1, x2, y2 = np.asarray(xyxy, dtype=np.float32).T\n    if fmt == \"xyxy_abs\":\n        return np.stack([x1, y1, x2, y2], 1)\n    if fmt == \"xywh_abs\":\n        return np.stack([x1, y1, x2 - x1, y2 - y1], 1)\n    raise ValueError(\"Unsupported format\")\n",
+    "usage_example": "bboxes_xyxy = to_xyxy_abs(raw_boxes, fmt=model_box_format, h=img_h, w=img_w)",
+    "integration_notes": "Apply immediately after model prediction decoding (before NMS if NMS expects canonical boxes), and apply again right before any external interface (metric computation, serialization, visualization, or submission export). Ensure ground-truth uses the same canonicalization path during validation to keep IoU calculations consistent.",
+    "strategy_description": "Centralize all bounding-box format conversions (e.g., XYXY↔XYWH) and boundary clipping into a single, well-tested utility that is used consistently in inference, post-processing (NMS/thresholding), and validation/metric computation. This prevents subtle coordinate drift (off-by-one, swapped width/height, negative sizes, out-of-image boxes) that can silently reduce detection metrics or break downstream consumers. The core idea is to define one canonical internal box representation and enforce invariants (ordering, non-negativity, image-bounds) whenever boxes enter/leave the pipeline.",
+    "pseudocode": "1. Choose a canonical internal bbox format (e.g., XYXY absolute pixels).\n2. Implement utility functions:\n   a. convert_bbox(bboxes, src_format, dst_format, img_h, img_w)\n   b. clip_bbox(bboxes, img_h, img_w)  # enforce bounds and valid geometry\n   c. validate_bbox(bboxes)             # asserts x2>x1, y2>y1, finite values\n3. In inference:\n   a. raw_preds = model_predict(image)\n   b. bboxes = extract_boxes(raw_preds, format=MODEL_OUTPUT_FORMAT)\n   c. bboxes = convert_bbox(bboxes, MODEL_OUTPUT_FORMAT, CANONICAL_FORMAT, img_h, img_w)\n   d. bboxes = clip_bbox(bboxes, img_h, img_w)\n   e. bboxes = filter_invalid_and_too_small(bboxes, min_size)\n   f. apply_nms_if_needed(bboxes, scores)\n4. In post-processing / submission formatting:\n   a. out_bboxes = convert_bbox(bboxes, CANONICAL_FORMAT, REQUIRED_OUTPUT_FORMAT, img_h, img_w)\n   b. out_bboxes = clip_bbox(out_bboxes, img_h, img_w)\n   c. serialize(out_bboxes, scores)\n5. In validation:\n   a. Convert BOTH predictions and ground-truth to CANONICAL_FORMAT\n   b. Clip both to image bounds\n   c. Compute IoU/metrics using canonical boxes only\n6. Add unit checks:\n   a. Round-trip conversion consistency: src -> canonical -> src (within tolerance)\n   b. Randomized fuzz tests for negative/overflow coordinates\n   c. Logging counters for clipped/invalid boxes per batch",
+    "key_parameters": {
+      "canonical_format": "Internal bbox format to standardize on (commonly 'xyxy_abs' or 'xywh_abs'). Prefer a format that matches your IoU implementation; 'xyxy_abs' is typical.",
+      "src_format/dst_format": "Supported bbox formats (e.g., xyxy, xywh, yolo-normalized). Ensure all callers declare formats explicitly to avoid silent assumptions.",
+      "clip_epsilon": "Optional small value to keep max coords within image (e.g., 0 to 1e-3). Use 0 for integer pixel boxes; small epsilon can help with float edge cases.",
+      "min_box_size": "Filter threshold for width/height after clipping (e.g., 1–4 pixels) to drop degenerate boxes that harm metrics and NMS.",
+      "rounding_policy": "How to handle float-to-int conversion when required (e.g., floor for min corner, ceil for max corner; or round). Must be consistent across pipeline.",
+      "invalid_box_policy": "What to do with invalid boxes after conversion/clipping: 'drop' (recommended) or 'fix' (swap coords) with logging."
+    },
+    "when_to_use": "Use in any object detection pipeline where model outputs differ from evaluation/submission formats, where image resizing/letterboxing is applied, or where predictions are serialized for APIs/files. Especially important when metrics are sensitive to IoU thresholds and when multiple code paths (train/val/infer) can diverge.",
+    "when_not_to_use": "Avoid only if your entire pipeline (model output, NMS, metrics, and output format) already shares a single bbox representation with rigorous tests, and there is no resizing/format conversion. Even then, lightweight clipping/validation is usually still beneficial.",
+    "example_impact": "Not quantified in the source notebook; the notebook notes that using the wrong conversion/formatting stage can lead to incorrect results (silent metric loss)."
+  },
+  "source": {
+    "notebook_id": "24409912",
+    "notebook_title": "Leon-V5-infer 2.0",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/freshair1996_leon-v5-infer-2-0/leon-v5-infer-2-0.ipynb",
+    "competition": "TensorFlow - Help Protect the Great Barrier Reef",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:01:00.662585",
+  "version": "3.0"
+}

@@ -1,0 +1,114 @@
+{
+  "id": "770daddecf740a5e",
+  "meta_tags": [
+    "prompt_template",
+    "label_token_masking",
+    "single_step_softmax"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Long_Text",
+    "solution_family": "Neural_Network",
+    "path": "NLP/Text_Classification/Long_Text/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Prompted next-token multiclass classification (label-token masking)",
+    "problem_type": "Multiclass text classification where inputs are long and naturally expressed as instructions plus alternatives (e.g., choose A/B/tie)",
+    "applicability": "Works well when an instruction-tuned LLM can be prompted to output a small closed set of labels; especially useful when you want classification without adding a separate classification head and when training used SFT-style formatting",
+    "risk_warning": "Requires careful control of the exact label tokens and prompt template; tokenization differences across models/tokenizers can silently break label mapping; if the model tends to generate longer answers, you must restrict loss/logits to the label position.",
+    "expected_improvement": "1-5% logloss / accuracy improvement vs. naive full-generation scoring, and often improved stability",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "transformers_causal_lm",
+        "llama_family",
+        "mistral_family",
+        "qwen_family"
+      ],
+      "incompatible_models": [
+        "encoder_only_classifiers_without_generation_head"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when labels can be represented as 1 token each (or a fixed short token sequence) and the decision can be made from a single-step distribution at a known position."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "logloss",
+        "accuracy"
+      ],
+      "secondary_metrics": [
+        "auc"
+      ],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Slight extra engineering complexity and risk of label-token misalignment; may increase latency if prompts are longer.",
+      "expected_improvement": "Often reduces logloss by 0.5-3% relative when compared to unconstrained generation-based heuristics"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "model_definition",
+      "inference"
+    ],
+    "quick_tags": [
+      "robust",
+      "llm_classification",
+      "template_sensitive"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "transformers",
+      "peft",
+      "datasets",
+      "numpy",
+      "pandas"
+    ],
+    "code_snippet": "def build_inputs(text_a, text_b, prompt, tokenizer, max_len, label_token_ids, placeholder_id):\n    template = (\n        \"<prompt>: \" + prompt +\n        \"\\n\\n<response_a>: \" + text_a +\n        \"\\n\\n<response_b>: \" + text_b +\n        \"\\n\\nWhich is better? a or b or tie?\\nAnswer: \"\n    )\n    ids = [tokenizer.bos_token_id] + tokenizer(template, add_special_tokens=False)[\"input_ids\"]\n    ids = ids[-(max_len - 2):]  # keep end so label position remains\n    ids = ids + [placeholder_id, tokenizer.eos_token_id]\n    labels = [-100] * (len(ids) - 2) + [placeholder_id, tokenizer.eos_token_id]\n    return {\"input_ids\": ids, \"attention_mask\": [1]*len(ids), \"labels\": labels}\n\nclass NextTokenClassifierWrapper(torch.nn.Module):\n    def __init__(self, base_lm, label_token_ids, placeholder_id):\n        super().__init__()\n        self.lm = base_lm\n        self.label_token_ids = torch.tensor(label_token_ids)\n        self.placeholder_id = placeholder_id\n\n    def forward(self, input_ids, attention_mask, labels):\n        out = self.lm(input_ids=input_ids, attention_mask=attention_mask)\n        logits = out.logits[:, :-1, :]\n        shifted_labels = labels[:, 1:]\n        mask = (shifted_labels == self.placeholder_id)\n        cls_logits = logits[mask][:, self.label_token_ids.to(logits.device)]\n        return cls_logits",
+    "usage_example": "proba = torch.softmax(wrapper(input_ids, attention_mask, labels), dim=-1)",
+    "integration_notes": "Data preprocessing: format each example into a single prompt with both candidates and an explicit forced-choice question; tokenize and truncate while preserving the label position; create masked labels. Model definition: wrap a causal LM to extract logits only at the label token position and restrict to label tokens. Inference: pad batches, run forward pass under autocast/quantization as needed, softmax over restricted logits, and return class probabilities.",
+    "strategy_description": "Formulate a pairwise preference task (choose A vs B vs tie) as a constrained next-token prediction problem for a causal language model by appending an explicit question and forcing the model to predict a single label token. Use label-token masking so the loss/logits are computed only at the label position, then restrict the output vocabulary to a small set of label tokens and softmax over them to obtain class probabilities. This works because the LLM’s next-token distribution can serve as a classifier when the prompt is engineered to make the desired decision the immediate next token, yielding efficient classification without adding a separate classification head.",
+    "pseudocode": "1. Define three label tokens (token IDs) representing classes: {A, B, TIE}\n2. For each example with (prompt_text, responseA_text, responseB_text):\n   a. Build a single input string:\n      - Instructional template with sections: <prompt>, <response_a>, <response_b>\n      - Append a question like: \"Which response is better? a/b/tie. Answer:\" \n      - Append a placeholder label token (e.g., <LABEL>) to create a known position\n   b. Tokenize without adding extra special tokens mid-sequence\n   c. Truncate to max_length (prefer keeping the end containing the question/label position)\n   d. Create labels array = -100 for all positions except:\n      - the placeholder label position (set to placeholder token id)\n      - optionally keep EOS label if you want\n3. Model forward pass (causal LM):\n   a. Compute logits for all positions\n   b. Identify positions where labels == placeholder_token_id\n   c. Extract logits at those positions and slice to only label token IDs\n   d. Return these 3-class logits as the classifier output\n4. Inference:\n   a. Pad batch to longest sequence; pad labels with ignore index\n   b. Run model; apply softmax over 3-class logits\n   c. Output probabilities for {A, B, TIE}\n5. (Optional) Performance engineering:\n   - Sort by sequence length to reduce padding\n   - Use mixed precision and/or quantization\n   - Parallelize inference across multiple GPUs by sharding batches",
+    "key_parameters": {
+      "label_token_ids": "Token IDs (or single tokens) used to represent each class. Must be single-token for clean next-token classification; choose unambiguous tokens (e.g., 'a', 'b', 'tie' as single tokens) and verify tokenizer splits. Size = number of classes.",
+      "placeholder_label_token_id": "A dedicated token ID inserted into the input to mark the label position; used to locate where to read logits. Can be any single token that reliably appears once at the end.",
+      "prompt_template": "String format that concatenates prompt and both candidates plus a forced-choice question. Should end with a cue like 'Answer:' immediately before the label token.",
+      "max_length": "Maximum total tokens. Typical 1k–4k depending on model context; ensure the label position is preserved (truncate from the left if needed).",
+      "truncation_policy": "How to cut long conversations (e.g., keep last turns / reverse-accumulate) to preserve decision-relevant context and the final question; commonly truncate oldest content first.",
+      "batch_size": "Controls throughput vs memory; for long contexts often 1–8 depending on GPU RAM and quantization.",
+      "precision_mode": "fp16/bf16 autocast for speed; consider 4-bit/8-bit quantization to fit large models.",
+      "pad_to_multiple_of": "Optional padding alignment (e.g., 8/16) for tensor core efficiency.",
+      "length_sorting": "Sort by sequence length before batching to reduce padding overhead; improves throughput on variable-length inputs."
+    },
+    "when_to_use": "Use when you have an instruction-tuned causal LLM and need classification over a small discrete label set (including pairwise preference or ranking decisions), especially with long text inputs where adding a separate encoder/classifier is inconvenient. Effective when labels can be represented as single tokens and when you want probabilities directly from the model’s next-token distribution.",
+    "when_not_to_use": "Avoid when class labels cannot be reliably represented as single tokens (tokenizer splits) or when you need calibrated probabilities under distribution shift and cannot post-calibrate. Also less suitable if the decision requires generating multi-token rationales as part of the output label, or if an encoder-style classifier would be much cheaper and sufficient for short texts.",
+    "example_impact": "Not reported in the source notebook (no quantitative metric improvement provided; notebook focuses on inference implementation)."
+  },
+  "source": {
+    "notebook_id": "62477629",
+    "notebook_title": "🦙SFT Llama-3-8B Inference",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/shelterw_sft-llama-3-1-8b-instruct-inference/sft-llama-3-1-8b-instruct-inference.ipynb",
+    "competition": "LMSYS - Chatbot Arena Human Preference Predictions",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:55:28.375451",
+  "version": "3.0"
+}

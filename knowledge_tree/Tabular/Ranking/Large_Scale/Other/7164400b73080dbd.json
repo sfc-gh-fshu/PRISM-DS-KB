@@ -1,0 +1,108 @@
+{
+  "id": "7164400b73080dbd",
+  "meta_tags": [
+    "candidate_generation",
+    "reranking",
+    "deduplication"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Ranking",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Tabular/Ranking/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Candidate generation + lightweight reranking",
+    "problem_type": "Ranking with extremely large item/action space where scoring all items is infeasible",
+    "applicability": "Works when you must output top-K items per context (user/session/query) and the catalog is large. Effective when you can generate candidates via multiple heuristics/sources (history, co-occurrence, popularity, recency) then rerank using rules or a learned model.",
+    "risk_warning": "Recall bottleneck: if the true item is not in candidates, reranking cannot recover. Requires monitoring candidate recall@M and careful deduplication and mixing of sources. Over-reliance on global popularity can hurt personalization.",
+    "expected_improvement": "Often 5-20% relative improvement versus single-source retrieval or naive popularity baselines; larger gains when candidate recall improves materially.",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 100000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Build a high-recall candidate set by unioning multiple retrieval signals, then apply a reranker (rules or ML) to select final top-K."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map",
+        "ndcg"
+      ],
+      "secondary_metrics": [
+        "recall"
+      ],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "More candidate sources can increase compute/latency; requires careful cap and efficient aggregation.",
+      "expected_improvement": "5-15% improvement in top-K ranking metrics when candidate recall is increased"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "high_recall",
+      "retrieval_rerank"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "collections (Counter or dict)",
+      "optional: cudf/rapids for fast GPU co-occurrence computation"
+    ],
+    "code_snippet": "def recommend_topk(user_events, maps, global_top, K=20,\n                  type_w=None, recency_fn=None, co_boost=0.1):\n    # user_events: list of (item_id, event_type, timestamp)\n    items = [i for i,_,_ in user_events]\n    types = [t for _,t,_ in user_events]\n\n    # de-duplicate by most recent\n    seen, unique_recent = set(), []\n    for i in reversed(items):\n        if i not in seen:\n            unique_recent.append(i); seen.add(i)\n\n    scores = {}\n    # base from history\n    for pos,(i,t) in enumerate(zip(items, types)):\n        w = recency_fn(pos) if recency_fn else 1.0\n        scores[i] = scores.get(i, 0.0) + w * (type_w.get(t,1.0) if type_w else 1.0)\n\n    # expand via co-occurrence maps\n    for name, co_map in maps.items():\n        seeds = unique_recent\n        for s in seeds:\n            for nbr in co_map.get(s, []):\n                scores[nbr] = scores.get(nbr, 0.0) + co_boost\n\n    # rank + backfill\n    ranked = [i for i,_ in sorted(scores.items(), key=lambda x: x[1], reverse=True)]\n    out, used = [], set()\n    for i in ranked:\n        if i not in used:\n            out.append(i); used.add(i)\n        if len(out) == K: return out\n    for i in global_top:\n        if i not in used:\n            out.append(i); used.add(i)\n        if len(out) == K: break\n    return out",
+    "usage_example": "pred_items = recommend_topk(user_events, maps=co_maps, global_top=popular_items, K=20, type_w=type_weights)",
+    "integration_notes": "Feature_engineering: build co-occurrence resources (possibly with time/type weighting) and popularity priors offline. Inference: for each query/user, retrieve candidates from history + multiple co-occurrence maps + popularity, then rerank with heuristic scoring. Post_processing: de-duplicate, truncate to K, and backfill to guarantee fixed-length outputs.",
+    "strategy_description": "Build a two-stage recommendation/ranking system: (1) retrieve a moderately sized candidate set by pooling items from multiple complementary signals (e.g., user history, co-occurrence graphs, global popularity), then (2) rerank and truncate to a fixed-K list using simple but strong heuristics (recency, frequency, action/value weighting, and boost from co-occurrence sources). This works because retrieval maximizes recall cheaply at scale, while reranking concentrates precision by prioritizing the most predictive signals and resolving duplicates/conflicts across candidate sources.",
+    "pseudocode": "1. Precompute retrieval resources (offline):\n   a. Build co-occurrence maps for different behaviors/signals (e.g., view->buy, buy->buy, view->view).\n   b. Optionally apply weights during counting (e.g., event-type weights, time-decay weights).\n   c. Keep top_M neighbors per item for each map (M ~ 20-200).\n   d. Compute global top items per target objective (popularity priors).\n\n2. For each user/session at inference time:\n   a. Extract interaction sequence: item_ids[], event_types[], timestamps[].\n   b. Create unique_recent_items = de-duplicated items ordered by most recent.\n   c. Initialize candidate_scores = empty map(item_id -> score).\n\n3. Candidate pooling (retrieval):\n   a. Add all unique_recent_items to candidate_scores with base score from recency/frequency.\n   b. From each co-occurrence map:\n      - For each seed item in a chosen subset of user history (e.g., recent items, recent buys):\n          neighbors = cooccur_map[seed_item]\n          Add neighbors to candidate_scores (counting/accumulating).\n   c. If candidate set is still small, add global top items to fill.\n\n4. Reranking (scoring):\n   a. Compute per-item score components:\n      - Recency score (e.g., exponential/log-spaced weights by position/time)\n      - Frequency score (repeat interactions)\n      - Event-type/value score (e.g., stronger weight for higher-intent actions)\n      - Co-occurrence boost (e.g., small additive boost per neighbor hit)\n   b. Combine components into final_score(item) = weighted_sum(components).\n\n5. Post-processing:\n   a. Remove duplicates while preserving highest score.\n   b. Sort candidates by final_score descending.\n   c. Return top_K items; if fewer than K, backfill with global top items not yet used.\n\n6. (Optional) Use different retrieval maps / weights per objective (e.g., separate models for different target actions).",
+    "key_parameters": {
+      "K": "Final number of items to output per query. Typical: 10–50 (often 20).",
+      "M_neighbors_per_item": "How many neighbors to store in each co-occurrence map. Typical: 20–200; larger improves recall but increases memory.",
+      "max_history_length": "How many recent interactions to consider as seeds. Typical: 20–100; cap for speed and to emphasize recency.",
+      "event_type_weights": "Relative importance of interaction types in scoring (e.g., view < cart < purchase). Start with monotonic increasing weights; tune on validation.",
+      "recency_weight_schedule": "Function to weight positions/timestamps (logspace/exponential decay). Typical decay half-life: 5–30 interactions or minutes/hours depending on domain.",
+      "cooccurrence_boost": "Additive or multiplicative gain from co-occurrence hits. Typical small additive values (e.g., 0.01–0.5) to avoid overpowering history.",
+      "min_candidates_before_backfill": "Threshold to trigger popularity backfill. Typical: K or 2K.",
+      "seed_selection_policy": "Which items seed co-occurrence expansion (recent-only vs. all vs. high-intent-only). Often use recent interactions for click-like objectives and high-intent interactions for buy-like objectives."
+    },
+    "when_to_use": "Use when you must produce top-K ranked recommendations at large scale with tight latency/memory constraints, especially when item space is large and user histories are short-to-moderate. Works well when you can exploit implicit-feedback logs to build co-occurrence signals, and when different signals (recency, co-occurrence, popularity) are complementary.",
+    "when_not_to_use": "Avoid when you have rich item/user features and can directly score all items efficiently (small catalog), or when interaction logs are too sparse to form reliable co-occurrence maps. Also less suitable if strong causal constraints/filters dominate ranking (e.g., strict eligibility rules) unless incorporated into retrieval and post-filtering.",
+    "example_impact": "Reported validation score around 0.5647 (CV) corresponding to a leaderboard score around 0.575 for the rerank-based candidate pipeline."
+  },
+  "source": {
+    "notebook_id": "32203455",
+    "notebook_title": "Compute Validation Score - [CV 565]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/cdeotte_compute-validation-score-cv-565/compute-validation-score-cv-565.ipynb",
+    "competition": "OTTO – Multi-Objective Recommender System",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "High_Cardinality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:57:44.753490",
+  "version": "3.0"
+}

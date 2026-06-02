@@ -1,0 +1,104 @@
+{
+  "id": "c08ccdd020170dd1",
+  "meta_tags": [
+    "inference_server",
+    "lazy_loading",
+    "resource_cleanup"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Multimodal/Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Stateful inference server with lazy model load + cleanup",
+    "problem_type": "Hosted/streaming inference where predictions must be served within tight time and disk/memory constraints",
+    "applicability": "When evaluation provides data incrementally (e.g., per batch/file/series) via an API and enforces deadlines; especially when models are heavy to load or preprocessing is expensive",
+    "risk_warning": "Lazy loading can cause the first request to time out if initialization is too slow; global state can create concurrency issues; aggressive cleanup can delete needed artifacts if paths are mis-scoped",
+    "expected_improvement": "Often enables successful completion (avoids DQ/timeouts) rather than improving metric directly; can reduce end-to-end inference time by 10-50% versus reloading per call",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.8,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when evaluation is service-based and you can cache model/resources across predict calls while cleaning temporary files to prevent disk bloat."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "May increase latency on first request due to lazy initialization.",
+      "expected_improvement": "0% direct metric gain; large increase in submission reliability (prevents timeouts/OOM/disk-full failures)"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing",
+      "data_loading"
+    ],
+    "quick_tags": [
+      "reliability",
+      "scalable",
+      "memory_efficient"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "os",
+      "shutil",
+      "contextlib (optional)",
+      "pandas (optional)",
+      "polars (optional)"
+    ],
+    "code_snippet": "import os, shutil\n\n_STATE = {\"loaded\": False, \"model\": None, \"pre\": None}\n\ndef _init_if_needed():\n    if _STATE[\"loaded\"]:\n        return\n    # load_model(), build_preprocess() are user-defined\n    _STATE[\"model\"] = load_model()\n    _STATE[\"pre\"] = build_preprocess()\n    _STATE[\"model\"].eval()\n    _STATE[\"loaded\"] = True\n\ndef predict(request_payload):\n    _init_if_needed()\n    tmp_dir = make_request_tempdir()\n    try:\n        inputs = load_inputs(request_payload)          # streaming if large\n        features = _STATE[\"pre\"](inputs)\n        outputs = run_inference(_STATE[\"model\"], features)\n        preds = postprocess_to_table(outputs)          # validate schema here\n        return preds\n    finally:\n        shutil.rmtree(tmp_dir, ignore_errors=True)\n        cleanup_framework_caches_if_needed()\n",
+    "usage_example": "server = InferenceServer(predict_callback=predict)",
+    "integration_notes": "Fits in the inference + post-processing stages for remote evaluation. Implement the predict callback as the single entrypoint, add lazy initialization inside it (or via a guarded init function), and enforce cleanup in a finally block so every request releases temporary resources regardless of success/failure. Add output schema validation immediately before returning to prevent silent formatting errors.",
+    "strategy_description": "Wrap inference in a stateful, long-lived service that responds to remote evaluation requests with low latency by performing heavy setup (model loading, preprocessing graphs, device warmup) lazily on the first request. This minimizes startup time to satisfy strict server-ready deadlines while still enabling expensive initialization when data arrives. The service enforces strict resource cleanup (temporary directories, file handles, GPU/CPU caches) after each request to prevent disk/memory leaks that accumulate across many sequential predictions.",
+    "pseudocode": "1. Define global state:\n   - model_state = {loaded: false, model: None, preprocess: None, device: None}\n   - resource_manager utilities (temp dirs, cache clear, file close)\n2. Define init_model_if_needed():\n   a. If model_state.loaded is false:\n      - load model weights/config\n      - create preprocess/feature extractor\n      - move model to device and set eval mode\n      - run a small warmup pass (optional)\n      - set model_state.loaded = true\n3. Define predict(input_path_or_payload):\n   a. init_model_if_needed()\n   b. Parse request data (e.g., list files, decode bytes) with streaming where possible\n   c. Load samples (lazy/iterative), extract required metadata, and build model inputs\n   d. Run inference with no-grad / inference mode\n   e. Post-process outputs into required tabular/JSON schema\n   f. Strict cleanup in finally block:\n      - delete temp folders/artifacts created during this request\n      - clear framework caches if needed\n      - close open file handles/readers\n   g. Return predictions in the expected format\n4. Instantiate an inference server/gateway adapter with predict() callback\n5. Start serving quickly:\n   - call serve() when in remote evaluation mode\n   - call local gateway runner when in offline/local testing mode",
+    "key_parameters": {
+      "lazy_init": "Whether to load model on first request instead of process start. Use true when the platform imposes a short 'server must start' deadline; false when startup time is unrestricted.",
+      "warmup_steps": "Number of warmup inferences to stabilize latency (0-5 typical). Increase if first-request latency spikes due to JIT/cuda graph compilation.",
+      "max_batch_size": "Upper bound on batching within a request to control memory/latency tradeoff. Typical range 1-64 depending on modality and hardware.",
+      "io_strategy": "How inputs are read: 'eager' (read all) vs 'streaming' (iterate). Prefer streaming for large multi-file inputs to reduce peak RAM and speed first bytes-to-prediction.",
+      "temp_dir_root": "Root directory for temporary artifacts. Use ephemeral/sandboxed paths; ensure per-request subdirs for safe deletion.",
+      "cleanup_policy": "What to delete/clear each request: temp files, caches, intermediate arrays. Recommended: always delete per-request temp dirs; clear caches conditionally if memory fragmentation occurs.",
+      "timeout_budget_seconds": "Per-request maximum allowed processing time (platform-defined). Use to enforce early exits, reduced compute, or simplified post-processing when nearing budget.",
+      "return_schema_validator": "Enable strict output schema validation (on by default) to catch format errors early; can be disabled only after extensive testing."
+    },
+    "when_to_use": "Use when inference is evaluated via a remote caller that sends requests sequentially (or in small bursts) and requires the service to become ready quickly, but allows more time for the first prediction. Especially effective when model initialization is heavy (large weights, GPU setup, compilation) and when many requests will be processed in one run, making leak-free resource management critical.",
+    "when_not_to_use": "Avoid when the environment is purely batch/offline and you can load everything upfront without readiness constraints, or when the platform kills processes after each request (no benefit from state). Also avoid aggressive cache clearing if it substantially increases latency and memory is not a constraint.",
+    "example_impact": "Not reported in the source notebook (no quantitative metric/latency numbers provided)."
+  },
+  "source": {
+    "notebook_id": "88097007",
+    "notebook_title": "RSNA Aneurysm Detection Demo Submission",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/ryanholbrook_rsna-aneurysm-detection-demo-submission/rsna-aneurysm-detection-demo-submission.ipynb",
+    "competition": "RSNA Intracranial Aneurysm Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:12:42.017696",
+  "version": "3.0"
+}

@@ -1,0 +1,115 @@
+{
+  "id": "fa3a6db4937c0371",
+  "meta_tags": [
+    "two_stage",
+    "roi",
+    "bbox_regression"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Regression",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Neural_Network",
+    "path": "CV/Regression/Feature_Engineering/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Learned ROI cropping via bounding-box regression (two-stage pipeline)",
+    "problem_type": "Object occupies variable and sometimes small regions of the image, hurting a single-stage classifier",
+    "applicability": "Works well when (a) the object of interest is present in most images, (b) there is large scale/position variation, and (c) you can label or approximate a bounding region for a subset of data; useful as a preprocessing stage for image classification/retrieval tasks",
+    "risk_warning": "Requires bounding annotations (even a small curated set); errors can crop out discriminative parts and reduce final accuracy; adds extra training/inference stage and pipeline complexity",
+    "expected_improvement": "1-5% absolute improvement in top-k accuracy (often larger when object scale varies widely)",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 200,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "cnn",
+        "efficientnet",
+        "resnet"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when classification performance is limited by background clutter or inconsistent framing; the learned crop normalizes pose/scale so the classifier can focus capacity on identity cues."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy",
+        "map"
+      ],
+      "secondary_metrics": [
+        "logloss"
+      ],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Adds a localization pass, increasing inference latency by ~20-80% depending on model size.",
+      "expected_improvement": "1-5% absolute gain on accuracy/mAP from better signal-to-background ratio"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing",
+      "model_definition",
+      "training_loop",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "pipeline",
+      "robustness"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scipy (for affine transforms, optional)",
+      "pillow or opencv-python",
+      "tensorflow/keras or pytorch",
+      "scikit-learn (for train/val split, optional)"
+    ],
+    "code_snippet": "def train_box_regressor(image_paths, box_labels, build_model, preprocess, augment, epochs=20):\n    # image_paths: list[str], box_labels: array[N,4] in original coords\n    X_tr, X_va, y_tr, y_va = split_train_val(image_paths, box_labels)\n    model = build_model(output_dim=4)\n    opt = Adam(lr=1e-3)\n    model.compile(optimizer=opt, loss='huber')\n\n    def gen(paths, boxes, batch=32, train=True):\n        while True:\n            idx = np.random.choice(len(paths), batch)\n            imgs, ys = [], []\n            for i in idx:\n                img = load_image(paths[i])\n                T = preprocess.get_transform(img.shape)\n                if train: T = augment.sample_transform() @ T\n                img_in = preprocess.apply(img, T)\n                box_in = transform_box(boxes[i], np.linalg.inv(T))\n                imgs.append(normalize(img_in))\n                ys.append(box_in)\n            yield np.stack(imgs), np.stack(ys)\n\n    model.fit(gen(X_tr, y_tr, train=True),\n              steps_per_epoch=max(1, len(X_tr)//32),\n              validation_data=gen(X_va, y_va, train=False),\n              validation_steps=max(1, len(X_va)//32),\n              epochs=epochs,\n              callbacks=[ReduceLROnPlateau(patience=3), EarlyStopping(patience=8, restore_best_weights=True)])\n    return model",
+    "usage_example": "box_model = train_box_regressor(image_paths, box_labels, build_model=make_cnn_regressor, preprocess=canon_preproc, augment=affine_aug)",
+    "integration_notes": "Fits as a feature-engineering/data-preprocessing stage before the main classifier: first train the box regressor on labeled localization data, then run inference to generate crops (or cached crop coordinates), then train the downstream classification/embedding model on the cropped/standardized images. At inference time for classification, apply the same localize->crop->classify pipeline (with clipping and margins).",
+    "strategy_description": "Train a small CNN regression model to predict an object’s bounding box (x0, y0, x1, y1) from an input image, then use the predicted box to crop/normalize images before training the main classifier. This improves downstream recognition by reducing background clutter, standardizing scale/position, and making the classifier spend capacity on identity-relevant pixels rather than location/zoom variance. The approach relies on labeled keypoints or boxes for a subset of images and uses data augmentation so the localizer learns invariances while preserving geometric consistency between images and labels.",
+    "pseudocode": "1. Load localization labels (bounding boxes or keypoints) for a subset of images\n2. If labels are keypoints:\n   a. Convert keypoints -> bounding box via min/max over x,y\n3. Define a canonical preprocessing transform:\n   a. Convert image to desired color space (e.g., grayscale)\n   b. Resize/pad to fixed size (H,W)\n   c. Optionally apply aspect-ratio normalization (e.g., anisotropic scaling) to reduce shape variance\n4. Define augmentation transforms for training:\n   a. Sample small rotation/shear/zoom/shift\n   b. Compose with canonical transform to map original image -> network input\n   c. Apply the same composed transform to labels (box corners or keypoints)\n5. Build a lightweight CNN regressor f_theta(image) -> [x0,y0,x1,y1] in input-image coordinates\n6. Train loop:\n   a. Use a generator/dataloader that on-the-fly:\n      - reads image\n      - applies sampled augmentation + canonical transform\n      - normalizes pixels (e.g., zero mean / unit variance)\n      - transforms labels accordingly\n   b. Optimize regression loss (e.g., MSE or SmoothL1) with early stopping and LR scheduling\n   c. Optionally train multiple runs / snapshots and select best validation model\n7. Post-train calibration (optional but useful with BatchNorm + Dropout):\n   a. Disable dropout\n   b. Freeze non-BN layers\n   c. Run 1 short epoch to recompute BN running stats on training distribution\n8. Inference to produce crops:\n   a. For each image, compute canonical-preprocessed input and predict box in that coordinate frame\n   b. Map predicted box back to original image coordinates by inverting the canonical transform\n   c. Clip box to image bounds; enforce valid ordering (x0<x1,y0<y1) and minimum size\n   d. Crop original image using the box (+ optional margin), then feed cropped image to downstream classifier",
+    "key_parameters": {
+      "input_size": "Model input resolution (e.g., 96–256 square). Larger improves localization of small objects but increases compute; choose smallest that preserves needed detail.",
+      "label_type": "Use boxes directly if available; otherwise keypoints/segmentation can be reduced to boxes (min/max). Keypoints require consistent transform application.",
+      "augmentation_strength": "Ranges for rotation/shear/zoom/shift (small to moderate). Too strong can create label noise/out-of-frame boxes; start with ±5–10° rotation, 0.9–1.1 zoom, ≤5–10% shifts.",
+      "aspect_ratio_normalization": "Optional anisotropic scaling or padding strategy to reduce variation in object aspect ratios; tune based on data (or skip if objects vary widely).",
+      "loss_function": "MSE is simple; SmoothL1/Huber is more robust to outliers. Consider IoU-based losses if predicting normalized boxes.",
+      "box_parameterization": "Predict (x0,y0,x1,y1) in pixels, or normalized [0,1], or (cx,cy,w,h). Normalized or (cx,cy,w,h) can be numerically easier; ensure consistent clipping.",
+      "backbone_capacity": "Number of conv blocks/filters (lightweight). Too small underfits; too large defeats purpose and risks overfitting on limited labels.",
+      "regularization": "Dropout/weight decay to prevent overfitting; if using BatchNorm + Dropout, consider BN-stat recalibration step.",
+      "optimizer_lr_schedule": "Use Adam/SGD with LR reduction on plateau; optionally cyclical LR or multiple restarts/snapshots and pick best validation.",
+      "crop_margin": "Extra padding around predicted box (e.g., 5–20% of box size) to avoid cutting off object parts; tune for recall vs background."
+    },
+    "when_to_use": "Use when (1) the target object location/scale varies substantially across images, (2) classification performance is limited by background clutter or misalignment, and (3) you can obtain localization supervision for at least a modest subset (boxes, keypoints, masks, or weak annotations). Especially effective when the classifier expects fixed-size inputs and the object occupies a small fraction of pixels in many samples.",
+    "when_not_to_use": "Avoid when objects are already consistently centered/cropped, when localization labels are unavailable and cannot be cheaply approximated, or when the task depends heavily on global context/background (cropping may remove useful signals). Also avoid overly tight crops if objects are frequently truncated/occluded, as localization errors can harm downstream classification.",
+    "example_impact": "Not quantitatively reported in the notebook (no downstream metric delta provided); the notebook demonstrates improved standardization for cropping and visual agreement of predicted vs. labeled boxes on a held-out validation set."
+  },
+  "source": {
+    "notebook_id": "1227510",
+    "notebook_title": "Bounding Box Model",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/martinpiotte_bounding-box-model/bounding-box-model.ipynb",
+    "competition": "Humpback Whale Identification Challenge",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:07:38.867633",
+  "version": "3.0"
+}

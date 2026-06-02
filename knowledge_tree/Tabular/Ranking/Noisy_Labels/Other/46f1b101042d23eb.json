@@ -1,0 +1,103 @@
+{
+  "id": "46f1b101042d23eb",
+  "meta_tags": [
+    "projection",
+    "constraints",
+    "ranking_postprocess"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Ranking",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Other",
+    "path": "Tabular/Ranking/Noisy_Labels/Other"
+  },
+  "preview_card": {
+    "method_name": "Constraint-aware post-processing of predictions",
+    "problem_type": "Prediction tasks where outputs must satisfy discrete/structured constraints (e.g., per-group ordering, bounded grids, monotonic steps, probabilities summing to 1, or fixed cardinalities)",
+    "applicability": "Works when the evaluation metric or ground truth implies hard constraints that the model may violate; apply a deterministic projection step (clipping, snapping to grid, per-group sorting/ranking) to ensure validity",
+    "risk_warning": "If constraints are wrong or only approximately true, projection can harm performance; aggressive snapping can introduce ties or reduce resolution; must mirror evaluation rules carefully",
+    "expected_improvement": "0.5-5% metric improvement when constraints are real and frequently violated",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.05,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "After predicting, project outputs onto the feasible set implied by the task (bounds, discretization, per-group ranking)."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "mae",
+        "spearman",
+        "ndcg"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "resolution"
+      ],
+      "trade_off_description": "Reduced granularity due to snapping/projection; may create more ties.",
+      "expected_improvement": "0.5-5% improvement by removing invalid predictions"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "high_leverage",
+      "easy_win",
+      "deterministic"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef project_predictions(df_pred, pred_col, group_cols=None,\n                        bounds=(0.0, 1.0),\n                        grid_step=None,\n                        use_rank_projection=False,\n                        tie_method='min',\n                        edge_case_fn=None):\n    y = df_pred[pred_col].to_numpy(copy=True)\n    y = np.clip(y, bounds[0], bounds[1])\n    df_out = df_pred.copy()\n    df_out[pred_col] = y\n\n    if group_cols is None:\n        if grid_step is not None:\n            df_out[pred_col] = np.round(df_out[pred_col] / grid_step) * grid_step\n        return df_out\n\n    def _process_group(g):\n        s = np.clip(g[pred_col].to_numpy(), bounds[0], bounds[1])\n        if grid_step is not None and not use_rank_projection:\n            s = np.round(s / grid_step) * grid_step\n        if use_rank_projection:\n            r = pd.Series(s).rank(method=tie_method).to_numpy().astype(int)\n            r0 = r - 1\n            levels = np.linspace(bounds[0], bounds[1], num=len(s))\n            s = levels[np.argsort(np.argsort(s))]  # rank-consistent levels\n        g[pred_col] = s\n        if edge_case_fn is not None:\n            g = edge_case_fn(g, pred_col)\n        return g\n\n    return df_out.groupby(group_cols, group_keys=False).apply(_process_group)\n",
+    "usage_example": "df_pred = project_predictions(df_pred, pred_col='y_pred', group_cols=['group_id'], bounds=(0,1), grid_step=0.05)",
+    "integration_notes": "Apply after model inference and before writing outputs/evaluating. If you compute group-wise ranks, do it on raw model scores first, then map to valid levels; finally clip and apply edge-case overrides. Keep this step deterministic and consistent between validation and test to avoid distribution shift.",
+    "strategy_description": "After a model produces continuous or unconstrained predictions, project them onto the set of outputs that are structurally valid for the problem (e.g., bounded range, discrete grid, monotonic/ranking constraints within groups). This post-processing step enforces known invariants that the model may violate due to noise, limited capacity, or loss mismatch. It often improves leaderboard/production metrics in structured prediction tasks by removing impossible predictions and aligning outputs with how the evaluation target is generated.",
+    "pseudocode": "1. Train model on training data to predict a continuous target (or score).\n2. Run inference to get raw predictions: y_pred_raw.\n3. Identify grouping keys if constraints are group-wise (e.g., items within the same query/event).\n4. For each group g:\n   a. Extract group predictions s = y_pred_raw[g].\n   b. Enforce basic bounds: s = clip(s, lower_bound, upper_bound).\n   c. If outputs must lie on a discrete grid with step size step_g:\n        s = round_to_nearest_grid(s, step=step_g, rounding_rule)\n   d. If outputs must be rank-consistent within group:\n        i. Compute ranks r = rank(s, tie_method)\n       ii. Map ranks to valid target levels L_g (e.g., evenly spaced levels in [0,1] or allowed labels)\n      iii. Set y_pred[g] = L_g[r]\n   e. Apply edge-case overrides if group-specific metadata implies a degenerate valid set (e.g., group size <= 1).\n5. Return y_pred as the final post-processed prediction vector.",
+    "key_parameters": {
+      "lower_bound / upper_bound": "Hard feasibility bounds for the target (common: [0,1] for probabilities/percentiles). Always enforce if known.",
+      "grid_step": "Spacing between allowed discrete outputs when the target is quantized (e.g., 1/(K-1)). Can be per-group if K varies; set to None if outputs are continuous.",
+      "rounding_rule": "How to project to grid: 'nearest' (typical), 'floor', or 'ceil'. 'Nearest' is usually best unless asymmetric costs exist.",
+      "group_key_cols": "Columns/keys defining independent constraint sets (e.g., per query, per match, per session). Required for ranking/relative constraints.",
+      "rank_tie_method": "How to handle ties in ranking projection: 'min', 'average', 'dense', etc. 'min' preserves ordering while keeping feasibility.",
+      "use_rank_projection": "Boolean; if true, replace raw scores with rank-mapped valid levels. Use when evaluation depends on ordering within group.",
+      "edge_case_rules": "Problem-specific degenerate cases (e.g., if only one valid placement exists). Implement as a small set of if-conditions on group metadata."
+    },
+    "when_to_use": "Use when the prediction target has known structural constraints that the model might violate: bounded targets, discretized/quantized labels, group-wise ranking/ordering requirements, or evaluation metrics that depend on within-group ordering. Especially helpful with noisy labels, regression-to-rank problems, or when each group has its own set of allowed output levels.",
+    "when_not_to_use": "Avoid when the target is truly continuous with no discretization and the metric rewards calibrated absolute values (projection can harm calibration). Also avoid if constraints are uncertain/incorrect, or if ranking projection would destroy meaningful score differences needed downstream (e.g., cost-sensitive decisions requiring calibrated probabilities).",
+    "example_impact": "Not reported in the source notebook (no before/after metric numbers provided)."
+  },
+  "source": {
+    "notebook_id": "1970844",
+    "notebook_title": "PUBG Finish Placement Prediction: playground",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/plasticgrammer_pubg-finish-placement-prediction-playground/pubg-finish-placement-prediction-playground.ipynb",
+    "competition": "PUBG Finish Placement Prediction (Kernels Only)",
+    "medal": "silver",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:00:16.722934",
+  "version": "3.0"
+}

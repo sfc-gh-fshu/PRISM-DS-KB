@@ -1,0 +1,107 @@
+{
+  "id": "f2916f08953363f6",
+  "meta_tags": [
+    "groupby_features",
+    "rolling_features",
+    "oof_aggregation"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Aggregation",
+    "path": "Tabular/Regression/Feature_Engineering/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Aggregation features (group means/counts/rolling stats) with leakage controls",
+    "problem_type": "Tabular prediction where the target depends on latent group-level effects (time, region, entity, segment) not directly captured by raw features",
+    "applicability": "Works well when rows belong to repeatable groups (e.g., time buckets, geo bins, user/product IDs, clusters) and group behavior shifts across time or segments; especially helpful for tree/GBDT models that benefit from stabilized summary signals",
+    "risk_warning": "High leakage risk if aggregates use the target from the same row or future data; also prone to overfitting on rare groups—use minimum count thresholds, smoothing, or out-of-fold computation; can be memory/time heavy if many group keys",
+    "expected_improvement": "1-10% relative error reduction on validation (often larger when strong group effects exist)",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 5000,
+      "max_features": null,
+      "min_features": 5,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Create aggregated statistics (e.g., mean of proxy signals, counts, rolling means) by meaningful group keys; compute them in a way that does not leak target information across folds/time."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse"
+      ],
+      "secondary_metrics": [
+        "rmsle"
+      ],
+      "trade_off_metrics": [
+        "calibration"
+      ],
+      "trade_off_description": "May reduce robustness if aggregates are unstable (rare groups) or if distribution shift breaks group-level patterns.",
+      "expected_improvement": "Commonly 0.5-3% improvement in RMSE/RMSLE; can reach 5-10% when group effects dominate"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "validation"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "leakage_prone",
+      "scalable_with_care"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.model_selection import KFold\n\ndef add_oof_group_mean_count(X, y, group_col, n_splits=5, alpha=20.0, seed=42):\n    X = X.copy()\n    global_mean = float(np.mean(y))\n    oof_mean = np.full(len(X), global_mean, dtype=float)\n    oof_cnt = np.zeros(len(X), dtype=float)\n\n    kf = KFold(n_splits=n_splits, shuffle=True, random_state=seed)\n    for tr_idx, va_idx in kf.split(X):\n        df_tr = pd.DataFrame({\"g\": X.iloc[tr_idx][group_col].values, \"y\": y[tr_idx]})\n        stats = df_tr.groupby(\"g\").agg(cnt=(\"y\", \"size\"), mean=(\"y\", \"mean\"))\n        enc = (stats[\"cnt\"] * stats[\"mean\"] + alpha * global_mean) / (stats[\"cnt\"] + alpha)\n        m = X.iloc[va_idx][group_col].map(enc)\n        c = X.iloc[va_idx][group_col].map(stats[\"cnt\"])\n        oof_mean[va_idx] = m.fillna(global_mean).values\n        oof_cnt[va_idx] = c.fillna(0).values\n\n    X[f\"{group_col}__ymean\"] = oof_mean\n    X[f\"{group_col}__ycnt\"] = np.log1p(oof_cnt)\n    return X\n",
+    "usage_example": "X_train_fe = add_oof_group_mean_count(X_train, y_train, group_col=\"some_group_key\")",
+    "integration_notes": "Apply after basic cleaning and feature typing (categorical/time parsing) and before model training. If using cross-validation, compute these features inside each fold (OOF) or via time-aware rolling with a shift; never compute target-based aggregates on the full dataset prior to splitting. For inference, refit group statistics on all training data and apply the learned mapping to the test/production data with sensible fallbacks for unseen groups.",
+    "strategy_description": "Create aggregated statistics (e.g., mean target, mean of auxiliary numeric signals, and/or counts) over meaningful groups (categorical IDs, binned numerics, or spatiotemporal buckets) while preventing target leakage by computing aggregates using only information available at prediction time. This works because it injects stable priors about typical behavior for an entity/context (region, time bucket, category) and reduces noise, but must be computed in a fold-aware and/or time-aware way so that validation rows never influence their own features. The technique often combines (1) groupby mean/count encodings and (2) rolling/time-window counts or means with an explicit shift/lag to enforce causality.",
+    "pseudocode": "1. Choose grouping keys:\n   - Identify candidate group keys: categorical IDs, discretized continuous vars, interactions of 2-3 keys, and optionally time buckets.\n   - Choose aggregation targets: (a) target y (for target encoding), (b) auxiliary numeric features (for context means), (c) row counts.\n2. Decide leakage-safe scheme based on validation:\n   - If using random K-fold: use out-of-fold (OOF) aggregation (compute stats on train folds, apply to val fold).\n   - If using time-based split or predicting future: use time-aware aggregation with only past data (rolling windows + shift).\n3. (OOF group aggregates)\n   For each fold k:\n     a) Fit aggregates on (X_train_fold, y_train_fold):\n        - For each group key G: compute count(G), mean_y(G) and/or mean_feature(G).\n        - Optionally apply smoothing toward global prior.\n     b) Transform X_valid_fold by left-joining these aggregates on G.\n     c) For final test/inference: fit aggregates on full training data and apply to test.\n4. (Time-aware rolling aggregates)\n   a) Create time bucket column t_bucket = floor_to_frequency(timestamp, freq).\n   b) For each entity group E (e.g., a cluster/category):\n        - Compute counts/means per (t_bucket, E).\n        - Apply rolling(window) over time within E.\n        - Shift by lag so each bucket only uses earlier time.\n   c) Join the resulting time-entity stats back to rows by (t_bucket, E).\n5. Handle missing/unseen groups:\n   - Replace NaNs with global prior (mean) for means, and 0 for counts.\n   - Consider clipping or log1p-transforming counts.\n6. Add regularization:\n   - Use smoothing for mean encodings: enc = (cnt*grp_mean + alpha*global_mean)/(cnt+alpha).\n   - Limit interactions to avoid extreme sparsity.\n7. Validate correctly:\n   - Ensure feature computation happens inside CV loop (OOF) or obeys time order (rolling+shift).\n   - Recompute aggregates for each fold; do not compute on full data before splitting.\n8. Train model using engineered features; monitor train/valid gap to detect leakage.",
+    "key_parameters": {
+      "group_keys": "Which columns define the aggregation groups (single key or interactions). Start with 1-key groups; add 2-key interactions if data is large enough. Avoid very sparse groups.",
+      "agg_functions": "Typical: count, mean, median, std; for time series also rolling mean/count. For regression, mean target and count are most common.",
+      "smoothing_alpha": "Strength of shrinkage toward global mean for mean encodings. Typical 5–100; higher for smaller datasets or higher-cardinality groups.",
+      "min_group_count": "Minimum count threshold to keep a group-specific stat; otherwise back off to global prior. Typical 20–200 depending on dataset size.",
+      "time_freq": "Time bucket granularity (e.g., 15min, 1h, 1d). Choose to balance responsiveness vs sparsity.",
+      "rolling_window": "Window size for rolling aggregates (e.g., 2h, 24h, 7d). Larger windows stabilize estimates; smaller windows capture short-term effects.",
+      "lag": "How far to shift aggregates into the past to ensure causality. Commonly 1 bucket or half-window; must guarantee no use of future info.",
+      "cv_scheme": "KFold/GroupKFold/TimeSeriesSplit. Must match deployment reality; time-based problems require TimeSeriesSplit or explicit cutoff.",
+      "count_transform": "Optional transform for count features (none, log1p, sqrt) to reduce scale and heavy tails."
+    },
+    "when_to_use": "Use when you have (a) repeated entities/contexts across rows (categorical IDs, locations, products, users, or discretized continuous regions), (b) enough samples per group to estimate stable statistics, and (c) a validation scheme where leakage is a risk (especially with target/temporal encodings). Particularly effective in tabular regression/classification with high-cardinality categoricals and/or timestamps where short-term intensity (counts) and context averages matter.",
+    "when_not_to_use": "Avoid if (a) nearly all groups are unique or extremely sparse (aggregates become mostly missing/noisy), (b) you cannot guarantee leakage-safe computation (e.g., computing target means on full data before splitting), (c) the task is truly future prediction but you only have random CV (will overestimate), or (d) time stamps are unreliable/unsorted so causal rolling features cannot be enforced.",
+    "example_impact": "In the source notebook, adding rich aggregated and time-bucket/rolling count features contributed to a single-model public leaderboard around RMSLE ≈ 0.371 and ensembling to ≈ 0.367 (local validation around ≈ 0.360–0.365 vs LB ≈ 0.367–0.371)."
+  },
+  "source": {
+    "notebook_id": "316095",
+    "notebook_title": "From EDA to the Top (LB 0.367)",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/gaborfodor_from-eda-to-the-top-lb-0-367/from-eda-to-the-top-lb-0-367.ipynb",
+    "competition": "New York City Taxi Trip Duration",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Overfitting",
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:16:02.107871",
+  "version": "3.0"
+}

@@ -1,0 +1,108 @@
+{
+  "id": "d8286c8f3cbf45e8",
+  "meta_tags": [
+    "reranking",
+    "perplexity",
+    "candidate_generation"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Ranking",
+    "challenge": "Ensemble",
+    "solution_family": "Model_Based",
+    "path": "NLP/Ranking/Ensemble/Model_Based"
+  },
+  "preview_card": {
+    "method_name": "Perplexity-based reranking of candidate outputs",
+    "problem_type": "Selecting the best candidate text among multiple generated templates when direct supervision or reliable validation labels are limited",
+    "applicability": "Useful when you can propose a small set of plausible candidates (templates, paraphrases, decoding variants) and need an automated way to choose the most likely/consistent one using a language model score",
+    "risk_warning": "Perplexity can favor generic/short outputs and may not correlate perfectly with task metric; requires careful masking/tokenization and consistent prompt formatting; can be compute-heavy if many candidates",
+    "expected_improvement": "1-5% relative improvement over single-template generation",
+    "conditions": {
+      "max_samples": 300000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "transformers_causal_lm"
+      ],
+      "incompatible_models": [
+        "non_probabilistic_text_generators_without_logprobs"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Generate a small candidate set (templates/decodes) and score each by LM negative log-likelihood/perplexity over the full input-output sequence (with padding masked), selecting the lowest loss."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "semantic_similarity",
+        "log_loss_proxy"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Extra forward passes per example increase inference time linearly with number of candidates",
+      "expected_improvement": "More consistent selections; 1-5% relative gain vs single candidate"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "model_based_selection",
+      "template_rerank",
+      "compute_tradeoff"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "transformers",
+      "accelerate",
+      "numpy"
+    ],
+    "code_snippet": "import torch\nimport numpy as np\nfrom transformers import AutoTokenizer, AutoModelForCausalLM\n\n@torch.no_grad()\ndef rank_by_nll(examples, prompt_templates, model_name, build_sequence, max_len=1024, device=\"cuda\"):\n    tok = AutoTokenizer.from_pretrained(model_name)\n    mdl = AutoModelForCausalLM.from_pretrained(model_name).to(device).eval()\n    tok.pad_token = tok.eos_token\n\n    outputs = []\n    for src_text, tgt_text in examples:\n        seqs = [build_sequence(t, src_text, tgt_text) for t in prompt_templates]\n        batch = tok(seqs, return_tensors=\"pt\", padding=True, truncation=True, max_length=max_len)\n        batch = {k: v.to(device) for k, v in batch.items()}\n\n        logits = mdl(**batch).logits[:, :-1]\n        labels = batch[\"input_ids\"][:, 1:].clone()\n        labels[batch[\"attention_mask\"][:, 1:] == 0] = -100\n\n        loss_fct = torch.nn.CrossEntropyLoss(ignore_index=-100, reduction=\"none\")\n        token_loss = loss_fct(logits.reshape(-1, logits.size(-1)), labels.reshape(-1)).view(labels.size())\n        seq_loss = token_loss.sum(1) / (labels.ne(-100).sum(1).clamp_min(1))\n\n        best = int(torch.argmin(seq_loss).item())\n        outputs.append(prompt_templates[best])\n    return outputs\n",
+    "usage_example": "best_prompts = rank_by_nll(examples, prompt_templates, model_name, build_sequence_fn)",
+    "integration_notes": "Fits in inference/post-processing: after you generate or collect candidate prompts/templates (candidate generation stage), apply LM-based perplexity/NLL scoring as a reranking step, then output the top-ranked candidate. Can also be used as a second stage after an initial generative model proposes N candidates, improving precision without retraining.",
+    "strategy_description": "Generate multiple candidate prompts/templates for each input pair (or context/target example), then use a separate language model to score each candidate by conditional likelihood (perplexity / negative log-likelihood) and select the lowest-perplexity option. This works because the best prompt is the one that makes the observed output most probable under a competent reference model, effectively turning prompt recovery into a model-based reranking problem. The approach is robust when candidate prompts are plausible but ambiguous, and the scoring model provides a consistent signal even without labeled prompt targets.",
+    "pseudocode": "1. Define a set of prompt_templates = {t1, t2, ..., tK} (handwritten, mined, or generated).\n2. Load a scoring_LM (causal LM or seq2seq LM) and its tokenizer.\n3. For each example i with (source_text_i, target_text_i):\n   a. candidates = []\n   b. For each template t in prompt_templates:\n        - candidate_prompt = instantiate(t, source_text_i)  # or include both source/target as context per your formulation\n        - full_context = build_scoring_sequence(candidate_prompt, target_text_i)\n        - candidates.append(full_context)\n   c. Tokenize candidates with padding/truncation.\n   d. For each candidate sequence j:\n        - Run scoring_LM to get logits.\n        - Compute token-level NLL on the portion you want to explain (often the target_text tokens), masking out padded tokens and optionally masking out prompt/context tokens.\n        - score_j = mean_NLL (or sum_NLL)  # lower is better; perplexity = exp(mean_NLL)\n   e. Select best_index = argmin_j(score_j).\n   f. Output chosen_template_or_prompt = prompt_templates[best_index] (or the instantiated prompt).\n4. (Optional) If K is large:\n   a. First-stage generator creates top-N candidates.\n   b. Second-stage reranker scores only those N.\n5. Return outputs for all examples.",
+    "key_parameters": {
+      "num_candidates_K": "Number of templates/candidates to rank. Typical: 3–50. Larger improves coverage but increases compute linearly.",
+      "candidate_source": "How candidates are produced: hand-written templates, retrieval from a prompt library, or generated by a separate LLM (top-p / beam). Mix sources for better diversity.",
+      "scoring_model": "LM used for perplexity/NLL scoring. Prefer a strong instruction-tuned or base LM aligned with the domain; larger models generally yield better ranking but cost more.",
+      "scoring_objective": "What tokens contribute to NLL: (a) target-only (recommended) to avoid rewarding verbose prompts; (b) full sequence; (c) target with prompt-length penalty.",
+      "length_normalization": "Use mean NLL (per token) vs sum NLL. Mean is usually better to avoid bias toward shorter targets; optionally add a small penalty for longer prompts.",
+      "max_seq_len": "Tokenizer truncation length. Must fit GPU/TPU memory; typical 512–4096 depending on model and context size.",
+      "batch_size": "Reranking batch size. Usually 1–16 depending on seq length and model size; use padding for efficiency.",
+      "precision_and_quantization": "fp16/bf16 and/or 8-bit/4-bit quantization to fit larger scoring models. Quantization speeds inference but can slightly change ranking.",
+      "masking_strategy": "How to mask tokens for loss computation: ignore padding; optionally ignore prompt/context tokens to compute conditional likelihood of target given prompt+source.",
+      "tie_breaking": "If scores are close: prefer simpler prompts, shorter prompts, or prompts with higher diversity coverage."
+    },
+    "when_to_use": "Use when you can enumerate or generate a small-to-moderate set of plausible prompts/templates, and you have a reliable LM that can score how well each candidate explains a given output. Effective in prompt recovery, instruction induction, style-transfer prompt inference, response-template selection, and any task where 'best explanation' can be framed as maximizing likelihood of observed text. Works well even without labeled prompt data, especially when compute allows multiple forward passes per example.",
+    "when_not_to_use": "Avoid when candidate prompts are extremely low quality or lack diversity (reranking cannot fix missing hypotheses), when the scoring model is badly mismatched to the data/domain (scores become noisy), or when latency/compute constraints forbid K forward passes per example. Also less helpful when the output is very short (likelihood signal weak) or when the scoring formulation leaks target text into the prompt in a way that makes trivial candidates win.",
+    "example_impact": "Notebook reports leaderboard scores around 0.61 for several LLM approaches and 0.63 after switching to a pretrained model + reranking; best noted change: LB improved from ~0.61 to ~0.63."
+  },
+  "source": {
+    "notebook_id": "53500204",
+    "notebook_title": "Prompt Recovered by Gemma/Mistral/Phi",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/minhsienweng_prompt-recovered-by-gemma-mistral-phi/prompt-recovered-by-gemma-mistral-phi.ipynb",
+    "competition": "LLM Prompt Recovery",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Low_Resource"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:09:41.153559",
+  "version": "3.0"
+}

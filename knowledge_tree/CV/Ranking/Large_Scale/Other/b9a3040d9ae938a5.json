@@ -1,0 +1,111 @@
+{
+  "id": "b9a3040d9ae938a5",
+  "meta_tags": [
+    "caching",
+    "artifact_store",
+    "stage_decoupling"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Ranking",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Ranking/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Feature/match caching between pipeline stages",
+    "problem_type": "Repeated recomputation of costly intermediate artifacts slows experimentation and hyperparameter search",
+    "applicability": "Works well in multi-stage pipelines where earlier stages (feature extraction, embedding computation) are deterministic and reused across many downstream settings (thresholds, geometric verification, graph building)",
+    "risk_warning": "Cache invalidation: changing preprocessing/model versions requires regenerating caches; storage can grow quickly; be careful with serialization precision and device/CPU conversion overhead",
+    "expected_improvement": "3-20x faster iteration cycles; indirect metric gains by enabling more tuning/validation within time limits",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 50,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Write intermediate artifacts (e.g., keypoints/descriptors/embeddings/candidate lists) to a structured on-disk format; reload for downstream steps so you can tune verification and filtering without re-extracting features."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Minimal direct trade-off; main cost is storage and engineering for robust cache versioning.",
+      "expected_improvement": "Usually indirect: enables more validation/tuning, which commonly yields 1-5% metric gains"
+    },
+    "code_stages": [
+      "data_loading",
+      "inference",
+      "hyperparameter_tuning",
+      "validation"
+    ],
+    "quick_tags": [
+      "iteration_speed",
+      "reproducible",
+      "pipeline_engineering"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "torch",
+      "h5py",
+      "pathlib",
+      "hashlib",
+      "json"
+    ],
+    "code_snippet": "import os, json, hashlib\nfrom pathlib import Path\nimport numpy as np\n\ndef _hash_dict(d):\n    s = json.dumps(d, sort_keys=True).encode()\n    return hashlib.sha1(s).hexdigest()[:12]\n\ndef compute_or_load_features(items, feature_fn, cache_dir, meta):\n    cache_dir = Path(cache_dir)\n    cache_dir.mkdir(parents=True, exist_ok=True)\n    key = _hash_dict(meta)\n    feat_path = cache_dir / f\"features_{key}.npz\"\n    meta_path = cache_dir / f\"features_{key}.json\"\n\n    if feat_path.exists() and meta_path.exists():\n        data = np.load(feat_path, allow_pickle=False)\n        return {k: data[k] for k in data.files}\n\n    feats = feature_fn(items)  # dict: {item_id: array}\n    np.savez_compressed(feat_path, **feats)\n    meta_path.write_text(json.dumps(meta, indent=2, sort_keys=True))\n    return feats",
+    "usage_example": "features = compute_or_load_features(X_inputs, feature_fn=extract_features, cache_dir=\"./cache\", meta={\"model\":\"v1\",\"prep\":\"p1\",\"split\":\"train\"})",
+    "integration_notes": "Fits between data loading and downstream experimentation: cache outputs of expensive inference (feature extraction) and optionally matching/pair generation. During hyperparameter tuning/validation, load cached features/matches and only rerun cheap stages (thresholding, verification, scoring). Ensure cache keys include anything that changes outputs (model weights, preprocessing, input set, fold) to prevent stale reuse.",
+    "strategy_description": "Persist intermediate outputs from expensive pipeline stages (e.g., embeddings, keypoints/descriptors, candidate pairs, or matches) to disk so later stages can be rerun without recomputing earlier work. This decouples compute-heavy steps from downstream experimentation, enabling rapid iteration on thresholds, matching logic, geometric verification, and reconstruction without paying repeated inference costs. It also improves reproducibility by making intermediate artifacts versionable and inspectable.",
+    "pseudocode": "1. Define pipeline stages: (A) data loading, (B) expensive inference/feature extraction, (C) pairing/matching, (D) verification/scoring.\n2. For each stage output, define an on-disk artifact path keyed by (run_id, model_version, preprocessing_hash, data_split_hash).\n3. Stage A: Load raw inputs -> produce standardized input records.\n4. Stage B (expensive):\n   a. If artifact exists (features_cache): load features from disk.\n   b. Else: compute features in batches with no-grad/inference mode; save to disk.\n5. Stage C (semi-expensive):\n   a. If artifact exists (pairs_cache / matches_cache): load.\n   b. Else: generate candidate pairs using cached features; compute matches; save to disk.\n6. Stage D (cheap/iterative):\n   a. Load cached features/matches.\n   b. Sweep hyperparameters (e.g., match thresholds, RANSAC settings) and run evaluation/validation.\n7. On cache invalidation: if model weights, preprocessing, or input set changes, bump cache key and recompute only affected stages.\n8. Log metadata (versions, hashes, parameters, timestamps) alongside artifacts for traceability.",
+    "key_parameters": {
+      "cache_dir": "Root folder for artifacts. Use a fast local disk/SSD when possible.",
+      "cache_key": "Unique identifier including model_version + preprocessing_hash + data_hash (+ fold_id). Ensures correct reuse; change when inputs or code changes.",
+      "artifact_format": "How to store intermediates: NumPy/NPZ, Parquet, HDF5, Torch save, Zarr. HDF5/Zarr recommended for large per-item arrays; Parquet for tabular metadata.",
+      "compression": "Trade space vs speed. Options: none/lz4/gzip/zstd. Use light compression (lz4/zstd) for large arrays.",
+      "write_mode": "Atomic write pattern (write temp then rename) to avoid partial files on interruption.",
+      "batch_size": "Inference batch size; maximize throughput without OOM. Typically tuned to GPU/CPU memory.",
+      "num_workers": "Data loading parallelism; increase until I/O saturates.",
+      "save_granularity": "Per-sample files vs single shard file. Sharding (e.g., per N samples) avoids too many small files; per-sample simplifies partial recompute.",
+      "device": "CPU/GPU execution for expensive stages; affects cache reuse if outputs differ by precision.",
+      "dtype_precision": "float32 vs float16/bfloat16 for stored features; lower precision reduces disk, may affect downstream accuracy.",
+      "cache_policy": "When to recompute: 'use_if_exists', 'refresh', or 'validate_then_use' (checks metadata/hash)."
+    },
+    "when_to_use": "Effective when (1) one or more stages are significantly more expensive than downstream steps (e.g., deep feature extraction, pairwise matching), (2) you need to iterate quickly on later-stage hyperparameters/heuristics, (3) the same inputs are reused across many experiments (CV folds, parameter sweeps), or (4) intermediate artifacts are large/complex and benefit from inspection and reuse.",
+    "when_not_to_use": "Avoid when intermediates are cheap to compute relative to disk I/O, when storage is limited, when intermediates are highly sensitive to frequent upstream changes (cache invalidates constantly), or when artifacts contain sensitive data that cannot be persisted. Also avoid if nondeterminism makes cached outputs inconsistent with recomputed ones unless you fix seeds/determinism settings.",
+    "example_impact": "Not quantified in the source notebook (no before/after runtime or metric reported)."
+  },
+  "source": {
+    "notebook_id": "54728559",
+    "notebook_title": "IMC2024 Starter",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/nartaa_imc2024-starter/imc2024-starter.ipynb",
+    "competition": "Image Matching Challenge 2024 - Hexathlon",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Hyperparameter_Tuning"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:14:07.680687",
+  "version": "3.0"
+}

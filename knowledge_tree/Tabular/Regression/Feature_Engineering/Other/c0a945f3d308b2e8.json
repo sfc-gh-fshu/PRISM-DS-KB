@@ -1,0 +1,109 @@
+{
+  "id": "c0a945f3d308b2e8",
+  "meta_tags": [
+    "relative_targets",
+    "baseline_subtraction",
+    "group_condition_filtering"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Other",
+    "path": "Tabular/Regression/Feature_Engineering/Other"
+  },
+  "preview_card": {
+    "method_name": "Convert grouped observations into instance-level deltas (relative labeling)",
+    "problem_type": "Training data labels are provided at an aggregated/group level or under varying experimental conditions, but the test-time prediction requires instance-level outputs",
+    "applicability": "Works well when each group has a natural baseline/reference (e.g., a canonical item, control condition, or unmodified entity) and each row can be expressed as a small change from that baseline; especially useful when the metric is correlation/ranking or when absolute calibration differs across groups/sources",
+    "risk_warning": "Incorrect baseline selection or mixing incompatible conditions can inject noise; if groups are small, delta estimates can be unstable; may discard information about absolute scale unless modeled separately",
+    "expected_improvement": "5-25% relative improvement in correlation-based metrics (often larger when naive modeling cannot align train/test label definitions)",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use domain-agnostic baselines within each group to derive per-instance deltas; optionally filter to consistent subsets of conditions per group to reduce label noise."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "spearman",
+        "pearson"
+      ],
+      "secondary_metrics": [
+        "rmse"
+      ],
+      "trade_off_metrics": [
+        "rmse"
+      ],
+      "trade_off_description": "May not reduce RMSE if absolute scale differs across groups and is not reintroduced via calibration.",
+      "expected_improvement": "0.02-0.10 absolute gain in Spearman on noisy, multi-source datasets"
+    },
+    "code_stages": [
+      "data_cleaning",
+      "feature_engineering",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "robust",
+      "noise_reduction",
+      "metric_aligned"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.model_selection import GroupKFold\nfrom sklearn.linear_model import Ridge\n\ndef make_pairwise(df, group_col, y_col, feature_cols, pairs_per_group=200, seed=0):\n    rng = np.random.default_rng(seed)\n    X_pairs, y_pairs, groups = [], [], []\n    for g, d in df.groupby(group_col):\n        if d[y_col].nunique() <= 1 or len(d) < 3:\n            continue\n        y = d[y_col].to_numpy()\n        y_rank = (pd.Series(y).rank(method='average').to_numpy()) / len(y)\n        X = d[feature_cols].to_numpy()\n        n = len(d)\n        for _ in range(min(pairs_per_group, n * (n - 1) // 2)):\n            i, j = rng.choice(n, size=2, replace=False)\n            X_pairs.append(X[i] - X[j])\n            y_pairs.append(y_rank[i] - y_rank[j])\n            groups.append(g)\n    return np.asarray(X_pairs), np.asarray(y_pairs), np.asarray(groups)\n\n# usage in CV:\n# Xp, yp, gp = make_pairwise(df, 'group', 'y', feature_cols)\n# for tr, va in GroupKFold(5).split(Xp, yp, gp):\n#     model = Ridge().fit(Xp[tr], yp[tr]); pred = model.predict(Xp[va])\n",
+    "usage_example": "Xp, yp, gp = make_pairwise(df, group_col='group_id', y_col='y', feature_cols=feature_cols)",
+    "integration_notes": "Fits in feature_engineering / data_preprocessing: after basic cleaning and feature construction, but before model training. Pair generation and within-group normalization must be done inside the training pipeline, and cross-validation must be group-aware to prevent leakage of within-group relationships across folds.",
+    "strategy_description": "This strategy converts group-level labels (e.g., one label per entity, session, or cohort) into many comparable instance-level training examples by creating pairwise (or listwise) comparisons within each group. Instead of predicting an absolute target that may be incomparable across groups due to shifts in scale or measurement conditions, the model learns relative ordering (who is higher/lower) or relative differences, which is often more stable and yields more usable supervision. It works by generating multiple supervised rows from each group and defining the target as a relative quantity (difference, rank gap, or win/loss), enabling standard regression/classification models to learn from otherwise non-alignable labels.",
+    "pseudocode": "1. Inputs: dataframe df with columns: group_id, features, group_label (may be on instances but only comparable within group)\n2. For each group g in unique(group_id):\n   a. Extract group rows: Dg\n   b. If group has < min_group_size or label has <= 1 unique value: skip group\n   c. Optionally normalize labels within group:\n      - rank_target = rank(y_g) / len(y_g)   # yields values in (0,1]\n      - or zscore_target = (y_g - mean(y_g)) / std(y_g)\n   d. Build pairwise training examples:\n      - Choose a pairing scheme:\n         i. all_pairs: all (i,j) with i<j\n         ii. sampled_pairs: sample K pairs per item or per group\n         iii. neighbor_pairs: pair items with adjacent ranks\n      - For each pair (i,j):\n         X_pair = combine_features(X_i, X_j) where combine_features is one of:\n            * difference: X_i - X_j\n            * concat: [X_i, X_j]\n            * symmetric: [X_i - X_j, X_i + X_j]\n         y_pair =\n            * regression: y_i - y_j (using normalized y within group)\n            * or classification: 1 if y_i > y_j else 0\n         Store (X_pair, y_pair, group_id=g)\n3. Split data with group-aware CV so pairs from the same group don't leak across folds\n4. Train a model on pairwise dataset:\n   - For regression targets, use regression loss (MSE/Huber)\n   - For win/loss targets, use logistic loss\n5. Inference / scoring:\n   a. If you need instance scores within a group, predict pairwise outcomes vs a reference set and aggregate:\n      - score_i = mean_j( model.predict(pair(i,j)) )\n      - or Bradley-Terry style optimization from pairwise logits\n   b. If you need a global score, calibrate/standardize aggregated scores across groups (optional)\n6. Validate using ranking metrics within groups (e.g., Spearman/Kendall) or task-specific metric",
+    "key_parameters": {
+      "relative_target_type": "Defines supervision: 'rank' (rank-normalized label), 'difference' (y_i - y_j), or 'win_loss' (1[y_i>y_j]). Use 'rank' when only ordering is reliable; 'difference' when intra-group scale is meaningful; 'win_loss' when labels are noisy.",
+      "pairing_scheme": "How to form pairs: 'all_pairs' (max signal, O(n^2)), 'sampled_pairs' (scales better), 'neighbor_pairs' (focuses on local ordering). Recommended: sampled_pairs for large groups; all_pairs for small groups.",
+      "pairs_per_item_or_group": "For sampled pairing, number of pairs to generate. Typical: 5–50 per item depending on dataset size and group sizes.",
+      "min_group_size": "Minimum instances per group to be useful. Typical: 5–30; higher if labels are noisy.",
+      "drop_constant_label_groups": "Whether to discard groups with no within-group label variation. Usually True.",
+      "feature_pair_encoder": "How to combine two instances: 'difference' is simplest and works well with linear/boosted trees; 'concat' can capture asymmetric interactions but doubles feature size; 'symmetric' helps when order invariance matters.",
+      "group_normalization_method": "Within-group transform applied to labels: 'rank' (robust to outliers/scale), 'zscore' (keeps relative magnitudes), or 'none'. Recommended: rank when mixing heterogeneous groups.",
+      "cv_strategy": "Must be group-aware (e.g., GroupKFold) to avoid leakage; choose number of folds based on number of groups (e.g., 5–10).",
+      "aggregation_method_at_inference": "How to turn pairwise predictions into per-instance scores: mean-vs-reference, all-vs-all average, or Bradley-Terry fitting. Mean-vs-reference is simplest; Bradley-Terry is most principled."
+    },
+    "when_to_use": "Use when labels are only comparable within groups (entity-specific baselines, varying measurement conditions, different scales across cohorts) or when you care primarily about within-group ranking rather than absolute values. Particularly effective with many groups each having multiple instances and with mixed/heterogeneous label sources where a shared global regression target is poorly defined.",
+    "when_not_to_use": "Avoid when the true objective requires calibrated absolute predictions across groups and labels are already on a consistent global scale. Also avoid if most groups are tiny (e.g., 1–2 instances) or have nearly constant labels, or if O(n^2) pair generation is infeasible and sampling would destroy signal.",
+    "example_impact": "In the source notebook, mixing heterogeneous targets was enabled by within-group rank normalization (relative targets), achieving a leaderboard score of 0.415 (single model)."
+  },
+  "source": {
+    "notebook_id": "30860389",
+    "notebook_title": "XGBoost - 5000 Mutations 200 PDB Files [LB 0.415]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/cdeotte_xgboost-5000-mutations-200-pdb-files-lb-0-410/xgboost-5000-mutations-200-pdb-files-lb-0-410.ipynb",
+    "competition": "Novozymes Enzyme Stability Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels",
+    "Feature_Engineering",
+    "Small_Dataset"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:00:50.733892",
+  "version": "3.0"
+}

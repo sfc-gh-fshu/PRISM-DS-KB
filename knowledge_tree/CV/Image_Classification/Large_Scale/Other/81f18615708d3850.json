@@ -1,0 +1,110 @@
+{
+  "id": "81f18615708d3850",
+  "meta_tags": [
+    "metadata",
+    "orientation",
+    "ordering",
+    "standardization"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Image_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Metadata-driven normalization for volumetric or multi-frame images",
+    "problem_type": "Computer vision with per-sample stacks/sequences where files must be assembled consistently (slice/frame order, orientation, resolution)",
+    "applicability": "Works well when each training example consists of many related image files and there is heterogeneous acquisition (different sizes, spacings, orientations); extracting metadata enables standardization and sanity checks",
+    "risk_warning": "Incorrect orientation/ordering silently destroys signal; full metadata extraction can be I/O heavy—cache results and precompute; resizing may distort if aspect ratios differ",
+    "expected_improvement": "Prevents catastrophic performance loss; commonly 5-30% relative improvement versus naive loading in 3D/stacked-image setups",
+    "conditions": {
+      "max_samples": 500000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Most useful when each sample is an ordered collection of frames/slices and metadata is available to reconcile inconsistencies."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "logloss"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Minimal metric trade-offs; main cost is compute and pipeline complexity.",
+      "expected_improvement": "Often large, especially if ordering/orientation bugs exist (can be the difference between random and strong performance)"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_cleaning",
+      "data_preprocessing",
+      "validation"
+    ],
+    "quick_tags": [
+      "robustness",
+      "data_integrity",
+      "caching"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "pydicom",
+      "nibabel",
+      "opencv-python (or skimage)",
+      "matplotlib (for QA)",
+      "tqdm"
+    ],
+    "code_snippet": "def audit_and_normalize_study(file_paths, target_hw=None, slice_policy=None):\n    meta = []\n    for p in file_paths:\n        ds = read_header(p)  # lightweight header read\n        meta.append({\n            'path': p,\n            'shape': (ds.rows, ds.cols),\n            'instance': ds.instance_index,\n            'pos': ds.image_position_xyz,\n            'orient': ds.image_orientation_6,\n            'spacing': ds.pixel_spacing_xy,\n        })\n    meta = to_table(meta)\n\n    order = compute_physical_order(meta['pos'], meta['orient'])\n    meta = meta.sort_values(by=order)\n\n    vol = [decode_pixels(m['path']) for _, m in meta.iterrows()]\n    vol = stack_slices(vol)  # (Z,H,W)\n\n    vol, xform = reorient_to_canonical(vol, meta['orient'].iloc[0])\n\n    if target_hw is not None:\n        vol = resize_inplane(vol, target_hw)\n\n    vol = enforce_slice_count(vol, policy=slice_policy)\n    return vol, meta, xform\n",
+    "usage_example": "volume, meta_table, transform = audit_and_normalize_study(study_file_paths, target_hw=(H, W), slice_policy={'type': 'pad', 'z': Z})",
+    "integration_notes": "Fits at the boundary between data_loading and data_preprocessing. Run once to create a cached, standardized representation (e.g., tensors or compressed arrays) and a metadata/audit table; then feed normalized volumes into augmentation and model training. Validation should include geometry checks and (if present) alignment checks between images and auxiliary annotations before training.",
+    "strategy_description": "This strategy audits and normalizes multi-file medical imaging studies (e.g., DICOM series or other slice-stacks) by extracting per-slice metadata, validating consistency, and enforcing a deterministic ordering, orientation, and shape. It works by using acquisition metadata (instance index, spatial position, direction cosines, spacing) to build a physically coherent 3D volume, reducing label noise and model instability caused by shuffled slices, flipped axes, mixed resolutions, or inconsistent affine conventions. The result is a standardized tensor representation suitable for downstream 2D/2.5D/3D training and reproducible inference.",
+    "pseudocode": "1. Enumerate studies\n   - For each study_id: collect all slice file paths (or frames) belonging to the study\n\n2. Parse metadata for each slice\n   - For each file:\n     a. Read header/metadata without heavy decoding when possible\n     b. Extract: rows, cols, instance_index, slice_thickness, pixel_spacing, image_position, image_orientation, modality-specific rescale/window info\n     c. Record a unique slice identifier\n\n3. Validate study-level consistency\n   - Check within-study consistency of: (rows, cols), pixel_spacing, orientation, series identifiers, bit depth, photometric interpretation\n   - Flag anomalies: missing indices, duplicate indices, mixed shapes, mixed orientations, abnormal spacings\n   - Decide policy: drop slices, fix via resampling, or drop entire study\n\n4. Enforce deterministic slice ordering\n   - Prefer sorting by physical coordinate along slice-normal (derived from orientation + position)\n   - Fallback to instance_index; last resort: natural sort by filename\n   - Verify monotonicity and near-constant inter-slice distance; fix reversed order if needed\n\n5. Build volume with consistent orientation\n   - Compute slice axes from orientation vectors and derive a canonical orientation (e.g., RAS-like) for all studies\n   - Reorient the stack (axis swaps + flips) to match the canonical convention\n   - If segmentations/aux labels exist in a different convention:\n     a. Load segmentation volume\n     b. Apply the corresponding reorientation transform so it aligns with the image volume\n     c. Validate alignment by shape match and spot-check overlays\n\n6. Normalize intensity and decode pixels\n   - Decode pixel data; apply modality LUT/windowing if appropriate\n   - Apply rescale slope/intercept (or equivalent) to standard units if available\n   - Clip/normalize to model-friendly range; store dtype consistently\n\n7. Enforce consistent sizing\n   - If in-plane size varies: resize or resample to target (H, W)\n   - If spacing varies: resample to target spacing (optional but recommended for 3D models)\n   - If number of slices varies: pad/crop or sample a fixed number of slices (for fixed-shape models)\n\n8. Persist audit artifacts\n   - Save a metadata table with per-slice and per-study fields + anomaly flags\n   - Log decisions (reversed order, drops, resampling factors)\n\n9. Validation hooks\n   - Randomly visualize a few studies: slice grid, intensity histograms\n   - If masks/bboxes exist: overlay and confirm alignment after transforms\n   - Add unit tests: ordering monotonicity, consistent final shapes, no NaNs, correct slice count policy",
+    "key_parameters": {
+      "ordering_key": "Primary ordering criterion. Recommended: physical position projected onto slice-normal; fallback: instance index; last resort: filename natural sort.",
+      "canonical_orientation": "Target axis convention for volumes (e.g., a fixed patient-centric orientation). Choose one and apply consistently across train/val/test.",
+      "target_inplane_size": "Final (H, W) for each slice. Recommended: keep native if uniform; otherwise resize to a common size (e.g., median/most-common) to minimize distortion.",
+      "target_spacing_xyz": "Optional physical spacing to resample volumes to (dx, dy, dz). Recommended for 3D CNNs; set to typical/median spacing; disable for 2D models if not needed.",
+      "slice_count_policy": "How to handle variable slice counts: 'pad', 'center_crop', 'uniform_sample', or 'sliding_window'. Pick based on model input requirements.",
+      "inter_slice_tolerance_mm": "Tolerance for detecting irregular spacing / missing slices when using position-based sorting. Typical: 0.5–2.0 mm depending on modality.",
+      "anomaly_policy": "Action on inconsistencies: 'fix_if_possible_else_drop_slice', 'drop_study', or 'keep_and_flag'. Recommended: keep-and-flag during EDA; fix/drop for training.",
+      "intensity_transform": "Whether/how to apply LUT/windowing/rescale and normalization. Options: 'apply_modality_lut', 'zscore_per_volume', 'minmax_clip', etc.",
+      "segmentation_alignment_transform": "Explicit transform mapping auxiliary labels to image space (axis swaps + flips). Must be derived from header conventions and validated visually."
+    },
+    "when_to_use": "Use when each sample is composed of multiple files/frames forming a 3D (or pseudo-3D) study and metadata indicates potential variability (ordering not guaranteed, different orientations, mixed resolutions, varying slice counts). Especially important in medical imaging pipelines (CT/MRI/CBCT/US cine) and any scenario where labels/auxiliary annotations (segmentations, bboxes) must align spatially with images. Most beneficial when training 3D or 2.5D models, when ensembling across studies, or when you observe training instability and poor generalization due to inconsistent input geometry.",
+    "when_not_to_use": "Avoid heavy normalization if inputs are already single-file, strictly standardized (all same orientation/size/ordering) and the model is 2D per-image with no cross-slice context. Also avoid aggressive resampling/resize when subtle geometric fidelity is critical and you cannot justify interpolation artifacts (e.g., tiny lesions) without careful validation. If metadata is unreliable or missing, a purely metadata-driven reorientation may be risky unless backed by robust visual QA or alternative heuristics.",
+    "example_impact": "Not quantified in the source notebook; the notebook demonstrates metadata auditing (size, thickness, positions, orientations) and explicit reorientation to align image volumes with auxiliary volumes, but does not report model metric improvements."
+  },
+  "source": {
+    "notebook_id": "29512762",
+    "notebook_title": "🦴 RSNA Fracture Detection - in-depth EDA",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/samuelcortinhas_rsna-fracture-detection-in-depth-eda/rsna-fracture-detection-in-depth-eda.ipynb",
+    "competition": "RSNA 2022 Cervical Spine Fracture Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Noisy_Labels"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:56:44.783282",
+  "version": "3.0"
+}

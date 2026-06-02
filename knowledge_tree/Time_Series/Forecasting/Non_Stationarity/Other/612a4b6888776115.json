@@ -1,0 +1,106 @@
+{
+  "id": "612a4b6888776115",
+  "meta_tags": [
+    "train_inference_consistency",
+    "stateful_inference",
+    "data_leakage_guardrails"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "Non_Stationarity",
+    "solution_family": "Other",
+    "path": "Time_Series/Forecasting/Non_Stationarity/Other"
+  },
+  "preview_card": {
+    "method_name": "Stateful feature cache to match training-time context at inference",
+    "problem_type": "Online/streaming prediction where some features depend on past observations (lags/rolling stats/previous targets) and can be missing for many timesteps during inference",
+    "applicability": "Works well when the model was trained with history-dependent features available for every record (e.g., previous-day/previous-window lags), but the inference API provides that history only intermittently (e.g., once per sequence/day/session) or in a separate stream",
+    "risk_warning": "Easy to leak future information if the cached state is updated at the wrong time or joined on the wrong keys; also risks silently using stale state across groups (e.g., different users/symbols) unless cache is keyed correctly",
+    "expected_improvement": "0.1-2% relative metric gain (often small but consistent), plus reduced variance between CV and leaderboard/production",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Maintain a per-group cached state (last known lags/aggregates) that is updated only when new history arrives, and reuse it for subsequent timesteps to keep feature construction consistent with training."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "mae"
+      ],
+      "secondary_metrics": [
+        "r2"
+      ],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Slightly higher latency and complexity due to state management and joins/lookups.",
+      "expected_improvement": "Typically 0.1-1.0% improvement in error metrics when drift was present; can be larger if many rows were previously missing context"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "inference",
+      "validation"
+    ],
+    "quick_tags": [
+      "high_impact_when_drift",
+      "production_safe",
+      "streaming"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas (optional)",
+      "a dataframe library for batch ops (optional)"
+    ],
+    "code_snippet": "state_store = {}  # persistent across predict() calls\n\nclass EntityState:\n    def __init__(self, last_values=None):\n        self.last_values = last_values or {}\n\ndef predict_batch(X_batch, entity_ids, boundary_state=None, model=None):\n    global state_store\n\n    # 1) Refresh cache if authoritative boundary_state arrives\n    if boundary_state is not None:\n        for e, st in boundary_state.items():\n            state_store[e] = EntityState(last_values=st)\n\n    # 2) Build stateful features using cached state\n    state_feats = []\n    for i, e in enumerate(entity_ids):\n        st = state_store.get(e, EntityState())\n        f = st.last_values.copy()  # e.g., lag_1, rolling_mean, etc.\n        state_feats.append(f)\n\n    X_aug = add_features(X_batch, state_feats)  # user-defined merge\n\n    # 3) Predict\n    y_pred = model.predict(X_aug)\n\n    # 4) Update cache with permitted info from current batch (no labels)\n    for i, e in enumerate(entity_ids):\n        st = state_store.get(e, EntityState())\n        st.last_values = update_state_from_row(st.last_values, X_batch[i])\n        state_store[e] = st\n\n    return y_pred",
+    "usage_example": "y_pred = predict_batch(X_stream, entity_ids, boundary_state=init_state_if_any, model=model)",
+    "integration_notes": "Feature engineering & inference: implement as part of the online feature builder used inside the prediction handler. Validation: add a streaming-style evaluator that calls predict() sequentially to ensure state carryover reproduces training-time feature availability assumptions.",
+    "strategy_description": "Persist and reuse stateful feature values during streaming/online inference so that feature construction matches what the model saw during training. Many time-series/tabular pipelines use lagged targets, rolling statistics, or other history-dependent features; if these are missing or reinitialized between inference calls, the model experiences feature drift and degrades. By maintaining a per-entity (and optionally per-session/day) state cache and updating it only when new authoritative state arrives, you keep training–inference feature distributions aligned.",
+    "pseudocode": "1. During training:\n   a. Define stateful features (e.g., lags, rolling means) and the exact rules to compute them.\n   b. Ensure the training dataset uses the same availability assumptions as online inference (what history exists at each timestamp).\n\n2. Initialize online inference:\n   a. Create a persistent state_store keyed by entity_id (and optionally by segment_id like day/session).\n   b. If the platform provides an initial_state snapshot, load it into state_store.\n\n3. For each incoming inference batch B at time t (may be called repeatedly):\n   a. For each entity in B:\n      i. Retrieve cached_state = state_store.get(entity, default_empty_state)\n     ii. Build stateful features for rows of that entity using cached_state (do NOT zero-fill unless training did so).\n    iii. Merge these features into the model input.\n   b. Run model prediction on the batch.\n   c. Update state_store:\n      i. If new authoritative state is provided (e.g., at boundary events), overwrite/refresh the cache for affected entities.\n     ii. Else, update cache only with information that is allowed/available at inference time (to avoid leakage).\n   d. Return predictions.\n\n4. Validation:\n   a. Simulate the online calling pattern (multiple predict calls per segment).\n   b. Verify feature parity by comparing training feature generation vs. simulated online feature generation on the same timestamps.",
+    "key_parameters": {
+      "state_key_schema": "Which identifiers define an independent state (e.g., entity_id, entity_id+session_id). Use the minimal set that matches how history resets in the real stream.",
+      "state_update_policy": "When to overwrite vs. incrementally update cached state. Common options: overwrite on boundary events; incremental update after each batch using only permitted signals.",
+      "feature_fallback_policy": "What to do when state is missing: keep nulls, use training-consistent default, or use a learned imputer. Avoid ad-hoc zero-fill unless training used it. Typical: null->forward-fill within entity->global default.",
+      "boundary_detection": "Rule to detect resets (new day/session, instrument halt, new sequence). If provided externally, prefer that; otherwise infer from timestamp gaps. Keep deterministic.",
+      "cache_retention": "How long to keep state for inactive entities (TTL). Recommended: TTL based on maximum expected inactivity; or unlimited if memory allows and entity count is bounded.",
+      "join_strategy": "How to align cached state to current rows (e.g., last-known value per entity, last-known per entity+segment). Usually 'last observation carried forward'.",
+      "leakage_guard": "Restrict cache updates to information available at prediction time. If targets/labels arrive later, update cache only when they would be known online."
+    },
+    "when_to_use": "Use when inference is streaming/online or batched by time, and your features depend on prior observations (lags, rolling windows, exponentially weighted stats, last-known values) that may not be included in every inference call. Especially effective when entities repeat across calls (users, assets, devices) and the platform provides partial state only at certain boundaries or only once per segment.",
+    "when_not_to_use": "Avoid when inference is purely offline with full history available per row (no repeated calls), or when all stateful features are computed entirely from fields present in the current request. Also avoid if maintaining state risks label leakage and you cannot guarantee update timing, or if entity identifiers are absent/unstable so cache keys cannot be defined reliably.",
+    "example_impact": "Leaderboard improved by approximately 0.001 (from a tiny change that removed train–inference feature drift by reusing cached lag/state across streaming inference calls)."
+  },
+  "source": {
+    "notebook_id": "73481604",
+    "notebook_title": "[LB: 0.0077] Micro Boost: Tiny Change for a 0.001",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/taikimori_lb-0-0077-micro-boost-tiny-change-for-a-0-001/lb-0-0077-micro-boost-tiny-change-for-a-0-001.ipynb",
+    "competition": "Jane Street Real-Time Market Data Forecasting",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Non_Stationarity"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:04:57.463165",
+  "version": "3.0"
+}

@@ -1,0 +1,107 @@
+{
+  "id": "bc23b5b689a1e470",
+  "meta_tags": [
+    "train_serve_skew",
+    "end_to_end",
+    "differentiable_preprocessing"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Neural_Network",
+    "path": "Time_Series/Classification/Feature_Engineering/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "In-graph feature computation (model-native preprocessing)",
+    "problem_type": "Mismatch between offline preprocessing and online/inference preprocessing causing train–serve skew",
+    "applicability": "Useful when raw signals need deterministic transforms (spectral/temporal transforms, normalization, windowing) and you want identical behavior in training, validation, and production/export; also helps when experimenting with transforms as part of the model",
+    "risk_warning": "Can increase GPU/CPU compute and memory; some transforms may be non-differentiable or numerically unstable if not handled carefully; may complicate debugging and profiling",
+    "expected_improvement": "0.5-5% metric improvement from reduced preprocessing skew and easier iteration; sometimes larger when the transform quality is a major bottleneck",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.3,
+      "compatible_models": [
+        "tensorflow",
+        "pytorch"
+      ],
+      "incompatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Applies when you start from raw numeric inputs and need consistent, reproducible transforms across all modes (train/eval/predict/export)."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "Training/inference can be slower due to added on-graph computation.",
+      "expected_improvement": "0.5-5% from eliminating train–serve skew and improving transform consistency"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "model_definition",
+      "training_loop",
+      "inference"
+    ],
+    "quick_tags": [
+      "reproducible",
+      "exportable",
+      "reduces_skew"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "tensorflow (with signal/STFT support)",
+      "numpy"
+    ],
+    "code_snippet": "import tensorflow as tf\n\ndef model_fn(features, labels, mode, params):\n    x_raw = tf.cast(features[\"x_raw\"], tf.float32)  # [B, T]\n\n    stft = tf.signal.stft(\n        x_raw,\n        frame_length=params[\"frame_length\"],\n        frame_step=params[\"frame_step\"],\n        fft_length=params.get(\"fft_length\", None),\n    )  # complex64 [B, F, K]\n\n    mag = tf.math.log1p(tf.abs(stft))\n    feat = tf.expand_dims(mag, -1)  # [B, F, K, 1]\n\n    x = tf.keras.layers.Conv2D(32, 3, activation=\"elu\", padding=\"same\")(feat)\n    x = tf.keras.layers.MaxPool2D()(x)\n    x = tf.keras.layers.GlobalAveragePooling2D()(x)\n    logits = tf.keras.layers.Dense(params[\"num_classes\"])(x)\n\n    if mode == tf.estimator.ModeKeys.PREDICT:\n        return tf.estimator.EstimatorSpec(mode, predictions={\"pred\": tf.argmax(logits, -1)})\n\n    loss = tf.reduce_mean(tf.nn.sparse_softmax_cross_entropy_with_logits(labels=labels, logits=logits))\n    if mode == tf.estimator.ModeKeys.TRAIN:\n        train_op = tf.compat.v1.train.AdamOptimizer(params[\"lr\"]).minimize(loss, tf.compat.v1.train.get_global_step())\n        return tf.estimator.EstimatorSpec(mode, loss=loss, train_op=train_op)\n\n    acc = tf.compat.v1.metrics.accuracy(labels, tf.argmax(logits, -1))\n    return tf.estimator.EstimatorSpec(mode, loss=loss, eval_metric_ops={\"acc\": acc})\n",
+    "usage_example": "estimator = tf.estimator.Estimator(model_fn=model_fn, params={\"frame_length\": 400, \"frame_step\": 160, \"num_classes\": C, \"lr\": 1e-3})",
+    "integration_notes": "Fits at feature_engineering + model_definition: replace offline DSP feature computation with in-graph signal transforms inside the model forward pass. The training_loop and inference stages then consume only raw signals, ensuring identical preprocessing for TRAIN/EVAL/PREDICT and simplifying export (single model artifact with embedded feature extraction).",
+    "strategy_description": "Move feature extraction from the offline preprocessing pipeline into the model’s computation graph (e.g., converting raw waveforms to time–frequency features using differentiable ops). This keeps train/validation/inference preprocessing identical, allows exporting a single self-contained model, and enables end-to-end optimization where upstream transforms remain part of the graph (and can be audited/versioned with the model). It also reduces training-serving skew because the same graph code produces features everywhere.",
+    "pseudocode": "1. Define an input pipeline that yields raw signals X_raw and labels y (no heavy feature engineering outside the graph).\n2. In the model function/forward pass:\n   a. Convert X_raw to floating point and standardize/normalize if needed.\n   b. Compute differentiable features inside the graph (e.g., STFT/FFT/filterbanks/windowing).\n   c. Apply stabilizing transforms (e.g., log(1 + magnitude), optional phase/derivatives).\n   d. Stack/reshape features into a tensor suitable for the downstream network.\n3. Define a neural network that consumes the in-graph features and outputs logits/probabilities.\n4. Train with the usual loss/optimizer; ensure the same feature-extraction path is used for TRAIN/EVAL/PREDICT.\n5. Export/serialize the model so inference clients provide only raw signals; the exported graph handles feature extraction.",
+    "key_parameters": {
+      "frame_length": "Window size (in samples) for time–frequency transform; typical: 10–40 ms worth of samples (task-dependent). Larger improves frequency resolution, smaller improves time resolution.",
+      "frame_step": "Hop/stride (in samples) between frames; typical: 25–75% overlap (e.g., step = 0.25–0.75 * frame_length). Controls time resolution and compute.",
+      "fft_length": "FFT size; often next power of 2 >= frame_length. Larger yields more frequency bins but more compute.",
+      "feature_type": "Which in-graph features to compute: magnitude, log-magnitude, mel-filterbanks, MFCC (if available), phase, or combinations. Start with log-magnitude; add phase only if it helps.",
+      "log_epsilon_or_log1p": "Numerical stabilization for log transform; use log1p(mag) or log(mag + eps). eps ~ 1e-6 to 1e-3 depending on scale.",
+      "normalization": "Per-feature or per-example normalization (batch norm, layer norm, mean-variance normalization). Helps convergence when feature scales vary.",
+      "input_length_policy": "How to handle variable-length raw signals: pad/trim to fixed length, or compute features with masking. Fixed length is simplest for deployment.",
+      "backend_ops": "Framework-native signal ops (e.g., TF signal, torch.stft). Choose ops that are supported by export/serving runtimes.",
+      "compute_budget": "Feature extraction inside graph adds latency; tune frame_step/fft_length and model size to meet constraints."
+    },
+    "when_to_use": "When you have raw sequential signals (audio, vibration, EEG/ECG, sensor streams) and the model relies on time–frequency or windowed features; when you need consistent preprocessing between training and production; when you plan to export a single artifact for serving (SavedModel/ONNX/etc.); and when you want reproducible, versioned feature extraction that is tightly coupled to the model.",
+    "when_not_to_use": "Avoid when feature extraction requires non-differentiable or non-exportable steps (custom C++/Python-only ops, heavy third-party DSP not supported at serving); when training/inference latency is extremely tight and in-graph DSP is too costly; or when you must match a fixed legacy feature pipeline exactly and cannot replicate it with supported graph ops.",
+    "example_impact": "Leaderboard score reported in the notebook: 0.72 (baseline end-to-end Estimator with in-graph spectrogram features)."
+  },
+  "source": {
+    "notebook_id": "438759",
+    "notebook_title": "End-to-end baseline TF Estimator LB 0.72",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/alexozerin_end-to-end-baseline-tf-estimator-lb-0-72/end-to-end-baseline-tf-estimator-lb-0-72.ipynb",
+    "competition": "TensorFlow Speech Recognition Challenge",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:59:18.847286",
+  "version": "3.0"
+}

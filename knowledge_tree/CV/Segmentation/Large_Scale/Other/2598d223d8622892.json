@@ -1,0 +1,105 @@
+{
+  "id": "2598d223d8622892",
+  "meta_tags": [
+    "tiling",
+    "stitching",
+    "overlap_blend"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Segmentation/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Overlapping tile inference with blend normalization",
+    "problem_type": "Inference on images/volumes too large to process in one pass (memory/compute constraints)",
+    "applicability": "Use when inputs exceed GPU memory or when high resolution is critical. Particularly effective for dense prediction tasks where local context is sufficient but edge artifacts must be controlled.",
+    "risk_warning": "Naive stitching causes seam artifacts; too little overlap harms boundaries; too much overlap increases compute. Padding strategy matters to avoid border bias.",
+    "expected_improvement": "1-5% relative improvement in IoU/Dice vs non-overlapped tiling; enables feasible inference at native resolution",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "unet",
+        "deeplabv3",
+        "fpn",
+        "hrnet"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Split large inputs into overlapping tiles, predict per tile, accumulate predictions into a canvas, and divide by a per-pixel count map to average overlaps; use padding/edge handling to reduce border artifacts."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "dice",
+        "iou"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency",
+        "memory"
+      ],
+      "trade_off_description": "More tiles increases runtime; careful engineering needed for throughput.",
+      "expected_improvement": "Improves edge consistency and reduces stitching seams"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "memory_aware",
+      "production_friendly"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch (optional, if model is in PyTorch)"
+    ],
+    "code_snippet": "def tiled_predict(image, model, tile_size=512, stride=256, pad=0, drop_edge=0):\n    import numpy as np\n    H, W = image.shape[-2:]\n    img = np.pad(image, ((pad, pad), (pad, pad)), mode='reflect') if pad > 0 else image\n    Hp, Wp = img.shape[-2:]\n    pred_sum = np.zeros((Hp, Wp), np.float32)\n    pred_cnt = np.zeros((Hp, Wp), np.float32)\n\n    xs = list(range(0, max(Hp - tile_size + 1, 1), stride))\n    ys = list(range(0, max(Wp - tile_size + 1, 1), stride))\n    if xs[-1] != Hp - tile_size: xs.append(Hp - tile_size)\n    if ys[-1] != Wp - tile_size: ys.append(Wp - tile_size)\n\n    for x in xs:\n        for y in ys:\n            tile = img[x:x+tile_size, y:y+tile_size]\n            tile_pred = model(tile)  # returns (tile_size, tile_size) probabilities\n            if drop_edge > 0:\n                te = drop_edge\n                tile_pred = tile_pred[te:-te, te:-te]\n                pred_sum[x+te:x+tile_size-te, y+te:y+tile_size-te] += tile_pred\n                pred_cnt[x+te:x+tile_size-te, y+te:y+tile_size-te] += 1\n            else:\n                pred_sum[x:x+tile_size, y:y+tile_size] += tile_pred\n                pred_cnt[x:x+tile_size, y:y+tile_size] += 1\n\n    full = pred_sum / np.maximum(pred_cnt, 1e-6)\n    return full[pad:pad+H, pad:pad+W] if pad > 0 else full[:H, :W]",
+    "usage_example": "prob_mask = tiled_predict(large_image_2d, model, tile_size=1024, stride=256, pad=512, drop_edge=0)",
+    "integration_notes": "Fits in inference for large-scale segmentation: after basic preprocessing/normalization and before final post-processing (thresholding, morphology, instance extraction, RLE encoding, etc.). Can be combined with test-time augmentation per tile (flip/rotate) and then blended the same way.",
+    "strategy_description": "Sliding-window tiling runs a segmentation model on overlapping crops of a large image/volume to avoid GPU memory limits and to reduce edge artifacts. Predictions from overlapping tiles are accumulated into a full-size canvas and then divided by a per-pixel coverage count (count-normalized blending), producing a seamless probability map. Overlap ensures each pixel is predicted multiple times (including from tile interiors), while normalization prevents brighter seams where more tiles overlap.",
+    "pseudocode": "1. Define tile_size and stride (stride < tile_size for overlap).\n2. For each large input (image or 2D slice of a 3D volume):\n   a. Optionally pad the input (reflect/constant/mean) so tiles near borders have full context.\n   b. Initialize pred_sum = zeros(H_pad, W_pad) and pred_count = zeros(H_pad, W_pad).\n   c. Generate top-left tile coordinates:\n      - xs = range(0, H_pad - tile_size + 1, stride)\n      - ys = range(0, W_pad - tile_size + 1, stride)\n      - Optionally ensure coverage of the last row/col by appending (H_pad - tile_size) and (W_pad - tile_size).\n   d. For each (x, y) in grid:\n      i. tile = input_pad[x:x+tile_size, y:y+tile_size]\n      ii. tile_pred = model(tile)  # probability map for the tile\n      iii. Optionally drop a border margin from tile_pred (drop_edge) and place only the center region.\n      iv. pred_sum[region] += tile_pred_region\n      v. pred_count[region] += 1\n   e. full_pred = pred_sum / clip(pred_count, min=1)\n   f. Remove padding to return to original size.\n3. Post-process full_pred as needed (thresholding, connected components, etc.).",
+    "key_parameters": {
+      "tile_size": "Spatial crop size fed to the model. Choose based on model receptive field and GPU memory (common: 256–2048). Larger tiles reduce stitching overhead but require more memory.",
+      "stride": "Step between tiles. Must be < tile_size to create overlap; typical overlap is 25–75% (stride = tile_size * [0.25..0.75]). More overlap reduces seams but increases compute.",
+      "padding_mode": "How to pad before tiling (e.g., 'reflect', 'constant', 'mean'). Reflect often reduces border artifacts; constant/mean is simpler.",
+      "pad_margin": "Extra context added around the image so border pixels are predicted with interior-like context; often tile_size/2 or at least model_context_radius.",
+      "drop_edge": "Number of pixels to discard from each tile’s border before blending (0..tile_size/4). Helps if model predictions are weaker near tile edges.",
+      "batch_tiles": "How many tiles to run per forward pass to improve throughput (depends on GPU RAM).",
+      "blend_weights": "Optional spatial weighting (e.g., cosine/Hann window) instead of uniform counts. Count-normalized uniform blending is simplest; windowing can further reduce seams."
+    },
+    "when_to_use": "Use for segmentation on images/volumes larger than the model input size or GPU memory, and when full-image resizing would lose fine detail. Especially effective when edge artifacts appear with non-overlapped tiling, or when you need consistent predictions across large fields of view.",
+    "when_not_to_use": "Avoid if inputs already fit comfortably in memory and the model was trained for full-resolution inference without tiling. Also less helpful if the task is extremely global-context dependent (where local tiles miss necessary context) unless you add sufficient padding/margin or use multi-scale/context modules.",
+    "example_impact": "Not reported numerically in the source notebook; the notebook uses overlap + count-normalized blending as a core inference mechanism to produce seamless full-size masks."
+  },
+  "source": {
+    "notebook_id": "49942976",
+    "notebook_title": "Clean Code 📚| Weighted Ensemble [Inference]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/bhavyadhingra00020_clean-code-weighted-ensemble-inference/clean-code-weighted-ensemble-inference.ipynb",
+    "competition": "SenNet + HOA - Hacking the Human Vasculature in 3D",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:03:37.834124",
+  "version": "3.0"
+}

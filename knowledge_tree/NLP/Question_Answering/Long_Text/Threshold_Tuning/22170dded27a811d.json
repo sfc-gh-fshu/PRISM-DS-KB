@@ -1,0 +1,102 @@
+{
+  "id": "22170dded27a811d",
+  "meta_tags": [
+    "n_best_decoding",
+    "span_constraints",
+    "no_answer"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Long_Text",
+    "solution_family": "Threshold_Tuning",
+    "path": "NLP/Question_Answering/Long_Text/Threshold_Tuning"
+  },
+  "preview_card": {
+    "method_name": "N-best span decoding with constraints and CLS-normalized scoring",
+    "problem_type": "QA inference where naive argmax start/end yields invalid spans (end<start), overly long spans, or spurious answers when question is unanswerable",
+    "applicability": "Works for extractive QA models outputting start/end logits; particularly helpful with long contexts, many plausible spans, and presence of no-answer cases",
+    "risk_warning": "Heuristics (n-best size, max answer length, no-answer normalization) can overfit if tuned on a single split; prefer cross-validation or a held-out set for calibration.",
+    "expected_improvement": "1-6% relative improvement in F1/EM depending on baseline decoding quality",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.05,
+      "compatible_models": [
+        "bert",
+        "roberta",
+        "deberta",
+        "electra"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use when start/end logits need structured decoding; constraints enforce valid spans and CLS-based normalization improves no-answer decisions."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [
+        "accuracy"
+      ],
+      "trade_off_metrics": [
+        "recall"
+      ],
+      "trade_off_description": "Too strict length/normalization can lower recall for long answers",
+      "expected_improvement": "Improves precision by avoiding invalid/spurious spans; can also improve overall F1"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "fast",
+      "robust",
+      "decoding"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy"
+    ],
+    "code_snippet": "import numpy as np\n\ndef top_k_valid(logits, k, valid_mask, skip_index0=True):\n    idx = np.arange(len(logits))\n    if skip_index0:\n        idx = idx[1:]\n    idx = idx[valid_mask[idx]]\n    if len(idx) == 0:\n        return np.array([], dtype=int)\n    return idx[np.argsort(logits[idx])][-k:]\n\ndef constrained_span_search(start_logits, end_logits, valid_mask, k=10, max_len=30,\n                            null_threshold=0.0, cls_index=0):\n    s_idx = top_k_valid(start_logits, k, valid_mask)\n    e_idx = top_k_valid(end_logits, k, valid_mask)\n    if len(s_idx) == 0 or len(e_idx) == 0:\n        return None\n    null_score = start_logits[cls_index] + end_logits[cls_index]\n    best = (-1e9, None)\n    for s in s_idx:\n        for e in e_idx:\n            if s >= e or (e - s) > max_len:\n                continue\n            score = (start_logits[s] + end_logits[e]) - null_score\n            if score > best[0]:\n                best = (score, (s, e))\n    if best[1] is None or best[0] < null_threshold:\n        return None\n    return {\"start\": best[1][0], \"end\": best[1][1], \"score\": float(best[0])}\n",
+    "usage_example": "pred = constrained_span_search(start_logits, end_logits, valid_mask, k=10, max_len=30, null_threshold=0.0)",
+    "integration_notes": "Fits in the inference/post-processing stage after the QA model produces start/end logits (and optional answer-type logits) and after you build a validity mask/token map for each token position. Run per example (and per sliding window if applicable), then aggregate/select the best normalized span; apply a tuned no-answer threshold before formatting predictions.",
+    "strategy_description": "At inference time for extractive question answering, generate candidate answer spans by taking the top-N start and end token positions and searching only spans that satisfy simple constraints (start < end, both map to valid context tokens, and span length <= L). Score each candidate with a no-answer–aware normalization by subtracting the CLS (no-answer) score from the span score, then select the best-scoring span; if all scores are low, output an empty/no-answer prediction. This works because it reduces combinatorial span search, enforces valid/concise answers, and calibrates confidence relative to a learned null option rather than raw logits that may be poorly calibrated across examples.",
+    "pseudocode": "1. Inputs per example: start_logits[seq_len], end_logits[seq_len], token_to_context_map[seq_len] (=-1 for invalid/non-context tokens), optional answer_type_logits.\n2. Select candidate positions:\n   a. start_candidates = top_k_indices(start_logits, K) filtered to token_to_context_map != -1 (often exclude index 0 except for CLS score)\n   b. end_candidates   = top_k_indices(end_logits, K) filtered similarly\n3. Enumerate constrained spans:\n   a. For each s in start_candidates:\n      For each e in end_candidates:\n         if s >= e: continue\n         if (e - s) > MAX_LEN: continue\n         if token_to_context_map[s] == -1 or token_to_context_map[e] == -1: continue\n         span_score = start_logits[s] + end_logits[e]\n         null_score = start_logits[CLS_INDEX] + end_logits[CLS_INDEX]\n         normalized_score = span_score - null_score\n         store (normalized_score, s, e)\n4. Choose best span:\n   a. If no candidates, return no-answer.\n   b. best = argmax(normalized_score)\n5. No-answer decision:\n   a. If best.normalized_score < NULL_THRESHOLD: return no-answer\n   b. Else return predicted short span = [map[s], map[e] + offset] (implementation-specific) \n6. (Optional) Long answer selection:\n   a. Given a set of candidate long spans (e.g., passages/paragraphs), choose the first/lowest-level candidate that fully contains the predicted short span.\n7. Output: best span indices (or text), score, and optionally answer type.",
+    "key_parameters": {
+      "K (n_best_size)": "How many top start/end positions to consider. Typical 5–50; common default ~10. Larger improves recall but increases O(K^2) compute and may add noise.",
+      "MAX_LEN (max_answer_length)": "Maximum allowed span length in tokens. Typical 15–50 depending on task; ~30 is a common starting point for short answers.",
+      "NULL_THRESHOLD": "Score cutoff on (span_score - null_score) below which you output no-answer. Tune on a validation set; start with 0.0 and sweep e.g. [-5, 5] or by percentile.",
+      "CLS_INDEX": "Index used for null/no-answer baseline (usually 0). Must match model/tokenization convention.",
+      "valid_token_filter": "Rule to exclude tokens that cannot be part of an answer (special tokens, question tokens, padding). Implement via a token map/mask; required for long-context QA."
+    },
+    "when_to_use": "Use for extractive QA models that output start/end logits (Transformer readers) especially on long documents split into windows, where many tokens are invalid and raw logits vary in scale across examples. Particularly helpful when the dataset contains a substantial fraction of unanswerable questions or when you need a calibrated no-answer option.",
+    "when_not_to_use": "Avoid when the task is generative/abstractive QA (no explicit start/end), when answers are typically very long (length limit may truncate true answers), or when you have no reliable null representation (no CLS/no-answer logit) and cannot define an alternative baseline. Also less useful if inference must be ultra-low-latency and K^2 search is too costly (then reduce K or use beam/heuristics).",
+    "example_impact": "Not reported in the source notebook (no metric comparison or before/after numbers provided)."
+  },
+  "source": {
+    "notebook_id": "6657035",
+    "notebook_title": "bert joint baseline notebook",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/prokaj_bert-joint-baseline-notebook/bert-joint-baseline-notebook.ipynb",
+    "competition": "TensorFlow 2.0 Question Answering",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Long_Text",
+    "Noisy_Labels"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:00:20.386916",
+  "version": "3.0"
+}

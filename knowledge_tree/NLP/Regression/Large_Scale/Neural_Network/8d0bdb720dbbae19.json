@@ -1,0 +1,108 @@
+{
+  "id": "8d0bdb720dbbae19",
+  "meta_tags": [
+    "mixed_precision",
+    "grad_scaling",
+    "optimizer_state_memory"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Regression",
+    "challenge": "Large_Scale",
+    "solution_family": "Neural_Network",
+    "path": "NLP/Regression/Large_Scale/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "AMP + 8-bit optimizer states (memory-aware fine-tuning)",
+    "problem_type": "Transformer fine-tuning is slow and/or runs out of GPU memory due to fp32 activations/gradients and large optimizer state (e.g., Adam moments)",
+    "applicability": "Best for large Transformer fine-tuning where throughput and memory are bottlenecks; especially helpful when optimizer state dominates memory (Adam/AdamW) and when using consumer GPUs",
+    "risk_warning": "AMP can overflow/underflow without gradient scaling; 8-bit optimizers can be sensitive for some setups and may require keeping embeddings or certain parameters in higher precision; validate numerics and watch for training instability",
+    "expected_improvement": "20-60% faster training or 30-60% lower memory; score gains are typically indirect (enables larger batch/sequence/model)",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.7,
+      "compatible_models": [
+        "transformers",
+        "pytorch"
+      ],
+      "incompatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use AMP (autocast + GradScaler) to cut activation/gradient memory, and consider 8-bit AdamW to reduce optimizer state memory when Adam moments are a bottleneck."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "mae"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_stability"
+      ],
+      "trade_off_description": "Potential instability (NaNs/loss spikes) if scaling/precision overrides are misconfigured.",
+      "expected_improvement": "Usually 0-1% direct metric change; larger gains come from training bigger models/longer sequences or larger effective batch sizes enabled by memory savings"
+    },
+    "code_stages": [
+      "training_loop",
+      "model_definition"
+    ],
+    "quick_tags": [
+      "fast",
+      "memory_efficient",
+      "gpu"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "transformers",
+      "bitsandbytes (optional, for 8-bit optimizer states)"
+    ],
+    "code_snippet": "import torch\nfrom torch.cuda.amp import autocast, GradScaler\n\nuse_amp = True\namp_dtype = torch.bfloat16 if torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] >= 8 else torch.float16\nscaler = GradScaler(enabled=use_amp and amp_dtype == torch.float16)\n\noptimizer = make_optimizer(model.parameters())  # optionally 8-bit AdamW\n\nmodel.train()\nfor step, batch in enumerate(train_loader, 1):\n    inputs, targets = batch_to_device(batch, device)\n    with autocast(enabled=use_amp, dtype=amp_dtype):\n        preds = model(**inputs)\n        loss = loss_fn(preds, targets)\n    scaler.scale(loss).backward() if scaler.is_enabled() else loss.backward()\n\n    if step % grad_accum_steps == 0:\n        if scaler.is_enabled():\n            scaler.unscale_(optimizer)\n        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)\n        if scaler.is_enabled():\n            scaler.step(optimizer); scaler.update()\n        else:\n            optimizer.step()\n        optimizer.zero_grad(set_to_none=True)\n",
+    "usage_example": "train_with_amp_and_8bit_optimizer(model, train_loader, loss_fn, optimizer, use_amp=True, optim_bits=8)",
+    "integration_notes": "Applies in the training loop around forward/backward/optimizer.step. Mixed precision wraps the forward pass (and often loss computation) in autocast and uses GradScaler for fp16. Memory-efficient optimizer states are chosen at optimizer construction time (model_definition/training setup), before training begins; ensure gradient clipping (if used) happens after unscale_ when using GradScaler.",
+    "strategy_description": "Use mixed precision (FP16/BF16 compute with FP32 master weights) to reduce activation/gradient memory and often speed up GPU training via Tensor Cores, while maintaining numerical stability through dynamic loss scaling. Additionally, store optimizer states (e.g., Adam moments) in reduced precision (such as 8-bit) to cut the dominant memory overhead from optimizer buffers, enabling larger batch sizes or longer sequences. Together, these approaches lower peak VRAM usage and can improve throughput without changing the model architecture or objective.",
+    "pseudocode": "1. Build model and move to GPU\n2. Create optimizer; if available, choose a memory-efficient optimizer that stores states in reduced precision (e.g., 8-bit Adam)\n3. Create AMP scaler (for FP16) and choose autocast dtype (fp16 or bf16)\n4. For each epoch:\n   a. Set model.train()\n   b. For each batch:\n      i. Move batch tensors to GPU\n      ii. With autocast enabled:\n          - Forward pass: preds = model(batch_inputs)\n          - Compute loss = loss_fn(preds, batch_targets)\n      iii. If using gradient accumulation: loss = loss / accumulation_steps\n      iv. Backward:\n          - If using AMP: scaler.scale(loss).backward()\n          - Else: loss.backward()\n      v. If at optimizer step boundary:\n          - If using AMP: scaler.unscale_(optimizer)  # required before clipping\n          - Clip gradients (optional)\n          - Optimizer step:\n              * If using AMP: scaler.step(optimizer); scaler.update()\n              * Else: optimizer.step()\n          - optimizer.zero_grad(set_to_none=True)\n5. Validate as usual (autocast may also be used in eval for speed)",
+    "key_parameters": {
+      "amp_enabled": "Enable automatic mixed precision. Values: {true,false}. Default true on modern GPUs.",
+      "amp_dtype": "Autocast dtype. Use 'bf16' on Ampere+ for better stability; otherwise 'fp16'. Values: {'bf16','fp16'}.",
+      "grad_scaler_enabled": "Use GradScaler for fp16 to prevent underflow. Values: {true,false}. Typically true for fp16, false for bf16.",
+      "init_scale": "Initial loss scale for GradScaler if manually set. Typical: 2^16 to 2^20; usually leave default.",
+      "growth_interval": "How often to increase scale when stable. Typical: 1000–2000 steps; usually leave default.",
+      "optimizer_type": "Optimizer family (AdamW commonly). Reduced-state variants (8-bit) reduce memory. Values: {'adamw','adamw_8bit',...}.",
+      "optim_bits": "Precision for optimizer state when supported (e.g., bitsandbytes). Values: 8 or 32; 8 saves memory most.",
+      "clip_grad_norm": "Max norm for gradient clipping. Typical: 0.5–2.0 for Transformers; set 0/None to disable.",
+      "zero_grad_set_to_none": "Use set_to_none=True for lower memory and speed. Values: {true,false}.",
+      "gradient_accumulation_steps": "Accumulate gradients to simulate larger batch without extra VRAM. Typical: 1–32 depending on memory."
+    },
+    "when_to_use": "When training neural networks on GPU where VRAM is a constraint (large models, long sequences, large batch sizes) or when you want higher throughput. Especially effective for Transformer-style models where activations and Adam optimizer states dominate memory. Use 8-bit optimizer states when optimizer memory is a bottleneck (common with Adam/AdamW) and slight numerical differences are acceptable.",
+    "when_not_to_use": "Avoid fp16 AMP on hardware without fast half-precision support (or when training becomes unstable even with scaling); prefer bf16 if available. Avoid 8-bit optimizer states if you need strict numerical reproducibility, if the optimizer/library is unsupported for your platform, or if you observe convergence degradation on highly sensitive optimization setups. If the model is already very small and compute-bound by data loading/CPU, gains may be minimal.",
+    "example_impact": "Not quantitatively reported in the source notebook (no before/after VRAM, speed, or metric numbers provided)."
+  },
+  "source": {
+    "notebook_id": "28014302",
+    "notebook_title": "Optimization approaches for Transformers",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/vad13irt_optimization-approaches-for-transformers/optimization-approaches-for-transformers.ipynb",
+    "competition": "Feedback Prize - English Language Learning",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:05:07.468513",
+  "version": "3.0"
+}

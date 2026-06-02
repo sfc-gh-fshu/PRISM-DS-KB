@@ -1,0 +1,106 @@
+{
+  "id": "26142a329e5287dd",
+  "meta_tags": [
+    "event_logs",
+    "groupby_aggregation",
+    "quantiles"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Aggregation",
+    "path": "Time_Series/Classification/Feature_Engineering/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Entity-level aggregation for event/sequential logs",
+    "problem_type": "Row-level event logs where labels exist at an entity/session level (binary or multiclass classification)",
+    "applicability": "Works well when you have many events per entity and need to collapse variable-length sequences into fixed-length vectors using robust summaries (quantiles, means, std, counts, clipped deltas). Especially effective when event timing and interaction intensity carry signal.",
+    "risk_warning": "Can leak future information if aggregations use events that would be unavailable at prediction time; quantile features can be unstable for very short sequences; heavy groupby operations can be slow without careful dtypes and pre-sorting.",
+    "expected_improvement": "1-5% AUC improvement",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 1000,
+      "max_features": 5000,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.4,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Aggregate variable-length event streams per entity into fixed-size features using robust summaries (e.g., clipped deltas, quantiles, mean/std, counts)."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May slightly reduce precision if aggregates overfit rare behavior without regularization/validation.",
+      "expected_improvement": "1-5% AUC uplift from adding robust temporal/intensity summaries"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "tabularize_sequences",
+      "robust_statistics"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "scikit-learn (optional for splitting/validation)",
+      "a gradient boosting library (e.g., catboost/lightgbm/xgboost)"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef build_session_features(log_df, session_col, time_col, numeric_cols, filters,\n                           max_gap=None, quantiles=(0.25, 0.5, 0.75), fill_value=-1):\n    df = log_df.sort_values([session_col, time_col]).copy()\n    df[\"delta_t\"] = df.groupby(session_col)[time_col].diff().fillna(0)\n    df[\"delta_t\"] = df[\"delta_t\"].clip(lower=0, upper=max_gap) if max_gap else df[\"delta_t\"].clip(lower=0)\n    df[\"next_delta_t\"] = df.groupby(session_col)[\"delta_t\"].shift(-1)\n\n    base = df.groupby(session_col)[\"delta_t\"].quantile(list(quantiles)).unstack()\n    base.columns = [f\"delta_q{int(q*100)}\" for q in quantiles]\n\n    for c in numeric_cols:\n        agg = df.groupby(session_col)[c].agg([\"mean\", \"std\"]).add_prefix(f\"{c}_\")\n        base = base.join(agg, how=\"left\")\n\n    for j, mask_fn in enumerate(filters):\n        m = mask_fn(df)\n        g = df[m].groupby(session_col)\n        base[f\"f{j}_sum_next_dt\"] = g[\"next_delta_t\"].sum()\n        base[f\"f{j}_mean_dt\"] = g[\"delta_t\"].mean()\n        base[f\"f{j}_count\"] = g.size()\n\n    return base.fillna(fill_value)\n",
+    "usage_example": "X_sess = build_session_features(log_df, 'session_id', 'timestamp', numeric_cols=['duration'], filters=filter_fns)",
+    "integration_notes": "Use after loading/cleaning raw logs and ensuring correct time ordering; before model training. If you tune filters (which subsets to aggregate), do so using only training folds to avoid leakage. The resulting session-level table feeds standard preprocessing (imputation, feature selection) and a classifier; at inference, compute the same features and align columns.",
+    "strategy_description": "Aggregate raw event logs into fixed-length, session-level feature vectors by computing robust distributional statistics of time deltas and other numeric signals, optionally within specific event subsets. This converts irregular, variable-length sequences into tabular features that tree/GBDT classifiers handle well. Using quantiles, clipped deltas, and counts reduces sensitivity to outliers and captures behavioral pacing and intensity patterns that correlate with class labels.",
+    "pseudocode": "1. Inputs: event_log_df with columns [session_key, timestamp, event_type, other_fields...], labels_df with one label per (session_key, task_id) or per session.\n2. Sort event_log_df by [session_key, timestamp].\n3. Compute time deltas:\n   a. delta_t = timestamp.diff() within each session\n   b. replace missing with 0\n   c. clip delta_t to [0, max_gap] to limit outliers\n   d. optionally compute next_delta_t = delta_t shifted by -1 within session\n4. Build base session features (for each session):\n   a. quantiles of delta_t (e.g., 0.3, 0.5, 0.65, 0.8)\n   b. mean/std (or other robust stats) of additional numeric columns (e.g., durations)\n   c. optional time-derived features from session identifier or session start time (if meaningful and leakage-safe)\n5. Build conditional (subset) aggregates:\n   a. Define a list of K event filters (e.g., event_type == v, or event_type==v AND item_id==u)\n   b. For each filter f in filters:\n      - sum(next_delta_t) within session over rows satisfying f\n      - optionally add mean(delta_t) and count(events) within session over rows satisfying f\n6. Concatenate base + conditional aggregates into a session_feature_df indexed by session_key.\n7. Join session_feature_df with labels (per task_id if applicable) to form training matrix.\n8. Train a classifier per task_id (or a single multitask model) using the aggregated features.\n9. At inference: repeat steps 2–6 on new logs, align feature columns, fill missing with sentinel (e.g., -1), predict probabilities, threshold if needed.",
+    "key_parameters": {
+      "max_gap": "Upper clip for time deltas to reduce long-idle outliers; typical range depends on unit (e.g., seconds/ms). Start with 95–99th percentile of within-session gaps.",
+      "delta_quantiles": "Which quantiles of delta_t to compute (robust distribution summary). Common: [0.25, 0.5, 0.75] or include more like [0.3, 0.5, 0.65, 0.8].",
+      "base_numeric_aggs": "Aggregations for non-time numeric signals; usually ['mean','std'] plus optionally ['min','max','median','sum'].",
+      "K_filters": "Number of event subsets to aggregate. More filters can help but increases dimensionality and overfit risk; common 50–300 depending on data size.",
+      "filter_complexity": "Whether filters are single-condition (event_type==v) or two-condition (event_type==v AND attribute==u). Two-condition captures interactions but is sparser.",
+      "subset_aggs": "Per-filter aggregates such as sum(next_delta_t), mean(delta_t), count; choose 1–3 to balance signal vs. size.",
+      "missing_fill_value": "Sentinel for sessions lacking a subset (no matching events). Common: -1 or 0 depending on meaning.",
+      "per_task_models": "Train separate models per label/task vs. one global model with task indicator. Per-task often works when behavior-label mapping differs by task.",
+      "prob_threshold": "Decision threshold for binary output; tune on validation (e.g., 0.4–0.7) rather than default 0.5 if calibration/imbalance differs."
+    },
+    "when_to_use": "When you have sequential/event-log data with variable-length sessions and need a strong tabular baseline for classification. Works well with medium-to-large data where sessions contain many events, timestamps are reliable, and behavioral timing/intensity patterns are predictive. Especially effective with tree-based models (GBDT/CatBoost/LightGBM/XGBoost) that benefit from non-linear interactions among aggregated stats.",
+    "when_not_to_use": "Avoid as the primary approach when fine-grained order information is essential (e.g., exact action sequences determine the label) and aggregation would destroy the signal. Also less helpful when sessions are extremely short (few events), timestamps are missing/noisy, or when the number of filters/features is large relative to dataset size causing overfitting.",
+    "example_impact": "Not reported in the source notebook (no before/after metric provided)."
+  },
+  "source": {
+    "notebook_id": "38026611",
+    "notebook_title": "CatBoost Mix",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/vadimkamaev_catboost-new/catboost-new.ipynb",
+    "competition": "Predict Student Performance from Game Play",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:07:04.967940",
+  "version": "3.0"
+}

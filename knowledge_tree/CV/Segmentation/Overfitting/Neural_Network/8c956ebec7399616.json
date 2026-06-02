@@ -1,0 +1,114 @@
+{
+  "id": "8c956ebec7399616",
+  "meta_tags": [
+    "bce_dice",
+    "3d_augmentation",
+    "mixup"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Overfitting",
+    "solution_family": "Neural_Network",
+    "path": "CV/Segmentation/Overfitting/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Hybrid overlap+pixelwise loss with 3D augmentation and light mixup",
+    "problem_type": "Segmentation with class imbalance and overfitting risk, especially when positives are sparse and boundary/region overlap matters",
+    "applicability": "Works well for binary or multilabel segmentation where Dice/IoU is the target metric and where data diversity is limited; volumetric tasks benefit from spatial flips, affine transforms, and mild distortions",
+    "risk_warning": "Overly aggressive spatial transforms can create unrealistic samples; mixup can harm calibration or small-object learning if applied too frequently—keep probability low and validate",
+    "expected_improvement": "1-6% Dice/IoU depending on baseline; often improves generalization more than training score",
+    "conditions": {
+      "max_samples": 500000,
+      "min_samples": 50,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.3,
+      "compatible_models": [
+        "unet",
+        "fpn",
+        "deeplab",
+        "transformer_segmentation"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": 0.01,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a weighted sum of pixelwise loss (BCE/CE) and overlap loss (Dice) to balance calibration and region quality; pair with 3D spatial augmentations and a small-probability mixup for regularization."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "dice",
+        "iou"
+      ],
+      "secondary_metrics": [
+        "recall"
+      ],
+      "trade_off_metrics": [
+        "calibration"
+      ],
+      "trade_off_description": "May slightly worsen probability calibration; tune loss weights and augmentation strength.",
+      "expected_improvement": "Typically 1-6% Dice/IoU; recall often increases for sparse classes"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "training_loop",
+      "validation"
+    ],
+    "quick_tags": [
+      "regularization",
+      "robustness",
+      "metric_aligned"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "numpy",
+      "a 2D/3D augmentation library (e.g., MONAI or Albumentations)"
+    ],
+    "code_snippet": "import torch\nimport torch.nn.functional as F\n\ndef soft_dice_loss(logits, targets, eps=1e-7):\n    probs = torch.sigmoid(logits)  # multi-label; use softmax for multi-class\n    num = 2 * (probs * targets).sum(dim=list(range(2, probs.ndim)))\n    den = (probs + targets).sum(dim=list(range(2, probs.ndim))) + eps\n    dice = 1 - (num / den)\n    return dice.mean()\n\ndef composite_loss(logits, targets, w_cls=1.0, w_dice=1.0):\n    cls = F.binary_cross_entropy_with_logits(logits, targets)\n    dice = soft_dice_loss(logits, targets)\n    return (w_cls * cls + w_dice * dice) / (w_cls + w_dice)\n\ndef maybe_mixup(x, y, p=0.1, lam_min=0.0, lam_max=1.0):\n    if torch.rand(1).item() > p:\n        return x, y, None\n    idx = torch.randperm(x.size(0), device=x.device)\n    lam = (lam_min + (lam_max - lam_min) * torch.rand(1, device=x.device)).item()\n    x_mix = lam * x + (1 - lam) * x[idx]\n    return x_mix, (y, y[idx], lam), idx\n\n# usage inside training step:\n# x_aug, y_aug = augment(x, y)\n# x_in, mix = maybe_mixup(x_aug, y_aug, p=p_mixup)\n# logits = model(x_in)\n# loss = composite_loss(logits, mix[0], w_cls, w_dice) if mix is None else mix[2]*composite_loss(logits, mix[0], w_cls, w_dice)+(1-mix[2])*composite_loss(logits, mix[1], w_cls, w_dice)\n",
+    "usage_example": "loss = composite_loss(logits, masks, w_cls=1.0, w_dice=1.0)",
+    "integration_notes": "Apply volumetric/spatial augmentations in data_preprocessing (dataset/transforms) so image and mask are transformed consistently. Use the composite loss and optional mixup inside the training_loop. In validation, disable augmentations, compute the same composite loss, and report Dice (optionally with a threshold sweep for sigmoid-based outputs) as the primary segmentation metric.",
+    "strategy_description": "Use a composite loss that blends a per-voxel classification loss (e.g., BCE for multi-label or CE for multi-class) with an overlap-based loss (Dice/Soft Dice) to jointly optimize calibration and region-level shape/coverage. Add strong spatial/volumetric augmentations (flips, affine transforms, elastic/grid distortion) to reduce overfitting and increase invariance to acquisition/viewpoint differences. Optionally apply mixup with low probability to smooth decision boundaries and improve robustness to noisy labels and small datasets.",
+    "pseudocode": "1. Choose segmentation setup:\n   - multi-label: independent sigmoid per class -> BCEWithLogits\n   - multi-class: softmax over classes -> CrossEntropy\n2. Define Dice/SoftDice loss (computed on probabilities) and combine with BCE/CE:\n   total_loss = (w_cls * cls_loss + w_dice * dice_loss) / (w_cls + w_dice)\n3. Build training augmentations for 2D or 3D inputs:\n   - random flips along spatial axes\n   - random affine (translation/rotation/scale), with padding handling\n   - random elastic/grid distortion\n4. Training loop (per batch):\n   a. Load batch: images, masks\n   b. Apply augmentations (same transform to image and mask)\n   c. With probability p_mixup:\n      - permute batch indices\n      - sample lambda ~ Uniform(lam_min, lam_max)\n      - mixed_images = lambda*images + (1-lambda)*images[perm]\n      - keep masks_a = masks, masks_b = masks[perm]\n   d. Forward pass -> logits\n   e. Compute loss:\n      - if no mixup: loss = total_loss(logits, masks)\n      - if mixup: loss = lambda*total_loss(logits, masks_a) + (1-lambda)*total_loss(logits, masks_b)\n   f. Backprop + optimizer step (optionally with AMP)\n5. Validation:\n   - disable augmentations\n   - compute composite loss\n   - compute Dice metric on probabilities (optionally sweep thresholds for sigmoid outputs)\n6. Track best checkpoint by Dice (or task metric) rather than loss alone.",
+    "key_parameters": {
+      "loss_type_cls": "Classification term: 'bce_with_logits' for multi-label, 'cross_entropy' for multi-class.",
+      "w_cls": "Weight for BCE/CE term; typical 0.5–2.0 (often 1.0).",
+      "w_dice": "Weight for Dice/SoftDice term; typical 0.5–2.0 (often 1.0).",
+      "dice_smooth_or_eps": "Numerical stability constant; eps ~ 1e-7 to 1e-5, or smooth ~ 1.0.",
+      "augment_flip_prob": "Probability of random flip per axis; typical 0.3–0.5.",
+      "augment_affine_prob": "Probability of affine; typical 0.5–0.8.",
+      "augment_translate_scale_rotate": "Strength of spatial jitter; start mild, increase until masks remain plausible.",
+      "augment_distortion_prob": "Probability of elastic/grid distortion; typical 0.2–0.6.",
+      "augment_distortion_limit": "Magnitude of distortion; keep small-to-moderate to avoid unrealistic anatomy (e.g., 0.005–0.05).",
+      "p_mixup": "Chance to apply mixup on a batch; low values 0.05–0.2 to avoid harming fine boundaries.",
+      "mixup_lambda_range": "Lambda sampling range; common Uniform(0,1) or clipped (e.g., 0.2–0.8) for stability.",
+      "threshold_for_dice_eval": "For sigmoid outputs, Dice threshold; sweep 0.2–0.8 or fix at 0.5 depending on calibration.",
+      "amp": "Use mixed precision to fit larger volumes/batches and speed up training (true/false)."
+    },
+    "when_to_use": "Effective for segmentation tasks with class imbalance (small foreground regions), noisy/limited labels, or strong overfitting symptoms (train metric high, validation metric low). Particularly useful when boundary quality and region coverage matter, and for volumetric/medical imaging where geometric variability is high and invariances (flip/shift/warp) are plausible.",
+    "when_not_to_use": "Avoid aggressive volumetric distortions when geometry must be preserved exactly (e.g., precise metrology) or when distortions create anatomically/physically impossible samples. Be cautious with mixup for tasks requiring crisp boundaries or instance separation (it can blur edges), and for highly structured labels where linear interpolation of images is unrealistic. If you already have very large, diverse training data with minimal overfitting, gains may be small.",
+    "example_impact": "Not explicitly quantified in the source notebook (no before/after metric deltas reported)."
+  },
+  "source": {
+    "notebook_id": "31788937",
+    "notebook_title": "RSNA-2022-1st-Place-Solution-Train-Stage1",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/haqishen_rsna-2022-1st-place-solution-train-stage1/rsna-2022-1st-place-solution-train-stage1.ipynb",
+    "competition": "RSNA 2022 Cervical Spine Fracture Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Overfitting",
+    "Imbalanced_Data"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:14:58.614119",
+  "version": "3.0"
+}

@@ -1,0 +1,103 @@
+{
+  "id": "7b65a5b4b2d0ecd1",
+  "meta_tags": [
+    "clustering",
+    "peer_group",
+    "leakage_aware"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Aggregation",
+    "path": "Tabular/Regression/Feature_Engineering/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Cluster-based peer context features",
+    "problem_type": "Entity-level prediction where entities exhibit correlated behavior and per-entity samples can benefit from peer-group context",
+    "applicability": "Useful when you have a categorical entity ID with many levels (products/users/sensors) and entities naturally form groups with similar patterns; especially when target or key signals are correlated across entities",
+    "risk_warning": "High leakage risk if clusters are built using target information without strict out-of-fold generation; cluster assignments may be unstable; adds complexity and compute",
+    "expected_improvement": "1-6% relative error reduction",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 5000,
+      "max_features": null,
+      "min_features": 20,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Cluster entities using unsupervised similarity computed from historical behavior/feature profiles, then add cluster-level aggregated features (means/sums/volatility) per sample to provide peer context."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "If leakage occurs, offline CV improves but leaderboard/generalization worsens.",
+      "expected_improvement": "1-6% lower RMSE/RMSPE"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "validation"
+    ],
+    "quick_tags": [
+      "context_features",
+      "unsupervised",
+      "entity_modeling"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.cluster import KMeans\n\ndef add_cluster_context_features(train_df, test_df, entity_col, context_col, signal_col, feature_cols,\n                                n_clusters=8, random_state=0):\n    # 1) entity-by-context pivot on train only\n    pivot = train_df.pivot_table(index=entity_col, columns=context_col,\n                                 values=signal_col, aggfunc='mean')\n    pivot = pivot.apply(lambda s: s.fillna(s.mean()), axis=0)\n\n    # 2) cluster entities\n    km = KMeans(n_clusters=n_clusters, random_state=random_state, n_init='auto')\n    entity_cluster = pd.Series(km.fit_predict(pivot.values), index=pivot.index, name='cluster_id')\n\n    # 3) compute cluster-context aggregates on train\n    tmp = train_df[[entity_col, context_col] + feature_cols].copy()\n    tmp = tmp.join(entity_cluster, on=entity_col)\n    agg = tmp.groupby(['cluster_id', context_col])[feature_cols].mean().reset_index()\n\n    # 4) wide reshape (cluster-specific context features)\n    wide = agg.pivot(index=context_col, columns='cluster_id', values=feature_cols)\n    wide.columns = [f\"cluster{cid}__{f}\" for f, cid in wide.columns]\n    wide = wide.reset_index()\n\n    # 5) merge into train/test by context\n    train_out = train_df.merge(wide, on=context_col, how='left')\n    test_out = test_df.merge(wide, on=context_col, how='left')\n    return train_out, test_out\n",
+    "usage_example": "X_train_aug, X_test_aug = add_cluster_context_features(X_train, X_test, 'entity_id', 'context_id', 'y', feature_cols, n_clusters=8)",
+    "integration_notes": "Apply after you have computed your base per-row/per-entity features and before model training. For robust evaluation, implement the clustering + aggregate computation inside each CV fold (fit on fold-train, transform fold-valid) to avoid leakage—especially if the clustering signal uses the target or any label-derived statistic. After merging, handle missing values created by unseen contexts via imputation (e.g., global mean) before fitting the final estimator.",
+    "strategy_description": "This strategy adds cross-entity context features by first clustering entities (e.g., users/items/sensors/assets) based on similarity of their behavior, then computing cluster-level aggregate statistics over the training data and joining them back to each sample. It works by capturing shared latent structure and co-movement across related entities, providing a stable “peer group” baseline that models can use in addition to per-entity features. Because clustering is unsupervised (or weakly supervised via target-derived similarity), it can generalize patterns across sparse entities and reduce noise in entity-specific estimates.",
+    "pseudocode": "1. Define an entity key E (high-cardinality identifier) and a context key C (shared index such as timestamp/session/group).\n2. Build an entity-by-context matrix M using training data:\n   a. Choose a signal S per (E, C) such as target summary (mean) or robust statistic derived from features.\n   b. Pivot/aggregate so M has rows=E, cols=C, values=S.\n   c. Impute missing values (e.g., column mean) and optionally scale.\n3. Compute an entity similarity representation:\n   a. Option A: Use correlation/cosine similarity between entity vectors from M.\n   b. Option B: Cluster directly on M (after scaling).\n4. Fit an unsupervised clustering model on training entities to assign cluster_id(E).\n5. For each cluster k:\n   a. Using training data only, compute cluster-level aggregates over context key C:\n      - For each context c: agg_k,c = aggregate( feature_cols or base statistics ) over all rows with cluster_id=k and context=c.\n6. Reshape cluster aggregates to wide features (one set per cluster) or keep long and merge on (C, cluster_id).\n7. Join cluster aggregate features into train/valid/test by context key C (and optionally cluster_id of the row’s entity).\n8. Validation hygiene:\n   a. Within each CV fold, recompute steps 2–6 using only the fold’s training split.\n   b. Apply the learned cluster assignments and aggregate tables to the fold’s validation split.\n9. Train the final model on augmented features; tune clustering and aggregation hyperparameters.",
+    "key_parameters": {
+      "n_clusters": "Number of clusters; typical range 3–20. Smaller for low entity counts, larger for diverse populations. Tune via CV.",
+      "similarity_metric": "How entities are compared (correlation, cosine, Euclidean on scaled vectors). Correlation/cosine often better for scale-invariant co-movement.",
+      "pivot_signal": "What fills the entity-by-context matrix (target mean, target median, feature-derived summary). Target-based signals can be strong but require strict fold isolation to avoid leakage.",
+      "missing_value_imputation": "How to fill missing pivot values (column mean/median, 0, or learned imputer). Mean/median is a safe default.",
+      "scaling": "Whether/how to scale pivot vectors (standardization or min-max). Recommended when using Euclidean/KMeans; less critical for correlation-based similarity.",
+      "cluster_model": "Clustering algorithm (KMeans, GaussianMixture, Agglomerative). KMeans is fast; hierarchical can work for small entity counts.",
+      "aggregate_functions": "Cluster-level stats to compute (mean, std, median, min/max, count) over selected feature columns; start with mean/std/count.",
+      "aggregation_granularity": "Which key to aggregate over (time/session/other shared index). Must exist in train and test for joins.",
+      "wide_vs_long_features": "Wide (one feature per cluster) can encode global context; long (only the row’s cluster) is smaller and less collinear.",
+      "cv_leakage_control": "Must recompute clustering and aggregates per fold if pivot_signal uses target or if aggregates could indirectly encode validation info."
+    },
+    "when_to_use": "Use when data has a high-cardinality entity identifier with repeated measurements per entity, and there is a meaningful shared context axis (time, session, market regime, location window, etc.) across entities. Especially helpful when entities exhibit correlated behavior or belong to latent groups, and when per-entity estimates are noisy due to limited samples. Works well with tree models and neural nets as additional dense features.",
+    "when_not_to_use": "Avoid when there is no shared context key to join aggregates (or context differs between train/test), when entities have too few observations to form reliable similarity vectors, or when target-based pivoting cannot be safely done without leakage (e.g., temporal forecasting without proper time split). Also may not help if entities are already well-represented by rich features or if clusters are unstable across folds.",
+    "example_impact": "Reported leaderboard improvement to ~0.19758 when increasing cluster count (e.g., from a baseline with fewer clusters); also noted cluster-based features as a meaningful gain over a plain baseline."
+  },
+  "source": {
+    "notebook_id": "20015931",
+    "notebook_title": "lgbm baseline",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/alexioslyon_lgbm-baseline/lgbm-baseline.ipynb",
+    "competition": "Optiver Realized Volatility Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "High_Cardinality",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:03:29.938898",
+  "version": "3.0"
+}

@@ -1,0 +1,91 @@
+{
+  "id": "813e0c74f737e7ac",
+  "meta_tags": [
+    "online_features",
+    "leakage_prevention",
+    "stateful_inference"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Aggregation",
+    "path": "Time_Series/Classification/Feature_Engineering/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Streaming cumulative statistics (online target aggregation)",
+    "problem_type": "Sequential/streaming prediction where each entity has a growing interaction history and future information must not leak into features",
+    "applicability": "Works well when observations arrive in time order (or can be ordered) and performance depends on capturing per-entity (user/account/device) skill/propensity that evolves with more events; especially common in event logs and session data",
+    "risk_warning": "Easy to introduce target leakage if you update stats before generating features for the same event/batch; cold-start entities will have unstable averages; naive implementation can be slow without careful data structures",
+    "expected_improvement": "2-10% AUC improvement",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 100000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.3,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Maintain per-entity running counts/sums (and derived rates) in dictionaries/arrays; at inference, compute features from current state, predict, then update state only using revealed labels from prior batches to prevent leakage."
+    },
+    "metric_impact": {
+      "primary_metrics": [],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "",
+      "expected_improvement": ""
+    },
+    "code_stages": [],
+    "quick_tags": []
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "collections"
+    ],
+    "code_snippet": "from collections import defaultdict\nimport numpy as np\n\ndef add_online_cum_feats(df, entity_col, y=None, state=None, alpha=0.0, global_mean=0.0, update=True):\n    if state is None:\n        state = {\n            \"cnt\": defaultdict(int),\n            \"sum\": defaultdict(float),\n        }\n    n = len(df)\n    cnt = np.zeros(n, dtype=np.int32)\n    s   = np.zeros(n, dtype=np.float32)\n\n    entities = df[entity_col].values\n    for i, e in enumerate(entities):\n        c = state[\"cnt\"][e]\n        ss = state[\"sum\"][e]\n        cnt[i] = c\n        s[i] = ss\n        if update and y is not None:\n            state[\"cnt\"][e] = c + 1\n            state[\"sum\"][e] = ss + float(y[i])\n\n    mean = (s + alpha * global_mean) / np.maximum(1.0, cnt + alpha)\n    out = df.copy()\n    out[\"hist_count\"] = cnt\n    out[\"hist_sum\"] = s\n    out[\"hist_mean\"] = mean\n    return out, state\n",
+    "usage_example": "X_train_fe, state = add_online_cum_feats(X_train, entity_col='entity_id', y=y_train, alpha=50, global_mean=y_train.mean(), update=True)",
+    "integration_notes": "Apply after establishing correct temporal/serving order and before model training. For offline validation, compute features in a forward pass per split (or per time-based fold) to prevent leakage. In production/streaming inference, keep the state alive across batches and update it only when ground-truth labels are observed.",
+    "strategy_description": "Create leakage-safe, online cumulative aggregation features that summarize each entity’s historical behavior up to (but not including) the current row. This is done by maintaining running counts/sums (or other sufficient statistics) in mutable state (e.g., dictionaries) and computing features from that state before updating it with the current label. It works well for time-ordered interaction data because it provides a compact representation of entity history that is available at inference time in streaming/batch-by-batch settings.",
+    "pseudocode": "1. Sort data by time (or ensure it is already in the exact serving order).\n2. Initialize state dictionaries keyed by entity_id:\n   - count_dict[entity] = 0\n   - sum_dict[entity] = 0   (for binary target; generalize to sum of target)\n3. TRAIN feature generation (leakage-safe):\n   For each row i in training order:\n     entity = X_train[i].entity_id\n     hist_count = count_dict[entity]\n     hist_sum   = sum_dict[entity]\n     X_train[i].feat_hist_count = hist_count\n     X_train[i].feat_hist_sum   = hist_sum\n     X_train[i].feat_hist_mean  = hist_sum / max(1, hist_count)\n     # update AFTER features are computed\n     sum_dict[entity]   += y_train[i]\n     count_dict[entity] += 1\n4. Fit model on engineered X_train.\n5. INFERENCE in streaming/batches:\n   Maintain the same state dictionaries across batches.\n   For each incoming batch B_t:\n     a) If labels for previous batch become available now, update state using those realized labels in their original order.\n     b) For current batch, compute features from current state WITHOUT updating with unknown labels.\n     c) Predict on current batch.\n6. (Optional) Add smoothing/backoff:\n   smoothed_mean = (hist_sum + alpha * global_mean) / (hist_count + alpha)\n7. (Optional) Extend to multiple entities (e.g., user/item) and multiple stats (EMA, last-k, time since last event) using additional state.",
+    "key_parameters": {
+      "entity_key": "Identifier for the entity whose history you aggregate (e.g., user/account/device). Choose the entity that has repeated interactions; must be stable between train and inference.",
+      "aggregation_set": "Which cumulative stats to compute (count, sum, mean; optionally variance, min/max, EMA). Start with {count, mean}; add more if helpful and stable.",
+      "smoothing_alpha": "Strength of Bayesian smoothing toward global prior for low-history entities. Typical range 5–200 depending on noise and entity frequency; 0 disables smoothing.",
+      "min_history": "Minimum prior events before trusting historical rate; if hist_count < min_history, fallback to global prior or smoothed mean. Typical 1–20.",
+      "update_policy": "Must be 'compute-then-update' for training; for inference update only when true labels are revealed (often with a one-batch delay).",
+      "ordering": "Time/order column or guaranteed serving order. Critical: features must use only strictly earlier events.",
+      "state_backend": "In-memory dict/defaultdict for speed; consider arrays/hashtables for very large cardinality. Controls memory/time tradeoff."
+    },
+    "when_to_use": "When data are sequential/temporal interactions and the target depends on entity history (learning curves, habituation, fraud build-up, user preference drift). Especially effective with high-cardinality entities and when inference occurs online/streaming or must mimic production where only past events are known.",
+    "when_not_to_use": "Avoid when rows are not reliably ordered (or order is meaningless), when entities rarely repeat (no history signal), or when the offline evaluation does not match the online availability of labels (risking leakage if you accidentally aggregate using future outcomes). Also be cautious if target feedback is delayed/never observed at serving time—state updates may be impossible or biased.",
+    "example_impact": "Not reported in the source notebook (only an AUC print statement without baseline comparison)."
+  },
+  "source": {
+    "notebook_id": "12740569",
+    "notebook_title": "LGBM with Loop Feature Engineering",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/its7171_lgbm-with-loop-feature-engineering/lgbm-with-loop-feature-engineering.ipynb",
+    "competition": "Riiid Answer Correctness Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:01:09.415307",
+  "version": "3.0"
+}

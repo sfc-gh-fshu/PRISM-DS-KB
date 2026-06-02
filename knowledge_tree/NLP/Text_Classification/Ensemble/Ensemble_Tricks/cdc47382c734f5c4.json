@@ -1,0 +1,107 @@
+{
+  "id": "cdc47382c734f5c4",
+  "meta_tags": [
+    "order_bias",
+    "pairwise",
+    "probability_averaging"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Ensemble",
+    "solution_family": "Ensemble_Tricks",
+    "path": "NLP/Text_Classification/Ensemble/Ensemble_Tricks"
+  },
+  "preview_card": {
+    "method_name": "Order-swap TTA for pairwise comparisons",
+    "problem_type": "Order sensitivity/bias when the model compares two texts (A vs B) within a single prompt",
+    "applicability": "Pairwise or preference-style classifiers where inputs are semantically symmetric but formatting/order may bias logits (e.g., response ranking, similarity, entailment with two candidates)",
+    "risk_warning": "~2× inference cost; must correctly swap labels/probability columns when aggregating; may not help if the task is inherently directional",
+    "expected_improvement": "0.3-2.0% relative improvement in log-loss/accuracy depending on baseline order bias",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "transformers",
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Run inference twice: (A,B) and (B,A), then map outputs back to a common orientation and average probabilities to cancel positional bias."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "log_loss",
+        "accuracy"
+      ],
+      "secondary_metrics": [
+        "auc"
+      ],
+      "trade_off_metrics": [
+        "latency",
+        "compute_cost"
+      ],
+      "trade_off_description": "Doubles inference time/cost; may be infeasible under strict runtime constraints.",
+      "expected_improvement": "Typically improves calibration/robustness for symmetric decisions"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "robustness",
+      "tta",
+      "calibration"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "transformers"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\n\n@torch.no_grad()\ndef predict_proba(model, tokenizer, pairs, batch_size=8, max_len=512, device=\"cuda\"):\n    probs = []\n    for i in range(0, len(pairs), batch_size):\n        batch = pairs[i:i+batch_size]\n        texts = [f\"A: {a}\\nB: {b}\" for a,b in batch]\n        enc = tokenizer(texts, truncation=True, max_length=max_len, padding=True, return_tensors=\"pt\")\n        logits = model(**{k:v.to(device) for k,v in enc.items()}).logits\n        probs.append(torch.softmax(logits, dim=-1).cpu().numpy())\n    return np.vstack(probs)\n\ndef symmetric_tta_proba(model, tokenizer, pair_list, swap_perm, **kw):\n    p_orig = predict_proba(model, tokenizer, pair_list, **kw)\n    p_swap = predict_proba(model, tokenizer, [(b,a) for a,b in pair_list], **kw)\n    p_swap_mapped = p_swap[:, swap_perm]\n    return 0.5 * (p_orig + p_swap_mapped)\n",
+    "usage_example": "p_final = symmetric_tta_proba(model, tokenizer, pair_list, swap_perm=[1,0,2], batch_size=8, max_len=1024)",
+    "integration_notes": "Apply during inference after preprocessing/tokenization logic is defined. It sits before any final decision rule (argmax/thresholding) and before optional multi-model ensembling; if doing both, compute symmetric TTA probabilities per model first, then average across models. In post-processing, ensure swapped predictions are remapped to the original label orientation before aggregation.",
+    "strategy_description": "Symmetric test-time augmentation (TTA) for pairwise text classification reduces order bias by evaluating each example twice: once with (text_A, text_B) and once with the swapped order (text_B, text_A). The predicted probabilities from both passes are then mapped back to a consistent label order and averaged. This works because many models are not perfectly permutation-invariant to input ordering; ensembling over symmetric permutations cancels systematic position effects and typically improves calibration and robustness.",
+    "pseudocode": "1. Define a function build_input(text_left, text_right) that formats the pair into the model's expected input.\n2. For each example i with (A_i, B_i):\n   a. x_orig_i = build_input(A_i, B_i)\n   b. x_swap_i = build_input(B_i, A_i)\n3. Run the model on all x_orig to get P_orig over classes (e.g., [A_wins, B_wins, tie]).\n4. Run the model on all x_swap to get P_swap over classes.\n5. Map swapped predictions back to the original orientation:\n   a. If classes are [left_wins, right_wins, tie], then P_swap_mapped = [P_swap[right_wins], P_swap[left_wins], P_swap[tie]].\n   b. (General rule) Apply the permutation that undoes the input swap for all order-sensitive labels.\n6. Average probabilities: P_final = (P_orig + P_swap_mapped) / 2.\n7. Output P_final (or argmax labels) as the final prediction.\n8. (Optional) If using multiple models, apply symmetric TTA per model and then average across models.",
+    "key_parameters": {
+      "enable_tta": "Whether to run symmetric swap inference and average. Values: {true,false}. Default: true when compute budget allows.",
+      "swap_mapping": "Class-index permutation used to remap swapped-order probabilities back to the original orientation (e.g., [left_wins,right_wins,tie] -> [1,0,2]). Must match the task label semantics.",
+      "aggregation": "How to combine predictions from original and swapped inputs. Common: mean of probabilities. Alternatives: mean of logits then softmax (sometimes better calibrated).",
+      "batch_size": "Inference batch size. Tune to maximize throughput without OOM. Typical: 1–64 depending on model/sequence length.",
+      "max_sequence_length": "Truncation length for tokenization; affects both accuracy and speed. Typical: 256–4096 depending on task.",
+      "mixed_precision": "Use fp16/bf16 autocast to speed up inference. Values: {none, fp16, bf16}.",
+      "padding_strategy": "Dynamic padding to the longest in batch (faster) and optionally sort by length to reduce padding waste."
+    },
+    "when_to_use": "Use for pairwise or comparative text tasks where the label depends on the relationship between two inputs (e.g., preference prediction, similarity/entailment for ordered pairs, A-vs-B selection) and the model input format is order-sensitive. Especially helpful when you suspect position bias (e.g., the model tends to favor the first/second input) or when evaluation is probability-based (log loss) where calibration gains matter.",
+    "when_not_to_use": "Avoid when the task is inherently directional (order carries meaning and swapping changes the correct label in a non-invertible way), or when labels cannot be consistently remapped after swapping. Also avoid if inference budget is strict, since symmetric TTA roughly doubles compute, or if the model architecture/input construction is already provably order-invariant (rare in practice for concatenation-based classifiers).",
+    "example_impact": "Public leaderboard log loss reported around 0.941 (eval ~0.9371). The notebook notes runtime increases (submission ~4 hours at long sequence length without TTA); TTA would approximately double inference time."
+  },
+  "source": {
+    "notebook_id": "61923525",
+    "notebook_title": "[Inference] Gemma-2 9b 4-bit QLoRA",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/emiz6413_inference-gemma-2-9b-4-bit-qlora/inference-gemma-2-9b-4-bit-qlora.ipynb",
+    "competition": "LMSYS - Chatbot Arena Human Preference Predictions",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:14:09.224927",
+  "version": "3.0"
+}

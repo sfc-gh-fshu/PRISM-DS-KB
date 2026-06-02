@@ -1,0 +1,100 @@
+{
+  "id": "e53341b4262b52ac",
+  "meta_tags": [
+    "inter_event_time",
+    "run_length_encoding",
+    "tempo_features"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Regression",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Aggregation",
+    "path": "Time_Series/Regression/Feature_Engineering/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Burst/pause dynamics from inter-event latencies",
+    "problem_type": "Outcomes depend on behavioral rhythm (speed, pauses, bursts) rather than just totals",
+    "applicability": "Works when events have timestamps and meaningful gaps; particularly useful for human interaction logs (typing/clicking/navigation), sensor triggers, and transactional streams with variable intensity",
+    "risk_warning": "Threshold choices (e.g., what defines a pause/burst) can be brittle across domains; consider validating multiple thresholds or using quantile-based cutoffs; be careful with clock resets/outliers causing huge gaps",
+    "expected_improvement": "1-6% RMSE/MAE improvement on top of basic aggregates",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 200,
+      "max_features": 5000,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.3,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Compute inter-event time deltas, derive pause histograms (counts above thresholds), and compute burst-length stats via run-length encoding over boolean conditions (e.g., delta < T for productive bursts; event-type == X for removal bursts)."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "mae"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "robustness"
+      ],
+      "trade_off_description": "May generalize poorly if tempo patterns differ between train/test or if timestamps are noisy.",
+      "expected_improvement": "Captures process dynamics that totals miss (1-6%)"
+    },
+    "code_stages": [
+      "feature_engineering"
+    ],
+    "quick_tags": [
+      "behavioral_dynamics",
+      "fast_to_compute",
+      "interpretable"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef add_tempo_pause_burst_features(events, id_col='id', t_col='t', end_col=None,\n                                  burst_gap=2.0, pause_bins=(0.5, 1.0, 1.5, 2.0, 3.0)):\n    df = events.sort_values([id_col, t_col]).copy()\n    prev = df.groupby(id_col)[end_col if end_col else t_col].shift(1)\n    df['gap'] = ((df[t_col] - prev).fillna(0)).clip(lower=0)\n\n    g = df.groupby(id_col)['gap']\n    feat = pd.DataFrame({id_col: g.size().index})\n    feat['gap_mean'] = g.mean().values\n    feat['gap_std'] = g.std().fillna(0).values\n    feat['gap_median'] = g.median().values\n    feat['gap_max'] = g.max().values\n    feat['gap_sum'] = g.sum().values\n\n    for a, b in zip(pause_bins, list(pause_bins[1:]) + [np.inf]):\n        feat[f'pause_cnt_{a:g}_{b:g}'] = df['gap'].between(a, b, inclusive='right').groupby(df[id_col]).sum().values\n\n    fast = (df['gap'] < burst_gap)\n    run_id = fast.ne(fast.groupby(df[id_col]).shift()).groupby(df[id_col]).cumsum()\n    run_len = fast.groupby([df[id_col], run_id]).transform('size')\n    burst_sizes = df.loc[fast, [id_col]].assign(burst=run_len[fast].values)\n\n    b = burst_sizes.groupby(id_col)['burst']\n    feat = feat.merge(pd.DataFrame({\n        id_col: b.size().index,\n        'burst_count': b.size().values,\n        'burst_mean': b.mean().values,\n        'burst_std': b.std().fillna(0).values,\n        'burst_median': b.median().values,\n        'burst_max': b.max().values,\n    }), on=id_col, how='left').fillna(0)\n\n    return feat\n",
+    "usage_example": "features = add_tempo_pause_burst_features(event_log_df, id_col='entity_id', t_col='timestamp_sec', burst_gap=2.0)",
+    "integration_notes": "Use in the feature_engineering stage after basic cleaning (timestamp parsing, sorting, optional event filtering) and before model training. Join the resulting per-entity aggregates to other tabular features; handle missing values for entities with no qualifying events.",
+    "strategy_description": "This strategy derives behavioral timing features from event logs by converting inter-event timestamp gaps into sequences of “fast vs slow” transitions, then summarizing contiguous runs (bursts) using run-length encoding (RLE). It captures tempo (overall speed), pauses (long gaps), and burstiness (clusters of rapid actions) which often correlate with user proficiency, engagement patterns, or task difficulty. Aggregating burst run lengths and pause statistics at the entity/session level yields compact, informative predictors for downstream regression or classification models.",
+    "pseudocode": "1. Input: event_log with columns [entity_id, timestamp_start, timestamp_end (optional), event_type (optional)]\n2. Sort events by [entity_id, timestamp_start]\n3. Compute inter-event gap per entity:\n   a. prev_end = shift(timestamp_end or timestamp_start) within entity\n   b. gap_sec = (timestamp_start - prev_end) / time_unit\n   c. fill first gap with 0\n4. (Optional) Filter to a subset of events that represent “production” actions (e.g., keystrokes) to avoid noise.\n5. Pause (tempo) features per entity:\n   a. Aggregate gap_sec: max, mean, std, median, sum\n   b. Count gaps in bins: (a,b], (b,c], ..., >z (choose domain-relevant thresholds)\n6. Burstiness via RLE on a boolean condition:\n   a. Define fast_mask = (gap_sec < burst_gap_threshold)\n   b. For each entity, run-length encode consecutive values of fast_mask\n   c. For each run where fast_mask == True, compute run_length (#events in that run) as a “burst size”\n7. Aggregate burst sizes per entity:\n   a. count_bursts, mean_burst, std_burst, median_burst, max_burst, first_burst, last_burst (optionally quantiles/skew)\n8. (Optional) Repeat step 6–7 for other burst definitions (e.g., event_type == deletion, event_type == navigation) to capture different behavioral modes.\n9. Join all aggregates into a single feature table keyed by entity_id.\n10. Use the resulting features in the model pipeline (scaling usually unnecessary for tree models).",
+    "key_parameters": {
+      "burst_gap_threshold": "Maximum inter-event gap (in seconds) considered part of a continuous burst. Typical range: 0.5–3.0 depending on interaction speed; start with 2.0 for human typing-like streams.",
+      "pause_bins": "Thresholds for counting pauses by duration (in seconds). Use 4–8 bins spanning short to long pauses (e.g., ~0.5–5+ sec) tailored to sampling frequency and domain.",
+      "event_filter": "Which event types to include when computing gaps/bursts (e.g., only “productive” actions). Helps reduce noise; try {all events} vs {core actions}.",
+      "timestamp_choice": "Whether gaps are computed from (start-to-previous-end) or (start-to-previous-start). Use end times if available to better measure idle time; otherwise use starts.",
+      "aggregation_set": "Which summary stats to compute for gaps and burst sizes (mean/std/median/max/count/quantiles). More stats can help but may increase dimensionality.",
+      "min_events_per_entity": "Entities with very few events can produce unstable burst stats; consider defaulting to zeros/NaNs and adding an event_count feature."
+    },
+    "when_to_use": "When you have sequential event logs per entity/session with reliable timestamps and expect behavior dynamics (speed, pausing, clustering) to relate to the target. Especially useful with tree-based models on tabularized aggregates, and when raw sequences are too long/irregular for direct sequence modeling.",
+    "when_not_to_use": "Avoid when timestamps are missing/quantized too coarsely to reflect real gaps, when event ordering is unreliable, or when entities have extremely few events (burst metrics become noisy). Also less helpful if the task signal is primarily semantic/content-based rather than behavioral timing.",
+    "example_impact": "Not reported with quantitative deltas in the source notebook (no before/after metrics provided for these specific features)."
+  },
+  "source": {
+    "notebook_id": "47389381",
+    "notebook_title": "Silver Bullet | Single Model | 165 Features",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/awqatak_silver-bullet-single-model-165-features/silver-bullet-single-model-165-features.ipynb",
+    "competition": "Linking Writing Processes to Writing Quality",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Noisy_Labels"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:14:12.962830",
+  "version": "3.0"
+}

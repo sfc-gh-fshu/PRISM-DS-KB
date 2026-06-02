@@ -1,0 +1,112 @@
+{
+  "id": "871f63ba700bc2c8",
+  "meta_tags": [
+    "generator",
+    "streaming_io",
+    "segmentation_masks"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Segmentation/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Memory-safe segmentation pipeline using batched generators",
+    "problem_type": "Training segmentation models when images/masks are too large to fit in memory and preprocessing is non-trivial",
+    "applicability": "Works well when raw images are large, masks must be decoded/constructed dynamically (e.g., polygons/RLE), and you need per-batch preprocessing (resize, normalization, augmentation) without materializing the full dataset",
+    "risk_warning": "Generator bugs can silently corrupt labels (e.g., misaligned resizing); CPU preprocessing can bottleneck GPU; multiprocessing may cause nondeterminism or crashes if not handled carefully",
+    "expected_improvement": "Often enables 1.5-4× larger effective training sets or resolutions vs. in-memory loading (indirectly improving metric by 1-10%)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.3,
+      "compatible_models": [
+        "unet",
+        "deeplab",
+        "segformer",
+        "maskrcnn",
+        "tf_keras",
+        "pytorch"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use Sequence/Dataset-style loaders to read, decode masks, resize consistently, normalize, and batch data without loading everything at once."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "iou",
+        "dice"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "Can increase wall-clock time if preprocessing is not optimized/cached.",
+      "expected_improvement": "Typically 1-5% IoU via higher resolution or more data seen per epoch (or simply making training feasible)"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "scalable",
+      "productionizable"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "opencv-python (or an image I/O library)",
+      "tensorflow (or your DL framework)",
+      "scikit-learn (for splitting, optional)"
+    ],
+    "code_snippet": "import numpy as np\nimport tensorflow as tf\n\nclass StreamGen(tf.keras.utils.Sequence):\n    def __init__(self, ids, label_store, load_image_fn, build_target_fn,\n                 batch_size=8, input_size=(256, 256), n_channels=1,\n                 n_classes=1, shuffle=True, augment_fn=None):\n        self.ids = list(ids); self.label_store = label_store\n        self.load_image_fn = load_image_fn; self.build_target_fn = build_target_fn\n        self.bs = batch_size; self.H, self.W = input_size\n        self.C = n_channels; self.K = n_classes\n        self.shuffle = shuffle; self.augment_fn = augment_fn\n        self.on_epoch_end()\n\n    def __len__(self):\n        return len(self.ids) // self.bs\n\n    def on_epoch_end(self):\n        self.idx = np.arange(len(self.ids))\n        if self.shuffle: np.random.shuffle(self.idx)\n\n    def __getitem__(self, i):\n        batch_ids = [self.ids[j] for j in self.idx[i*self.bs:(i+1)*self.bs]]\n        X = np.empty((self.bs, self.H, self.W, self.C), np.float32)\n        y = np.empty((self.bs, self.H, self.W, self.K), np.uint8)\n        for b, sid in enumerate(batch_ids):\n            img = self.load_image_fn(sid, (self.H, self.W), self.C)\n            tgt = self.build_target_fn(sid, self.label_store, (self.H, self.W), self.K)\n            if self.augment_fn: img, tgt = self.augment_fn(img, tgt)\n            img = (img - img.mean()) / (img.std() + 1e-6)\n            X[b] = img; y[b] = (tgt > 0).astype(np.uint8)\n        return X, y\n",
+    "usage_example": "history = model.fit(train_gen, validation_data=val_gen, epochs=E, workers=4, use_multiprocessing=True)",
+    "integration_notes": "Fits at data_loading/data_preprocessing time and feeds directly into the training_loop. Implement after you have (1) a sample index and (2) a label lookup/decoder; before model.fit/model.train. Augmentation and normalization live inside the generator to ensure consistency and to avoid storing expanded datasets.",
+    "strategy_description": "Use streamed training by feeding the model with batches produced by a custom generator/Sequence that loads samples from disk and applies preprocessing (and optionally augmentation) on-the-fly. This avoids materializing the full preprocessed dataset in RAM/VRAM, enables effectively unlimited augmentation, and keeps the GPU busy by overlapping I/O + CPU preprocessing with model training. The approach is especially useful for large images or dense labels (e.g., segmentation masks) where full in-memory pipelines are impractical.",
+    "pseudocode": "1. Prepare an index of sample identifiers (e.g., file paths) and a label store (e.g., dict/DB/CSV lookup).\n2. Split identifiers into train_ids and val_ids.\n3. Implement a generator class (preferably framework-native, e.g., Keras Sequence):\n   a. __init__(ids, labels, batch_size, img_size, shuffle, augmentations, num_classes)\n   b. on_epoch_end(): shuffle indices if enabled\n   c. __len__(): return floor(len(ids) / batch_size)\n   d. __getitem__(batch_idx):\n      i. Select batch_ids using current shuffled indices\n      ii. For each id in batch_ids:\n          - Load image from disk\n          - Decode/construct target (e.g., mask) from label store\n          - Resize/crop to model input size\n          - Apply per-sample normalization/standardization\n          - Optionally apply augmentations consistently to image and target\n      iii. Stack into X_batch and y_batch with correct dtypes/shapes\n      iv. Return (X_batch, y_batch)\n4. Instantiate train_gen and val_gen with the same preprocessing but with augmentation typically only for train.\n5. Train using model.fit(train_gen, validation_data=val_gen, epochs=..., workers=..., use_multiprocessing=...).\n6. Monitor throughput; tune batch_size, workers, caching/prefetch, and augmentation complexity to maximize GPU utilization.",
+    "key_parameters": {
+      "batch_size": "Samples per batch; trade-off between VRAM usage and training stability. Typical: 2–32 for large images; increase until GPU memory is near limit without OOM.",
+      "img_height/img_width (or input_size)": "Resize/crop size controlling compute and memory. Choose based on model receptive field and smallest defect/object size; common to downscale to fit VRAM then postprocess back to original resolution.",
+      "shuffle": "Whether to reshuffle sample order each epoch (recommended: true for training, false/true for validation depending on reproducibility needs).",
+      "normalization/standardization": "Per-image standardization (mean/std) or dataset-level normalization; pick consistent scheme. Per-image standardization can help with varying illumination/contrast.",
+      "label_decode_fn": "Function that converts stored labels into dense targets (e.g., RLE->mask, polygons->mask). Must be deterministic and vectorized where possible.",
+      "num_classes / target_channels": "Number of output channels/classes; determines y_batch shape (H, W, C) and loss/metrics.",
+      "augmentation_pipeline": "Transforms applied on-the-fly (flip/rotate/scale/brightness/noise/cutout, etc.). Ensure identical spatial transforms are applied to both image and mask.",
+      "dtype": "Use float32 for images and uint8/bool/int for masks; cast appropriately to reduce memory and speed up training.",
+      "workers & use_multiprocessing (Keras) / num_workers (PyTorch)": "Parallelism for CPU preprocessing. Typical: 2–8 workers depending on CPU cores and augmentation cost.",
+      "prefetch/caching": "Optional buffering of prepared batches (e.g., tf.data prefetch or internal queue). Helps hide I/O latency; tune buffer size to available RAM."
+    },
+    "when_to_use": "When training on large datasets that do not fit in memory, when samples are stored as files on disk/object storage, when targets require expensive decoding (e.g., masks), or when you need heavy/varied augmentation without expanding the dataset on disk. Particularly effective for dense prediction tasks (segmentation) and high-resolution imagery where mask tensors are large.",
+    "when_not_to_use": "Avoid when the entire dataset is small and easily fits in RAM and preprocessing is trivial (in-memory arrays may be simpler and faster). Also avoid overly slow Python-side generators without parallelism/prefetching if they become the bottleneck and starve the GPU; in that case migrate to a compiled/graph pipeline (e.g., tf.data) or optimize decoding/augmentation.",
+    "example_impact": "Reported improvement after adding per-sample standardization in the streamed preprocessing pipeline: score increased from ~0.68188 to ~0.83109 (noted in the notebook experiment log)."
+  },
+  "source": {
+    "notebook_id": "5043300",
+    "notebook_title": "ResUNet-a Baseline on TensorFlow",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/ekhtiar_resunet-a-baseline-on-tensorflow/resunet-a-baseline-on-tensorflow.ipynb",
+    "competition": "Severstal: Steel Defect Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:59:20.130243",
+  "version": "3.0"
+}

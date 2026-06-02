@@ -1,0 +1,110 @@
+{
+  "id": "d59c8e250e79b6b3",
+  "meta_tags": [
+    "weight_optimization",
+    "scipy_minimize",
+    "logloss_proxy"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Ensemble",
+    "solution_family": "Blending",
+    "path": "NLP/Text_Classification/Ensemble/Blending"
+  },
+  "preview_card": {
+    "method_name": "Constrained weight optimization for probability ensembles",
+    "problem_type": "Combining multiple probabilistic classifiers where naive averaging/voting is suboptimal",
+    "applicability": "Works well when you have multiple diverse models producing calibrated (or at least comparable) class probabilities and you can access a validation/OOF set representative of test-time distribution",
+    "risk_warning": "Weights can overfit to the validation set (especially if small or distribution-shifted). If models are poorly calibrated, optimizing log loss may not translate to ranking metrics. Ensure weights sum to 1 and are non-negative to keep outputs valid probabilities.",
+    "expected_improvement": "0.5-3% relative improvement on primary metric vs uniform averaging",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "logistic_regression",
+        "xgboost",
+        "lightgbm",
+        "catboost",
+        "transformers"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when you have K model probability tensors of shape (n_samples, n_classes) and a reliable validation signal for tuning K weights under simplex constraints."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "logloss",
+        "auc",
+        "accuracy",
+        "map@k"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "robustness"
+      ],
+      "trade_off_description": "Over-optimizing on a proxy (e.g., log loss) can reduce robustness under distribution shift.",
+      "expected_improvement": "Often improves log loss and accuracy; may or may not improve MAP@k unless aligned proxy loss is chosen"
+    },
+    "code_stages": [
+      "validation",
+      "hyperparameter_tuning",
+      "ensemble",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "simplex_constraints",
+      "probability_ensemble"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scipy"
+    ],
+    "code_snippet": "import numpy as np\nfrom scipy.optimize import minimize\n\ndef fit_blend_weights(pred_list, y, eps=1e-15, l2=0.0):\n    # pred_list: list of (N,C) arrays of probabilities\n    P = np.stack(pred_list, axis=0)  # (M,N,C)\n    y = np.asarray(y)\n    M, N, C = P.shape\n    Y = np.eye(C)[y]\n\n    def loss(w):\n        w = np.asarray(w)\n        P_blend = np.tensordot(w, P, axes=(0, 0))\n        P_blend = np.clip(P_blend, eps, 1 - eps)\n        ce = -np.mean(np.sum(Y * np.log(P_blend), axis=1))\n        reg = l2 * np.sum((w - 1.0 / M) ** 2)\n        return ce + reg\n\n    x0 = np.full(M, 1.0 / M)\n    bounds = [(0.0, 1.0)] * M\n    cons = ({\"type\": \"eq\", \"fun\": lambda w: np.sum(w) - 1.0},)\n    res = minimize(loss, x0, method=\"SLSQP\", bounds=bounds, constraints=cons)\n    w_opt = res.x / res.x.sum()\n    return w_opt\n\ndef blend_predictions(pred_list, weights):\n    P = np.stack(pred_list, axis=0)\n    return np.tensordot(weights, P, axes=(0, 0))\n",
+    "usage_example": "w = fit_blend_weights([probs_model1, probs_model2, probs_model3], y_blend); probs_test = blend_predictions([probs1_test, probs2_test, probs3_test], w)",
+    "integration_notes": "Fits after model training and after generating comparable probability predictions on a labeled validation/OOF set. Use before final post-processing/decoding (e.g., argmax or top-k extraction). If you do calibration, calibrate each model first, then optimize blend weights on calibrated probabilities; finally apply the same calibration+blend to test predictions.",
+    "strategy_description": "This strategy blends multiple classifiers by taking a weighted average of their predicted class probabilities, then numerically optimizes the weights on a holdout (or out-of-fold) set under constraints (non-negative weights summing to 1). It works because different models make partially uncorrelated errors; an optimized convex combination can reduce calibration error (e.g., log loss) and often improves ranking/top-k metrics indirectly. Constrained optimization prevents pathological solutions (e.g., negative weights) and keeps the blend interpretable and stable.",
+    "pseudocode": "1. Split labeled data into train_set and blend_set (or generate out-of-fold predictions).\n2. Train M diverse models on train_set (different architectures, seeds, features, or retrieval setups).\n3. For each model m in 1..M:\n   a. Predict class probabilities on blend_set: P_m (shape: N x C)\n   b. (Optional) Calibrate probabilities on blend_set or a separate calibration split.\n4. Stack predictions into tensor P (shape: M x N x C).\n5. Define constraints on weights w:\n   - w_i >= 0 for all i\n   - sum(w) = 1\n6. Define objective to minimize on blend_set, e.g.:\n   - log_loss(y_blend, sum_i w_i * P_i)\n   (Optional) add regularization: + lambda * ||w - uniform||^2\n7. Run constrained optimizer (e.g., SLSQP) starting from uniform weights.\n8. Validate optimized blend on a second split (if available) to check overfitting.\n9. Fit final models on full training data (or keep fixed if already trained).\n10. Predict probabilities on test_set for each model: P_test_i.\n11. Blend: P_test_blend = sum_i w_i * P_test_i.\n12. Convert blended probabilities to required output format (argmax for accuracy, top-k list for retrieval-style metrics, etc.).",
+    "key_parameters": {
+      "objective": "Loss/metric optimized on the blend set. Common: multiclass log loss (stable, differentiable). If optimizing non-differentiable metrics (e.g., MAP@K), consider surrogate losses or gradient-free methods.",
+      "weight_constraints": "Usually convex: w_i in [0,1] and sum(w)=1. This avoids extreme/negative weight solutions and makes the blend a proper probability distribution.",
+      "blend_set_size": "Larger reduces overfitting of weights. Rule of thumb: at least a few hundred to a few thousand labeled examples for multiclass, more if many models or many classes.",
+      "initial_weights": "Typically uniform (1/M). Also try seeding with heuristic weights (e.g., proportional to single-model validation performance) to improve convergence.",
+      "optimizer": "SLSQP (supports equality + bounds). Alternatives: projected gradient descent, coordinate search, CMA-ES (gradient-free), or simplex search.",
+      "tolerance_maxiter": "Optimization precision and iteration budget. Typical: tol 1e-6 to 1e-10; maxiter 200–2000 depending on M.",
+      "regularization_lambda": "Optional shrinkage toward uniform weights to reduce overfitting when blend set is small. Typical: 0 to 1e-2.",
+      "probability_preprocessing": "Clipping (e.g., [1e-15, 1-1e-15]) to avoid log(0); optional temperature scaling or isotonic calibration per model."
+    },
+    "when_to_use": "Use when you have 2+ reasonably strong, diverse models that output class probabilities, and you can afford a labeled holdout set (or OOF predictions) representative of test data. Especially effective when models have different inductive biases (e.g., different backbones, tokenization, context sources, retrieval vs non-retrieval) and their prediction errors are not perfectly correlated. Works well in multiclass settings and when leaderboard/test metric correlates with log loss or probability quality.",
+    "when_not_to_use": "Avoid when you lack a reliable blend/validation set (high distribution shift), when only hard labels are available (no probabilities), or when models are nearly identical (highly correlated) so blending adds little. Also risky when the blend set is very small relative to number of models (weights overfit), or when the target metric is highly non-smooth and uncorrelated with the chosen optimization loss without careful surrogate design.",
+    "example_impact": "Not quantitatively reported in the source notebook; the notebook prints initial vs optimized blend loss and MAP@3 but does not provide the specific numeric values in the shared text."
+  },
+  "source": {
+    "notebook_id": "43144036",
+    "notebook_title": "LLM-SciEx Optimise Ensemble Weights(better models)",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/jasonzhang2022_llm-sciex-optimise-ensemble-weights-better-models/llm-sciex-optimise-ensemble-weights-better-models.ipynb",
+    "competition": "Kaggle - LLM Science Exam",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Hyperparameter_Tuning"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:02:46.459451",
+  "version": "3.0"
+}

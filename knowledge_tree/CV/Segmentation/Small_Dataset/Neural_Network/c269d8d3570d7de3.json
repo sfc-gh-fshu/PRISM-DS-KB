@@ -1,0 +1,117 @@
+{
+  "id": "c269d8d3570d7de3",
+  "meta_tags": [
+    "2.5D",
+    "slice-stacking",
+    "contextual-inputs"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Small_Dataset",
+    "solution_family": "Neural_Network",
+    "path": "CV/Segmentation/Small_Dataset/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "2.5D Context Stacking for Volumetric-like Segmentation",
+    "problem_type": "Segmentation where each 2D image has meaningful neighborhood context (adjacent slices/frames) but full 3D modeling is too costly or data-limited",
+    "applicability": "Works well when data is ordered (slice index, time, depth) and adjacent samples are correlated; you can treat neighboring slices/frames as extra input channels to a standard 2D CNN/UNet",
+    "risk_warning": "Requires consistent ordering and careful boundary handling; can introduce leakage if stacking crosses subject boundaries; increases I/O and memory; gains diminish if neighbors are weakly correlated",
+    "expected_improvement": "1-5% Dice/IoU improvement versus pure 2D in many medical/video-like segmentation settings",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 200,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "unet",
+        "fpn",
+        "deeplabv3+",
+        "segmentation_models_pytorch",
+        "timm-encoders"
+      ],
+      "incompatible_models": [
+        "pure-tabular-models"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use N neighboring slices/frames as channels (e.g., 3 channels with stride k) to capture through-plane/temporal context while keeping a 2D architecture."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "dice",
+        "iou"
+      ],
+      "secondary_metrics": [
+        "boundary_f1"
+      ],
+      "trade_off_metrics": [
+        "latency",
+        "memory"
+      ],
+      "trade_off_description": "Higher memory/compute and more complex dataset indexing; small latency increase",
+      "expected_improvement": "Often improves recall/continuity of structures and reduces slice-to-slice flicker"
+    },
+    "code_stages": [
+      "data_loading",
+      "feature_engineering",
+      "model_definition"
+    ],
+    "quick_tags": [
+      "context",
+      "compute_efficient",
+      "strong_baseline"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "torchvision (optional)",
+      "albumentations (optional)",
+      "opencv-python (or PIL) (optional)",
+      "segmentation-models-pytorch (optional)"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\n\nclass SliceStackDataset(torch.utils.data.Dataset):\n    def __init__(self, volumes, masks=None, k=3, step=1, boundary='replicate', transform=None):\n        self.volumes = volumes  # list of lists: volumes[v][t] -> 2D array path or array\n        self.masks = masks      # same structure or None\n        self.k, self.step, self.boundary, self.transform = k, step, boundary, transform\n        self.index = [(v, t) for v, vol in enumerate(volumes) for t in range(len(vol))]\n\n    def _clamp(self, idx, n):\n        if self.boundary == 'reflect':\n            idx = abs(idx)\n            idx = (2*n-2 - idx) if idx >= n else idx\n            return max(0, min(n-1, idx))\n        return max(0, min(n-1, idx))  # replicate\n\n    def __getitem__(self, i):\n        v, t = self.index[i]\n        vol = self.volumes[v]\n        offs = [(j - self.k//2) * self.step for j in range(self.k)]\n        stack = [vol[self._clamp(t + o, len(vol))] for o in offs]\n        x = np.stack([s.astype(np.float32) for s in stack], axis=0)  # (K,H,W)\n        x = (x - x.min()) / (x.max() - x.min() + 1e-6)\n        y = None if self.masks is None else self.masks[v][t]\n        if self.transform:\n            out = self.transform(image=np.transpose(x, (1,2,0)), mask=y)\n            x = np.transpose(out['image'], (2,0,1)); y = out.get('mask', y)\n        return torch.from_numpy(x), (None if y is None else torch.from_numpy(y))\n\n    def __len__(self):\n        return len(self.index)\n",
+    "usage_example": "train_ds = SliceStackDataset(train_volumes, train_masks, k=5, step=2); train_loader = torch.utils.data.DataLoader(train_ds, batch_size=16, shuffle=True)",
+    "integration_notes": "Fits in the data_loading/feature_engineering stage: create per-slice samples by stacking neighboring slices into channel dimension, then feed into a standard 2D segmentation model (model_definition) with adjusted input channels. Keep preprocessing (padding/normalization) consistent between train and inference, and undo padding/cropping after prediction if needed.",
+    "strategy_description": "Pseudo-3D (2.5D) slice stacking turns a 3D volume segmentation problem into a 2D CNN problem by feeding the model a small stack of neighboring slices as multi-channel input (e.g., previous/current/next). This injects limited through-plane context (anatomical continuity, shape priors) while keeping the simplicity, speed, and pretrained-backbone compatibility of 2D segmentation models. It often improves boundary consistency and reduces slice-to-slice flicker versus single-slice 2D inference, especially on small datasets where full 3D models overfit or are too memory-heavy.",
+    "pseudocode": "1. Choose stack_depth K (odd is common) and slice_step S (>=1) to define neighbor offsets.\n2. For each volume:\n   a. Sort slices by their spatial order index.\n   b. For each center slice index t:\n      i. Collect indices: t + (i - floor(K/2)) * S for i in [0..K-1].\n      ii. Handle out-of-range indices via replicate, reflect, or nearest-valid strategy.\n      iii. Load each slice as a 2D array; normalize per-slice or per-volume.\n      iv. Stack into tensor X[t] with shape (K, H, W) (treat K as channels).\n      v. Set target mask y[t] as the mask for the center slice (H, W, C) for multi-class/multi-label.\n3. Train a standard 2D segmentation model with in_channels=K (and sigmoid for multilabel, softmax for mutually exclusive classes).\n4. During inference:\n   a. Build the same K-channel stack around each test slice.\n   b. Predict per-slice mask probabilities.\n   c. Apply thresholding or argmax; optionally postprocess (small-component removal, hole filling).\n   d. Map predictions back to original image size if padding/cropping was used.\n5. (Optional) Ensembling:\n   a. Average probability maps from multiple checkpoints/models before thresholding.",
+    "key_parameters": {
+      "stack_depth_K": "Number of neighboring slices stacked as channels. Typical: 3, 5, 7. Larger adds context but increases memory and may dilute center-slice signal.",
+      "slice_step_S": "Gap between stacked slices in index units. Typical: 1–3. Use larger S when adjacent slices are highly redundant or slice thickness is large.",
+      "boundary_handling": "How to handle stacks near the start/end of a volume. Options: 'replicate' (nearest), 'reflect', or 'wrap' (usually avoid wrap). Replicate is simplest and stable.",
+      "normalization": "Per-slice min-max/percentile scaling, z-score, or per-volume normalization. For medical images, robust percentile scaling is common to reduce outlier impact.",
+      "model_in_channels": "Must equal K. If using pretrained RGB encoders, either (a) set in_channels=K and let weights adapt, or (b) adapt first conv weights (e.g., average/replicate) to preserve pretraining benefits.",
+      "label_definition": "Center-slice supervision (common) vs. aggregated labels across stack (rare). Center-slice keeps task aligned with 2D ground truth.",
+      "activation_and_loss": "Use sigmoid + multilabel losses (e.g., BCE/Dice) when classes can overlap; use softmax + multiclass losses when mutually exclusive.",
+      "inference_threshold": "Probability threshold for sigmoid outputs. Common: 0.3–0.6, tuned on validation for Dice/IoU.",
+      "padding_or_resizing": "If not resizing, pad to network-friendly size to avoid information loss. Track original shape to unpad during submission/export."
+    },
+    "when_to_use": "Use when data are volumetric (ordered slice stacks) but labels are provided per-slice, and you want more context than single-slice 2D without the cost/complexity of full 3D models. Especially effective for small-to-medium datasets, limited GPU memory, anisotropic voxels (thick slices), or when you want to leverage strong 2D pretrained encoders/backbones.",
+    "when_not_to_use": "Avoid when volumes are not consistently ordered/aligned (missing slices, variable spacing without metadata), when true 3D context is critical across many slices (e.g., long-range structures), or when slice thickness is so large that adjacent slices provide little useful correlation. Also less helpful if you already train a well-regularized 3D model with sufficient data and memory.",
+    "example_impact": "Not reported in the source notebook (no before/after metric numbers provided)."
+  },
+  "source": {
+    "notebook_id": "26745076",
+    "notebook_title": "UWMGI: 2.5D [Infer] [PyTorch]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/awsaf49_uwmgi-2-5d-infer-pytorch/uwmgi-2-5d-infer-pytorch.ipynb",
+    "competition": "UW-Madison GI Tract Image Segmentation",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Small_Dataset",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:14:12.885759",
+  "version": "3.0"
+}

@@ -1,0 +1,108 @@
+{
+  "id": "392fef829e64106e",
+  "meta_tags": [
+    "supervised_binning",
+    "signal_extraction",
+    "robust_features"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Aggregation",
+    "path": "Tabular/Classification/Feature_Engineering/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Target-rate-driven binning of continuous and derived features",
+    "problem_type": "Nonlinear relationships and noisy continuous variables in small/medium tabular classification",
+    "applicability": "Works well when (a) tree/linear models struggle to capture nonlinearities, (b) dataset is small enough that hand/heuristic binning is feasible, and (c) you can validate bins via cross-validation to avoid overfitting. Also useful when features are heavily skewed or have outliers and you want robust, monotonic-ish signals.",
+    "risk_warning": "High leakage/overfitting risk if bins are chosen using the full dataset without proper CV; too many bins can memorize noise. Prefer simple binning rules and validate stability across folds. Consider unsupervised binning (quantiles) if leakage controls are hard.",
+    "expected_improvement": "1-5% accuracy/AUC improvement on small tabular problems when baseline features are weak",
+    "conditions": {
+      "max_samples": 300000,
+      "min_samples": 300,
+      "max_features": 500,
+      "min_features": 5,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "sklearn",
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Derive/transform raw variables (e.g., lengths, counts), then discretize into a few bins chosen to separate target rates; validate bin choices with CV."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [
+        "accuracy"
+      ],
+      "trade_off_metrics": [
+        "calibration"
+      ],
+      "trade_off_description": "Discretization can reduce information for models that already capture nonlinearities, and can worsen calibrated probabilities unless recalibrated.",
+      "expected_improvement": "Typically improves rank-based metrics and stability; may slightly hurt probability calibration"
+    },
+    "code_stages": [
+      "eda",
+      "feature_engineering",
+      "validation"
+    ],
+    "quick_tags": [
+      "fast",
+      "interpretable",
+      "small_data_friendly"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\nclass TargetRateBinner:\n    def __init__(self, max_bins=5, min_bin_size=0.02, init_bins=20):\n        self.max_bins = max_bins\n        self.min_bin_size = min_bin_size\n        self.init_bins = init_bins\n        self.edges_ = {}\n\n    def fit_numeric(self, x, y, name):\n        s = pd.Series(x)\n        m = s.isna()\n        x0, y0 = s[~m], pd.Series(y)[~m]\n        q = np.unique(np.quantile(x0, np.linspace(0, 1, self.init_bins + 1)))\n        if len(q) < 3:\n            self.edges_[name] = q\n            return self\n        bins = pd.cut(x0, q, include_lowest=True)\n        stats = pd.DataFrame({'rate': y0.groupby(bins).mean(), 'n': y0.groupby(bins).size()}).reset_index(drop=True)\n        edges = list(q)\n        min_n = int(np.ceil(self.min_bin_size * len(x0))) if self.min_bin_size < 1 else int(self.min_bin_size)\n        while len(stats) > self.max_bins or (stats['n'].min() < min_n and len(stats) > 1):\n            diffs = (stats['rate'].diff().abs().fillna(np.inf)).to_numpy()\n            k = int(np.argmin(diffs[1:]) + 1)\n            stats.loc[k-1, ['rate','n']] = [(stats.loc[k-1,'rate']*stats.loc[k-1,'n'] + stats.loc[k,'rate']*stats.loc[k,'n'])/(stats.loc[k-1,'n']+stats.loc[k,'n']), stats.loc[k-1,'n']+stats.loc[k,'n']]\n            stats = stats.drop(index=k).reset_index(drop=True)\n            edges.pop(k)\n        self.edges_[name] = np.array(edges)\n        return self\n\n    def transform_numeric(self, x, name):\n        edges = self.edges_[name]\n        return pd.cut(pd.Series(x), edges, include_lowest=True, labels=False).fillna(-1).astype(int)\n",
+    "usage_example": "binner = TargetRateBinner(max_bins=5).fit_numeric(X_train['f'], y_train, 'f'); X_train['f_bin'] = binner.transform_numeric(X_train['f'], 'f')",
+    "integration_notes": "Use during feature engineering after basic cleaning/imputation and before model training. For honest evaluation, learn bins inside cross-validation folds (fit binning on the training fold only, apply to validation fold). After selecting bin parameters, refit binning on full training data and transform both training and held-out/test data consistently; keep bin metadata for reproducibility and inference.",
+    "strategy_description": "Supervised discretization (feature binning/grouping) transforms a continuous or high-cardinality feature into a small set of ordinal bins chosen to maximize separation in the target rate between bins. It works by reducing noise and capturing non-linear, monotonic, or piecewise relationships between the feature and the class label, which often improves generalization for linear models and stabilizes estimates for sparse categories. To avoid target leakage, bin boundaries (or category groupings) must be learned only on training data (ideally within cross-validation folds) and then applied to validation/test data.",
+    "pseudocode": "1. Input: training table X_train, labels y_train, optional X_valid/X_test, list feature_cols to bin\n2. For each feature f in feature_cols:\n   a. If f is numeric:\n      i. Create initial candidate bins (e.g., quantiles or equal-width) -> bins_0\n      ii. For each bin in bins_0, compute target_rate = mean(y_train in bin) and support = count\n      iii. Merge adjacent bins iteratively to (1) enforce minimum support and/or (2) maximize target-rate separation while reducing variance:\n          - While any bin has support < min_bin_size: merge with nearest neighbor (adjacent numeric bin)\n          - Optionally: while number_of_bins > max_bins: merge the pair of adjacent bins with smallest target-rate difference\n      iv. Save final cutpoints (bin edges)\n   b. If f is categorical:\n      i. Compute per-category target_rate and support on training data\n      ii. Sort categories by target_rate\n      iii. Form groups by merging adjacent categories in this ordering until min_bin_size is met and max_bins is satisfied\n      iv. Save mapping category -> group_id; create fallback group for unseen/rare categories\n3. (Leakage-safe) If evaluating model performance:\n   a. For each fold in StratifiedKFold:\n      i. Learn binning on (X_tr, y_tr)\n      ii. Apply learned binning to X_va\n      iii. Train model on binned X_tr and score on binned X_va\n4. Transform full training and test sets using bin definitions learned from full training set\n5. Output: binned/ordinal features (and bin metadata for reproducibility)",
+    "key_parameters": {
+      "max_bins": "Maximum number of bins/groups per feature (typical 3–10). Smaller values reduce variance and overfitting; larger values may capture finer structure but can leak noise.",
+      "min_bin_size": "Minimum samples per bin/group (absolute count or fraction, e.g., 1–5% of training set). Prevents unstable target-rate estimates and overly sparse bins.",
+      "initial_binning": "How to create starting bins for numeric features: 'quantile' (robust to outliers; common) or 'uniform' (simple). Typical initial bins 10–50 before merging.",
+      "merge_criterion": "Rule to merge bins: smallest adjacent target-rate difference (common), chi-square/WOE merging, or monotonic constraint. Controls how aggressively bins are combined.",
+      "monotonic_constraint": "Whether to enforce monotonic target rate across ordered bins (None / 'increasing' / 'decreasing'). Useful when domain suggests monotonicity; reduces overfitting.",
+      "smoothing_strength": "Optional shrinkage of per-bin target rate toward global mean (e.g., Laplace/additive smoothing or empirical Bayes). Higher smoothing stabilizes small bins.",
+      "handle_missing": "Strategy for missing values: separate 'missing' bin, impute then bin, or treat as lowest/highest. Separate bin is often safest.",
+      "handle_unseen_categories": "For categorical grouping, map unseen categories at inference to 'other' bin or global-prior bin. Required for robustness."
+    },
+    "when_to_use": "Effective for tabular classification when (a) numeric features show non-linear or threshold effects, (b) categorical features have many rare levels, (c) you want more stable relationships between features and target, or (d) you are using models that benefit from ordinal/categorical simplification (logistic regression, linear SVM, Naive Bayes) and you need interpretability. Also useful when sample size is moderate and raw continuous features are noisy or heavy-tailed.",
+    "when_not_to_use": "Avoid or be cautious when (a) using strong tree-based models (GBDT/RandomForest) that already learn optimal splits—manual binning may be redundant or harmful, (b) dataset is very small (bins become unstable), (c) binning is done without leakage control (using target information across full data before validation), or (d) the relationship is smooth and linear—binning can lose information and reduce performance.",
+    "example_impact": "Not quantified in the source notebook (no before/after metric reported for binning). The notebook applies target-rate-driven binning for multiple features as part of feature engineering but does not provide an isolated numeric lift attributable to this step."
+  },
+  "source": {
+    "notebook_id": "855815",
+    "notebook_title": "Titanic, a step-by-step intro to Machine Learning",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/ydalat_titanic-a-step-by-step-intro-to-machine-learning/titanic-a-step-by-step-intro-to-machine-learning.ipynb",
+    "competition": "Titanic - Machine Learning from Disaster",
+    "medal": "gold",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:15:13.506809",
+  "version": "3.0"
+}

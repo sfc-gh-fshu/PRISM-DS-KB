@@ -1,0 +1,108 @@
+{
+  "id": "301e513bcd7df154",
+  "meta_tags": [
+    "gating",
+    "stacking_light",
+    "segment_aware_scoring"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Ranking",
+    "challenge": "Ensemble",
+    "solution_family": "Blending",
+    "path": "Tabular/Ranking/Ensemble/Blending"
+  },
+  "preview_card": {
+    "method_name": "Classifier-gated score adjustment (two-stage blending)",
+    "problem_type": "Mixed populations where an easy-to-detect subset has systematically different risk, causing a single model to under-separate extremes",
+    "applicability": "Useful when (1) there is an event/segment label correlated with tail risk, (2) the main model optimizes a ranking/regression objective, and (3) a lightweight classifier can reliably identify high-risk segment(s)",
+    "risk_warning": "Hard gating or fixed shifts can overfit CV if not tuned carefully; needs proper out-of-fold predictions for the gating model; may harm calibration even if ranking improves.",
+    "expected_improvement": "0.5-2% improvement in ranking metrics; occasionally larger when the segment is separable",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 3000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm",
+        "catboost",
+        "pytorch"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Train a segment/event classifier with CV to produce OOF probabilities; use those probabilities to gate, shift, or blend the main model’s score to better separate risk regions."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "concordance_index",
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "calibration"
+      ],
+      "trade_off_description": "May worsen probability calibration; consider isotonic/platt if calibrated probabilities are required.",
+      "expected_improvement": "0.005-0.02 absolute gain on ranking metrics when segmentation is meaningful"
+    },
+    "code_stages": [
+      "validation",
+      "post_processing",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "two_stage",
+      "blending",
+      "oof_safe"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.model_selection import StratifiedKFold\n\ndef two_stage_gate_shift(X, y_gate, fit_clf, fit_scorer, X_test, *,\n                         n_splits=5, threshold=0.5, shift=0.1, soft=True, seed=42):\n    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)\n    p_oof = np.zeros(len(X))\n    s_oof = np.zeros(len(X))\n    p_test = np.zeros(len(X_test))\n    s_test = np.zeros(len(X_test))\n\n    for tr, va in skf.split(X, y_gate):\n        clf = fit_clf(X[tr], y_gate[tr])\n        p_oof[va] = clf.predict_proba(X[va])[:, 1]\n        p_test += clf.predict_proba(X_test)[:, 1] / n_splits\n\n        scorer = fit_scorer(X[tr])  # scorer encapsulates its own target(s) if needed\n        s_oof[va] = scorer.predict(X[va])\n        s_test += scorer.predict(X_test) / n_splits\n\n    w_oof = p_oof if soft else (p_oof > threshold).astype(float)\n    w_test = p_test if soft else (p_test > threshold).astype(float)\n    return s_oof + shift * w_oof, s_test + shift * w_test\n",
+    "usage_example": "s_oof_adj, s_test_adj = two_stage_gate_shift(X, y_gate, fit_clf, fit_scorer, X_test, threshold=0.5, shift=0.1, soft=True)",
+    "integration_notes": "Fits in validation → ensemble/blending → post-processing. First obtain OOF predictions for both auxiliary classifier and main scorer; then tune a simple gating/shift rule on OOF to optimize the final metric; finally apply the same rule to averaged test predictions.",
+    "strategy_description": "Train two models in sequence: (1) an auxiliary classifier that predicts whether a special condition holds (e.g., “event likely” vs “not”), and (2) a main model that outputs a continuous risk score. At inference time, use the classifier output as a gate or bias to shift the downstream risk score (e.g., add a small offset or apply different calibrations), increasing separation where the classifier indicates higher-risk cases. This works because the auxiliary model captures a coarse but strong signal that can correct systematic under/over-scoring in the continuous model, effectively acting as a lightweight blending step.",
+    "pseudocode": "1. Split features/targets:\n   - X: tabular features\n   - y_cont: continuous target (risk/time/score)\n   - y_gate: binary target for gating (event/flag) or derived label\n\n2. Choose CV scheme (K folds), ensuring y_gate stratification if imbalanced.\n\n3. Train auxiliary classifier with out-of-fold (OOF) predictions:\n   For each fold k:\n     a. Fit clf on (X_train_k, y_gate_train_k)\n     b. Predict probabilities on X_valid_k -> p_gate_oof[valid_idx]\n     c. Predict probabilities on X_test -> p_gate_test_k\n   Aggregate test probabilities: p_gate_test = mean_k(p_gate_test_k)\n\n4. Train main continuous scorer with OOF predictions:\n   For each fold k:\n     a. Fit reg/ranker on (X_train_k, y_cont_train_k) using task-appropriate loss\n     b. Predict on X_valid_k -> s_oof[valid_idx]\n     c. Predict on X_test -> s_test_k\n   Aggregate test scores: s_test = mean_k(s_test_k)\n\n5. Post-process: apply classifier-driven gating/bias to the continuous score:\n   - Convert probabilities to mask m = (p_gate > threshold) or use soft weight w = p_gate\n   - Adjust score:\n       s_adj = s + shift * m            (hard gate)\n       or\n       s_adj = s + shift * w            (soft gate)\n       or\n       s_adj = s*(1+alpha*w) + beta*w   (affine blend)\n\n6. Tune threshold/shift (and alpha/beta if used) using OOF to maximize the final metric.\n\n7. Use s_adj_test for submission/inference; use s_adj_oof for honest validation.",
+    "key_parameters": {
+      "aux_model_type": "Auxiliary classifier family (e.g., gradient-boosted trees, linear model). Prefer fast, well-regularized models; trees often work well on tabular.",
+      "main_model_type": "Continuous scorer family (regression/ranking/survival model). Should produce a monotonic risk score suitable for the target metric.",
+      "cv_folds": "Number of folds for OOF blending. Typical 5–10; more folds reduces variance but increases cost.",
+      "stratify_key": "Label used to stratify folds (usually y_gate; optionally a composite of important groups). Helps stability under imbalance.",
+      "p_gate_threshold": "Probability cutoff for hard gating. Typical 0.3–0.7; tune on OOF for the end metric.",
+      "shift": "Additive offset applied when gate is active (hard/soft). Small relative to score scale; tune via OOF (e.g., grid search).",
+      "soft_vs_hard_gate": "Hard uses boolean mask; soft uses probability as weight. Soft is smoother and often more robust.",
+      "calibration": "Optional probability calibration for p_gate (Platt/isotonic) when probabilities are miscalibrated; can improve thresholding.",
+      "leakage_control": "Use only OOF predictions for tuning; never fit gate/main on full data before choosing threshold/shift."
+    },
+    "when_to_use": "Use when (a) the final target is a continuous risk/score but there is an additional binary concept that is easier to learn (event occurrence, eligibility, presence/absence of outcome), (b) the continuous model shows systematic under/over-separation for certain subpopulations, (c) there is censoring/heterogeneity where a classifier can capture “observability” or “event-likeliness,” or (d) you want a simple, controllable blending step that improves ranking without retraining the main model.",
+    "when_not_to_use": "Avoid when the auxiliary label is extremely noisy or unavailable (no meaningful gating signal), when the main model is already perfectly calibrated and well-separated (shift can hurt), when score scale is arbitrary/unstable across folds (additive shift becomes inconsistent), or when strict monotonicity/fairness constraints prohibit post-hoc group-dependent score modifications unless explicitly validated.",
+    "example_impact": "Improved CV metric from the base pairwise-ranking NN to the gated/shifted version (after adding a small classifier-driven offset). Exact numeric delta not provided in the notebook text; it reports a better CV after the mask/shift step."
+  },
+  "source": {
+    "notebook_id": "76802645",
+    "notebook_title": "Event-masked PRL-NN",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/albansteff_event-masked-prl-nn/event-masked-prl-nn.ipynb",
+    "competition": "CIBMTR - Equity in post-HCT Survival Predictions",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:16:14.132084",
+  "version": "3.0"
+}

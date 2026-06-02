@@ -1,0 +1,118 @@
+{
+  "id": "4d2087030e2e9a29",
+  "meta_tags": [
+    "causal_mask",
+    "teacher_forcing",
+    "structured_prediction"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Classification",
+    "challenge": "High_Dimensionality",
+    "solution_family": "Neural_Network",
+    "path": "Multimodal/Classification/High_Dimensionality/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Seq2Seq Transformer with causal decoder + padding-aware loss",
+    "problem_type": "Mapping variable-length input sequences to variable-length discrete token sequences (structured prediction) where padding is required",
+    "applicability": "Best when outputs are naturally sequential (token strings, action steps, event labels over time) and the model must learn alignment between input timesteps and output tokens; works with high-dimensional temporal embeddings",
+    "risk_warning": "Greedy decoding can underperform beam search; Transformers can overfit on small data; careful max-length choices and regularization are needed to avoid wasted compute and exposure bias",
+    "expected_improvement": "Often 5-20% relative improvement vs. non-autoregressive baselines on structured prediction tasks (highly task-dependent)",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 5000,
+      "max_features": 200000,
+      "min_features": 32,
+      "requires_gpu": true,
+      "estimated_time_factor": 2.5,
+      "compatible_models": [
+        "transformers"
+      ],
+      "incompatible_models": [
+        "standard_multiclass_classifier_without_autoregressive_head"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Use an encoder to embed the input sequence and an autoregressive decoder with causal attention to generate output tokens; apply teacher forcing during training and exclude padding tokens from the loss via masking."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Autoregressive decoding increases inference time; greedy decoding may reduce accuracy compared to beam search",
+      "expected_improvement": "Improves sequence-level correctness and alignment; biggest gains when outputs depend on long context"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop",
+      "post_processing",
+      "inference"
+    ],
+    "quick_tags": [
+      "seq2seq",
+      "autoregressive",
+      "padding_mask"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "tensorflow",
+      "tensorflow-addons",
+      "numpy"
+    ],
+    "code_snippet": "import tensorflow as tf\n\nclass Seq2SeqTransformer(tf.keras.Model):\n    def __init__(self, vocab_size, pad_id, d_model=256, n_heads=4):\n        super().__init__()\n        self.pad_id = pad_id\n        self.src_proj = tf.keras.layers.Dense(d_model)\n        self.tok_emb = tf.keras.layers.Embedding(vocab_size, d_model)\n        self.enc_att = tf.keras.layers.MultiHeadAttention(n_heads, d_model//n_heads)\n        self.dec_self = tf.keras.layers.MultiHeadAttention(n_heads, d_model//n_heads)\n        self.dec_cross = tf.keras.layers.MultiHeadAttention(n_heads, d_model//n_heads)\n        self.ffn = tf.keras.Sequential([tf.keras.layers.Dense(4*d_model, activation='relu'),\n                                        tf.keras.layers.Dense(d_model)])\n        self.cls = tf.keras.layers.Dense(vocab_size)\n\n    def call(self, src, tgt_in):\n        src = self.src_proj(src)\n        enc = self.enc_att(src, src)\n        tgt = self.tok_emb(tgt_in)\n        L = tf.shape(tgt_in)[1]\n        causal = tf.linalg.band_part(tf.ones((L, L), tf.bool), -1, 0)[None, ...]\n        x = self.dec_self(tgt, tgt, attention_mask=causal)\n        x = self.dec_cross(x, enc)\n        x = self.ffn(x)\n        return self.cls(x)\n\ndef masked_xent(logits, tgt_out, pad_id):\n    loss = tf.keras.losses.sparse_categorical_crossentropy(tgt_out, logits, from_logits=True)\n    mask = tf.cast(tf.not_equal(tgt_out, pad_id), loss.dtype)\n    return tf.reduce_sum(loss * mask) / (tf.reduce_sum(mask) + 1e-9)\n",
+    "usage_example": "loss = masked_xent(model(src_batch, tgt_batch[:, :-1]), tgt_batch[:, 1:], pad_id)",
+    "integration_notes": "Model definition comes after sequence preprocessing/tokenization and padding decisions. The training loop uses teacher forcing by shifting targets to create decoder inputs/labels, and must apply a PAD mask in the loss. Post-processing/inference adds autoregressive decoding (greedy or beam), then strips BOS/EOS and converts token ids back to text/labels.",
+    "strategy_description": "Train an encoder–decoder Transformer to map an input sequence (e.g., time-series, audio frames, video landmarks, sensor streams) to an output token sequence (sequence-to-sequence classification). The encoder produces contextual representations of the full input, while the decoder autoregressively predicts the next token using causal self-attention and cross-attention to the encoder. Teacher forcing (feeding ground-truth previous tokens during training) stabilizes optimization, and masking padded target tokens in the loss prevents variable-length batching from biasing gradients.",
+    "pseudocode": "1. Define special tokens and vocabulary\n   a. Choose PAD, BOS (start), EOS (end) token ids and a vocab_size\n2. Build data pipeline for seq2seq\n   a. For each example: input_seq (T_in x D), target_tokens (T_out)\n   b. Preprocess input_seq: normalize, handle missing values, resample/pad/truncate to max_input_len\n   c. Build target sequence:\n      - target = [BOS] + target_tokens + [EOS]\n      - pad to max_target_len with PAD\n3. Define model\n   a. Input embedding for source: linear/conv projection + positional encoding\n   b. Token embedding for target: embedding + positional encoding\n   c. Encoder: N encoder blocks (self-attention + FFN + residual + layernorm)\n   d. Decoder: M decoder blocks with:\n      - causal self-attention mask (prevent attending to future positions)\n      - cross-attention over encoder outputs\n      - FFN + residual + layernorm\n   e. Final classifier: per-timestep linear layer -> vocab logits\n4. Training with teacher forcing\n   a. dec_input  = target[:, :-1]\n   b. dec_target = target[:, 1:]\n   c. logits = model(source=input_seq, target=dec_input)\n   d. Compute per-token cross-entropy loss\n   e. Create loss_mask = (dec_target != PAD)\n   f. Apply mask via sample weights or manual masking; reduce over non-pad tokens\n   g. Backprop + optimizer step; optionally use LR schedule and weight decay\n5. Inference (greedy decoding)\n   a. Encode source once\n   b. Initialize generated = [BOS]\n   c. For t in 1..max_decode_len:\n      - logits_t = decoder(encoder_out, generated)\n      - next_id = argmax(logits_t[:, -1])\n      - append next_id\n      - stop early if EOS generated\n   d. Post-process: remove BOS, truncate at EOS, map ids -> tokens/labels\n6. Evaluation\n   a. Compare decoded sequences to references with task-appropriate metric (edit distance / exact match / token accuracy)\n   b. Ensure padding does not affect metrics",
+    "key_parameters": {
+      "max_input_len": "Maximum input sequence length after padding/truncation/resampling. Pick based on coverage of input lengths (e.g., 90–99th percentile) and compute budget.",
+      "max_target_len": "Maximum target token length including BOS/EOS. Choose to cover most targets; too small truncates labels, too large wastes compute.",
+      "vocab_size": "Number of output classes/tokens including special tokens (PAD/BOS/EOS).",
+      "d_model_enc": "Encoder hidden size (e.g., 256–768). Larger improves capacity but increases memory/latency.",
+      "d_model_dec": "Decoder hidden size (often same as encoder; e.g., 256–768).",
+      "num_encoder_layers": "Depth of encoder (e.g., 2–8). More layers help with complex inputs.",
+      "num_decoder_layers": "Depth of decoder (e.g., 1–4). Increase for longer/complex output dependencies.",
+      "num_heads": "Attention heads (e.g., 4–12). Must divide d_model; more heads can help but increases overhead.",
+      "ffn_dim": "Feed-forward expansion (commonly 2–4x d_model).",
+      "dropout": "Regularization for attention/FFN/embeddings (e.g., 0.1–0.5 depending on data size).",
+      "label_smoothing": "Softens targets to improve generalization (e.g., 0.0–0.2; higher if noisy labels).",
+      "teacher_forcing": "Use ground-truth shifted tokens as decoder input during training (typically always-on; alternatives: scheduled sampling).",
+      "causal_mask": "Boolean lower-triangular mask in decoder self-attention to prevent leakage from future tokens.",
+      "pad_loss_masking": "Mask padded positions in loss; required for variable-length targets.",
+      "optimizer": "Adam/AdamW/RAdam (learning-rate sensitive). Start with lr 1e-4 to 3e-3 depending on batch size/model size.",
+      "lr_schedule": "Warmup + cosine decay is common; warmup 5–15% of total steps.",
+      "weight_decay": "L2 regularization via AdamW-style decay (e.g., 0.01–0.1; often tied proportionally to LR).",
+      "decode_strategy": "Greedy (fast) vs beam search (better quality; beam size 2–10).",
+      "max_decode_len": "Upper bound for autoregressive decoding (often max_target_len or slightly smaller)."
+    },
+    "when_to_use": "Use when inputs are sequential/temporal and outputs are variable-length token sequences (transcription, translation, action-to-command, time-series-to-label-sequence). Works well when long-range dependencies matter and you can batch variable-length examples with padding. Particularly effective when you need a single model to align input frames to output tokens without explicit alignment labels (attention learns soft alignment).",
+    "when_not_to_use": "Avoid when the output is a single fixed label (use an encoder-only classifier), when data is extremely small (high overfitting risk), or when latency/compute constraints prohibit autoregressive decoding. Also avoid if outputs are not naturally tokenizable or if you require strict monotonic alignment and attention is unstable (then consider CTC/RNN-T/monotonic attention).",
+    "example_impact": "Not reported in the source notebook (no baseline-to-improved metric delta provided)."
+  },
+  "source": {
+    "notebook_id": "39056322",
+    "notebook_title": "aslfr-transformer",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/irohith_aslfr-transformer/aslfr-transformer.ipynb",
+    "competition": "Google - American Sign Language Fingerspelling Recognition",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "High_Dimensionality",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:08:03.963954",
+  "version": "3.0"
+}

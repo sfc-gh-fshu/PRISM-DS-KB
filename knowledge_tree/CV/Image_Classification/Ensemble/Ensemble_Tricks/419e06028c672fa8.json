@@ -1,0 +1,109 @@
+{
+  "id": "419e06028c672fa8",
+  "meta_tags": [
+    "tta",
+    "checkpoint_ensemble",
+    "probability_averaging"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Ensemble",
+    "solution_family": "Ensemble_Tricks",
+    "path": "CV/Image_Classification/Ensemble/Ensemble_Tricks"
+  },
+  "preview_card": {
+    "method_name": "TTA + multi-epoch checkpoint ensembling",
+    "problem_type": "Prediction variance and overconfident errors in image classifiers due to sensitivity to small transformations and training noise",
+    "applicability": "Works well for CV tasks where label is invariant to flips/crops/color jitter (or can be made approximately invariant). Especially helpful when you already have a strong single model and want incremental gains without architectural changes.",
+    "risk_warning": "Choose only label-preserving transforms; otherwise TTA can hurt. Multiplies inference cost by (#TTA * #checkpoints). Gains diminish if model is already highly invariant or test distribution differs from training augments.",
+    "expected_improvement": "Commonly 0.2-1.5% absolute accuracy or meaningful logloss reduction; can be larger on small/noisy datasets",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 3.0,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Average predicted probabilities across multiple stochastic test-time transforms and/or multiple checkpoints near convergence to reduce variance and improve calibration."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "logloss",
+        "accuracy"
+      ],
+      "secondary_metrics": [
+        "f1"
+      ],
+      "trade_off_metrics": [
+        "inference_latency"
+      ],
+      "trade_off_description": "Inference time increases linearly with the number of TTA samples and checkpoints.",
+      "expected_improvement": "Typical logloss reduction of 1-5% relative (task dependent)"
+    },
+    "code_stages": [
+      "inference",
+      "ensemble",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "high_ROI",
+      "inference_cost",
+      "easy_to_add"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "torchvision (optional)",
+      "albumentations (optional, for augmentations)",
+      "tqdm (optional)"
+    ],
+    "code_snippet": "def predict_tta_checkpoint_ensemble(model_ctor, checkpoint_paths, dataloader_ctor, device,\n                                  tta_steps=4, ckpt_weights=None):\n    import numpy as np\n    import torch\n    if ckpt_weights is None:\n        ckpt_weights = [1.0] * len(checkpoint_paths)\n    total_w = float(sum(ckpt_weights))\n\n    P = None\n    for path, w in zip(checkpoint_paths, ckpt_weights):\n        model = model_ctor().to(device)\n        model.load_state_dict(torch.load(path, map_location=device))\n        model.eval()\n        with torch.no_grad():\n            for _ in range(tta_steps):\n                loader = dataloader_ctor()  # should apply stochastic infer-time aug\n                preds = []\n                for x in loader:\n                    x = x.to(device)\n                    logits = model(x)\n                    prob = torch.softmax(logits, dim=1)\n                    preds.append(prob.cpu().numpy())\n                probs = np.concatenate(preds, axis=0)\n                if P is None:\n                    P = (w / total_w) * (1.0 / tta_steps) * probs\n                else:\n                    P += (w / total_w) * (1.0 / tta_steps) * probs\n    return P",
+    "usage_example": "probs = predict_tta_checkpoint_ensemble(make_model, ckpt_list, make_infer_loader, device, tta_steps=5)",
+    "integration_notes": "Use after model training and checkpoint selection. Fits in the inference/ensemble stage: (1) load checkpoint(s) → (2) run multiple augmented inference passes (TTA) → (3) average probabilities across TTA and checkpoints → (4) post-process to final labels and export. If doing cross-validation, you can extend the same approach by including one checkpoint per fold in the checkpoint list.",
+    "strategy_description": "Test-time augmentation (TTA) improves prediction robustness by running inference multiple times on different augmented views of each input and averaging the resulting probabilities, reducing sensitivity to viewpoint/lighting/cropping noise. Checkpoint averaging (a lightweight ensemble across multiple saved model states) further stabilizes outputs by combining models from different epochs (or folds) to reduce variance and mitigate overfitting to any single checkpoint. Together, they act as an efficient ensemble that often boosts accuracy/log-loss without retraining new models.",
+    "pseudocode": "1. Train a model and save multiple checkpoints (e.g., best epochs, last N epochs, or best-per-fold).\n2. Define an inference-time augmentation pipeline A_infer that applies mild, label-preserving transforms (e.g., flips, crops, resize, color jitter) and normalization.\n3. For each checkpoint c in selected_checkpoints:\n   a. Load model weights from checkpoint c.\n   b. For t in 1..TTA_steps:\n      i. Create a dataset/dataloader that applies A_infer stochastically per sample.\n      ii. Run model in eval mode with no gradients.\n      iii. Convert logits -> probabilities (softmax for multiclass, sigmoid for multilabel).\n      iv. Accumulate weighted probabilities: P += checkpoint_weight[c] * (1/TTA_steps) * probs\n4. Normalize by total checkpoint weights if not already normalized.\n5. (Optional) Calibrate or post-process probabilities (e.g., temperature scaling) if needed.\n6. Convert final probabilities to predictions (argmax for multiclass; thresholds for multilabel) and export.",
+    "key_parameters": {
+      "tta_steps": "Number of stochastic augmented forward passes per checkpoint. Typical: 2–10 (diminishing returns after ~8; increase only if compute allows).",
+      "inference_augmentations": "Augmentations used at inference; must be label-preserving and mild. Common: horizontal/vertical flip, resize+center/random crop, small rotate/scale, light color jitter; avoid heavy cutout/mixup-like transforms at inference.",
+      "selected_checkpoints": "Which saved states to ensemble. Common: best K by validation metric, last K epochs, or one per fold. Typical K: 3–10.",
+      "checkpoint_weights": "Relative contribution per checkpoint (uniform is a strong default). Use validation-based weights if metrics differ meaningfully.",
+      "probability_aggregation": "How to combine outputs: mean of probabilities is standard; alternatively mean of logits then softmax (can be slightly sharper). Recommended: mean probabilities for stability.",
+      "batch_size": "Inference batch size; maximize for throughput but ensure deterministic memory usage.",
+      "mixed_precision": "Enable AMP/autocast for faster inference on GPUs; verify numerical stability for softmax/sigmoid.",
+      "random_seed_control": "Whether to fix randomness for reproducibility; for TTA you often allow randomness but keep it controlled across runs if needed."
+    },
+    "when_to_use": "Effective for image classification (and many vision tasks) when the model is somewhat sensitive to viewpoint/crop/illumination, when there is moderate label noise, or when validation metrics fluctuate across epochs. Especially helpful with limited data, strong augmentations during training, or when you already have multiple good checkpoints/folds and want a low-effort performance gain at inference time.",
+    "when_not_to_use": "Avoid if inference latency/compute is strict (mobile/real-time), or if augmentations are not label-preserving for the task (e.g., flips change meaning in some medical/handedness/scene-text settings). Gains may be minimal when the model is already highly invariant, when test distribution is very clean/consistent, or when only a single clearly superior checkpoint exists and others are noticeably worse.",
+    "example_impact": "Not quantified in the source notebook; it reports validation log-loss and accuracy after applying TTA + checkpoint averaging but does not provide a before/after baseline in the text."
+  },
+  "source": {
+    "notebook_id": "12991733",
+    "notebook_title": "Pytorch Efficientnet Baseline [Inference] TTA",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/khyeh0719_pytorch-efficientnet-baseline-inference-tta/pytorch-efficientnet-baseline-inference-tta.ipynb",
+    "competition": "Cassava Leaf Disease Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:57:30.691744",
+  "version": "3.0"
+}

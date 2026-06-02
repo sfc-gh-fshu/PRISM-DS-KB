@@ -1,0 +1,108 @@
+{
+  "id": "b141de8c781424e1",
+  "meta_tags": [
+    "lr_schedule",
+    "warmup",
+    "cosine_decay",
+    "mixed_precision"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Hyperparameter_Tuning",
+    "solution_family": "Neural_Network",
+    "path": "CV/Image_Classification/Hyperparameter_Tuning/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Warmup-to-cosine LR scheduling (optionally with AMP)",
+    "problem_type": "Fine-tuning pretrained deep nets where early training is unstable and generalization is sensitive to LR dynamics",
+    "applicability": "Works well for pretrained CNN/Transformer fine-tuning, especially with larger batch sizes or when training for a fixed small number of epochs; warmup prevents divergence while cosine decay improves end-of-training generalization",
+    "risk_warning": "Warmup length and peak LR are sensitive; too aggressive multiplier can overfit or destabilize; AMP can introduce NaNs if loss scaling/ops are unstable",
+    "expected_improvement": "0.5-2% AUC improvement (or faster convergence to same score)",
+    "conditions": {
+      "max_samples": 100000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.0,
+      "compatible_models": [
+        "pytorch_cnn",
+        "vit",
+        "efficientnet"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a short linear warmup to a peak LR, then cosine anneal; optionally enable AMP to fit larger batches / higher resolution within memory limits."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc"
+      ],
+      "secondary_metrics": [
+        "logloss"
+      ],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "Requires tuning warmup duration/peak LR; AMP reduces memory but can add debugging overhead.",
+      "expected_improvement": "More stable training and modest AUC gains; often reduces run-to-run variance"
+    },
+    "code_stages": [
+      "training_loop",
+      "hyperparameter_tuning"
+    ],
+    "quick_tags": [
+      "stability",
+      "efficient_training",
+      "pretrained_finetune"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "torchvision",
+      "numpy"
+    ],
+    "code_snippet": "import math\nimport torch\n\nclass WarmupThenCosine(torch.optim.lr_scheduler._LRScheduler):\n    def __init__(self, optimizer, warmup_steps, total_steps, warmup_mult=10.0, min_lr=0.0, last_epoch=-1):\n        self.warmup_steps = warmup_steps\n        self.total_steps = total_steps\n        self.warmup_mult = warmup_mult\n        self.min_lr = min_lr\n        super().__init__(optimizer, last_epoch)\n\n    def get_lr(self):\n        step = self.last_epoch + 1\n        base_lrs = self.base_lrs\n        if step <= self.warmup_steps and self.warmup_steps > 0:\n            scale = 1.0 + (self.warmup_mult - 1.0) * (step / self.warmup_steps)\n            return [lr * scale for lr in base_lrs]\n        t = (step - self.warmup_steps) / max(1, (self.total_steps - self.warmup_steps))\n        cos = 0.5 * (1.0 + math.cos(math.pi * min(1.0, t)))\n        return [self.min_lr + (lr * self.warmup_mult - self.min_lr) * cos for lr in base_lrs]\n\ndef train_one_epoch(model, loader, optimizer, scaler, use_amp=True):\n    model.train()\n    for x, y in loader:\n        optimizer.zero_grad(set_to_none=True)\n        with torch.autocast(device_type='cuda', enabled=use_amp):\n            loss = torch.nn.functional.cross_entropy(model(x), y)\n        if use_amp:\n            scaler.scale(loss).backward(); scaler.step(optimizer); scaler.update()\n        else:\n            loss.backward(); optimizer.step()\n",
+    "usage_example": "scheduler = WarmupThenCosine(optimizer, warmup_steps=1000, total_steps=20000, warmup_mult=10.0, min_lr=1e-7)",
+    "integration_notes": "Integrate in the training_loop after creating the optimizer and before epoch/step iterations. Call scheduler.step() once per optimizer update (recommended) or once per epoch (coarser) consistently with how warmup_steps/total_steps are defined. Mixed precision wraps the forward+loss in autocast and uses GradScaler for backward/step; it pairs naturally with the LR schedule and enables larger batch sizes for hyperparameter_tuning (batch size, warmup length, peak LR).",
+    "strategy_description": "Use a learning-rate schedule that ramps up (warmup) at the start of fine-tuning and then decays smoothly with a cosine schedule, while training with mixed precision to reduce memory and speed up compute. Warmup prevents unstable updates when unfreezing or starting from pretrained weights (especially with large batches), and cosine decay improves convergence by gradually reducing step size without abrupt drops. Mixed precision enables larger effective batch sizes (or higher resolution) and often improves throughput with minimal accuracy loss when paired with gradient scaling.",
+    "pseudocode": "1. Initialize model with pretrained backbone; optionally freeze backbone for a few epochs.\n2. Create optimizer with a small base learning rate.\n3. Define LR schedulers:\n   a. warmup_scheduler: linearly increase LR from base_lr to base_lr * warmup_multiplier over warmup_epochs\n   b. cosine_scheduler: cosine anneal LR from base_lr * warmup_multiplier to min_lr over cosine_epochs\n   c. combined_scheduler: warmup_scheduler followed by cosine_scheduler\n4. Enable mixed precision training:\n   a. Create GradScaler\n5. For epoch in 1..num_epochs:\n   a. scheduler.step(epoch)\n   b. model.train()\n   c. For batch in train_loader:\n      i. optimizer.zero_grad(set_to_none=True)\n      ii. with autocast(enabled=use_amp):\n            logits = model(inputs)\n            loss = criterion(logits, targets)\n      iii. if use_amp:\n             scaler.scale(loss).backward()\n             scaler.step(optimizer)\n             scaler.update()\n           else:\n             loss.backward()\n             optimizer.step()\n   d. model.eval(); compute validation metrics\n   e. Save checkpoint if metric improves\n6. (Optional) Increase batch size or input resolution once AMP is stable; tune warmup_epochs and warmup_multiplier if training is unstable.",
+    "key_parameters": {
+      "base_lr": "Initial learning rate before warmup; commonly 1e-5 to 3e-4 for fine-tuning pretrained CNN/ViT. If increasing batch size, consider linear scaling (lr ∝ batch_size) but keep base_lr conservative for fine-tuning.",
+      "warmup_epochs": "Number of epochs (or steps) to ramp LR up; typically 0.5–3 epochs (or 500–5000 steps) depending on dataset size and batch size.",
+      "warmup_multiplier": "Peak LR factor relative to base_lr after warmup; commonly 3–20. Higher can speed training but risks divergence; tune upward until instability appears.",
+      "cosine_epochs": "Duration of cosine annealing after warmup; usually the remaining training epochs. Longer schedules work well for fine-tuning.",
+      "min_lr": "Final LR floor for cosine schedule; often 0, base_lr/100, or 1e-7 to 1e-6. Non-zero can help avoid stalling late.",
+      "use_amp": "Enable mixed precision (FP16/bfloat16 autocast + gradient scaling). Usually True on modern GPUs; disable for numerical debugging.",
+      "grad_clip_norm": "Optional gradient clipping (e.g., 0.5–5.0) to improve stability with large batches and AMP.",
+      "optimizer_type": "Adam/AdamW commonly used for fine-tuning; SGD can also work. AdamW typical for transformers; Adam often used for CNN fine-tuning.",
+      "batch_size": "Larger batch sizes benefit most from warmup and AMP; tune with available GPU memory."
+    },
+    "when_to_use": "When fine-tuning pretrained neural networks for image classification (or similar deep CV tasks), especially with larger batch sizes, higher input resolutions, or when training becomes unstable early (loss spikes/divergence). Also effective when you need faster training or reduced memory usage, and when you want a smooth LR decay without manual step drops.",
+    "when_not_to_use": "Avoid (or simplify) when training is very short (e.g., only a few hundred steps) where warmup+cosine adds overhead, when your framework/hardware does not support reliable mixed precision, or when the model/loss is extremely sensitive to FP16 underflow/overflow and cannot be stabilized with gradient scaling (rare, but can happen with some custom ops). If you already use an adaptive schedule proven stable (e.g., OneCycle) and AMP is not needed, gains may be marginal.",
+    "example_impact": "Not quantified numerically in the notebook; the approach is presented as a key stabilizing component of the winning training pipeline (warmup + cosine scheduler, optionally with Apex AMP) enabling efficient fine-tuning and larger batch sizes."
+  },
+  "source": {
+    "notebook_id": "11252594",
+    "notebook_title": "1st Place Soluiton Code (small ver.)",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/haqishen_1st-place-soluiton-code-small-ver/1st-place-soluiton-code-small-ver.ipynb",
+    "competition": "SIIM-ISIC Melanoma Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Hyperparameter_Tuning",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:04:39.302808",
+  "version": "3.0"
+}

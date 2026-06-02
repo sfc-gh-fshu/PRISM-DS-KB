@@ -1,0 +1,107 @@
+{
+  "id": "885710990722b257",
+  "meta_tags": [
+    "windowing",
+    "multi_scale_features",
+    "time_series_to_tabular"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Regression",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Aggregation",
+    "path": "Time_Series/Regression/Feature_Engineering/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Windowed aggregation (multi-scale) for time-series-to-tabular modeling",
+    "problem_type": "Continuous high-frequency time-series where the target is defined per interval/window rather than per timestep",
+    "applicability": "Works well when you can assume local stationarity within windows and when train/test share the same window length; especially effective for large-scale sensor signals where summary statistics capture condition/state.",
+    "risk_warning": "Choice of window size and leakage-safe target alignment are critical; too many aggregates can create redundant/noisy features and slow feature computation; naive random CV can overestimate if adjacent windows are correlated.",
+    "expected_improvement": "5-30% MAE/RMSE improvement versus using raw samples with simple models (highly task-dependent)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 200,
+      "max_features": 5000,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.5,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Use fixed-size windows and compute robust summary stats (mean/std/quantiles/extremes), plus the same stats on sub-windows (e.g., first/last portions) and rolling-window summaries to capture within-window dynamics."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "mae",
+        "rmse"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "inference_time"
+      ],
+      "trade_off_description": "More features increase compute time for feature generation and may raise inference latency.",
+      "expected_improvement": "Often 5-20% improvement in MAE for sensor regression when temporal dynamics are captured by aggregates"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "interpretable",
+      "strong_baseline"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scipy",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.linear_model import LinearRegression\n\ndef _slope(x):\n    idx = np.arange(len(x)).reshape(-1, 1)\n    return LinearRegression().fit(idx, x).coef_[0]\n\ndef extract_window_features(window, roll_sizes=(10, 100, 1000), q=(0.01, 0.05, 0.95, 0.99)):\n    x = pd.Series(np.asarray(window))\n    feats = {\n        'mean': x.mean(), 'std': x.std(), 'min': x.min(), 'max': x.max(),\n        'median': x.median(), 'skew': x.skew(), 'kurt': x.kurtosis(),\n        'abs_mean': x.abs().mean(), 'abs_std': x.abs().std(),\n        'trend': _slope(x.values), 'abs_trend': _slope(x.abs().values),\n        'mean_diff': np.mean(np.diff(x.values)) if len(x) > 1 else 0.0,\n    }\n    for qq in q:\n        feats[f'q_{qq}'] = x.quantile(qq)\n        feats[f'abs_q_{qq}'] = x.abs().quantile(qq)\n    z = np.fft.fft(x.values)\n    feats.update({'fft_r_mean': np.real(z).mean(), 'fft_i_mean': np.imag(z).mean()})\n    for w in roll_sizes:\n        rmean = x.rolling(w).mean().dropna()\n        rstd = x.rolling(w).std().dropna()\n        feats[f'rmean_{w}_mean'] = rmean.mean() if len(rmean) else np.nan\n        feats[f'rstd_{w}_mean'] = rstd.mean() if len(rstd) else np.nan\n    return feats\n\ndef featurize_series(long_series, window_length, stride=None):\n    stride = window_length if stride is None else stride\n    X = []\n    for start in range(0, len(long_series) - window_length + 1, stride):\n        X.append(extract_window_features(long_series[start:start+window_length]))\n    return pd.DataFrame(X).replace([np.inf, -np.inf], np.nan).fillna(0.0)\n",
+    "usage_example": "X_tabular = featurize_series(long_series, window_length=WINDOW_LEN, stride=WINDOW_LEN)",
+    "integration_notes": "Use in data_preprocessing/feature_engineering: after loading raw time-series and before model training. If doing cross-validation, build windows first, then split by window index (or by original time blocks) to prevent leakage. Apply identical feature extraction and preprocessing (imputation/scaling) to both training and inference windows; fit scalers/normalizers only on training folds.",
+    "strategy_description": "Split a long continuous time-series into fixed-length windows and summarize each window with a rich set of statistical aggregates computed at multiple time scales (full-window, sub-window tails, rolling windows, and frequency-domain transforms). This converts sequence prediction into standard tabular regression/classification, enabling strong tree/linear models while retaining information about distribution, dynamics, and spectral content. Multi-scale aggregation works because many targets depend on local state and recent history patterns that are well captured by summary statistics over several horizons.",
+    "pseudocode": "1. Choose a fixed window_length that matches the inference-time segment size (or the desired prediction horizon).\n2. Define a feature_extractor(window) that returns a dict of aggregates:\n   a. Full-window stats: mean, std, min, max, median, skew, kurtosis, MAD, IQR, trimmed_mean, quantiles (low/high).\n   b. Absolute-value stats: abs_mean, abs_std, abs_quantiles, abs_max.\n   c. Trend/slope: linear regression slope of (index -> value), optionally on abs(value).\n   d. Change features: mean(diff), ratio-based change rate with safe division.\n   e. Tail/head subwindows: repeat key stats on first_k and last_k samples for several k values.\n   f. Rolling aggregates at multiple scales: for each roll_size in R:\n        - compute rolling mean and rolling std series\n        - summarize each rolling series with mean/std/min/max/quantiles and change measures.\n   g. Frequency-domain: FFT(window) then summarize real/imag parts (mean/std/min/max), optionally on selected frequency ranges.\n   h. Optional signal processing transforms: envelope-based stats (e.g., analytic signal magnitude), windowed smoothing (e.g., Hann convolution), energy ratios (e.g., STA/LTA).\n3. For training data:\n   a. Partition the long series into non-overlapping (or optionally overlapping) windows.\n   b. For each window i:\n        - X_features[i] = feature_extractor(window_i)\n        - y_target[i] = target aligned to window end (or appropriate label for that window).\n4. For inference data:\n   a. For each provided window/segment j:\n        - X_test_features[j] = feature_extractor(window_j)\n5. Optional preprocessing:\n   a. Impute missing/inf values from rolling ops and safe-divisions.\n   b. Scale features (recommended for linear/SVM; optional for trees).\n6. Train a tabular model (e.g., gradient boosted trees) using K-fold CV; fit on X_features and y_target.\n7. Predict on X_test_features and aggregate across folds if using CV ensembling.",
+    "key_parameters": {
+      "window_length": "Number of time steps per segment. Should match test-time segment length or prediction horizon; common choices: 10^4–10^6 depending on sampling rate and signal stationarity.",
+      "stride": "Step between consecutive windows. Use stride=window_length for non-overlapping (faster, less correlated) or smaller stride for overlapping (more samples, higher leakage risk); typical: window_length down to window_length/10.",
+      "subwindow_sizes": "List of prefix/suffix lengths for head/tail features capturing recent behavior; pick fractions of window_length (e.g., 5–50%).",
+      "rolling_window_sizes": "List of rolling sizes for multi-scale dynamics (small/medium/large); choose logarithmic spacing (e.g., [10, 100, 1000] or scaled to sampling rate).",
+      "quantile_levels": "Which quantiles to compute (e.g., [0.01, 0.05, 0.95, 0.99, 0.001, 0.999]); more levels increase robustness but add features.",
+      "fft_bins_or_summaries": "Whether to summarize all frequencies (mean/std/min/max of real/imag) or focus on bands; use band summaries when sampling rate is known.",
+      "trend_abs": "Whether to compute trend on absolute values as well as raw values; helpful when direction is irrelevant but magnitude drift matters.",
+      "safe_division_epsilon": "Small constant to avoid division-by-zero in change-rate features; e.g., 1e-8 to 1e-4 depending on scale.",
+      "scaling_method": "Standardization (z-score) for models sensitive to scale; trees often work without scaling but scaling can help regularize and stabilize CV.",
+      "feature_set_size_control": "Limit number of windows/scales/transforms to manage runtime and overfitting; start small then expand guided by validation and importance."
+    },
+    "when_to_use": "Use when you have very long 1D time-series (or multiple channels) and want a strong baseline without sequence models, especially when labels are provided per segment/event rather than per timestep. Effective when local distributional/spectral characteristics correlate with the target, and when you can assume approximate stationarity within a window. Works well with moderate-to-large training length where many windows can be created and with models like gradient boosting that handle many correlated aggregates.",
+    "when_not_to_use": "Avoid when the target depends on precise temporal ordering or long-range dependencies that aggregates destroy (e.g., exact motifs, phase alignment, or rare transient patterns needing high resolution). Also avoid if windows are too short to capture informative dynamics, if the process is highly non-stationary within windows, or if heavy overlap causes leakage between train/validation splits. If you already have a strong deep sequence model and ample compute/data, pure aggregation may underperform.",
+    "example_impact": "Not reported in the source notebook (no before/after metric deltas provided)."
+  },
+  "source": {
+    "notebook_id": "2619433",
+    "notebook_title": "LANL Earthquake EDA and Prediction",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/gpreda_lanl-earthquake-eda-and-prediction/lanl-earthquake-eda-and-prediction.ipynb",
+    "competition": "LANL Earthquake Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:16:14.501004",
+  "version": "3.0"
+}

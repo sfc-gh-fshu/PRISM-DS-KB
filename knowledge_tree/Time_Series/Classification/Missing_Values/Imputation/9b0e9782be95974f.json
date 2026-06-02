@@ -1,0 +1,92 @@
+{
+  "id": "9b0e9782be95974f",
+  "meta_tags": [
+    "missingness_audit",
+    "sentinel_values",
+    "group_level_qc"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Missing_Values",
+    "solution_family": "Imputation",
+    "path": "Time_Series/Classification/Missing_Values/Imputation"
+  },
+  "preview_card": {
+    "method_name": "Hierarchical missingness audit + sentinel-to-NaN normalization",
+    "problem_type": "Time-series datasets with structured missingness (partial vs. entire-sample sensor outages) and sentinel values representing missing measurements",
+    "applicability": "Best when missingness is not random (device failures, channel dropouts) and when evaluation is sensitive to rare classes or subtle patterns; useful before choosing imputation, masking, or dropping rules",
+    "risk_warning": "Over-imputation can introduce artificial patterns; treating sentinel values incorrectly can bias means/variances; dropping entire sequences can skew class balance",
+    "expected_improvement": "1-3% absolute F1 from avoiding biased features; larger improvements in reliability and reduced leaderboard shakeups",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 200,
+      "max_features": null,
+      "min_features": 20,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Quantify missingness per sensor group and per sample/group-id (e.g., sequences). Convert sentinel codes to NaN before aggregation, then decide between (a) ffill/bfill within sample, (b) zero-fill after scaling, and/or (c) adding missingness indicators."
+    },
+    "metric_impact": {
+      "primary_metrics": [],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "",
+      "expected_improvement": ""
+    },
+    "code_stages": [],
+    "quick_tags": []
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "matplotlib",
+      "seaborn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef missingness_profile(df, feature_cols, group_id_col=None, special_missing=None, feature_groups=None):\n    special_missing = special_missing or {}\n    feature_groups = feature_groups or {\"all\": feature_cols}\n\n    miss = pd.DataFrame(index=df.index)\n    for f in feature_cols:\n        m = df[f].isna()\n        if f in special_missing:\n            m = m | df[f].isin(special_missing[f])\n        miss[f] = m\n\n    feat_summary = pd.DataFrame({\n        \"missing_pct\": miss.mean() * 100,\n        \"dtype\": [df[f].dtype for f in feature_cols],\n        \"n_unique\": [df[f].nunique(dropna=True) for f in feature_cols],\n    })\n\n    group_summary = None\n    if group_id_col is not None:\n        grp = df[group_id_col]\n        out = []\n        for gname, cols in feature_groups.items():\n            row_all = miss[cols].all(axis=1)\n            entire = row_all.groupby(grp).all()\n            anym = miss[cols].any(axis=1).groupby(grp).any()\n            partial = anym & (~entire)\n            out.append([gname, entire.mean() * 100, partial.mean() * 100])\n        group_summary = pd.DataFrame(out, columns=[\"group\", \"entire_missing_groups_pct\", \"partial_missing_groups_pct\"])\n\n    return feat_summary.sort_values(\"missing_pct\", ascending=False), group_summary",
+    "usage_example": "feat_summary, group_summary = missingness_profile(X_train, feature_cols, group_id_col='group_id', special_missing={'f1': [-1]})",
+    "integration_notes": "Run immediately after loading/merging raw data and before scaling, aggregation, or model training. Use outputs to (a) decide sentinel-to-NaN conversion rules, (b) add missingness indicators, (c) choose imputation strategy per modality, and (d) optionally drop unusable features or handle fully-missing groups with fallback logic.",
+    "strategy_description": "Profile missingness at two granularities: (1) per-feature missing rates and patterns, and (2) per-group (e.g., sequence/session/entity) missingness to detect entire-group dropouts vs intermittent gaps. Incorporate domain-specific \"special codes\" (sentinel values) by converting them to missing and tracking them separately, because sensors and logging systems often encode dropouts as numeric placeholders. This improves downstream imputation/modeling by preventing biased statistics (e.g., means distorted by sentinel values) and by enabling different handling for fully-missing groups versus partially-missing ones.",
+    "pseudocode": "1. Inputs: table df with group_id, optional time_index, feature_cols, and a mapping special_missing = {feature_group_or_col: [sentinel_values]}\n2. Build missing masks\n   a. For each feature f in feature_cols:\n      - miss_mask[f] = is_null(df[f]) OR (df[f] in special_missing[f] if provided)\n   b. Optionally store separate masks:\n      - null_mask[f] = is_null(df[f])\n      - sentinel_mask[f] = (df[f] in special_missing[f])\n3. Feature-level missingness profiling\n   a. For each feature f:\n      - missing_pct[f] = mean(miss_mask[f])\n      - null_pct[f] = mean(null_mask[f])\n      - sentinel_pct[f] = mean(sentinel_mask[f])\n   b. Summarize alongside dtype and n_unique (helps spot constant/sentinel-heavy columns)\n4. Group-level (sequence/session) missingness profiling\n   a. Group df by group_id\n   b. For each group g and feature subset S (optionally by sensor modality):\n      - row_all_missing = miss_mask[S].all(axis=1)  # per-row \"complete dropout\" across S\n      - group_entire_missing[g] = row_all_missing.all()  # every row is dropout\n      - group_any_missing[g] = miss_mask[S].any(axis=1).any()  # any missing anywhere\n      - group_partial_missing[g] = group_any_missing[g] AND NOT group_entire_missing[g]\n   c. Aggregate across groups to get %entire vs %partial per feature subset\n5. Visualization/reporting (optional but recommended)\n   a. Bar chart: missing_pct per feature subset (or top-k features)\n   b. Grouped bars: %groups entirely missing vs partially missing\n6. Actionable outputs for pipeline\n   a. Flag features with extreme missingness for dropping or modality-specific modeling\n   b. Flag groups entirely missing for a modality to:\n      - use a missingness indicator feature, and/or\n      - impute with group-constant defaults, and/or\n      - route to a model branch that ignores that modality\n   c. Replace sentinel values with NaN before any scaling/aggregation; recompute aggregates excluding NaNs\n7. (Optional) Validate leakage\n   - Ensure profiling uses training split only; compute thresholds/decisions on train and apply to val/test.",
+    "key_parameters": {
+      "special_missing_map": "Dictionary mapping feature names or feature groups to sentinel values to treat as missing (e.g., [-1, 9999]). Default: {}. Use when sensors/loggers encode dropouts as numeric placeholders.",
+      "group_id_col": "Column defining the grouping unit (sequence/session/entity). Required for group-level profiling. Typical choices: session_id, sequence_id, user_id.",
+      "feature_groups": "Optional dict of modality/group name -> list of feature columns for separate profiling (e.g., IMU vs temperature). Default: one group containing all features.",
+      "entire_missing_rule": "Definition of 'entirely missing group'. Recommended: 'all rows have all features missing' within a group for a feature set. Alternative: allow a tolerance (e.g., >= 99% rows missing) for noisy logs.",
+      "partial_missing_rule": "Definition of 'partially missing group'. Recommended: any missing anywhere but not entirely missing. Can be refined to 'missing rate within group between (low, high)' thresholds.",
+      "drop_feature_threshold": "Missingness % above which a feature is dropped or only used via missingness indicator. Typical range: 80–99% depending on sample size and importance.",
+      "drop_group_threshold": "Optional threshold to drop groups with excessive missingness if labels are unreliable. Typical: >95% missing across critical modalities; use cautiously to avoid bias.",
+      "report_top_k_features": "Number of most-missing features to display for readability. Typical: 20–50."
+    },
+    "when_to_use": "Use for time-series or event-log classification/regression where data arrives in groups (sessions/sequences/users) and missingness is non-random (e.g., sensor dropouts, communication failures). Especially helpful when multiple modalities exist and one modality may be entirely absent for some groups, or when sentinel-coded dropouts are present and would corrupt scaling/aggregation.",
+    "when_not_to_use": "Avoid as a major focus when missingness is truly negligible (<1–2% across features) and no sentinel codes exist, or when groups are not meaningful (iid rows) and you cannot define a stable grouping key. Also be cautious if converting sentinel values to NaN could remove valid extreme measurements (verify domain semantics first).",
+    "example_impact": "Not reported in the source notebook (EDA-only missingness analysis; no before/after metric)."
+  },
+  "source": {
+    "notebook_id": "84040199",
+    "notebook_title": "📉Sensor Pulse🧠| Viz & EDA for BFRB Detection",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/tarundirector_sensor-pulse-viz-eda-for-bfrb-detection/sensor-pulse-viz-eda-for-bfrb-detection.ipynb",
+    "competition": "CMI - Detect Behavior with Sensor Data",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Missing_Values"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:57:26.187509",
+  "version": "3.0"
+}

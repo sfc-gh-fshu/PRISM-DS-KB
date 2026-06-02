@@ -1,0 +1,107 @@
+{
+  "id": "d8e75d8bc16c141d",
+  "meta_tags": [
+    "oof_target_encoding",
+    "smoothing",
+    "categorical_interactions"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "High_Cardinality",
+    "solution_family": "Target_Encoding",
+    "path": "Tabular/Regression/High_Cardinality/Target_Encoding"
+  },
+  "preview_card": {
+    "method_name": "Leakage-safe target encoding (OOF) with smoothing + aggregate variants",
+    "problem_type": "Many categorical values (and/or their interactions) where one-hot encoding is too sparse and loses signal",
+    "applicability": "Works well on tabular problems with medium/large datasets and categorical features (especially high-cardinality). Particularly effective when category interactions contain predictive signal and the downstream model is tree/GBDT.",
+    "risk_warning": "If not computed out-of-fold, target leakage can severely inflate CV and fail on leaderboard. Rare categories can overfit without smoothing; too many encodings can also bloat feature space and hurt generalization.",
+    "expected_improvement": "Typically 0.2-2.0% relative metric improvement (sometimes more when categoricals dominate)",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 5000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Compute target statistics per category (and category combinations) using out-of-fold aggregation with smoothing; optionally create multiple statistics (mean/median/min/max/count, etc.) to expose different aspects of signal."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse"
+      ],
+      "secondary_metrics": [
+        "rmsle"
+      ],
+      "trade_off_metrics": [
+        "cv_stability"
+      ],
+      "trade_off_description": "May reduce CV stability if smoothing/folds are poorly chosen; can overfit if too many encodings are added without selection.",
+      "expected_improvement": "Often 0.5-3.0% improvement in RMSE/RMSLE when categoricals are predictive"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing",
+      "validation"
+    ],
+    "quick_tags": [
+      "high_signal",
+      "leakage_safe",
+      "categorical"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.model_selection import KFold\n\ndef oof_target_encode(X_tr, y, X_te, group_cols, agg=\"mean\", n_folds=5, smooth=20, seed=42):\n    X_tr = X_tr.copy(); X_te = X_te.copy()\n    kf = KFold(n_splits=n_folds, shuffle=True, random_state=seed)\n    out = np.zeros(len(X_tr), dtype=np.float32)\n\n    for fit_idx, val_idx in kf.split(X_tr):\n        prior = getattr(y.iloc[fit_idx], agg)() if hasattr(y.iloc[fit_idx], agg) else y.iloc[fit_idx].mean()\n        tmp = pd.concat([X_tr.iloc[fit_idx][group_cols], y.iloc[fit_idx]], axis=1)\n        g = tmp.groupby(group_cols)[y.name].agg([agg, \"count\"]).reset_index()\n        g[\"enc\"] = (g[agg] * g[\"count\"] + smooth * prior) / (g[\"count\"] + smooth)\n        val = X_tr.iloc[val_idx][group_cols].merge(g[group_cols + [\"enc\"]], on=group_cols, how=\"left\")[\"enc\"]\n        out[val_idx] = val.fillna(prior).astype(np.float32).values\n\n    prior_full = getattr(y, agg)() if hasattr(y, agg) else y.mean()\n    tmp = pd.concat([X_tr[group_cols], y], axis=1)\n    g = tmp.groupby(group_cols)[y.name].agg([agg, \"count\"]).reset_index()\n    g[\"enc\"] = (g[agg] * g[\"count\"] + smooth * prior_full) / (g[\"count\"] + smooth)\n    te = X_te[group_cols].merge(g[group_cols + [\"enc\"]], on=group_cols, how=\"left\")[\"enc\"]\n\n    return out, te.fillna(prior_full).astype(np.float32).values\n",
+    "usage_example": "X_train[\"TE_mean_cats\"], X_test[\"TE_mean_cats\"] = oof_target_encode(X_train, y_train, X_test, group_cols=[\"cat_a\",\"cat_b\"], agg=\"mean\", n_folds=5, smooth=20)",
+    "integration_notes": "Apply after basic cleaning (missing value handling, consistent category representation) and before model training. Encodings must be generated inside the training pipeline using only training folds to avoid leakage; then train your final model on the encoded training set and evaluate with an outer CV. For multiple interactions, generate encodings for selected combinations (feature search/selection recommended) and consider memory/compute constraints.",
+    "strategy_description": "Out-of-fold (OOF) target encoding replaces high-cardinality categorical features (and their interactions) with numeric statistics of the target computed per category group, while preventing leakage by only using encodings learned from other folds. Smoothing shrinks noisy estimates for rare categories toward a global prior (e.g., global mean), improving generalization. Using multiple aggregates (mean/median/min/max and frequency-based ratios) captures different aspects of the target distribution for each category or category-combination, often boosting tree/linear model performance on tabular regression/classification.",
+    "pseudocode": "1. Inputs: X_train, y_train, X_test, cat_cols (high-cardinality), interaction_defs (list of column lists), K, smoothing, aggregates\n2. For each group_def in (cat_cols + interaction_defs):\n   a. For each agg in aggregates:\n      i. Initialize encoded_train as empty vector length n_train\n      ii. Split indices into K folds (StratifiedKFold for classification, KFold for regression)\n      iii. For fold f in 1..K:\n          - fit_idx = indices not in fold f; val_idx = indices in fold f\n          - prior = global_agg(y_train[fit_idx])  (mean/median/min/max; for ratio metrics define appropriate prior)\n          - stats = groupby(X_train[fit_idx][group_def]).compute({agg_value, count})\n          - if agg is a target statistic:\n                enc = (count * agg_value + smoothing * prior) / (count + smoothing)\n            else if agg is a ratio metric (e.g., nunique/count):\n                enc = agg_value / count  (optionally smooth toward 0)\n          - encoded_train[val_idx] = lookup(enc, X_train[val_idx][group_def], default=prior)\n      iv. Fit full_stats on all training data for this group_def:\n          - prior_full = global_agg(y_train)\n          - stats_full = groupby(X_train[group_def]).compute({agg_value, count})\n          - enc_full computed with same formula\n      v. encoded_test = lookup(enc_full, X_test[group_def], default=prior_full)\n      vi. Append encoded_train and encoded_test as new numeric feature TE_{AGG}_{group_def_name}\n3. Optionally drop raw categorical columns or keep both (model-dependent).\n4. Train downstream model using encoded features; evaluate with outer CV as usual.",
+    "key_parameters": {
+      "n_folds": "Number of folds used to generate OOF encodings. Typical: 5-10 (higher reduces leakage/variance but increases compute).",
+      "smoothing": "Strength of shrinkage toward the global prior for rare categories. Typical: 5-50; larger = more conservative encodings.",
+      "aggregates": "Which target stats to encode (e.g., mean, median, min, max) plus optional ratio-like metrics. Start with mean; add others if model benefits.",
+      "interaction_order": "Size of categorical combinations to encode (pairs/triples/etc.). Higher order can help but explodes feature count; use selection or caps.",
+      "min_group_count": "Optional: minimum count to keep a group-specific estimate; otherwise use prior. Typical: 1-20 depending on data size.",
+      "fold_splitter": "KFold for regression, StratifiedKFold for classification; optionally GroupKFold if leakage via grouped entities is possible.",
+      "handle_unknown": "Default value for unseen categories in validation/test (usually the fold prior/global prior).",
+      "dtype": "Cast encoded features to float32 to reduce memory and speed up training."
+    },
+    "when_to_use": "Use when you have categorical features with many unique values (high cardinality) and enough rows to estimate per-category effects. Especially effective for gradient-boosted trees or linear models on tabular data where one-hot encoding would be too sparse/large. Also useful when interactions between categorical columns are predictive and can be summarized via target statistics.",
+    "when_not_to_use": "Avoid if you cannot do proper OOF encoding (e.g., time leakage without time-aware splits, or extremely small datasets where fold estimates are unstable). Less useful when categories are already low-cardinality (one-hot works) or when strong distribution shift makes category-target relationships non-stationary. Be cautious in strict online/production settings if you can’t reproduce training-time priors and mapping consistently.",
+    "example_impact": "Reported overall CV RMSLE ≈ 1.016 and leaderboard RMSLE ≈ 1.016 with the full approach (single model)."
+  },
+  "source": {
+    "notebook_id": "73865166",
+    "notebook_title": "First Place - Single Model - [CV 1.016 LB 1.016]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/cdeotte_first-place-single-model-cv-1-016-lb-1-016/first-place-single-model-cv-1-016-lb-1-016.ipynb",
+    "competition": "Regression with an Insurance Dataset",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "High_Cardinality",
+    "Feature_Engineering",
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:59:11.248277",
+  "version": "3.0"
+}

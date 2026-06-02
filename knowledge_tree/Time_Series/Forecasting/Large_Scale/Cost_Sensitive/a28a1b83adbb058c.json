@@ -1,0 +1,104 @@
+{
+  "id": "a28a1b83adbb058c",
+  "meta_tags": [
+    "sparse_matrix",
+    "vectorization",
+    "custom_eval",
+    "hierarchical_metrics"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "Large_Scale",
+    "solution_family": "Cost_Sensitive",
+    "path": "Time_Series/Forecasting/Large_Scale/Cost_Sensitive"
+  },
+  "preview_card": {
+    "method_name": "Vectorized custom metric for boosted trees",
+    "problem_type": "Training with a competition/business metric that differs from built-in losses/metrics and requires aggregation across groups/hierarchies",
+    "applicability": "Works well when the evaluation metric is expensive if computed with groupby loops (e.g., hierarchical or weighted metrics) and you need it inside training for early stopping/model selection",
+    "risk_warning": "Implementations are easy to get subtly wrong (shape/order alignment, weights, missing periods); computing metric on a subset/window may bias early stopping; objective still differs unless you implement custom loss",
+    "expected_improvement": "Often 1-5% improvement from better early stopping/model selection; sometimes more if default metric is poorly correlated with target metric",
+    "conditions": {
+      "max_samples": 50000000,
+      "min_samples": 50000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Represent group/hierarchy aggregations as a sparse 0/1 matrix and compute aggregated predictions/labels via matrix multiplication, enabling fast custom metrics inside training loops."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "Slight overhead per iteration; correctness/maintenance complexity increases.",
+      "expected_improvement": "1-5% improvement in the true target metric due to better early stopping alignment"
+    },
+    "code_stages": [
+      "validation",
+      "training_loop",
+      "model_definition"
+    ],
+    "quick_tags": [
+      "custom_metric",
+      "scalable",
+      "early_stopping_alignment"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scipy.sparse",
+      "lightgbm (or any framework supporting custom eval callbacks)"
+    ],
+    "code_snippet": "import numpy as np\nfrom scipy.sparse import csr_matrix\n\ndef make_vectorized_metric(A_csr, scale, weights, n_series, horizon, name=\"custom_metric\"):\n    scale = np.asarray(scale, dtype=np.float64)\n    weights = np.asarray(weights, dtype=np.float64)\n    weights = weights / (weights.sum() + 1e-12)\n\n    def feval(preds_1d, dataset):\n        y_1d = dataset.get_label()\n        preds_1d = preds_1d[-n_series * horizon:]\n        y_1d = y_1d[-n_series * horizon:]\n\n        preds = preds_1d.reshape(horizon, n_series).T\n        true = y_1d.reshape(horizon, n_series).T\n\n        pred_g = A_csr @ preds\n        true_g = A_csr @ true\n\n        mse_g = np.mean((pred_g - true_g) ** 2, axis=1)\n        score = np.sum(np.sqrt(mse_g / (scale + 1e-12)) * weights)\n        return name, float(score), False\n\n    return feval\n",
+    "usage_example": "model = train_model(train_data, valid_data, feval=make_vectorized_metric(A, scale, w, N, H))",
+    "integration_notes": "Fits into (1) validation design (define a fixed horizon window and consistent ordering), (2) model definition (provide custom metric callback), and (3) training loop (use early stopping on this metric). Precompute aggregation matrix, scales, and weights once before training; reuse across folds/experiments to keep evaluation overhead minimal.",
+    "strategy_description": "Replace slow, groupby-based custom metric computation with a vectorized aggregation approach using a precomputed sparse “aggregation matrix” that maps base series to higher-level groups. During training, compute the true objective (e.g., weighted, scaled error across multiple hierarchical levels) inside the model’s evaluation hook by reshaping predictions into (n_series, horizon) and applying sparse matrix multiplication to aggregate all levels at once. This aligns early stopping with the real business/competition metric while keeping per-iteration evaluation fast enough for gradient boosting training loops.",
+    "pseudocode": "1. Define the evaluation horizon H (e.g., forecast length) and the number of base series N.\n2. Build an aggregation definition for all required levels/groups:\n   a. For each aggregation level, define groups as sets of base-series indices.\n   b. Create a sparse matrix A of shape (n_groups_total, N) with A[g, i] = 1 if base series i contributes to group g.\n3. Precompute metric constants (on a reference/training period):\n   a. Scale per group (e.g., denominator for scaled error): scale[g] = mean(diff(y_group_train)^2) or similar.\n   b. Weight per group (e.g., revenue-based): w[g] normalized to sum to 1.\n4. Prepare validation labels in the same ordering used by the model’s prediction vector:\n   a. Ensure the last N*H rows correspond exactly to the validation window.\n5. Implement custom eval function for the training framework:\n   a. Inputs: preds_1d, dataset\n   b. Extract y_true_1d = dataset.get_label()\n   c. Slice to the evaluation window: keep only the last N*H elements (or the exact indices for validation).\n   d. Reshape: preds = preds_1d.reshape(H, N).T  # (N, H)\n               true  = y_true_1d.reshape(H, N).T  # (N, H)\n   e. Aggregate across all levels via sparse matmul:\n      preds_g = A @ preds   # (G, H)\n      true_g  = A @ true    # (G, H)\n   f. Compute per-group error over horizon:\n      mse_g = mean((preds_g - true_g)^2, axis=1)\n      scaled_rmse_g = sqrt(mse_g / scale)\n   g. Final metric: score = sum(scaled_rmse_g * w)\n   h. Return (metric_name, score, is_higher_better=False)\n6. Train the model with early stopping using this custom metric evaluation.\n7. (Optional) If full aggregation is still too slow, evaluate a subset of levels or only base-level groups, but keep the same interface for early stopping.",
+    "key_parameters": {
+      "H (forecast_horizon)": "Number of time steps evaluated per series in each metric computation; typically 7–56 depending on task. Larger H increases eval cost linearly.",
+      "N (n_series)": "Number of base-level series/items; must match reshape dimensions and aggregation matrix column count.",
+      "A (aggregation_sparse_matrix)": "CSR/CSC sparse matrix mapping base series to aggregated groups; controls which hierarchical levels are included. More groups => more accurate objective match but higher compute.",
+      "scale[g] (per_group_scaler)": "Denominator for scaled error (e.g., RMSSE-like). Compute on training history excluding leading zero/NA regions if applicable; add epsilon (1e-8–1e-6) to avoid division by zero.",
+      "w[g] (group_weights)": "Importance weights per group (e.g., volume/value-based); should be normalized to sum to 1 to keep metric magnitude stable.",
+      "eval_slice (indexing policy)": "How to select the exact validation window inside the flattened label/pred arrays (e.g., last N*H or explicit indices). Must be consistent across folds/splits.",
+      "sparse_format": "CSR is usually fastest for (A @ dense_matrix). Use float32 for dense arrays to reduce memory and speed up multiplication."
+    },
+    "when_to_use": "Use when (1) the true objective requires aggregation across many groups/levels (hierarchical or grouped forecasting), (2) naive metric computation relies on repeated groupby operations and is too slow for per-iteration evaluation, and (3) early stopping/hyperparameter tuning should optimize the real objective rather than a proxy loss. Especially beneficial when N is large (tens of thousands+) and group structure is fixed across iterations.",
+    "when_not_to_use": "Avoid when the metric is already cheap to compute (single-level RMSE/MAE), when group structure changes per batch/iteration, or when validation labels/predictions cannot be reliably reshaped into a consistent (N, H) layout. Also avoid if the scaler/weights depend on future information or if the aggregation definition is ambiguous (risk of incorrect early stopping).",
+    "example_impact": "Not reported numerically in the notebook; the stated benefit is enabling relatively efficient computation of the true metric for LightGBM early stopping (runtime reduction vs groupby-based evaluation), but no before/after score or timing numbers were provided."
+  },
+  "source": {
+    "notebook_id": "8436261",
+    "notebook_title": "for_Japanese_beginner(with WRMSSE in LGBM))",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/girmdshinsei_for-japanese-beginner-with-wrmsse-in-lgbm/for-japanese-beginner-with-wrmsse-in-lgbm.ipynb",
+    "competition": "M5 Forecasting - Accuracy",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Feature_Engineering",
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:16:59.884356",
+  "version": "3.0"
+}

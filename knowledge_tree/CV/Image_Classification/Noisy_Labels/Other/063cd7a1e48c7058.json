@@ -1,0 +1,110 @@
+{
+  "id": "063cd7a1e48c7058",
+  "meta_tags": [
+    "duplicates",
+    "data_leakage",
+    "canonicalization"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Other",
+    "path": "CV/Image_Classification/Noisy_Labels/Other"
+  },
+  "preview_card": {
+    "method_name": "Perceptual duplicate handling (pHash + canonical representative)",
+    "problem_type": "Train/test contamination or inflated confidence caused by near-duplicate images and inconsistent labels",
+    "applicability": "Works well when datasets contain exact or near-duplicate images (resaves, crops, mild compression) and when duplicates may appear across splits or with conflicting labels",
+    "risk_warning": "Naive hashing can miss hard duplicates or over-merge visually similar-but-distinct samples; pairwise verification can be expensive (O(n^2)) without indexing/LSH; removing too aggressively can reduce diversity",
+    "expected_improvement": "0.5-5% relative improvement in leaderboard metrics (often larger if leakage/conflicts are severe)",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm",
+        "cnn",
+        "vit",
+        "siamese_network"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when duplicates are suspected; combine perceptual hashing with a lightweight pixel-level similarity check, then map each duplicate group to a single canonical sample (often the highest-resolution one)."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May slightly reduce precision if over-merged groups remove hard negatives or collapse fine-grained classes",
+      "expected_improvement": "1-10% reduction in false positives due to duplicate leakage/conflicts"
+    },
+    "code_stages": [
+      "data_cleaning",
+      "data_preprocessing",
+      "validation"
+    ],
+    "quick_tags": [
+      "leakage_prevention",
+      "robustness",
+      "scalable_with_indexing"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "Pillow",
+      "imagehash (or equivalent perceptual hash library)",
+      "pandas (optional, for mapping tables)",
+      "scikit-learn (optional, for group-aware splitting)"
+    ],
+    "code_snippet": "import os\nfrom PIL import Image\nimport numpy as np\nimport imagehash\n\ndef build_duplicate_map(image_paths, dist_thr=6):\n    ph = {}\n    for p in image_paths:\n        with Image.open(p) as im:\n            ph[p] = imagehash.phash(im)\n    # bucket by exact hash first\n    buckets = {}\n    for p, h in ph.items():\n        buckets.setdefault(str(h), []).append(p)\n    # simple near-merge (no expensive verification here)\n    hashes = list(buckets.keys())\n    parent = {h: h for h in hashes}\n    def find(x):\n        while parent[x] != x:\n            parent[x] = parent[parent[x]]\n            x = parent[x]\n        return x\n    def union(a, b):\n        ra, rb = find(a), find(b)\n        if ra != rb:\n            parent[rb] = ra\n    for i, h1 in enumerate(hashes):\n        for h2 in hashes[:i]:\n            if imagehash.hex_to_hash(h1) - imagehash.hex_to_hash(h2) <= dist_thr:\n                union(h1, h2)\n    groups = {}\n    for h, ps in buckets.items():\n        groups.setdefault(find(h), []).extend(ps)\n    # choose canonical as max resolution\n    canonical = {}\n    for _, ps in groups.items():\n        best = max(ps, key=lambda p: Image.open(p).size[0] * Image.open(p).size[1])\n        for p in ps:\n            canonical[p] = best\n    return canonical\n",
+    "usage_example": "canonical_path_map = build_duplicate_map(all_image_paths, dist_thr=6)",
+    "integration_notes": "Run during data_cleaning/data_preprocessing before any train/validation split. Use canonical IDs/paths for sampling, label aggregation, and group-aware CV splitting. Keep the mapping available in validation and inference so every reference to an image is resolved to its canonical representative.",
+    "strategy_description": "This strategy detects near-duplicate images using perceptual hashing, then canonicalizes each duplicate group to a single representative sample before training/validation. It reduces redundancy, label noise, and the risk of train/validation leakage when the same (or nearly identical) image appears multiple times under different filenames or splits. By training and evaluating on canonical IDs rather than raw files, the model learns from unique visual instances and metrics better reflect generalization.",
+    "pseudocode": "1. Collect all image paths from train and inference pools that might overlap (e.g., train + validation + test).\n2. For each image:\n   a. Load image (optionally standardize mode/size for hashing).\n   b. Compute perceptual hash phash[path].\n3. Build initial groups by identical hash value: groups = {hash: [paths...]}\n4. (Optional) Merge hash groups that are very close:\n   a. For each pair of hashes (h1, h2):\n      - if HammingDistance(h1, h2) <= hash_distance_threshold:\n           * verify by pixel-level similarity check on representative images (or all pairs if strict)\n           * if verified, union the two groups\n5. For each final duplicate group:\n   a. Choose a canonical representative path (e.g., highest resolution, sharpest, least compressed).\n   b. Assign canonical_id for all members = canonical representative's group ID.\n6. Canonicalize labels:\n   a. Map each labeled image to canonical_id.\n   b. For each canonical_id, collect its labels; if multiple conflicting labels exist:\n      - mark as ambiguous and drop OR resolve via majority/priority rules.\n7. Create training list from canonical IDs (unique instances only).\n8. Validation splitting:\n   a. Split by canonical_id (group-aware split) so duplicates cannot land in different folds.\n9. Data loading:\n   a. When asked to load an item by canonical_id, load the chosen representative path.\n10. (Optional) Keep a reverse map canonical_id -> all member paths for auditing/visualization.",
+    "key_parameters": {
+      "hash_function": "Type of perceptual hash (e.g., pHash/aHash/dHash). pHash is a common default for robustness to small transforms.",
+      "hash_size": "Controls hash granularity (typical 8–16). Larger increases discrimination but can reduce robustness to minor edits.",
+      "hash_distance_threshold": "Max Hamming distance to consider two hashes as potential duplicates (typical 4–10). Tune based on expected near-duplicate strength.",
+      "verification_method": "How to confirm duplicates beyond hash distance: none (fast), pixel MSE/SSIM (safer), or embedding cosine similarity (more robust).",
+      "verification_threshold": "Cutoff for the verification metric (e.g., MSE <= small_value, SSIM >= 0.90–0.99, cosine >= 0.95).",
+      "canonical_selection_rule": "How to pick the representative (e.g., max area, max sharpness/variance of Laplacian, prefer RGB over grayscale).",
+      "conflict_policy": "What to do when a duplicate group has multiple labels: drop group, keep majority label, or keep only high-confidence sources.",
+      "cache_hashes": "Whether to persist path->hash and metadata (recommended true) to avoid recomputation."
+    },
+    "when_to_use": "Use when the image dataset may contain exact or near-duplicate files (re-uploads, different crops/compressions, mirrored versions) and especially when data is split by filename rather than by underlying visual instance. Particularly helpful for noisy-label scenarios or retrieval/verification/classification tasks where duplicates can inflate validation scores and harm generalization.",
+    "when_not_to_use": "Avoid when duplicates are semantically meaningful (e.g., multiple timepoints that must remain distinct), when the task requires leveraging repeated observations, or when near-duplicates are expected to differ in subtle but label-relevant ways. Also be cautious if aggressive thresholds might merge distinct classes (false merges), which can increase label noise.",
+    "example_impact": "Not explicitly quantified in the source notebook; technique described as important for handling duplicated images and preventing leakage/redundancy."
+  },
+  "source": {
+    "notebook_id": "2498332",
+    "notebook_title": "Siamese (pretrained) 0.822",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/seesee_siamese-pretrained-0-822/siamese-pretrained-0-822.ipynb",
+    "competition": "Humpback Whale Identification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels",
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:01:17.441074",
+  "version": "3.0"
+}

@@ -1,0 +1,107 @@
+{
+  "id": "1b466dae84bd8c4e",
+  "meta_tags": [
+    "log_transform",
+    "heavy_tail",
+    "gbdt"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Overfitting",
+    "solution_family": "Gradient_Boosting",
+    "path": "Tabular/Regression/Overfitting/Gradient_Boosting"
+  },
+  "preview_card": {
+    "method_name": "Log1p target transform + boosted trees with early stopping",
+    "problem_type": "Highly skewed, heavy-tailed, non-negative regression targets where large values dominate loss and predictions can become unstable",
+    "applicability": "Works well for monetary amounts, counts, and other long-tailed targets; especially when the evaluation metric is RMSE/RMSLE-like or benefits from relative-error focus",
+    "risk_warning": "Back-transform bias can occur; ensure predictions are clipped to valid ranges (e.g., non-negative). If metric is MAE on original scale, log transform may not help.",
+    "expected_improvement": "1-10% RMSE/RMSLE improvement versus modeling raw target (varies widely with skew)",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 2000,
+      "max_features": 5000,
+      "min_features": 10,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Transform y with log1p, train a GBDT model with early stopping on a validation set, and exponentiate predictions back (with non-negativity constraints if needed)."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Can under-emphasize absolute errors on large targets depending on business objective",
+      "expected_improvement": "Often improves stability and reduces sensitivity to extreme outliers"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "model_definition",
+      "training_loop",
+      "validation",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "strong_baseline",
+      "skew_robust",
+      "early_stopping"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "lightgbm"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.model_selection import GroupKFold\nfrom sklearn.metrics import mean_squared_error\nimport lightgbm as lgb\n\ndef log_target_lgbm_cv(X, y, X_test=None, groups=None, n_splits=5):\n    splitter = GroupKFold(n_splits=n_splits) if groups is not None else GroupKFold(n_splits=n_splits)\n    oof_log = np.zeros(len(y))\n    test_log = np.zeros(len(X_test)) if X_test is not None else None\n\n    for trn_idx, val_idx in splitter.split(X, y, groups=groups if groups is not None else np.arange(len(y))):\n        model = lgb.LGBMRegressor(\n            n_estimators=5000, learning_rate=0.03,\n            num_leaves=31, subsample=0.9, colsample_bytree=0.9,\n            random_state=1\n        )\n        model.fit(\n            X[trn_idx], np.log1p(y[trn_idx]),\n            eval_set=[(X[val_idx], np.log1p(y[val_idx]))],\n            eval_metric=\"rmse\", early_stopping_rounds=50, verbose=False\n        )\n        p_val = model.predict(X[val_idx], num_iteration=model.best_iteration_)\n        oof_log[val_idx] = np.maximum(p_val, 0)\n        if X_test is not None:\n            p_te = model.predict(X_test, num_iteration=model.best_iteration_)\n            test_log += np.maximum(p_te, 0) / n_splits\n\n    rmse = mean_squared_error(np.log1p(y), oof_log, squared=False)\n    oof = np.expm1(oof_log)\n    test = np.expm1(test_log) if X_test is not None else None\n    return oof, test, rmse\n",
+    "usage_example": "oof_pred, test_pred, cv_rmse = log_target_lgbm_cv(X_train.values, y_train.values, X_test.values, groups=group_ids.values)",
+    "integration_notes": "Fits after basic feature engineering/encoding and before final ensembling/stacking. The log1p transform is applied only to the target during training and validation; predictions are generated in log space for evaluation and then inverted for downstream use or submission. If doing multi-row-per-entity learning, generate leakage-safe out-of-fold predictions first, then aggregate/stack at the entity level in a second stage.",
+    "strategy_description": "For tabular regression with a non-negative, highly right-skewed target (often many zeros), apply a log1p transform to stabilize variance and make the loss landscape more Gaussian-like. Train a gradient boosting regressor (e.g., LightGBM) with early stopping to prevent overfitting, using grouped cross-validation when rows are correlated within entities (e.g., multiple events per user). Predict in log space, clamp invalid negatives, then invert the transform with expm1 to return to the original scale.",
+    "pseudocode": "1. Inputs: dataset df with features X and non-negative target y; optional group_id for leakage-safe CV.\n2. Preprocess features:\n   a. Create/clean numeric features; encode categorical features (e.g., factorize/ordinal or other encoding).\n   b. Define feature_cols excluding identifiers and target.\n3. Define CV splitter:\n   a. If group_id exists: use GroupKFold/KFold-with-groups; else use KFold.\n4. Initialize oof_pred_log (size n_train) and test_pred_log (size n_test, optional) to zeros.\n5. For each fold (train_idx, valid_idx):\n   a. X_tr, y_tr = X[train_idx], y[train_idx]\n      X_va, y_va = X[valid_idx], y[valid_idx]\n   b. Transform targets: y_tr_log = log1p(y_tr), y_va_log = log1p(y_va)\n   c. Fit gradient boosting regressor with large n_estimators and early stopping:\n      - Train on (X_tr, y_tr_log)\n      - Validate on (X_va, y_va_log)\n      - Stop if metric doesn't improve for N rounds\n   d. Predict validation in log space: p_va_log = model.predict(X_va, best_iteration)\n      - Optionally clamp: p_va_log = max(p_va_log, 0)\n      - Store: oof_pred_log[valid_idx] = p_va_log\n   e. If test set exists: accumulate p_te_log = model.predict(X_test)\n      - Optionally clamp: p_te_log = max(p_te_log, 0)\n      - test_pred_log += p_te_log / n_folds\n6. Evaluate in log space: score = RMSE(log1p(y), oof_pred_log)\n7. Post-process to original scale:\n   a. oof_pred = expm1(oof_pred_log)\n   b. test_pred = expm1(test_pred_log)\n   c. Optionally clamp final predictions to be non-negative.\n8. (Optional) If multiple rows per entity and final target is at entity level:\n   a. Compute entity-level aggregates of features.\n   b. Create out-of-fold base predictions per row, then aggregate them per entity (mean/median/sum in log and/or original space).\n   c. Train a second-stage model on entity-level data using log1p(entity_target) with grouped CV at entity level.\n   d. Invert transform for final entity predictions.",
+    "key_parameters": {
+      "target_transform": "Use log1p for non-negative skewed targets (zeros allowed). Inverse with expm1. Avoid if target has many negatives unless shifted.",
+      "early_stopping_rounds": "Patience for stopping; typical 20–200. Larger datasets/noisier metrics often need 50–200.",
+      "n_estimators": "Set high (e.g., 500–5000) and rely on early stopping to choose best_iteration.",
+      "learning_rate": "Typical 0.01–0.1; lower rates often generalize better but need higher n_estimators.",
+      "num_leaves / max_depth": "Controls tree complexity; start with moderate values (e.g., num_leaves 31–255). Increase cautiously to avoid overfitting.",
+      "subsample (bagging_fraction)": "Row sampling (e.g., 0.7–1.0) to reduce overfitting; 0.8–0.95 common.",
+      "colsample_bytree (feature_fraction)": "Feature sampling per tree (e.g., 0.6–1.0) to reduce overfitting.",
+      "cv_strategy": "Use GroupKFold when multiple rows share an entity; otherwise KFold. Typical folds: 5–10.",
+      "metric": "Optimize/evaluate RMSE in log space when using log1p transform; aligns with training objective.",
+      "prediction_clamp": "Clamp negative predictions (in log space and/or original space) to 0 for inherently non-negative targets."
+    },
+    "when_to_use": "Use when the regression target is non-negative and strongly right-skewed (e.g., long-tail spending/count-like outcomes) and when overfitting is a concern. Especially effective with tree boosting models on heterogeneous tabular features and when data contains correlated rows grouped by an entity, requiring leakage-safe validation.",
+    "when_not_to_use": "Avoid when the target can be negative (unless you apply a safe shift), when the evaluation metric is defined strictly on the original scale and penalizes log-space optimization mismatch, or when interpretability on the original scale during training is required. Also less helpful if the target is already approximately symmetric with stable variance.",
+    "example_impact": "Not reported numerically in the source notebook (no before/after metric comparison provided; only fold RMSE in log space was computed)."
+  },
+  "source": {
+    "notebook_id": "1756010",
+    "notebook_title": "Teach_LightGBM_to_Sum_Predictions",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/ogrellier_teach-lightgbm-to-sum-predictions/teach-lightgbm-to-sum-predictions.ipynb",
+    "competition": "Google Analytics Customer Revenue Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Overfitting",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:00:30.300399",
+  "version": "3.0"
+}

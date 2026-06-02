@@ -1,0 +1,104 @@
+{
+  "id": "d611f9c3ea51eba1",
+  "meta_tags": [
+    "microbatching",
+    "no_grad",
+    "caching"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Time_Series/Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Memory-safe inference (micro-batching + reuse loaded inputs)",
+    "problem_type": "GPU/CPU memory constraints and runtime limits during inference on large or long inputs",
+    "applicability": "Works well when each prediction requires multiple sub-inferences (e.g., many windows per example) and naive batching would exceed memory; also when multiple rows share the same underlying raw file.",
+    "risk_warning": "Too-small micro-batches underutilize GPU and can increase total runtime; needs careful device transfers and disabling gradients.",
+    "expected_improvement": "Often enables 10-100x larger effective inference workloads without crashing; indirect leaderboard gains by completing full inference reliably",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "cnn",
+        "transformer",
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Load each raw input once, generate derived inference chunks, run model in small batches with no_grad, and aggregate results—prioritizing stability under tight resource constraints."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "May slightly increase wall-clock time if micro-batch size is too conservative.",
+      "expected_improvement": "No direct metric lift, but prevents partial predictions and improves reproducibility; can indirectly improve final score by avoiding failures"
+    },
+    "code_stages": [
+      "data_loading",
+      "inference"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "stable_inference",
+      "scalable"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch"
+    ],
+    "code_snippet": "import torch\n\n@torch.inference_mode()\ndef predict_with_microbatch(model, windows, micro_bs=16, device=\"cuda\", agg=\"max\"):\n    model.eval()\n    preds = []\n    for i in range(0, len(windows), micro_bs):\n        batch = torch.stack(windows[i:i+micro_bs]).to(device)\n        preds.append(torch.sigmoid(model(batch)).cpu())\n    preds = torch.cat(preds, dim=0)  # [n_windows, n_classes]\n    if agg == \"max\":\n        return preds.max(dim=0).values\n    if agg == \"mean\":\n        return preds.mean(dim=0)\n    raise ValueError(\"unknown agg\")\n\ndef infer_all(model, requests, make_windows_fn, cache=None, micro_bs=16):\n    cache = {} if cache is None else cache\n    outputs = {}\n    for req in requests:  # req has: source_id, params, output_id\n        key = (req.source_id, tuple(sorted(req.params.items())))\n        if key not in cache:\n            cache[key] = make_windows_fn(req)  # expensive preprocessing\n        windows = cache[key]\n        outputs[req.output_id] = predict_with_microbatch(model, windows, micro_bs)\n    return outputs\n",
+    "usage_example": "outputs = infer_all(model, requests, make_windows_fn, micro_bs=8)",
+    "integration_notes": "Fits in the inference stage after raw input discovery/loading and before final post-processing/formatting. Implement caching at the boundary between expensive deterministic preprocessing (decode/resample/feature extraction) and per-request window selection; implement micro-batching at the model forward boundary to cap GPU memory while preserving identical outputs to full-batch inference.",
+    "strategy_description": "This strategy prevents GPU out-of-memory (OOM) and inference timeouts by controlling inference-time compute with micro-batching and by caching expensive per-item (or per-group) preprocessing outputs. Instead of sending an entire large sample (e.g., a long sequence split into many windows) through the model at once, it splits it into smaller batches that fit GPU memory and aggregates predictions. Caching avoids recomputing deterministic preprocessing (e.g., decoding, feature extraction, windowing) when the same raw input is reused across multiple prediction rows, reducing latency and stabilizing runtime.",
+    "pseudocode": "1. Build an inference dataset that may reference the same raw source multiple times (e.g., multiple windows/segments per item).\n2. Create a cache dict for expensive preprocessing outputs keyed by a stable identifier (e.g., file path + resample rate + window params).\n3. For each unique raw source:\n   a. Load/decode once (CPU)\n   b. If needed, compute and cache reusable intermediate representations (e.g., full waveform, spectrogram, embeddings).\n4. For each inference request associated with that raw source:\n   a. Retrieve cached intermediate\n   b. Generate model-ready tensors (e.g., windowed frames) -> tensor_list\n   c. Run model in micro-batches:\n      - for start in range(0, len(tensor_list), micro_batch_size):\n          batch = stack(tensor_list[start:start+micro_batch_size])\n          preds = model(batch) under no_grad/inference_mode\n          store preds\n   d. Aggregate per-request predictions across windows (e.g., max/mean/union)\n5. Optionally: adapt micro_batch_size dynamically on OOM:\n   a. try inference\n   b. if OOM: clear cache/empty_cuda, halve batch size, retry\n6. Write outputs in required format.\n7. Periodically free memory (del large tensors; optional gc/empty_cuda) when iterating over large sources.",
+    "key_parameters": {
+      "micro_batch_size": "Number of windows/frames per forward pass. Start small (e.g., 4–32) and increase until near memory limit; smaller is safer but slower.",
+      "cache_scope": "What to cache (raw decoded data, resampled data, full-feature representation, or windowed tensors). Cache earlier stages for maximum savings; cache later stages for maximum speed if memory allows.",
+      "cache_key": "Stable identifier for cached items (e.g., input_id + preprocessing config hash). Must change when preprocessing parameters change.",
+      "window_size": "Length of each chunk/window passed to the model. Controls number of windows and compute; typical choice depends on model receptive field.",
+      "window_hop": "Stride between windows (overlap). Smaller hop increases windows (higher compute) but can improve recall on short events.",
+      "aggregation_fn": "How to combine window predictions into an item-level decision (e.g., max/mean/top-k/any-above-threshold).",
+      "threshold": "Decision threshold for multilabel or event detection; often tuned on validation (common range 0.1–0.9).",
+      "prefetch_workers": "DataLoader workers / async CPU preprocessing. Increase to hide CPU latency, but ensure it does not increase memory pressure.",
+      "oom_recovery": "Whether to catch OOM and reduce micro_batch_size (e.g., halve on failure) vs. fixed conservative size."
+    },
+    "when_to_use": "Use when inference inputs can expand into many sub-items (windows, tiles, frames) and a single forward on the expanded batch risks OOM, or when multiple prediction rows reuse the same heavy preprocessing source (e.g., multiple timestamps from one long recording, multiple crops from one image, multiple segments from one document). Especially effective when preprocessing (decode/feature extraction) is CPU-expensive relative to model forward, and when strict runtime limits require predictable throughput.",
+    "when_not_to_use": "Avoid when each inference item is already small and independent (no repeated raw sources, no windowing), or when caching would exceed memory/disk constraints. Also less helpful if preprocessing is negligible compared to model compute, or if the framework already batches efficiently without OOM risk.",
+    "example_impact": "Not reported in the source notebook (no quantitative before/after OOM or latency measurements provided)."
+  },
+  "source": {
+    "notebook_id": "10503294",
+    "notebook_title": "[Inference] Birdsong Baseline: ResNeSt50-fast",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/ttahara_inference-birdsong-baseline-resnest50-fast/inference-birdsong-baseline-resnest50-fast.ipynb",
+    "competition": "Cornell Birdcall Identification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:06:07.013088",
+  "version": "3.0"
+}

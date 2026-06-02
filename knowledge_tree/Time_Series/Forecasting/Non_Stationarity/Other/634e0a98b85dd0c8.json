@@ -1,0 +1,105 @@
+{
+  "id": "634e0a98b85dd0c8",
+  "meta_tags": [
+    "stateful_inference",
+    "lag_features",
+    "safe_imputation"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "Non_Stationarity",
+    "solution_family": "Other",
+    "path": "Time_Series/Forecasting/Non_Stationarity/Other"
+  },
+  "preview_card": {
+    "method_name": "Stateful online inference with lagged signals and fallback imputation",
+    "problem_type": "Real-time/streaming prediction where some predictors are only known from past timesteps and may be missing intermittently",
+    "applicability": "Use when test-time arrives sequentially (per time block/day) and you can enrich the current batch with lagged aggregates/last-seen values from previous batches; also relevant when evaluation API provides explicit 'lags' or when you can maintain rolling state",
+    "risk_warning": "Incorrect state updates (e.g., using future information, wrong grouping keys) causes leakage; forward-fill can propagate stale values across regime changes; must be carefully aligned to the evaluation clock",
+    "expected_improvement": "Often large vs naive zero-fill in streaming setups (5-30% relative metric improvement when lag signal is strong)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Maintain per-entity rolling/last values and join them into the current inference batch; apply conservative imputation (e.g., forward-fill then 0) to ensure no missing inputs at serving time."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "r2"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "complexity"
+      ],
+      "trade_off_description": "Engineering complexity increases; debugging and alignment checks become critical.",
+      "expected_improvement": "0.005-0.05 absolute R² depending on how predictive lags are"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "streaming",
+      "leakage_sensitive",
+      "robust_serving"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas (optional)",
+      "a dataframe library for joins/groupby (e.g., polars or pandas)",
+      "your model runtime (e.g., xgboost/lightgbm/torch/sklearn)"
+    ],
+    "code_snippet": "import numpy as np\n\nclass LagState:\n    def __init__(self, lag_cols, default=0.0):\n        self.lag_cols = list(lag_cols)\n        self.default = float(default)\n        self.cache = {}  # key -> dict of lag values\n\n    def update_from_history(self, history_rows, key_fn):\n        # history_rows: iterable of dict-like rows already reduced to \"last per key\"\n        for r in history_rows:\n            self.cache[key_fn(r)] = {c: r.get(c, self.default) for c in self.lag_cols}\n\n    def attach_lags(self, X_rows, key_fn):\n        out = []\n        for r in X_rows:\n            lags = self.cache.get(key_fn(r))\n            for c in self.lag_cols:\n                r[c] = self.default if lags is None else lags.get(c, self.default)\n            out.append(r)\n        return out\n\ndef predict_stream(model, X_batch_rows, history_last_rows=None, state=None, key_fn=None,\n                   fillna_value=0.0, clip=None):\n    if history_last_rows is not None:\n        state.update_from_history(history_last_rows, key_fn)\n    X_rows = state.attach_lags(X_batch_rows, key_fn)\n\n    X = np.array([[r.get(k, fillna_value) if r.get(k) is not None else fillna_value\n                   for k in model.feature_names_in_] for r in X_rows], dtype=float)\n    y = model.predict(X)\n    if clip is not None:\n        y = np.clip(y, clip[0], clip[1])\n    return y",
+    "usage_example": "y_pred = predict_stream(model, X_batch_rows, history_last_rows, state, key_fn, clip=(-5, 5))",
+    "integration_notes": "Fits at inference-time in streaming pipelines: after receiving the current batch and any optional history payload, but before model forward pass. During data_preprocessing/training, ensure the model is trained with the same lag feature schema and missing-value policy (including defaults/imputation). In post_processing, apply any required output constraints (clipping, dtype casting) to match the serving contract.",
+    "strategy_description": "In streaming/online evaluation, some features (especially lagged targets or lagged signals) may be unavailable at the start of a stream, at session boundaries, or when an upstream feed is delayed. This strategy maintains a stateful cache of the most recent observations needed to compute lag features and, when those values are missing, injects safe defaults (e.g., zeros, priors, or carried-forward values) to keep the model input schema consistent. It works by preventing inference-time feature mismatch and by ensuring deterministic, robust behavior under partial information, which is common in non-stationary, real-time time series systems.",
+    "pseudocode": "1. Initialize a persistent state object `state` (in-memory dict/kv-store) keyed by entity_id (and optionally session/day).\n2. Define required lag specs (e.g., lag_1 of several signals; optional rolling windows).\n3. On each inference call with batch `X_batch` and optional `history_batch`:\n   a. If `history_batch` is provided:\n      i. Aggregate `history_batch` to the last known record per (session_id, entity_id).\n      ii. Update `state` with these last-known values (store timestamp + values).\n   b. For each row in `X_batch`:\n      i. Look up `state` for the row's (session_id, entity_id).\n      ii. If present and not stale: attach cached values as lag features.\n      iii. Else: attach safe defaults for all lag features.\n   c. Optionally apply row-wise imputation for other missing inputs:\n      i. Forward-fill within the current batch ordering, then fill remaining NaNs with constants.\n   d. Run model(s) on the finalized feature matrix.\n4. Post-process predictions (e.g., clip to valid range, cast dtype).\n5. Return predictions with the required schema.\n6. (Optional) At known boundaries (new session/day), either:\n   a. Reset state for that session, or\n   b. Keep state but mark stale and force defaults until refreshed.",
+    "key_parameters": {
+      "entity_key_cols": "Columns/fields that identify an entity for which lags are computed (e.g., instrument_id, user_id). Use 1-3 keys; must match training-time grouping.",
+      "session_key_cols": "Optional keys defining boundaries where lags should reset or be refreshed (e.g., day_id, episode_id). Use when distribution shifts at boundaries.",
+      "lag_feature_names": "List/spec of lagged variables required by the model. Must exactly match training-time feature schema (names + count).",
+      "default_lag_value": "Fallback when lag is unavailable. Common: 0.0 (if standardized), global_mean, or prior. Choose values consistent with training preprocessing.",
+      "staleness_policy": "When cached values become invalid (e.g., timestamp gap > threshold or session change). Options: 'never', 'by_session', 'by_time_gap'.",
+      "batch_imputation": "How to treat NaNs in non-lag features at inference. Recommended: forward-fill within batch then fill remaining with 0 or training mean.",
+      "state_storage": "Where to store lags (in-memory dict for single process; external store for multi-worker). Must be deterministic and thread-safe if parallel.",
+      "prediction_clipping": "If the target is bounded, clip outputs to the valid interval to reduce outliers; otherwise omit."
+    },
+    "when_to_use": "Use when deploying models for online/streaming inference where some features depend on past observations (lag/rolling features) and the evaluation or production API may provide delayed or optional history. Especially helpful with per-entity time series, irregular timestamps, missing entities in some steps, and non-stationary regimes where resets at boundaries (sessions/days) are meaningful.",
+    "when_not_to_use": "Avoid when all features are strictly contemporaneous (no dependence on history), or when using sequence models that internally maintain state and you cannot guarantee correct ordering/state alignment. Also avoid using naive defaults if missingness is informative and training did not include similar missingness patterns—this can introduce bias; in that case, add missingness indicators or train with simulated missing lags.",
+    "example_impact": "Not quantified in the source notebook (no before/after metric reported); technique is used to ensure valid streaming inference by providing lag features when available and safe defaults otherwise."
+  },
+  "source": {
+    "notebook_id": "71869611",
+    "notebook_title": "Jane Street: Time series analysis + EDA + Ensemble",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/allegich_jane-street-time-series-analysis-eda-ensemble/jane-street-time-series-analysis-eda-ensemble.ipynb",
+    "competition": "Jane Street Real-Time Market Data Forecasting",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Non_Stationarity",
+    "Missing_Values"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:59:48.738077",
+  "version": "3.0"
+}

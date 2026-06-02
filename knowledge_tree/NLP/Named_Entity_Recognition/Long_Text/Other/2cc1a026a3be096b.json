@@ -1,0 +1,103 @@
+{
+  "id": "2cc1a026a3be096b",
+  "meta_tags": [
+    "offset_mapping",
+    "span_reconstruction",
+    "sequence_labeling"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Named_Entity_Recognition",
+    "challenge": "Long_Text",
+    "solution_family": "Other",
+    "path": "NLP/Named_Entity_Recognition/Long_Text/Other"
+  },
+  "preview_card": {
+    "method_name": "Offset-mapped token→character span reconstruction",
+    "problem_type": "Producing exact character spans for sequence labeling when the metric is evaluated on character offsets rather than token indices",
+    "applicability": "Works well for transformer-based NER/sequence labeling where the tokenizer provides offset_mapping; especially important with subword tokenization, truncation, and when the submission format requires character start/end indices",
+    "risk_warning": "Offset mappings can be inconsistent across tokenizers/models (e.g., whitespace handling, special tokens). Truncation can silently drop spans. Requires careful handling of padding and special tokens.",
+    "expected_improvement": "1-5% absolute F1 improvement (often more if baseline span conversion is incorrect)",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "bert",
+        "roberta",
+        "deberta",
+        "electra",
+        "distilbert"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when evaluation/submission requires precise character-level spans; uses tokenizer offsets to paint token probabilities back onto characters and then groups contiguous positives into spans."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision",
+        "recall"
+      ],
+      "trade_off_description": "If offsets are mishandled, boundary noise can increase false positives/negatives.",
+      "expected_improvement": "Reduces boundary errors; typically improves both precision and recall by fixing misaligned spans"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "tokenizer_sensitive",
+      "span_extraction"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "transformers"
+    ],
+    "code_snippet": "import numpy as np\n\ndef token_to_char_probs(token_probs, offsets, text_len, agg='overwrite'):\n    token_probs = np.asarray(token_probs)\n    char_probs = np.zeros((text_len,) + (() if token_probs.ndim == 1 else (token_probs.shape[-1],)), dtype=float)\n    for t, (s, e) in enumerate(offsets):\n        s, e = int(s), int(e)\n        if e <= s or s < 0 or e > text_len:\n            continue\n        if agg == 'max':\n            char_probs[s:e] = np.maximum(char_probs[s:e], token_probs[t])\n        elif agg == 'mean':\n            char_probs[s:e] = (char_probs[s:e] + token_probs[t]) / 2.0\n        else:  # overwrite\n            char_probs[s:e] = token_probs[t]\n    return char_probs\n\ndef postprocess_whitespace(char_pred, text):\n    char_pred = char_pred[:len(text)].copy()\n    if len(char_pred) < len(text):\n        char_pred = np.pad(char_pred, (0, len(text) - len(char_pred)))\n    for i, ch in enumerate(text):\n        if ch.isspace():\n            left = char_pred[i-1] if i-1 >= 0 else 0\n            right = char_pred[i+1] if i+1 < len(text) else 0\n            char_pred[i] = 1 if (left and right) else 0\n    return char_pred\n\ndef char_pred_to_spans(char_pred):\n    spans, start = [], None\n    for i, v in enumerate(char_pred.astype(int)):\n        if v == 1 and start is None:\n            start = i\n        if v == 0 and start is not None:\n            spans.append((start, i))\n            start = None\n    if start is not None:\n        spans.append((start, len(char_pred)))\n    return spans\n",
+    "usage_example": "spans = char_pred_to_spans(postprocess_whitespace((token_to_char_probs(token_probs, offsets, len(text)) > 0.5), text))",
+    "integration_notes": "Apply after model inference (token-level logits/probabilities) and before generating final NER outputs (character spans). Requires offsets captured during tokenization; any text normalization must be done consistently before tokenization to keep offsets valid.",
+    "strategy_description": "Convert token-level NER model outputs into character-level predictions using the tokenizer’s offset mappings, then reconstruct contiguous character spans for submission or downstream evaluation. This works because offsets provide an explicit alignment between each token and the original raw text, allowing you to faithfully map per-token probabilities/labels back to exact character indices—even under subword tokenization and truncation. A small post-processing step (often around whitespace/punctuation) can fix systematic alignment gaps when the tokenizer’s offsets omit or collapse certain characters.",
+    "pseudocode": "1. Tokenize each example with return_offsets_mapping=True (store (start_char, end_char) per token) and apply any truncation/padding.\n2. Run the NER model to get token-level outputs: token_probs with shape [num_tokens, num_classes] or [num_tokens].\n3. Initialize char_probs array of zeros with length = text_length (or max end_char in offsets), shape [text_length, num_classes] (or [text_length]).\n4. For each token index t:\n   a. (s, e) = offsets[t]\n   b. If (s, e) is (0, 0) or e <= s: continue (special/pad tokens)\n   c. For c in [s, e): set char_probs[c] = token_probs[t] (or combine via max/mean if overlapping)\n5. Convert char_probs to binary/labels:\n   a. If sigmoid: char_pred = (char_probs > threshold)\n   b. If softmax: char_pred = argmax(char_probs, axis=-1) or (char_probs[:, target_class] > threshold)\n6. Optional whitespace/punctuation post-processing:\n   a. Ensure char_pred length equals text length (pad/truncate).\n   b. For each position i where text[i] is whitespace (or selected delimiters): adjust char_pred[i] using neighbors to avoid spans starting/ending on whitespace.\n7. Reconstruct spans from char_pred:\n   a. Scan left-to-right; when entering a positive region, record start; when leaving, record end.\n   b. Output spans as (start, end) pairs (end exclusive).\n8. Serialize spans in the required format (e.g., \"start end;start end\") if needed.",
+    "key_parameters": {
+      "threshold": "Probability cutoff for binary tagging when using sigmoid (commonly 0.3–0.7; start with 0.5).",
+      "num_classes": "Number of tag classes. Binary spans often use 1 (inside) or 2–3 (BIO/IOB variants). Determines how char-level aggregation and decoding are performed.",
+      "char_aggregation": "How to combine multiple token predictions mapped to the same character (overwrite, max, mean). Max is often robust when overlaps occur.",
+      "ignore_offset_value": "Offsets like (0,0) typically represent special/padding tokens; these should be skipped.",
+      "whitespace_policy": "Rules for handling spaces/punctuation (e.g., disallow span boundaries on spaces; fill internal spaces if both neighbors are positive). Tune based on tokenizer behavior.",
+      "max_length_truncation": "Token-level truncation can drop tail offsets; ensure char arrays are sized to the original text and handle missing predictions safely (pad zeros)."
+    },
+    "when_to_use": "Use when your NER model predicts at token/subword level but evaluation or output requires character offsets/spans (common in long-text span extraction). Especially helpful with subword tokenizers (BPE/WordPiece) and when exact character alignment matters for scoring.",
+    "when_not_to_use": "Avoid if your task labels are inherently token-level (no need for char spans), or if the text you score against is not exactly the text you tokenized (e.g., additional normalization after tokenization). Also be cautious when offsets are unreliable due to aggressive pre-processing that changes character positions without tracking a mapping.",
+    "example_impact": "Not reported quantitatively in the source notebook; described as necessary to achieve decent performance by preventing offset/space misalignment from hurting results."
+  },
+  "source": {
+    "notebook_id": "25089680",
+    "notebook_title": "Roberta Strikes Back !",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/theoviel_roberta-strikes-back/roberta-strikes-back.ipynb",
+    "competition": "NBME - Score Clinical Patient Notes",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:03:22.376689",
+  "version": "3.0"
+}

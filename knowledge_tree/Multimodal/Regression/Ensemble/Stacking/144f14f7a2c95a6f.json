@@ -1,0 +1,113 @@
+{
+  "id": "144f14f7a2c95a6f",
+  "meta_tags": [
+    "two-stage",
+    "frozen-embeddings",
+    "out-of-fold",
+    "model-diversity"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Regression",
+    "challenge": "Ensemble",
+    "solution_family": "Stacking",
+    "path": "Multimodal/Regression/Ensemble/Stacking"
+  },
+  "preview_card": {
+    "method_name": "Embedding-to-Second-Head Stacking (Deep Backbone + SVR/Ridge/GBM)",
+    "problem_type": "Regression where a strong deep model exists but generalization is limited by head choice / loss, and additional model diversity can reduce error",
+    "applicability": "Works well when you can extract stable intermediate representations (embeddings) from a trained backbone (image or text) and the dataset is not huge (so second-stage training is feasible). Especially useful when the deep model uses a classification-style loss or heavy regularization and you want a regression-optimized calibrator on top.",
+    "risk_warning": "OOF leakage is easy: embeddings for each fold must come from a backbone trained without that fold. Second-stage models can overfit on small datasets; require careful CV and regularization. Additional storage/engineering complexity (saving fold models/embeddings).",
+    "expected_improvement": "0.5-2% relative RMSE reduction (sometimes more if the heads are highly diverse)",
+    "conditions": {
+      "max_samples": 300000,
+      "min_samples": 500,
+      "max_features": 100000,
+      "min_features": 32,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.3,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow",
+        "lightgbm",
+        "xgboost",
+        "sklearn"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a trained deep backbone to produce embeddings, fit a separate regressor on these embeddings (optionally concatenated with tabular features), and blend with the original head for improved generalization."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "mae"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "inference_latency"
+      ],
+      "trade_off_description": "Adds a second inference path and model-loading complexity; may increase latency by 10-50% depending on implementation.",
+      "expected_improvement": "0.2-1.0 RMSE points (scale-dependent) or 0.5-2% relative RMSE"
+    },
+    "code_stages": [
+      "validation",
+      "inference",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "stacking",
+      "diversity",
+      "low-risk",
+      "often-effective"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scikit-learn",
+      "torch (or another deep learning framework for embeddings)",
+      "optional: RAPIDS cuML (for GPU SVR on large embeddings)"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.svm import SVR\nfrom sklearn.preprocessing import StandardScaler\nfrom sklearn.pipeline import make_pipeline\nfrom sklearn.model_selection import KFold\n\n# embed_fn(model, X_batch) -> (embeddings, deep_preds)\n\ndef fit_stack_blend(X, y, aux=None, models=None, w=0.5, n_splits=5):\n    kf = KFold(n_splits=n_splits, shuffle=True, random_state=42)\n    oof_deep = np.zeros(len(y)); oof_cls = np.zeros(len(y))\n    cls_models = []\n    for fold, (tr, va) in enumerate(kf.split(X)):\n        model = models[fold]  # pre-trained deep model for this fold\n        E_tr, _ = embed_fn(model, X[tr])\n        E_va, p_deep = embed_fn(model, X[va])\n        if aux is not None:\n            E_tr = np.hstack([E_tr, aux[tr]])\n            E_va = np.hstack([E_va, aux[va]])\n        cls = make_pipeline(StandardScaler(), SVR(C=10.0, kernel='rbf'))\n        cls.fit(E_tr, y[tr])\n        oof_deep[va] = p_deep\n        oof_cls[va] = cls.predict(E_va)\n        cls_models.append(cls)\n    oof_blend = (1 - w) * oof_deep + w * oof_cls\n    return cls_models, oof_deep, oof_cls, oof_blend",
+    "usage_example": "cls_models, oof_deep, oof_cls, oof_blend = fit_stack_blend(X_train, y_train, aux=X_aux, models=fold_models, w=0.3, n_splits=5)",
+    "integration_notes": "Fits after you have trained and saved K fold-specific deep models. Embedding extraction and classical-model fitting must be done in a strictly out-of-fold manner to avoid leakage. Blend-weight tuning should be done using only OOF predictions, and final inference averages predictions across folds for each head before blending.",
+    "strategy_description": "Train a strong deep model, then freeze it and use it as an embedding extractor to produce fixed-length vectors for each sample. Fit a secondary classical regressor (e.g., SVR, Ridge, GBM) on these embeddings (optionally concatenated with auxiliary non-image features) and blend its predictions with the deep model’s original head. This often improves generalization because the classical model has different inductive biases and loss geometry, creating prediction diversity that ensembling can exploit.",
+    "pseudocode": "1. Train a deep backbone model with a prediction head using K-fold CV; save each fold model.\n2. Define an embedding extractor that outputs a fixed vector per sample (e.g., penultimate layer activations).\n3. For each fold k in K folds:\n   a. Load deep model trained on folds != k.\n   b. Build embeddings for the training portion of fold k (all data where fold != k):\n      - For each batch: embedding = backbone_or_penultimate_output(x)\n      - Optionally concatenate auxiliary features: z = concat(embedding, aux_features)\n   c. Fit a classical regressor on z -> y (e.g., SVR/Ridge).\n   d. Create OOF predictions for fold k:\n      - Deep head: p_deep = deep_model_predict(x, aux)\n      - Classical head: p_classic = classic_model_predict(z_valid)\n      - Blend: p_blend = (1-w)*p_deep + w*p_classic\n   e. Store OOF predictions and targets.\n4. After CV loop:\n   a. Compute overall OOF metric for deep, classic, and blended.\n   b. Tune blend weight w (grid search on [0,1]) using OOF.\n5. Inference on test/unlabeled data:\n   a. For each fold model: compute p_deep_fold and embeddings z_test_fold.\n   b. Predict p_classic_fold using the fold’s classical model.\n   c. Average across folds for each head.\n   d. Final prediction = (1-w)*mean(p_deep_folds) + w*mean(p_classic_folds).",
+    "key_parameters": {
+      "embedding_layer": "Which representation to freeze/extract (e.g., penultimate layer, pooled backbone output). Prefer a stable, semantically rich layer; typical sizes 128–4096.",
+      "aux_feature_concat": "Whether to concatenate additional non-embedding features (none / numeric / one-hot). Helps when auxiliary signals are complementary.",
+      "classical_model_type": "Secondary regressor choice (SVR, Ridge, ElasticNet, RandomForest, XGBoost/LightGBM). SVR often works well for medium-sized dense embeddings; linear models are strong baselines.",
+      "svr_C": "SVR regularization strength; larger C fits training data more (common sweep: [0.1, 1, 5, 10, 20, 50]).",
+      "svr_kernel": "Kernel type (rbf, linear). RBF can capture nonlinearities; linear is faster and safer on large N.",
+      "svr_gamma": "Kernel bandwidth for RBF (e.g., 'scale'/'auto' or log sweep like [1e-4..1e-1]).",
+      "embedding_normalization": "Standardize/normalize embeddings before classical model (recommended: StandardScaler; sometimes L2 normalize).",
+      "folds": "Number of CV folds (commonly 5–10). More folds improve stability but increase compute.",
+      "blend_weight_w": "How much to trust the classical head vs deep head; tune on OOF (grid step 0.05–0.1).",
+      "prediction_calibration": "Optional transform to match target space (e.g., sigmoid/logit inverse, clipping). Use only if the deep head outputs are not already in target scale."
+    },
+    "when_to_use": "When you already have a trained deep model that produces meaningful embeddings and you want a low-risk generalization boost via model diversity. Works well for regression (and also classification) with limited-to-moderate labeled data, where deep heads may overfit or be miscalibrated, and where embeddings capture most of the signal. Especially useful when auxiliary/tabular features exist and can be concatenated with embeddings.",
+    "when_not_to_use": "Avoid when embeddings are low quality (undertrained backbone, heavy domain shift) or when you cannot generate out-of-fold embeddings (risk of leakage). Also less helpful when the deep head is already strongly regularized and near Bayes-optimal, or when dataset size is so large that a secondary classical model becomes a compute/memory bottleneck (e.g., RBF SVR on very large N).",
+    "example_impact": "Improved overall CV RMSE from ~18.0 (deep head) / ~18.0 (SVR head) to 17.8 after blending (reported +0.2 RMSE gain)."
+  },
+  "source": {
+    "notebook_id": "20978898",
+    "notebook_title": "RAPIDS SVR Boost - [17.8]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/cdeotte_rapids-svr-boost-17-8/rapids-svr-boost-17-8.ipynb",
+    "competition": "PetFinder.my - Pawpularity Contest",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:03:30.331844",
+  "version": "3.0"
+}

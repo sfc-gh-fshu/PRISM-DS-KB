@@ -1,0 +1,108 @@
+{
+  "id": "5d87ea1f71708bf1",
+  "meta_tags": [
+    "stateful_inference",
+    "lag_features",
+    "streaming_systems"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Other",
+    "path": "Time_Series/Forecasting/Feature_Engineering/Other"
+  },
+  "preview_card": {
+    "method_name": "Stateful streaming inference with cached history features",
+    "problem_type": "Online/streaming prediction where features depend on past observations and the test set arrives in sequential batches",
+    "applicability": "Use when inference happens batch-by-batch and you must construct lag/rolling/history features from previously seen data; especially relevant for real-time evaluation servers and any time-indexed data",
+    "risk_warning": "Easy to introduce leakage by using future data within a batch; ensure you only use information available up to the prediction time; caching can grow memory if not reduced (e.g., keep last per-group state only)",
+    "expected_improvement": "Often enables large gains versus no-history baselines; magnitude varies widely (can be decisive when temporal dependence exists)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Persist minimal state (e.g., last observation per entity) across calls, and merge it into the current batch to compute lag-based features without recomputing full history."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "r2"
+      ],
+      "secondary_metrics": [
+        "rmse",
+        "mae"
+      ],
+      "trade_off_metrics": [
+        "latency",
+        "memory"
+      ],
+      "trade_off_description": "More state/feature richness improves accuracy but increases latency and memory; must balance for online deadlines",
+      "expected_improvement": "If temporal autocorrelation exists, lag features can yield 5-30% relative error reduction over using only contemporaneous features"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "online",
+      "streaming",
+      "leakage-aware"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas (or polars)",
+      "a model inference library (e.g., scikit-learn/lightgbm/xgboost/pytorch)"
+    ],
+    "code_snippet": "history_cache = None\n\ndef predict(batch_df, history_df=None, *,\n            entity_keys, feature_cols, row_id_col,\n            model_list, model_weights=None,\n            clip_range=None):\n    global history_cache\n    if history_df is not None:\n        history_cache = history_df\n\n    if history_cache is not None:\n        latest = (history_cache\n                  .sort_values(entity_keys + [\"timestamp\"], kind=\"mergesort\")\n                  .groupby(entity_keys, as_index=False)\n                  .tail(1))\n        batch_df = batch_df.merge(latest, on=entity_keys, how=\"left\", suffixes=(\"\", \"_hist\"))\n\n    X = batch_df[feature_cols].copy()\n    X = X.ffill().fillna(0)\n\n    if model_weights is None:\n        model_weights = [1.0 / len(model_list)] * len(model_list)\n\n    pred = 0.0\n    for w, m in zip(model_weights, model_list):\n        pred += w * m.predict(X)\n\n    if clip_range is not None:\n        pred = pred.clip(clip_range[0], clip_range[1])\n\n    return batch_df[[row_id_col]].assign(prediction=pred)",
+    "usage_example": "pred_df = predict(batch_df, history_df, entity_keys=[...], feature_cols=[...], row_id_col=\"...\", model_list=[model_a, model_b])",
+    "integration_notes": "Feature engineering: implement history caching and latest-history join right before feature selection/imputation in the inference path. Inference: keep models preloaded and reuse cached history across calls. Post-processing: apply clipping/transformations after ensembling and before returning the required output schema.",
+    "strategy_description": "Design the online inference function to be stateful: persist the most recent historical/lag features across consecutive predict calls, and for each incoming batch, join the latest available history per entity (and optionally per time bucket) onto the current rows. This reduces feature leakage (only uses past information), prevents missing-lag issues when the streaming API provides history intermittently, and makes predictions robust to variable batch composition. It is especially useful in real-time/streaming tabular time-series where models require lagged targets/features and the inference API splits data into sequential chunks.",
+    "pseudocode": "1. Initialize a global cache: history_cache = None\n2. Define predict(batch_df, optional_history_df):\n   a. If optional_history_df is provided:\n        i. Update history_cache = optional_history_df (or merge/append into a persistent store)\n   b. If history_cache is None:\n        i. Create predictions with default values and return (or proceed with empty history)\n   c. Derive latest_history:\n        i. Group history_cache by entity keys (and any time keys that define \"as-of\" alignment)\n       ii. For each group, take the last record (most recent available)\n   d. Join batch_df with latest_history using a left join on entity keys (and any alignment keys)\n   e. Build model input features:\n        i. Select feature_cols (including joined lag columns)\n       ii. Impute missing values with forward-fill within batch if appropriate, then fill remaining NaNs with constant\n   f. Run inference:\n        i. preds_model1 = model1.predict(features)\n       ii. preds_model2 = model2.predict(features)\n      iii. Combine predictions (e.g., weighted average)\n   g. Post-process:\n        i. Clip predictions to valid target range (if target is bounded)\n   h. Return DataFrame with [row_identifier, prediction]\n3. Ensure predict is pure in output schema but stateful in internal cache; validate row count and column names each call.",
+    "key_parameters": {
+      "entity_keys": "Columns that identify an entity whose history should be reused (e.g., instrument_id, user_id). Required; 1+ keys.",
+      "asof_keys_or_time_alignment": "Optional keys to prevent mismatching history across regimes (e.g., date bucket). Use when history resets or is segmented.",
+      "history_reduction_method": "How to select the usable history record(s): 'last' (most common), rolling window, or multiple lags. Default: last.",
+      "history_cache_policy": "Whether to replace cache when new history arrives, append then deduplicate, or keep a fixed-size window. Default: replace or append+dedupe.",
+      "imputation_strategy": "Handling NaNs after join: within-batch forward-fill, then constant fill; or model-native missing handling. Default: ffill then 0/median.",
+      "ensemble_weights": "Weights for combining multiple models. Default: equal weights; tune on validation.",
+      "prediction_bounds": "Optional (min,max) clipping for bounded targets. Default: None unless target domain is known bounded.",
+      "batch_timeout_budget": "Max compute per predict call; drives caching and vectorization choices. Keep inference fast by preloading models and minimizing joins."
+    },
+    "when_to_use": "Use when inference is called repeatedly on sequential batches (streaming/online scoring) and your features depend on recent history (lags, rolling stats, last observation carry-forward). Works best when entities recur across batches and the inference API may provide lag/history data only at certain boundaries or intermittently. Particularly helpful for tabular time-series forecasting/regression/classification with entity-level temporal dependence.",
+    "when_not_to_use": "Avoid when rows are IID (no temporal dependence), when the scoring API already supplies complete required history per row, or when strict statelessness is required (e.g., distributed workers without shared state). Also avoid if joining history risks using future information (misaligned timestamps) or if entity keys are unstable/missing, causing erroneous joins.",
+    "example_impact": "Not quantified in the source notebook (no before/after metric reported specifically for the caching+join change)."
+  },
+  "source": {
+    "notebook_id": "69725013",
+    "notebook_title": "Jane Street RMF: Inference NN + XGB",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/voix97_jane-street-rmf-inference-nn-xgb/jane-street-rmf-inference-nn-xgb.ipynb",
+    "competition": "Jane Street Real-Time Market Data Forecasting",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Non_Stationarity",
+    "Missing_Values"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:05:23.336149",
+  "version": "3.0"
+}

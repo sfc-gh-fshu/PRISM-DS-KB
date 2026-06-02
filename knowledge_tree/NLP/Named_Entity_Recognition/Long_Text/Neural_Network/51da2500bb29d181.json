@@ -1,0 +1,114 @@
+{
+  "id": "51da2500bb29d181",
+  "meta_tags": [
+    "offset_mapping",
+    "loss_masking",
+    "span_ner"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Named_Entity_Recognition",
+    "challenge": "Long_Text",
+    "solution_family": "Neural_Network",
+    "path": "NLP/Named_Entity_Recognition/Long_Text/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Offset-mapping based token labeling for span extraction",
+    "problem_type": "Supervised span extraction where ground truth is provided as character offsets/spans but the model operates on tokens",
+    "applicability": "Works well when training data provides character-level start/end annotations and you fine-tune transformer encoders; especially important when inputs are paired sequences (e.g., document + query) and only one segment should be labeled",
+    "risk_warning": "Offset mappings can be tricky around whitespace/punctuation and truncation; incorrect boundary logic can silently degrade F1. Must ensure non-target tokens (special tokens, query/second sequence, padding) are excluded from loss.",
+    "expected_improvement": "5-20% relative span-F1 vs naive token labeling without proper offset alignment",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 200,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "bert",
+        "roberta",
+        "deberta",
+        "longformer"
+      ],
+      "incompatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use tokenizer offset_mapping to project character spans to token indices, and mask loss for tokens not belonging to the labeled segment."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Adds preprocessing cost to compute offsets and careful masking logic.",
+      "expected_improvement": "3-10 absolute points in span-level F1 on offset-based evaluations"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "training_loop",
+      "validation"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "alignment",
+      "tokenization_aware"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "transformers",
+      "tokenizers",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\nimport torch.nn as nn\n\nIGNORE_INDEX = -1\n\ndef make_token_labels(tokenizer, text, spans, max_len, target_sequence_id=0):\n    enc = tokenizer(text, max_length=max_len, padding='max_length', truncation=True,\n                    return_offsets_mapping=True, return_special_tokens_mask=True)\n    offsets = enc['offset_mapping']\n    seq_ids = enc.sequence_ids() if hasattr(enc, 'sequence_ids') else [target_sequence_id]*len(offsets)\n    labels = np.zeros(len(offsets), dtype=np.float32)\n    for i, (s, e) in enumerate(offsets):\n        if (s == 0 and e == 0) or (seq_ids[i] != target_sequence_id):\n            labels[i] = IGNORE_INDEX\n    for (a, b) in spans:\n        for i, (s, e) in enumerate(offsets):\n            if labels[i] == IGNORE_INDEX: \n                continue\n            if s <= a < e or (i > 0 and offsets[i-1][1] <= a < s):\n                start_i = i\n                break\n        else:\n            continue\n        end_i = start_i\n        for j in range(start_i, len(offsets)):\n            s, e = offsets[j]\n            if labels[j] == IGNORE_INDEX:\n                continue\n            end_i = j\n            if b <= e:\n                break\n        labels[start_i:end_i+1] = 1.0\n    return torch.tensor(labels)\n\ndef masked_bce_loss(logits, labels):\n    loss = nn.BCEWithLogitsLoss(reduction='none')(logits.view(-1), labels.view(-1))\n    mask = labels.view(-1) != IGNORE_INDEX\n    return loss[mask].mean()",
+    "usage_example": "token_labels = make_token_labels(tokenizer, text, gold_spans, max_len=512)",
+    "integration_notes": "Data preprocessing: tokenize with offset mappings and build masked token labels aligned to character spans. Training: compute per-token logits and apply masked loss ignoring non-target segments. Validation/inference: map token probabilities back to character probabilities using offsets, threshold and merge contiguous characters into spans, then score using a span-level metric.",
+    "strategy_description": "Train a token-level span tagger (e.g., a Transformer encoder + 1D classification head) by aligning gold character-level spans to token indices using the tokenizer’s offset mapping. Tokens that do not correspond to the target text segment (e.g., special tokens, or the second sequence in a pair) are set to an ignore label so they do not contribute to loss. At inference, convert token probabilities back to character probabilities via offsets and threshold/merge contiguous characters to recover predicted spans, which matches span-based evaluation while leveraging efficient token-level modeling.",
+    "pseudocode": "1. Build a fast tokenizer for the chosen Transformer and ensure it can return offset mappings.\n2. For each training example:\n   a. Encode as either (text) or (text, context) pair with truncation/padding to max_len and return_offsets_mapping=True.\n   b. Initialize token_labels = 0 for all tokens.\n   c. Identify tokens to ignore (e.g., special tokens where offset=(0,0), and any token whose sequence_id != target_sequence_id); set token_labels[token] = IGNORE_INDEX.\n   d. For each gold character span (char_start, char_end):\n      - Find token_start = first token whose offset.start <= char_start < offset.end (or nearest preceding token if char_start falls in whitespace).\n      - Find token_end   = last token whose offset.start < char_end <= offset.end (or nearest following token).\n      - Set token_labels[token_start : token_end+1] = 1 (do not overwrite IGNORE_INDEX).\n3. Model:\n   a. Encoder: pretrained Transformer.\n   b. Head: dropout + linear(hidden_size -> 1) per token.\n4. Training loop:\n   a. Forward pass to get logits [batch, seq_len, 1].\n   b. Compute BCEWithLogitsLoss per token with reduction='none'.\n   c. Mask out tokens where label == IGNORE_INDEX, then average remaining loss.\n   d. Backprop, gradient clip, optimizer step, scheduler step.\n5. Validation/inference:\n   a. Convert logits to probabilities with sigmoid.\n   b. For each example, map token probabilities to character probabilities:\n      - For each token with offset (s,e) and not ignored: char_probs[s:e] = max/mean(char_probs[s:e], token_prob) (choose aggregation).\n   c. Threshold char_probs to get positive character indices, merge contiguous runs into (start,end) spans.\n6. Evaluate using a span-level metric (character-based overlap/F1) computed from predicted and gold spans.",
+    "key_parameters": {
+      "max_len": "Maximum sequence length for tokenizer truncation/padding; common values 256–1024 depending on text length and GPU memory.",
+      "target_sequence_id": "Which sequence in a pair contains the span labels (0 for first, 1 for second); set correctly to avoid labeling the wrong segment.",
+      "IGNORE_INDEX": "Label value excluded from loss (e.g., -1 or -100). Must be consistent with masking logic.",
+      "loss_function": "Typically BCEWithLogitsLoss for binary span tagging; use reduction='none' to apply masking before averaging.",
+      "prob_threshold": "Character-level threshold to convert probabilities into spans; tune on validation (often 0.3–0.7).",
+      "offset_aggregation": "How to map token probs to characters when overlaps occur: overwrite, max, or mean; max is robust for subword splits.",
+      "optimizer_lr_encoder": "Learning rate for pretrained encoder; typical 1e-5 to 5e-5.",
+      "optimizer_lr_head": "Learning rate for task head; often same or slightly higher than encoder.",
+      "scheduler": "Linear or cosine with warmup; warmup steps often 0–10% of total steps.",
+      "dropout": "Head dropout to reduce overfitting; typical 0.1–0.3.",
+      "gradient_clipping": "Clip norm to stabilize training; typical 1–5 (larger if using mixed precision carefully).",
+      "mixed_precision": "Use AMP to speed up training and reduce memory; enabled when training on GPU."
+    },
+    "when_to_use": "Use when labels are naturally defined as character spans (highlights, rationale spans, entity offsets) but you want to train a Transformer efficiently at token level. Especially effective for long clinical/legal notes or any task where evaluation is span/character based and tokenization introduces subword splits. Works well when you can reliably obtain offset mappings from the tokenizer.",
+    "when_not_to_use": "Avoid when the tokenizer cannot provide reliable offsets (e.g., heavily normalized text, custom preprocessing that changes character indices after labeling) or when spans are defined on a different text version than the model input. Also suboptimal if the task requires structured entity types with BIO constraints across multiple labels unless you extend the labeling scheme beyond binary.",
+    "example_impact": "Not reported in the source notebook (no baseline vs improved metric comparison provided)."
+  },
+  "source": {
+    "notebook_id": "24502717",
+    "notebook_title": "NBME / Deberta-base baseline [train]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/yasufuminakama_nbme-deberta-base-baseline-train/nbme-deberta-base-baseline-train.ipynb",
+    "competition": "NBME - Score Clinical Patient Notes",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:59:05.956723",
+  "version": "3.0"
+}

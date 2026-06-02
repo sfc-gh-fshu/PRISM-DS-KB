@@ -1,0 +1,114 @@
+{
+  "id": "992b1f500a918e10",
+  "meta_tags": [
+    "unet",
+    "aspp",
+    "fpn",
+    "pretrained_backbone"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Small_Dataset",
+    "solution_family": "Neural_Network",
+    "path": "CV/Segmentation/Small_Dataset/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Pretrained U-Net family with multi-scale context (ASPP) and multi-level fusion (FPN)",
+    "problem_type": "High-resolution segmentation where objects vary in size and the model needs larger effective receptive field and strong multi-scale feature reuse, especially with limited labeled data",
+    "applicability": "Works well for many semantic/instance-like segmentation problems when labels are scarce, images are large, and target structures appear at multiple spatial scales; particularly effective when using ImageNet (or similar) pretrained encoders",
+    "risk_warning": "Heavier architectures increase memory/time; ASPP dilation rates and FPN channel sizes can be sensitive to image resolution; pixel shuffle can introduce checkerboard issues if not paired with proper initialization/blur",
+    "expected_improvement": "Commonly 1-5% absolute IoU/Dice improvement over plain U-Net with the same encoder; larger gains when scale variation is large",
+    "conditions": {
+      "max_samples": 500000,
+      "min_samples": 50,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Start from a pretrained encoder; add ASPP for broader context and FPN-style fusion to leverage multiple decoder/encoder scales; prefer artifact-reducing upsampling (e.g., pixel shuffle or resize-conv)."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May increase false positives if multi-scale fusion is too permissive; requires tuning threshold/post-processing.",
+      "expected_improvement": "1-5% absolute Dice/IoU improvement on average; can be higher (5-10%) for large-scale variation"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "transfer_learning",
+      "multi_scale",
+      "high_accuracy"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "torchvision",
+      "numpy"
+    ],
+    "code_snippet": "import torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\nclass ASPP(nn.Module):\n    def __init__(self, in_ch, mid_ch=256, dilations=(6,12,18), out_ch=512):\n        super().__init__()\n        self.branches = nn.ModuleList([\n            nn.Sequential(nn.Conv2d(in_ch, mid_ch, 1, bias=False), nn.BatchNorm2d(mid_ch), nn.ReLU())\n        ] + [\n            nn.Sequential(nn.Conv2d(in_ch, mid_ch, 3, padding=d, dilation=d, bias=False),\n                          nn.BatchNorm2d(mid_ch), nn.ReLU())\n            for d in dilations\n        ])\n        self.pool = nn.Sequential(nn.AdaptiveAvgPool2d(1), nn.Conv2d(in_ch, mid_ch, 1, bias=False),\n                                  nn.BatchNorm2d(mid_ch), nn.ReLU())\n        self.proj = nn.Sequential(nn.Conv2d(mid_ch*(len(dilations)+2), out_ch, 1, bias=False),\n                                  nn.BatchNorm2d(out_ch), nn.ReLU())\n\n    def forward(self, x):\n        p = F.interpolate(self.pool(x), size=x.shape[-2:], mode='bilinear', align_corners=False)\n        xs = [b(x) for b in self.branches]\n        return self.proj(torch.cat([p] + xs, dim=1))\n\ndef train_two_phase(model, dl_train, dl_val, loss_fn, opt_head, opt_all, epochs_head=3, epochs_all=10):\n    for p in model.encoder.parameters(): p.requires_grad = False\n    for _ in range(epochs_head):\n        model.train()\n        for xb, yb in dl_train:\n            pred = model(xb)\n            loss = loss_fn(pred, yb)\n            opt_head.zero_grad(); loss.backward(); opt_head.step()\n    for p in model.encoder.parameters(): p.requires_grad = True\n    for _ in range(epochs_all):\n        model.train()\n        for xb, yb in dl_train:\n            pred = model(xb)\n            loss = loss_fn(pred, yb)\n            opt_all.zero_grad(); loss.backward(); opt_all.step()",
+    "usage_example": "train_two_phase(model, dl_train, dl_val, loss_fn, opt_head, opt_all)",
+    "integration_notes": "Model_definition: after selecting a pretrained encoder, insert ASPP at the bottleneck, decode with pixel-shuffle upsampling blocks plus skip connections, and add an FPN-style multi-level aggregation before the final 1x1 classifier. Training_loop: use a two-phase fine-tuning schedule (frozen encoder then full unfreeze) with a segmentation-appropriate loss and validation Dice/IoU-based checkpointing; optionally add TTA and threshold calibration during evaluation.",
+    "strategy_description": "Build a U-shaped segmentation network that uses a strong pretrained classification backbone as the encoder, then enhances the bottleneck with Atrous Spatial Pyramid Pooling (ASPP) to capture multi-scale context. Decode with artifact-free upsampling via pixel shuffle blocks (instead of transposed convolutions) and add an FPN-style multi-level feature aggregation so the final mask is predicted from both high-level semantics and fine spatial details. This combination typically improves accuracy and convergence on small-to-medium segmentation datasets by leveraging transfer learning, larger effective receptive field, and better gradient flow.",
+    "pseudocode": "1. Choose a pretrained CNN backbone (encoder) that outputs feature maps at multiple stages: [E0, E1, E2, E3, E4]\n2. Insert ASPP at the deepest encoder feature E4:\n   a. Apply parallel atrous convolutions with multiple dilation rates + a global pooling branch\n   b. Concatenate branches and project to bottleneck channels -> B\n3. Build decoder with pixel-shuffle upsampling blocks:\n   a. For each decoder stage i from deep to shallow:\n      - Upsample current feature via pixel shuffle\n      - Concatenate with corresponding encoder skip feature Ei\n      - Apply conv layers (optionally attention/dropout)\n4. Add an FPN-style head:\n   a. Take intermediate decoder features (and optionally the ASPP output)\n   b. Reduce channels with small convs, upsample each to a common resolution\n   c. Concatenate with the final decoder feature\n5. Predict logits with a 1x1 conv; upsample to input resolution\n6. Training loop (small dataset best practice):\n   a. Use K-fold CV if leakage risk or few samples\n   b. Phase 1: freeze encoder, train decoder/head for a few epochs with a higher LR\n   c. Phase 2: unfreeze all, fine-tune with discriminative LRs (smaller for encoder, larger for head)\n   d. Use a segmentation-robust loss (e.g., Lovasz hinge / BCE+Dice) and track Dice/IoU\n   e. Save best checkpoint by validation Dice/IoU\n7. (Optional) Inference-time augmentation: average predictions over flips/rotations; then threshold if needed",
+    "key_parameters": {
+      "backbone_name": "Pretrained encoder architecture (e.g., ResNeXt/ResNet/EfficientNet). Use strong ImageNet-pretrained backbones for small datasets; pick based on GPU budget.",
+      "aspp_dilations": "Dilation rates controlling receptive field (typical: [6,12,18] or scaled to feature stride; e.g., [1,2,3,4] * stride_factor). Larger rates increase context but can oversmooth small objects.",
+      "aspp_mid_channels": "Width of each ASPP branch (commonly 128–256). Higher improves capacity but increases memory.",
+      "aspp_out_channels": "Bottleneck channels passed to decoder (commonly 256–512). Balance with decoder width.",
+      "aspp_groups": "Group convolution in ASPP branches (e.g., 1–8). More groups reduces params/compute but can reduce accuracy.",
+      "pixel_shuffle_scale": "Upsampling factor per decoder stage (usually 2). Pixel shuffle reduces checkerboard artifacts vs transposed conv.",
+      "decoder_channels": "Channels per decoder stage (e.g., [256,128,64,32]). Set decreasing with resolution; tune for memory/quality.",
+      "fpn_out_channels_per_level": "Reduced channel count for each pyramid feature before concatenation (e.g., 8–32). Keeps FPN compute manageable.",
+      "dropout_bottleneck": "Dropout2d after ASPP (typical 0.3–0.6) to regularize on small datasets.",
+      "dropout_head": "Dropout2d before final classifier (typical 0.0–0.2).",
+      "loss_function": "Lovasz-hinge (IoU surrogate) or hybrid (BCE/Dice/Focal). Lovasz often helps with class imbalance and boundary quality.",
+      "optimizer": "AdamW or SGD+momentum; AdamW often easier for fine-tuning.",
+      "lr_head": "Learning rate for decoder/head during frozen phase (typical 1e-3 to 1e-2).",
+      "lr_encoder": "Lower LR for pretrained encoder during fine-tuning (typical 1e-5 to 5e-4).",
+      "lr_schedule": "One-cycle or cosine decay with warmup; helps stabilize fine-tuning.",
+      "mixed_precision": "Enable fp16/bf16 for speed/memory; use gradient clipping if unstable (e.g., 0.5–1.0).",
+      "tta_flips": "Set of flips/rotations for TTA (e.g., horizontal, vertical, both). Improves robustness at extra inference cost.",
+      "threshold_selection": "Choose mask threshold by maximizing Dice/IoU on validation (scan 0.1–0.9)."
+    },
+    "when_to_use": "Use for binary or multi-class semantic segmentation when (1) labeled data is limited, (2) objects require both fine boundaries and global context, and (3) you can benefit from pretrained encoders. Especially effective for medical/remote-sensing/document segmentation where scale varies and receptive field limitations hurt plain U-Nets.",
+    "when_not_to_use": "Avoid if you need ultra-low-latency inference on edge devices (ASPP+FPN adds cost), if segmentation targets are extremely tiny and high-frequency (very large dilations may wash out detail unless tuned), or if you already use transformer-based segmentation with strong multi-scale modeling and the added complexity yields little gain.",
+    "example_impact": "Not reported numerically in the source notebook (no before/after metric deltas were provided)."
+  },
+  "source": {
+    "notebook_id": "12968298",
+    "notebook_title": "HuBMAP Pytorch/fast.ai starter",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/iafoss_hubmap-pytorch-fast-ai-starter/hubmap-pytorch-fast-ai-starter.ipynb",
+    "competition": "HuBMAP - Hacking the Kidney",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Small_Dataset",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:55:48.622758",
+  "version": "3.0"
+}

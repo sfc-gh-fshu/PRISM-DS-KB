@@ -1,0 +1,107 @@
+{
+  "id": "b6cda4f57a633a62",
+  "meta_tags": [
+    "profiling",
+    "scheduling",
+    "multiprocessing"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Segmentation/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Profile-then-schedule parallel inference",
+    "problem_type": "Running many independent inference/training jobs under strict wall-clock and GPU memory limits",
+    "applicability": "Works well when you have a large batch of independent tasks (e.g., per-item optimization, per-problem search, per-user models) and multiple GPUs/CPUs; especially useful when per-task memory usage is heterogeneous and naive parallelism causes OOM or low utilization",
+    "risk_warning": "Profiling overhead can be non-trivial; memory/time can vary with stochasticity or dynamic shapes; scheduling bugs can silently drop tasks; requires robust error propagation and process isolation",
+    "expected_improvement": "1.5-4x throughput improvement vs. serial execution; 10-30% more completed tasks within a fixed time budget",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.6,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when tasks are independent and can be run in separate processes, and when memory usage differs across tasks so adaptive packing improves utilization."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "More aggressive packing may increase failure rate (OOM) unless safety margins are applied.",
+      "expected_improvement": "Indirect: more search/inference iterations completed, often yielding 5-20% relative gain in task success rate for search-based methods"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "gpu_utilization",
+      "time_budgeted"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "python>=3.8",
+      "multiprocessing (standard library)",
+      "time (standard library)",
+      "json (standard library, optional for output)",
+      "torch (for GPU queries and CUDA context, optional if using another framework)",
+      "numpy (optional)"
+    ],
+    "code_snippet": "import time\nimport multiprocessing as mp\n\ndef schedule_jobs(job_ids, mem_need, gpu_free_mem, run_job_fn,\n                  reserve_bytes=2<<30, poll_s=1.0, max_procs=None):\n    n_gpus = len(gpu_free_mem)\n    quota = [m - reserve_bytes for m in gpu_free_mem]\n    max_procs = max_procs or mp.cpu_count()\n\n    jobs = sorted(job_ids, key=lambda j: mem_need[j], reverse=True)\n    started, finished = set(), set()\n    procs, job_gpu = {}, {}\n    manager = mp.Manager()\n    results = manager.dict()\n    errors = manager.Queue()\n\n    while len(finished) < len(jobs):\n        if not errors.empty():\n            raise RuntimeError(errors.get())\n        # reap\n        for j, p in list(procs.items()):\n            if not p.is_alive():\n                p.join()\n                finished.add(j)\n                quota[job_gpu[j]] += mem_need[j]\n                del procs[j]\n        # launch greedily\n        active = len(procs)\n        for g in range(n_gpus):\n            for j in jobs:\n                if j in started: \n                    continue\n                if active >= max_procs:\n                    break\n                if quota[g] >= mem_need[j]:\n                    quota[g] -= mem_need[j]\n                    p = mp.Process(target=run_job_fn,\n                                   args=(j, g, results, errors))\n                    p.start()\n                    procs[j] = p\n                    job_gpu[j] = g\n                    started.add(j)\n                    active += 1\n        time.sleep(poll_s)\n\n    return dict(results)\n",
+    "usage_example": "results = schedule_jobs(job_ids, mem_need, gpu_free_mem, run_job_fn)",
+    "integration_notes": "Fits in the inference stage when there are many independent units of work; run profiling immediately before main inference to estimate per-job memory/time. Post-processing happens after results aggregation (e.g., formatting predictions, optional visualization). Ensure each process sets its GPU device/context and that output is written via IPC-safe structures or per-process files.",
+    "strategy_description": "This strategy maximizes multi-GPU throughput for heterogeneous inference workloads by first profiling each job's resource needs (GPU memory and time-per-step), then scheduling jobs in parallel to keep GPUs saturated without exceeding memory limits or CPU/process overhead. It works because per-task variability is often large; static batching or naive round-robin leaves GPUs underutilized or causes OOM. A lightweight greedy scheduler with per-GPU quotas can approach near-full utilization within a fixed wall-clock budget.",
+    "pseudocode": "1. Discover all inference jobs: job_ids = list_all_jobs()\n2. Read hardware limits:\n   - n_gpus = get_gpu_count()\n   - gpu_free_mem[g] = query_free_memory_bytes(g)\n   - n_cpus = cpu_count()\n3. Warmup/profile phase (short run for each job):\n   a. Define a small number of steps S_profile (e.g., 1-5)\n   b. Run all jobs with conservative parallelism (or sequentially) to record:\n      - peak_mem[j] (peak allocated/reserved bytes)\n      - time_taken[j] (optional)\n4. Compute scheduling weights/needs:\n   - mem_need[j] = safety_factor * peak_mem[j] + mem_buffer\n5. Sort jobs by decreasing mem_need (largest first)\n6. Calibrate time-per-step (optional):\n   a. Run a mid-length run S_calib with the scheduler\n   b. time_per_step = total_time / S_calib\n7. Decide iteration budget:\n   - time_left = deadline - now\n   - S_main = floor(time_left / time_per_step)\n8. Main scheduled inference:\n   a. Initialize per-GPU remaining quota: quota[g] = gpu_free_mem[g] - global_gpu_reserve\n   b. For each job not started, greedily start it on any GPU g where:\n      - quota[g] >= mem_need[j]\n      - active_processes < n_cpus (or another process limit)\n      When starting:\n      - quota[g] -= mem_need[j]\n      - spawn_process(run_job, args=(job_id=j, gpu_id=g, steps=S_main, shared_results))\n   c. Poll running processes periodically:\n      - if a process finished: quota[g] += mem_need[j], mark finished\n      - if any process reports error: stop and surface error\n   d. Continue until all jobs finished or deadline reached\n9. Aggregate outputs from shared_results and write final prediction artifacts\n10. (Optional) Post-processing/visualization: evaluate or visualize outputs if ground truth exists",
+    "key_parameters": {
+      "S_profile": "Number of warmup steps to estimate per-job peak GPU memory. Typical: 1-5 (larger for unstable memory patterns).",
+      "safety_factor": "Multiplier on measured peak memory to prevent OOM due to variation. Typical: 1.05-1.30.",
+      "mem_buffer": "Fixed extra bytes added per job (CUDA context, fragmentation). Typical: 0.5-2.0 GB depending on model/framework.",
+      "global_gpu_reserve": "Bytes reserved on each GPU for system overhead and avoiding fragmentation. Typical: 1-8 GB depending on GPU size and stability needs.",
+      "poll_interval_sec": "Scheduler polling interval for process completion. Typical: 0.2-2.0 seconds (trade responsiveness vs overhead).",
+      "process_limit": "Maximum concurrent processes (often <= CPU cores). Typical: min(n_cpus, k * n_gpus) where k is 2-8 depending on job CPU usage.",
+      "scheduling_policy": "Greedy largest-first (default), or best-fit-decreasing. Largest-first reduces stranded memory.",
+      "time_calibration_steps (S_calib)": "Steps used to estimate time-per-step under realistic parallel load. Typical: 5-50.",
+      "deadline_margin_sec": "Stop early margin to allow finalization/serialization. Typical: 60-1800 seconds."
+    },
+    "when_to_use": "Use when you have many independent inference jobs (e.g., per-sample/per-task/per-shard) with variable GPU memory usage and similar compute kernels, and you must finish within a strict wall-clock budget. Especially effective on multi-GPU systems where naive single-job-per-GPU underutilizes memory or where some jobs are much smaller and can co-reside on one GPU.",
+    "when_not_to_use": "Avoid when inference must be strictly sequential (stateful dependencies), when jobs cannot be safely run in separate processes, when GPU memory usage is highly non-deterministic across steps (profiling becomes unreliable), or when the overhead of process spawning/IPC dominates (very short jobs). Also not ideal if the workload is already efficiently batched into a single large model call that fully saturates GPUs.",
+    "example_impact": "No quantitative metric improvement was reported; the notebook describes enabling multi-puzzle parallelization to avoid underutilizing GPUs and to fit within a 12-hour runtime budget while running thousands of solver steps per job."
+  },
+  "source": {
+    "notebook_id": "80689305",
+    "notebook_title": "[暗黑AGI]CompressARC-pin5",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/boristown_agi-compressarc/agi-compressarc.ipynb",
+    "competition": "ARC Prize 2025",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:59:04.521213",
+  "version": "3.0"
+}

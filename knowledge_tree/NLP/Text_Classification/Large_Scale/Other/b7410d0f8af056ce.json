@@ -1,0 +1,106 @@
+{
+  "id": "b7410d0f8af056ce",
+  "meta_tags": [
+    "parallel_inference",
+    "multi_gpu",
+    "throughput_optimization"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "NLP/Text_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Parallel multi-model inference scheduling",
+    "problem_type": "Compute-constrained inference where multiple large models must be run to build an ensemble",
+    "applicability": "When you have multiple GPUs/CPUs and independent inference jobs (different models/checkpoints/prompt variants). Particularly helpful when competition scoring benefits from ensembling and inference time is the bottleneck.",
+    "risk_warning": "Can run into GPU memory fragmentation, I/O contention, and non-determinism; careful device placement, batch sizing, and mixed precision are required to avoid OOM and slowdowns.",
+    "expected_improvement": "Indirect: enables 1.2-2.0x more ensemble capacity under same wall-clock time, often translating to 0.2-2.0% absolute metric gain",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.5,
+      "compatible_models": [
+        "transformers",
+        "neural_network"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Run different models simultaneously on separate devices or processes; coordinate outputs for later ensembling to maximize throughput."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "No direct metric gain if ensemble size/model diversity doesn’t increase; engineering complexity increases.",
+      "expected_improvement": "Indirect improvement by enabling larger/better ensembles; commonly 0.2-2.0% absolute depending on model diversity"
+    },
+    "code_stages": [
+      "inference",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "throughput",
+      "gpu",
+      "systems"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "python",
+      "multiprocessing (or concurrent.futures)",
+      "pandas",
+      "numpy",
+      "scipy (optional for softmax/logsumexp)",
+      "torch (typical for LLM inference)",
+      "transformers (typical for LLM inference)"
+    ],
+    "code_snippet": "def run_parallel_ensemble(model_jobs, dataloader, top_k=25, a=0.6, b=0.3, c=0.1, out_top_n=1):\n    from concurrent.futures import ProcessPoolExecutor\n    import pandas as pd\n    from collections import defaultdict\n\n    def _infer_one(job):\n        # job: {\"name\",\"device\",\"weight\",\"infer_fn\"}\n        # infer_fn returns DataFrame: [sample_id, class, prob] for top_k classes per sample\n        df = job[\"infer_fn\"](dataloader, device=job[\"device\"], top_k=top_k)\n        df[\"weight\"] = job[\"weight\"]\n        df[\"model\"] = job[\"name\"]\n        return df\n\n    with ProcessPoolExecutor(max_workers=len(model_jobs)) as ex:\n        dfs = list(ex.map(_infer_one, model_jobs))\n    pred_df = pd.concat(dfs, ignore_index=True)\n\n    results = {}\n    for sample_id, g in pred_df.groupby(\"sample_id\"):\n        n_models = len(model_jobs)\n        votes = defaultdict(int); total = defaultdict(float); conf = defaultdict(float)\n        for (cls, mdl), gg in g.groupby([\"class\", \"model\"]):\n            p = float(gg[\"prob\"].iloc[0] * gg[\"weight\"].iloc[0])\n            votes[cls] += 1; total[cls] += p; conf[cls] = max(conf[cls], p)\n        scored = {cls: a*total[cls] + b*(votes[cls]/n_models) + c*conf[cls] for cls in total}\n        results[sample_id] = sorted(scored, key=scored.get, reverse=True)[:out_top_n]\n    return results\n",
+    "usage_example": "final_preds = run_parallel_ensemble(model_jobs, dataloader, top_k=25, out_top_n=3)",
+    "integration_notes": "Fits in the inference + ensemble stages: after preprocessing/tokenization and dataloader creation, run per-model inference in parallel workers (one per GPU/device), persist/collect probability outputs, then merge by sample id and aggregate into final predictions. Use a small validation split (if available) to tune model_weights and aggregation coefficients before running full test/serving inference.",
+    "strategy_description": "Run inference for multiple large models in parallel across available GPUs and/or processes to increase ensemble size without exceeding a fixed wall-clock budget. Each model produces per-class probabilities (or logits), which are then combined via a weighted aggregation that can optionally reward cross-model agreement and penalize noisy outliers. This works because ensembles reduce variance and mitigate individual model blind spots, while parallelization converts idle hardware into additional model diversity at near-constant elapsed time.",
+    "pseudocode": "1. Define ensemble_models = [{name, checkpoint_path, device_id, weight, inference_args}, ...]\n2. Partition models into execution groups based on GPU memory needs and available devices\n3. For each group in parallel (multi-process):\n   a. Load model on assigned GPU/device\n   b. Run batched inference over inputs to produce probabilities per class (top_k_probs per example)\n   c. Write outputs to disk (or shared memory) keyed by sample_id\n4. After all groups finish:\n   a. Load all model probability outputs\n   b. Align/merge predictions by sample_id\n   c. For each sample:\n      i. Collect candidate classes from all models’ top_k lists\n      ii. For each class:\n          - base_score = sum_i(weight_i * prob_i(class))   (missing prob treated as 0)\n          - agreement = (#models predicting class in their top_k) / n_models\n          - confidence = max_i(weight_i * prob_i(class))\n          - final_score = a*base_score + b*agreement + c*confidence\n      iii. Select top_n classes by final_score as the ensemble output\n5. Return or save final predictions in required submission/serving format",
+    "key_parameters": {
+      "gpu_allocation_strategy": "How models are mapped to devices (e.g., 1 model/GPU, multiple small models per GPU, pipeline across GPUs). Choose based on VRAM: start with 1 model per GPU; colocate only if peak VRAM < ~70-80% of device memory.",
+      "num_processes": "Number of parallel workers. Typically = number of GPUs (or GPU slots) available; can be higher if using CPU-bound postprocessing.",
+      "batch_size": "Inference batch size per model; maximize to fill GPU while avoiding OOM. Commonly tuned per model (e.g., 1–64 depending on sequence length and VRAM).",
+      "precision": "Compute dtype (fp16/bf16/int8/4bit). Lower precision enables more parallelism; prefer bf16/fp16 for stability, quantize if VRAM-limited.",
+      "top_k_per_model": "How many classes to keep per model for merging (e.g., 10–100). Larger captures more candidates but increases IO and merge cost; often 25–50 is a good tradeoff.",
+      "model_weights": "Relative influence of each model in aggregation. Start proportional to validation metric; normalize to mean 1.0 (e.g., 0.8–1.2 range).",
+      "aggregation_coefficients (a,b,c)": "Weights for base probability, agreement bonus, and confidence bonus. Reasonable defaults: a=0.6, b=0.3, c=0.1; tune on a validation set.",
+      "top_n_output": "Number of final classes to output (e.g., 1 for single-label, k for retrieval/multi-prediction).",
+      "io_format": "On-disk schema for probability exchange (CSV/Parquet/NPY). Prefer Parquet/NPY for speed; CSV is simplest but slower."
+    },
+    "when_to_use": "When doing NLP/text classification (or any classification) with multiple large pretrained models and you have multiple GPUs or can run multiple processes. Most effective when inference time is the bottleneck and you have a fixed time budget but unused parallel hardware capacity. Also useful when individual models have similar performance but different error patterns, making agreement-based ensembling beneficial.",
+    "when_not_to_use": "Avoid when you have only one constrained device and the models cannot fit even sequentially within the time budget, or when IO/merging overhead dominates (very small datasets). Less helpful if models are highly correlated (same architecture/data) or if your deployment environment requires a single-model, low-latency response where multi-model inference is not feasible.",
+    "example_impact": "Single-model scores reported: ~0.942, ~0.943, ~0.944 (three different LLMs). The notebook uses all three via parallel inference to fit within a ~2 hour inference window and ensembles them afterward (no explicit final ensemble metric reported)."
+  },
+  "source": {
+    "notebook_id": "91301935",
+    "notebook_title": "ENSEMBLE [GEMMA, QWEN, DEEPSEEK]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/kishanvavdara_ensemble-gemma-qwen-deepseek/ensemble-gemma-qwen-deepseek.ipynb",
+    "competition": "MAP - Charting Student Math Misunderstandings",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Ensemble"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:03:44.044020",
+  "version": "3.0"
+}

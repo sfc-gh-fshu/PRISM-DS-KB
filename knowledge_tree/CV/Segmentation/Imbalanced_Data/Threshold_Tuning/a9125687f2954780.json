@@ -1,0 +1,102 @@
+{
+  "id": "a9125687f2954780",
+  "meta_tags": [
+    "empty_mask_handling",
+    "dice_logging",
+    "operating_point"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Imbalanced_Data",
+    "solution_family": "Threshold_Tuning",
+    "path": "CV/Segmentation/Imbalanced_Data/Threshold_Tuning"
+  },
+  "preview_card": {
+    "method_name": "Imbalance-aware metric logging (empty vs non-empty masks)",
+    "problem_type": "Segmentation with many negative/empty masks causing inflated or misleading Dice/IoU",
+    "applicability": "Useful when a large fraction of images contain no target pixels (or very sparse targets) and leaderboard metrics are sensitive to false positives.",
+    "risk_warning": "If you over-optimize on empty-mask Dice, you may suppress true positives; keep both negative and positive subsets visible and optimize against the competition’s true metric definition.",
+    "expected_improvement": "1-6% relative improvement in Dice/IoU via better thresholding/early stopping decisions",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.05,
+      "compatible_models": [
+        "pytorch_unet",
+        "tf_keras_segmentation",
+        "any_segmentation_model"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": 2,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when negatives dominate and you need diagnostics that reflect both false positives (empty masks) and quality on positive cases."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "dice",
+        "iou"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "recall"
+      ],
+      "trade_off_description": "More conservative thresholds can reduce recall if not tuned carefully.",
+      "expected_improvement": "Better operating point selection; often reduces false positives while maintaining positive-case Dice"
+    },
+    "code_stages": [
+      "validation",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "diagnostics",
+      "imbalance",
+      "thresholding"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\n\ndef dice_binary(pred, true, eps=1e-7):\n    pred = pred.reshape(pred.shape[0], -1).float()\n    true = true.reshape(true.shape[0], -1).float()\n    inter = (pred * true).sum(dim=1)\n    denom = pred.sum(dim=1) + true.sum(dim=1)\n    return (2 * inter + eps) / (denom + eps)\n\ndef split_segmentation_metrics(logits, y_true, threshold=0.5):\n    probs = torch.sigmoid(logits)\n    y_hat = (probs > threshold).float()\n    y_true_b = (y_true > 0.5).float()\n\n    true_sum = y_true_b.view(y_true_b.shape[0], -1).sum(dim=1)\n    pred_sum = y_hat.view(y_hat.shape[0], -1).sum(dim=1)\n\n    empty_idx = (true_sum == 0)\n    pos_idx = ~empty_idx\n\n    empty_score = (pred_sum[empty_idx] == 0).float()  # 1 if correctly predicts empty\n    pos_score = dice_binary(y_hat[pos_idx], y_true_b[pos_idx])\n\n    return {\n        \"mean_pos\": pos_score.mean().item() if pos_score.numel() else np.nan,\n        \"mean_empty\": empty_score.mean().item() if empty_score.numel() else np.nan,\n        \"overall\": torch.cat([pos_score, empty_score]).mean().item() if (pos_score.numel() + empty_score.numel()) else np.nan,\n        \"n_pos\": int(pos_idx.sum().item()),\n        \"n_empty\": int(empty_idx.sum().item()),\n    }\n",
+    "usage_example": "metrics = split_segmentation_metrics(logits=val_logits, y_true=val_masks, threshold=0.5)",
+    "integration_notes": "Integrate in the validation stage right after computing model outputs (logits/probabilities) and before epoch-level logging. Use the separated metrics to drive threshold selection and to decide post-processing (e.g., adjust threshold or remove small components) prior to final evaluation/inference.",
+    "strategy_description": "For segmentation tasks with strong foreground–background imbalance, track metrics separately on empty-mask samples (no foreground) and non-empty-mask samples (has foreground), rather than relying on a single average score. This prevents deceptively high metrics driven by correctly predicting empties and makes threshold tuning and post-processing decisions depend on performance where it matters (the positive/foreground cases). The approach also enables diagnosing whether errors come from false positives on empty images or poor overlap on positive images.",
+    "pseudocode": "1. During validation, compute model probabilities p = sigmoid(logits) (or softmax for multiclass).\n2. For a chosen threshold t (or per-class thresholds), binarize predictions: y_hat = (p > t).\n3. For each sample i in the batch:\n   a. Determine if ground truth is empty: is_empty_i = (sum(y_true_i) == 0).\n   b. If is_empty_i:\n      - score_empty_i = 1 if sum(y_hat_i)==0 else 0  (\"empty correctness\"), or compute FP rate.\n   c. Else (non-empty):\n      - score_pos_i = dice(y_hat_i, y_true_i) (or IoU/Fbeta).\n4. Aggregate and log:\n   - mean_pos = mean(score_pos_i over non-empty samples)\n   - mean_empty = mean(score_empty_i over empty samples)\n   - overall = mean(concat(score_pos_i, score_empty_i)) OR weighted mean with explicit weights.\n   - also log counts: n_pos, n_empty.\n5. Threshold tuning (optional but recommended):\n   a. Sweep thresholds t in a grid.\n   b. For each t compute (mean_pos(t), mean_empty(t), overall(t)).\n   c. Pick t by optimizing a target objective (e.g., maximize mean_pos subject to mean_empty>=target, or maximize weighted overall).\n6. Post-processing guidance:\n   - If mean_empty is low: increase threshold, add small-component removal, or enforce image-level empty rule.\n   - If mean_pos is low: decrease threshold, apply morphological closing/holes fill, or class-specific thresholds.\n7. Use the selected threshold(s) in inference + post-processing pipeline.",
+    "key_parameters": {
+      "threshold (global or per-class)": "Decision boundary for converting probabilities to masks. Typical sweep 0.1–0.9; start at 0.5. For multi-class multi-label, consider per-class thresholds.",
+      "empty_mask_definition": "Criterion for 'empty' ground truth (e.g., sum==0 across pixels for a class or across all classes). Must match task framing (per-class vs per-image).",
+      "positive_metric": "Metric computed on non-empty samples (Dice/IoU/Fbeta). Dice is common for overlap-sensitive tasks; IoU is stricter.",
+      "empty_metric": "How to score empty samples: exact-empty correctness (1 if predict empty) or 1 - FP_rate. Exact-empty is simple but coarse; FP_rate is smoother.",
+      "aggregation_rule": "How to combine pos/empty metrics: unweighted mean, weighted mean (e.g., emphasize positives), or constrained optimization (maximize pos while keeping empty above a floor).",
+      "min_component_size (post-processing)": "Remove predicted connected components smaller than a pixel/area threshold to reduce false positives; choose based on typical object size (sweep).",
+      "per-image empty gating": "Optional rule: if max probability < gate_t, force empty prediction; gate_t often near threshold but can differ."
+    },
+    "when_to_use": "Use when segmentation masks are sparse (many images or classes have no foreground), when leaderboard/production metric can be inflated by predicting background, when you need to tune thresholds/post-processing, or when training loss does not reflect deployment costs of false positives vs missed defects/lesions/objects.",
+    "when_not_to_use": "Avoid as the only reporting method when nearly all samples contain foreground (little emptiness) or when the task metric already explicitly handles empties and class imbalance in the desired way. Also be cautious if 'empty' is ambiguous due to labeling noise—separating can overfit threshold choices to annotation artifacts.",
+    "example_impact": "Not quantified in the notebook; the notebook logs separate dice for empty vs non-empty masks to avoid misleading averages and to guide thresholding (reported overall performance ~0.89 leaderboard score)."
+  },
+  "source": {
+    "notebook_id": "5208829",
+    "notebook_title": "UNet starter kernel (Pytorch) LB>0.88",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/rishabhiitbhu_unet-starter-kernel-pytorch-lb-0-88/unet-starter-kernel-pytorch-lb-0-88.ipynb",
+    "competition": "Severstal: Steel Defect Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Imbalanced_Data"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:01:48.348110",
+  "version": "3.0"
+}

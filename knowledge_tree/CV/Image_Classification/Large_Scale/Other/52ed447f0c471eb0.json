@@ -1,0 +1,113 @@
+{
+  "id": "52ed447f0c471eb0",
+  "meta_tags": [
+    "tiling",
+    "patch_inference",
+    "background_filtering"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Image_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Patch/Tile inference with content-aware pruning",
+    "problem_type": "Image classification when inputs are too large to process end-to-end (e.g., gigapixel/very high-resolution images) and much of the image is background or non-informative",
+    "applicability": "Works well when discriminative evidence is localized and the full image cannot fit in GPU/CPU memory; especially effective when large background areas (white/black) are common",
+    "risk_warning": "If pruning is too aggressive, you may discard rare but important regions; tiling strategy (tile size/scale) can introduce distribution shift vs training if not matched",
+    "expected_improvement": "1-5% accuracy/AUC improvement vs naive uniform tiling, and 2-10x reduction in inference compute",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "pytorch_cnn",
+        "timm_models",
+        "torchvision_models"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use sliding-window tiles, drop mostly-empty tiles using a simple pixel-intensity/background heuristic, and optionally subsample tiles to meet compute/storage constraints."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy",
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "May slightly reduce performance if informative regions are sparse and get pruned or missed by subsampling.",
+      "expected_improvement": "Often improves AUC/accuracy by 1-5% while cutting inference time 2-10x"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "scalable",
+      "memory_efficient",
+      "compute_aware"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "torchvision",
+      "pytorch-lightning (optional)",
+      "timm (optional, for model zoo)",
+      "Pillow",
+      "scipy (optional for stable softmax/aggregation)",
+      "libvips/pyvips (recommended for fast large-image tiling)"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\nfrom torch.utils.data import DataLoader, Dataset\n\nclass TileDataset(Dataset):\n    def __init__(self, tiles, transform=None):\n        self.tiles, self.transform = tiles, transform\n    def __len__(self):\n        return len(self.tiles)\n    def __getitem__(self, i):\n        img = self.tiles[i]  # HxWx3 uint8\n        if self.transform: img = self.transform(img)\n        return img\n\ndef predict_large_image(model, tile_generator, transform, cfg):\n    kept_tiles = []\n    for tile in tile_generator():\n        t = tile.copy()\n        t[(t.sum(-1) == 0)] = 255\n        bg = (t.mean(-1) > cfg['white_threshold']).mean()\n        if bg >= cfg['drop_threshold']: continue\n        kept_tiles.append(t)\n        if len(kept_tiles) >= cfg['max_tiles']: break\n    if not kept_tiles:\n        return cfg['fallback_probs']\n    loader = DataLoader(TileDataset(kept_tiles, transform), batch_size=cfg['batch_size'])\n    probs = []\n    model.eval()\n    with torch.no_grad():\n        for x in loader:\n            p = torch.softmax(model(x.to(cfg['device'])), dim=1)\n            probs.append(p.cpu().numpy())\n    probs = np.concatenate(probs, 0)\n    return probs.mean(0)  # aggregation\n",
+    "usage_example": "image_probs = predict_large_image(model, tile_generator, transform, cfg)",
+    "integration_notes": "Fits in data_preprocessing (tile extraction + background filtering) and inference (batched tile prediction + aggregation). Use after model training (often on patches) and before final post-processing/thresholding. If storage is limited, prefer on-the-fly tile generation rather than writing tiles to disk, and always cap tiles per image.",
+    "strategy_description": "For ultra-high-resolution images that cannot be fed directly into a CNN, split each image into fixed-size tiles, discard tiles that are mostly background/empty, and run the classifier on the remaining tiles. Aggregate tile-level probabilities to obtain an image-level prediction, which works because discriminative regions are localized and tile ensembling increases robustness to irrelevant background. This also reduces compute and I/O by avoiding inference on uninformative areas.",
+    "pseudocode": "1. For each large image path in image_list:\n2.   Open image with a large-image reader (streaming/tiling capable)\n3.   Generate a grid of tile coordinates with tile_size and stride\n4.   Optionally shuffle coordinates and subsample up to max_tiles\n5.   For each coordinate:\n6.     Read/crop tile (pad if tile near border)\n7.     Replace known empty pixels (e.g., all-zero) with white to avoid artifacts\n8.     Compute background mask (e.g., mean(tile_rgb) > white_threshold)\n9.     If background_fraction >= drop_threshold: continue  # skip tile\n10.    Optionally downscale tile for faster inference\n11.    Apply inference transforms (crop/normalize)\n12.    Run model to get tile_probs (softmax)\n13.    Store tile_probs\n14.  If no tiles kept: return fallback label/probabilities\n15.  Aggregate tile_probs across tiles to get image_probs:\n16.    - common: sum or mean over tiles\n17.    - optional: top-k pooling or max pooling\n18.  Predict image_label = argmax(image_probs)\n19.  (Optional) Delete temporary tile files / free cache",
+    "key_parameters": {
+      "tile_size": "Edge length (pixels) of extracted tiles. Typical: 512–4096 depending on resolution and GPU memory. Larger captures more context but increases compute.",
+      "stride": "Step size between tiles. Default: tile_size (non-overlapping). Use < tile_size (e.g., 0.5x) for overlap when lesions are small or boundaries matter; increases tile count.",
+      "max_tiles": "Upper bound on tiles per image to control time/storage. Typical: 20–200; can be an absolute integer or fraction of all tiles.",
+      "downscale_factor": "Resize factor applied to tiles before inference (e.g., 0.25–1.0). Lower speeds up inference but can remove fine detail.",
+      "white_threshold": "Pixel intensity cutoff to identify near-white/background regions (0–255). Typical: 220–245 depending on scanner/background.",
+      "drop_threshold": "Minimum background fraction to discard a tile. Typical: 0.5–0.9; higher is stricter filtering.",
+      "empty_pixel_policy": "How to handle empty/black pixels (e.g., convert to white) to avoid being interpreted as tissue/dark features.",
+      "batch_size": "Inference batch size for tiles. Set to maximize GPU utilization without OOM; typical 4–64 depending on model and tile resolution.",
+      "num_workers": "DataLoader workers for tile loading. Typical 2–16 depending on CPU and storage speed.",
+      "aggregation": "Tile-to-image reduction (sum/mean/max/top-k mean). Sum/mean are stable; top-k helps when only a few tiles contain signal.",
+      "fallback_behavior": "What to do if zero tiles pass filtering (e.g., predict 'unknown/other', uniform probs, or rerun with looser thresholds)."
+    },
+    "when_to_use": "Use when inputs are very large images (e.g., whole-slide/large microscopy, satellite, gigapixel photography) where the target signal is localized and full-image inference is infeasible due to memory/compute. Especially effective when large portions are background and can be filtered, and when a model trained on patches/tiles is available.",
+    "when_not_to_use": "Avoid when the label depends on global structure spanning the full image (where tiling breaks context), when background filtering may remove subtle but important cues, or when images are already small enough for standard resizing without losing key details. Also less helpful if nearly all tiles contain useful content (filtering saves little).",
+    "example_impact": "Not reported in the source notebook (no metric deltas provided; inference-only workflow)."
+  },
+  "source": {
+    "notebook_id": "45219297",
+    "notebook_title": "Cancer🔬Subtype: Lightning⚡Torch [inference|tiles]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/jirkaborovec_cancer-subtype-lightning-torch-inference-tiles/cancer-subtype-lightning-torch-inference-tiles.ipynb",
+    "competition": "UBC Ovarian Cancer Subtype Classification and Outlier Detection (UBC-OCEAN)",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "High_Dimensionality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:59:15.308917",
+  "version": "3.0"
+}

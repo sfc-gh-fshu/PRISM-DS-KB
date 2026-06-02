@@ -1,0 +1,106 @@
+{
+  "id": "b3cedf77a322ef9f",
+  "meta_tags": [
+    "ema",
+    "kfold",
+    "model_selection"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Cross_Validation",
+    "solution_family": "Stratified_KFold",
+    "path": "CV/Image_Classification/Cross_Validation/Stratified_KFold"
+  },
+  "preview_card": {
+    "method_name": "Stratified K-fold validation + EMA checkpoints",
+    "problem_type": "High variance validation estimates and unstable neural network checkpoints",
+    "applicability": "Works well when class balance matters, dataset size is not huge, and leaderboard/generalization is sensitive to small training instabilities; EMA helps when loss landscape is noisy (small batch, strong augmentation, cosine schedules)",
+    "risk_warning": "K-fold multiplies training cost; EMA adds minor overhead and needs correct assign/resume handling; if training is very long and stable already, EMA benefit may be marginal",
+    "expected_improvement": "0.5-3% metric improvement from EMA; reduced fold-to-fold variance and better model selection from CV",
+    "conditions": {
+      "max_samples": 300000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 5.0,
+      "compatible_models": [
+        "timm",
+        "torchvision",
+        "pytorch_lightning"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use when you need reliable offline evaluation and smoother final weights, and can afford the compute of multiple folds."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Primary trade-off is compute time due to K-fold training.",
+      "expected_improvement": "More reliable validation ranking of experiments; modest but consistent generalization boost from EMA"
+    },
+    "code_stages": [
+      "validation",
+      "training_loop",
+      "hyperparameter_tuning"
+    ],
+    "quick_tags": [
+      "stable",
+      "reproducible",
+      "compute_heavy"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scikit-learn",
+      "torch"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.model_selection import StratifiedKFold\nimport torch\n\nclass EMA:\n    def __init__(self, model, decay=0.999):\n        self.model, self.decay = model, decay\n        self.shadow = {n: p.detach().clone() for n,p in model.named_parameters() if p.requires_grad}\n        self.backup = {}\n    @torch.no_grad()\n    def update(self):\n        for n,p in self.model.named_parameters():\n            if p.requires_grad:\n                self.shadow[n].mul_(self.decay).add_(p.detach(), alpha=1-self.decay)\n    @torch.no_grad()\n    def assign(self):\n        self.backup = {}\n        for n,p in self.model.named_parameters():\n            if p.requires_grad:\n                self.backup[n] = p.detach().clone(); p.copy_(self.shadow[n])\n    @torch.no_grad()\n    def resume(self):\n        for n,p in self.model.named_parameters():\n            if p.requires_grad:\n                p.copy_(self.backup[n])\n\ndef train_cv(X, y, build_model, train_one_epoch, evaluate, K=5, seed=42, ema_decay=0.999):\n    skf = StratifiedKFold(n_splits=K, shuffle=True, random_state=seed)\n    fold_scores = []\n    for tr_idx, va_idx in skf.split(X, y):\n        model = build_model(); ema = EMA(model, decay=ema_decay)\n        for _ in range(1):  # epochs\n            train_one_epoch(model, X[tr_idx], y[tr_idx], ema_update=ema.update)\n            raw = evaluate(model, X[va_idx], y[va_idx])\n            ema.assign(); smooth = evaluate(model, X[va_idx], y[va_idx]); ema.resume()\n        fold_scores.append((raw, smooth))\n    return fold_scores\n",
+    "usage_example": "scores = train_cv(X, y, build_model, train_one_epoch, evaluate, K=5, ema_decay=0.999)",
+    "integration_notes": "Use during model development to (1) split data for validation/hyperparameter tuning with stratified folds, and (2) wrap the training loop with EMA updates after each optimizer step. Evaluate and select checkpoints using EMA weights (assign/resume) while continuing to train with the raw weights; for final inference, use EMA checkpoints per fold and optionally ensemble across folds.",
+    "strategy_description": "Use stratified cross-validation to create folds that preserve the label distribution in each split, producing more reliable validation estimates—especially under class imbalance. During training, maintain an Exponential Moving Average (EMA) of model weights and evaluate (and optionally save) the EMA-weighted model, which typically yields smoother, more stable metrics and better generalization by reducing the effect of noisy parameter updates. Together, stratified CV stabilizes evaluation across folds while EMA stabilizes the effective model used for validation/inference.",
+    "pseudocode": "1. Set random seed for reproducibility.\n2. Build stratification labels (usually y for classification; for multilabel, use a stratification proxy).\n3. Create StratifiedKFold(n_splits=K, shuffle=True, random_state=seed).\n4. For each fold k in 0..K-1:\n   a. Split indices -> train_idx, val_idx using stratified splitter.\n   b. Create train_loader from (X[train_idx], y[train_idx]) with shuffling and augmentations.\n   c. Create val_loader from (X[val_idx], y[val_idx]) without shuffling.\n   d. Initialize model, optimizer, (optional) LR scheduler.\n   e. Initialize EMA state with decay=ema_decay over trainable parameters.\n   f. For each epoch:\n      i. For each batch in train_loader:\n         - model.train(); forward; compute loss; backward; optimizer.step()\n         - if scheduler steps per-iteration: scheduler.step()\n         - Update EMA shadow weights: ema.update(model)\n      ii. Validation:\n         - Evaluate with current weights -> metrics_raw\n         - Swap in EMA weights (assign), evaluate -> metrics_ema, then restore (resume)\n      iii. Track best checkpoint based on chosen metric (prefer metrics_ema).\n      iv. Optionally save periodic snapshots of (raw weights, EMA weights).\n5. Aggregate fold results (mean/std) and optionally ensemble fold EMA checkpoints for final inference.",
+    "key_parameters": {
+      "n_splits": "Number of CV folds. Typical: 5 or 10; increase for more stable estimates but higher cost.",
+      "shuffle": "Whether to shuffle before splitting. Usually True to avoid ordered biases.",
+      "random_state/seed": "Controls reproducibility of splits and some training randomness. Use a fixed integer.",
+      "stratify_target": "What to stratify on. For binary/multiclass: y labels. For multilabel: use a stratification proxy (e.g., label count bins) or iterative stratification.",
+      "ema_decay": "EMA smoothing factor in [0, 1). Common: 0.99–0.9999. Higher = smoother but slower to adapt; disable by setting <= 0 or None.",
+      "ema_dynamic_decay": "If enabled, use smaller effective decay early in training for faster warm-up; recommended when training is short or unstable.",
+      "ema_update_frequency": "How often to update EMA (per iteration is standard; per N iterations if compute-constrained).",
+      "eval_with_ema": "Whether validation uses EMA weights. Typically True; log both raw and EMA metrics to compare.",
+      "checkpoint_metric": "Metric to select best model (e.g., validation loss, AUC, accuracy). Often choose EMA metric variant.",
+      "scheduler_trigger": "When LR scheduler steps (per-iteration vs per-epoch). Must match scheduler type semantics."
+    },
+    "when_to_use": "Effective for classification problems where (a) classes are imbalanced or rare, making non-stratified splits noisy, and/or (b) training exhibits metric volatility across epochs/iterations (common in deep nets, strong augmentation, small batch sizes). Particularly useful when you rely on validation metrics for model selection, hyperparameter tuning, or early stopping and want less variance across folds and epochs.",
+    "when_not_to_use": "Avoid plain stratified K-fold when samples are not i.i.d. (e.g., leakage via groups such as patient/user/device); use GroupKFold/StratifiedGroupKFold instead. EMA may not help (or may hurt) when training is extremely short (EMA under-adapts), when using optimizers/recipes already heavily averaged (some SWA-like regimes), or when batch norm statistics are highly sensitive—ensure evaluation uses appropriate BN handling (often fine if you only swap weights).",
+    "example_impact": "Not quantitatively reported in the notebook; the notebook states EMA provides \"more stable\" validation loss/metrics but does not provide before/after numeric deltas."
+  },
+  "source": {
+    "notebook_id": "14335684",
+    "notebook_title": "📸VinBigData 2-class classifier complete pipeline",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/corochann_vinbigdata-2-class-classifier-complete-pipeline/vinbigdata-2-class-classifier-complete-pipeline.ipynb",
+    "competition": "VinBigData Chest X-ray Abnormalities Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:14:12.468947",
+  "version": "3.0"
+}

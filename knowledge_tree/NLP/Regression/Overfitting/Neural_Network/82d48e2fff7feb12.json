@@ -1,0 +1,109 @@
+{
+  "id": "82d48e2fff7feb12",
+  "meta_tags": [
+    "weighted_layer_pooling",
+    "layerwise_lr_decay",
+    "optimizer_param_groups"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Regression",
+    "challenge": "Overfitting",
+    "solution_family": "Neural_Network",
+    "path": "NLP/Regression/Overfitting/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Weighted layer pooling + Layer-wise Learning Rate Decay (LLRD)",
+    "problem_type": "Last-layer representations and uniform learning rates can overfit quickly and produce unstable training on small datasets",
+    "applicability": "Fine-tuning pretrained transformers where the dataset is small/medium and you want better generalization by (a) leveraging multiple hidden layers and (b) updating lower layers more conservatively",
+    "risk_warning": "Adds parameters (layer weights) and more hyperparameters (layer_start, decay factor); improper settings can hurt (e.g., too aggressive decay prevents adaptation)",
+    "expected_improvement": "1-5% relative error reduction in small-data regimes; often reduces seed variance",
+    "conditions": {
+      "max_samples": 200000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.15,
+      "compatible_models": [
+        "transformers"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Enable hidden-state outputs; pool token embeddings from several upper layers using learnable weights (choose layer_start near mid-to-upper stack). Apply LLRD with decay ~0.8-0.95 so lower layers get smaller LR than the head."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "mae",
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time",
+        "memory"
+      ],
+      "trade_off_description": "Slightly higher memory/time due to storing hidden states and managing many optimizer parameter groups.",
+      "expected_improvement": "More consistent cross-validation performance; improved generalization vs. using only final layer CLS"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop",
+      "hyperparameter_tuning",
+      "validation"
+    ],
+    "quick_tags": [
+      "representation_learning",
+      "llrd",
+      "robustness"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "transformers"
+    ],
+    "code_snippet": "import torch\nimport torch.nn as nn\nfrom transformers import AutoConfig, AutoModel\n\ndef build_llrd_param_groups(model, base_lr, decay, weight_decay):\n    no_decay = (\"bias\", \"LayerNorm.weight\")\n    groups = []\n    if hasattr(model, \"classifier\"):\n        groups.append({\"params\": model.classifier.parameters(), \"lr\": base_lr, \"weight_decay\": 0.0})\n    backbone = getattr(model, model.base_model_prefix)\n    layers = [backbone.embeddings] + list(backbone.encoder.layer)\n    layers = list(reversed(layers))\n    lr = base_lr\n    for layer in layers:\n        lr *= decay\n        decay_params = [p for n, p in layer.named_parameters() if not any(k in n for k in no_decay)]\n        nodecay_params = [p for n, p in layer.named_parameters() if any(k in n for k in no_decay)]\n        groups += [\n            {\"params\": decay_params, \"lr\": lr, \"weight_decay\": weight_decay},\n            {\"params\": nodecay_params, \"lr\": lr, \"weight_decay\": 0.0},\n        ]\n    return groups\n\nclass WeightedLayerPooling(nn.Module):\n    def __init__(self, num_layers, layer_start=4):\n        super().__init__()\n        self.layer_start = layer_start\n        self.weights = nn.Parameter(torch.ones(num_layers + 1 - layer_start))\n    def forward(self, hidden_states):\n        hs = torch.stack(hidden_states[self.layer_start:])\n        w = self.weights[:, None, None, None]\n        return (w * hs).sum(0) / self.weights.sum()\n",
+    "usage_example": "optimizer = AdamW(build_llrd_param_groups(model, base_lr=2e-5, decay=0.9, weight_decay=0.01))",
+    "integration_notes": "Model definition: enable hidden state outputs and add a pooling head that aggregates intermediate layers. Training loop: use the same forward/backward steps, but build the optimizer with LLRD parameter groups before training starts. Hyperparameter tuning: sweep layer_start and decay rate alongside base learning rate and pooling choice. Validation: monitor a held-out metric each epoch (or multiple times per epoch for small data) and select the best checkpoint.",
+    "strategy_description": "This strategy reduces overfitting in transformer fine-tuning by (1) using intermediate-layer hidden states rather than relying solely on the final layer, and (2) applying layer-wise learning rate decay (LLRD) so lower (more general) layers update more conservatively than higher (more task-specific) layers. Intermediate-layer pooling stabilizes representations when the last layer is noisy or overspecializes on small data, while LLRD preserves pretrained knowledge and limits destructive updates in early layers. Together, they typically improve robustness across random seeds and help generalization in low-data or noisy-label regimes.",
+    "pseudocode": "1. Load pretrained transformer backbone with config.output_hidden_states = True\n2. Define representation head:\n   a. From model outputs, collect hidden_states = [embeddings, layer1, ..., layerL]\n   b. Choose a layer_start (ignore very early layers)\n   c. Compute token_embeddings = weighted_average(hidden_states[layer_start:])\n   d. Pool token_embeddings into a fixed vector (e.g., CLS token or mean pooling)\n   e. Apply a small regression/classification head to pooled vector\n3. Build optimizer parameter groups with layer-wise learning rate decay:\n   a. Put task head (and pooler if used) in a group with base_lr\n   b. Create a list of backbone layers from top to bottom (last encoder block -> embeddings)\n   c. For each layer in that reversed list:\n      - lr_layer = base_lr * (decay_rate ^ depth_index)\n      - split params into decay vs no_decay (bias/LayerNorm)\n      - add optimizer groups with lr_layer\n4. Train as usual (optionally with warmup + cosine/linear schedule)\n5. Validate each epoch (or more frequently on small data) and early stop / pick best checkpoint\n6. Hyperparameter tune: layer_start, decay_rate, base_lr, pooling method, head dropout",
+    "key_parameters": {
+      "output_hidden_states": "Must be enabled to access intermediate representations. Values: true/false (true required).",
+      "layer_start": "First layer index to include in pooling (skip earliest layers). Typical: middle-to-upper layers; e.g., for 12-layer models try 4–10; for 24-layer models try 8–20.",
+      "layer_weights_trainable": "Whether pooling weights are learnable. Values: {true, false}. true often helps but can overfit on extremely tiny data; consider L2 regularization or freezing.",
+      "token_pooling": "How to turn token embeddings into a sentence/document vector. Values: {CLS, mean, mean_masked, attention_pool}. CLS is simple; mean_masked is robust for long inputs.",
+      "base_lr": "Learning rate for task head and top layers. Typical range: 1e-5 to 1e-4 depending on batch size and task.",
+      "layerwise_learning_rate_decay": "Multiplier applied per layer going down the network. Typical: 0.8–0.95; smaller => stronger protection of early layers.",
+      "weight_decay": "Decoupled weight decay for non-norm/non-bias parameters. Typical: 0.0–0.1 (often ~0.01).",
+      "no_decay_terms": "Parameter name patterns excluded from weight decay. Typical: ['bias', 'LayerNorm.weight'] (and equivalents for the architecture).",
+      "scheduler": "Optional LR schedule. Values: {cosine, linear} with warmup. Warmup often 0–10% of total steps.",
+      "num_epochs": "More epochs can help when updates are conservative (LLRD), but increases overfit risk. Tune with early stopping."
+    },
+    "when_to_use": "Use when fine-tuning pretrained transformers on small/medium datasets, noisy labels, or when results vary significantly across seeds. Especially helpful for regression or low-signal classification, domain shift, and when the final layer tends to overspecialize. Also useful when you want a single model (not an ensemble) with improved stability.",
+    "when_not_to_use": "Avoid when you have very large labeled datasets where standard fine-tuning is stable and sufficient (benefit may be marginal). Also avoid if you cannot afford extra memory/compute from returning all hidden states, or if your model architecture does not expose layer blocks cleanly for LLRD grouping. If you already freeze most of the backbone, LLRD provides limited additional value.",
+    "example_impact": "Not quantified in the provided notebook code (no before/after metric deltas reported)."
+  },
+  "source": {
+    "notebook_id": "17565100",
+    "notebook_title": "On Stability of Few-Sample Transformer Fine-Tuning",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/rhtsingh_on-stability-of-few-sample-transformer-fine-tuning/on-stability-of-few-sample-transformer-fine-tuning.ipynb",
+    "competition": "CommonLit Readability Prize",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Small_Dataset",
+    "Overfitting",
+    "Hyperparameter_Tuning"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:00:28.468241",
+  "version": "3.0"
+}

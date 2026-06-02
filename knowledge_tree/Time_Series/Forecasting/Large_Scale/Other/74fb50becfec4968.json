@@ -1,0 +1,109 @@
+{
+  "id": "74fb50becfec4968",
+  "meta_tags": [
+    "numba",
+    "polars",
+    "dtype_downcast",
+    "bounded_cache"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Time_Series/Forecasting/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Performance-first pipeline for large tabular time series",
+    "problem_type": "Feature engineering and inference bottlenecks under strict runtime/memory constraints",
+    "applicability": "When feature computation dominates runtime (many rolling/grouped computations or combinatorial interactions) and datasets are large enough that naive pandas becomes the bottleneck",
+    "risk_warning": "Mixed toolchains add complexity/debug overhead; careless dtype downcasting can overflow or lose precision; compilation overhead for JIT can matter in short runs.",
+    "expected_improvement": "2-10x speedup in feature generation/inference; enables larger feature sets and more CV folds/models",
+    "conditions": {
+      "max_samples": 200000000,
+      "min_samples": 200000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.5,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use JIT/vectorized kernels for heavy custom features, efficient dataframe engines for rolling/groupby, downcast dtypes, and keep only a bounded recent history for online inference."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "mae",
+        "rmse"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "engineering_complexity"
+      ],
+      "trade_off_description": "Complex pipelines can be harder to maintain and more error-prone than pure pandas.",
+      "expected_improvement": "Often indirect: enables stronger models/features; can yield 1-3% metric improvement by allowing more experimentation/ensembling"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "fast",
+      "memory_efficient",
+      "online_inference_ready"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "numba",
+      "polars",
+      "gc (stdlib)"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef downcast_numeric(df: pd.DataFrame) -> pd.DataFrame:\n    for c in df.columns:\n        if pd.api.types.is_integer_dtype(df[c]):\n            df[c] = pd.to_numeric(df[c], downcast=\"integer\")\n        elif pd.api.types.is_float_dtype(df[c]):\n            df[c] = df[c].astype(np.float32)\n    return df\n\ndef bounded_cache_append(cache, batch, entity_col, k):\n    cache = pd.concat([cache, batch], ignore_index=True)\n    cache = cache.sort_values([entity_col]).groupby(entity_col).tail(k)\n    return cache.reset_index(drop=True)\n\ndef infer_stream(iter_batches, model, make_features, entity_col, k, clip=None):\n    cache = pd.DataFrame()\n    for X_batch in iter_batches:\n        cache = bounded_cache_append(cache, X_batch, entity_col, k)\n        X_feat_all = make_features(cache)\n        X_feat = X_feat_all.tail(len(X_batch))\n        X_feat = downcast_numeric(X_feat).replace([np.inf, -np.inf], 0)\n        y_pred = model.predict(X_feat)\n        if clip is not None:\n            y_pred = np.clip(y_pred - y_pred.mean(), clip[0], clip[1])\n        yield y_pred\n",
+    "usage_example": "preds = list(infer_stream(batch_iterator, model, make_features, entity_col=\"entity_id\", k=64, clip=(-10, 10)))",
+    "integration_notes": "Fits in feature_engineering (accelerated kernels + columnar rolling), data_preprocessing (dtype downcasting, inf/NaN handling, GC), and inference (bounded history cache + fast feature recomputation per batch). Implement make_features once and reuse it for both training and inference; design it to accept a history table and return a feature table aligned with the input rows.",
+    "strategy_description": "This strategy makes large-scale time-series feature engineering and online inference fast and reliable by combining acceleration (JIT/vectorized engines) with strict memory discipline. Heavy per-row computations are moved to compiled kernels (e.g., Numba) and group-wise rolling operations are delegated to fast columnar engines (e.g., Polars), while numeric dtypes are downcast to reduce RAM and improve cache locality. During streaming/iterative inference, a bounded per-entity history cache is maintained so features needing lags/rolling windows can be computed without unbounded growth, preventing latency spikes and OOM failures.",
+    "pseudocode": "1. Define feature plan\n   - Identify: (a) expensive row-wise formulas, (b) group-wise rolling/lag features, (c) global per-entity aggregates.\n2. Precompute global aggregates on training data (optional)\n   - global_stats = aggregate_by_entity(X_train, functions=[median,std,range,...])\n3. Implement accelerated feature kernels\n   - Write JIT-compiled functions for tight loops / combinational features\n   - Use a columnar engine for rolling windows over groups (lazy/streaming where possible)\n4. Implement memory discipline\n   - After feature creation, downcast numeric columns (int64->int8/16/32, float64->float32)\n   - Replace inf/-inf with 0 (or NaN) and fill missing as needed\n   - Periodically delete temporaries and trigger GC in long pipelines\n5. Training-time feature generation\n   - X_feat = make_features(X_train, global_stats)\n   - X_feat = downcast(X_feat)\n   - Train model(s)\n6. Inference with bounded cache\n   - Initialize history_cache = empty table\n   - For each incoming batch X_batch:\n       a) history_cache = append(history_cache, X_batch)\n       b) history_cache = keep_last_k_rows_per_entity(history_cache, k = history_size)\n       c) X_batch_feat = make_features(history_cache, global_stats).tail(len(X_batch))\n       d) Predict with ensemble/model\n       e) Optional: enforce constraints via centering/clipping\n       f) Output predictions",
+    "key_parameters": {
+      "history_size": "Maximum rows kept per entity for online features (typically max_lookback + rolling_window_max + a small buffer; common range: 10–200). Larger improves feature fidelity; smaller reduces latency/RAM.",
+      "max_lookback": "Largest lag/shift horizon used by features. Set this first; it determines cache needs and runtime.",
+      "rolling_windows": "List of rolling window lengths (e.g., [3, 5, 10, ...]). More/larger windows increase compute and cache requirements.",
+      "jit_parallel": "Whether to enable parallel loops in JIT kernels (True/False). Enable when feature kernel is CPU-bound and arrays are large; verify no overhead dominates for small batches.",
+      "float_dtype": "Numeric float precision after downcasting (float32 recommended; float16 only if safe). Lower precision reduces RAM and may speed CPU/GPU pipelines but can reduce numerical stability.",
+      "int_dtype_policy": "Downcast ints to smallest safe type. Helps memory and cache locality; ensure no overflow.",
+      "columnar_engine": "Backend for rolling/group ops (e.g., Polars). Prefer lazy execution to fuse transforms and reduce intermediate materialization.",
+      "gc_frequency": "How often to explicitly delete temporaries / call GC (e.g., once per major stage or every N batches). Too frequent can add overhead; too rare risks OOM.",
+      "batch_size_inference": "Incoming batch size in streaming inference. Smaller batches reduce peak memory but can increase overhead; tune to meet latency constraints."
+    },
+    "when_to_use": "Use when you have (1) large tabular time-series data with group structure (entities/users/instruments), (2) many engineered lag/rolling/statistical features, (3) strict runtime/latency or memory constraints (e.g., notebook limits, production serving), or (4) iterative/streaming inference where you only receive small batches but need recent history for features.",
+    "when_not_to_use": "Avoid when datasets are small (the added complexity and JIT compilation overhead won’t pay off), when features are already simple vectorized operations, or when your environment disallows JIT/compiled dependencies. Also avoid aggressive downcasting if your modeling/feature steps are sensitive to precision (e.g., tiny deltas) and you cannot validate numerical stability.",
+    "example_impact": "Not explicitly quantified in the source notebook (no before/after runtime or metric deltas reported)."
+  },
+  "source": {
+    "notebook_id": "47355550",
+    "notebook_title": "Best Public Score🚀",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/peizhengwang_best-public-score/best-public-score.ipynb",
+    "competition": "Optiver - Trading at the Close",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:04:19.190793",
+  "version": "3.0"
+}

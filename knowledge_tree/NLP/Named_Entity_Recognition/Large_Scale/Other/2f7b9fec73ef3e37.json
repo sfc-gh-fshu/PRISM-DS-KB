@@ -1,0 +1,105 @@
+{
+  "id": "2f7b9fec73ef3e37",
+  "meta_tags": [
+    "batch_size_tuning",
+    "sequential_inference",
+    "memory_cleanup"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Named_Entity_Recognition",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "NLP/Named_Entity_Recognition/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Memory-aware multi-model inference pipeline",
+    "problem_type": "Running inference for large transformer ensembles under strict GPU memory/latency constraints",
+    "applicability": "Works well when deploying or scoring multiple large neural models sequentially (e.g., CV folds, multiple checkpoints) on limited GPU RAM; common in competitions and production batch inference",
+    "risk_warning": "Long wall-clock time; repeated model loading adds overhead; must ensure deterministic preprocessing across models; risk of silent truncation if max length differs across models",
+    "expected_improvement": "Enables 2-5x larger ensembles/checkpoints within the same hardware budget (feasibility improvement, not direct metric gain)",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "transformers",
+        "pytorch"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use when GPU RAM is the bottleneck: run folds/models sequentially, keep batch size low, and free memory aggressively to prevent OOM."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Increases inference time; may require engineering for throughput (e.g., mixed precision, batching, caching).",
+      "expected_improvement": "Indirect: allows stronger ensembles that typically yield 0.2-1.5% absolute F1"
+    },
+    "code_stages": [
+      "inference",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "gpu_memory",
+      "practical",
+      "scoring_feasibility"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "transformers",
+      "numpy",
+      "tqdm",
+      "gc (standard library)"
+    ],
+    "code_snippet": "def run_ensemble_inference(dataloader, model_builders, device, weights=None):\n    import gc, numpy as np, torch\n    if weights is None:\n        weights = [1.0] * len(model_builders)\n\n    member_preds = []\n    for build_member, w in zip(model_builders, weights):\n        fold_preds = []\n        for model, load_checkpoint in build_member():\n            load_checkpoint(model)          # loads state_dict on CPU\n            model.to(device).eval()\n            preds = []\n            with torch.inference_mode():\n                for batch in dataloader:\n                    batch = {k: v.to(device) for k, v in batch.items()}\n                    out = model(**batch)     # or model(batch) depending on wrapper\n                    preds.append(out.detach().float().sigmoid().cpu().numpy())\n            fold_preds.append(np.concatenate(preds, axis=0))\n            del model, preds, out, batch\n            gc.collect(); torch.cuda.empty_cache()\n        member_preds.append(w * np.mean(fold_preds, axis=0))\n        del fold_preds\n        gc.collect(); torch.cuda.empty_cache()\n\n    return np.sum(member_preds, axis=0)",
+    "usage_example": "y_pred = run_ensemble_inference(test_loader, model_builders, device, weights=[0.5, 0.3, 0.2])",
+    "integration_notes": "Fits in the inference + ensemble stage after preprocessing/tokenization and DataLoader construction. Run fold-wise inference per model family, aggregate fold predictions, then ensemble across model families, and finally apply task-specific decoding/postprocessing before writing outputs.",
+    "strategy_description": "Run inference for large transformer models under tight GPU memory by (1) using small batch sizes, (2) loading only one model (or one fold checkpoint) onto the GPU at a time, and (3) aggressively freeing memory between runs. This works because peak VRAM is dominated by model weights and activation tensors; limiting concurrency (one fold/model at a time) and lowering batch size bounds those peaks. Explicit cleanup (Python GC + CUDA cache clearing) reduces fragmentation and prevents out-of-memory errors across sequential fold/model inference, enabling reliable ensembling even on small GPUs.",
+    "pseudocode": "1. Define ensemble members: a list of (model_family, checkpoint_paths_per_fold, tokenizer, postprocess_fn, weight).\n2. Build an inference dataset/dataloader once (or per model if tokenization differs):\n   a. Create dataset that tokenizes inputs (optionally with max_length and padding).\n   b. Create dataloader with small batch_size, no shuffle, pin_memory if supported.\n3. For each ensemble member:\n   a. Initialize an empty list fold_outputs.\n   b. For each fold_checkpoint in checkpoint_paths_per_fold:\n      i. Instantiate model architecture on CPU.\n     ii. Load fold_checkpoint state dict on CPU (map_location='cpu').\n    iii. Move model to GPU.\n     iv. Run inference in no_grad()/inference_mode():\n         - Move batch tensors to GPU\n         - Forward pass, collect outputs on CPU (detach -> cpu -> numpy)\n      v. Append fold predictions to fold_outputs.\n     vi. Move model back to CPU (optional) and delete references.\n    vii. Run cleanup: del objects, gc.collect(), torch.cuda.empty_cache().\n   c. Aggregate folds (e.g., mean across fold_outputs) to get member_prediction.\n4. Combine ensemble members:\n   a. Weighted sum or average of member_prediction arrays.\n5. Postprocess combined predictions into task-specific outputs (e.g., decoding spans/tags).\n6. Save submission/output.\n7. Optional safeguards:\n   - Catch OOM: reduce batch_size, enable fp16/bf16, shorten max_length, or disable unnecessary outputs (hidden states).",
+    "key_parameters": {
+      "batch_size": "Primary VRAM lever; start small (e.g., 4–32 depending on model size/sequence length) and increase until near OOM. Larger sequences require smaller batches.",
+      "max_length": "Controls token sequence length; higher improves coverage but increases activation memory ~O(batch_size * max_length). Tune to minimal length that preserves task performance.",
+      "num_workers": "DataLoader parallelism; 0–8 typical. Higher may speed CPU pipeline but can increase host RAM and contention.",
+      "pin_memory": "If using CUDA, often True to speed H2D copies; may slightly increase host memory usage.",
+      "fold_aggregation": "How to combine folds (mean/median). Mean is typical for probability outputs; median can be more robust to outlier folds.",
+      "ensemble_weights": "Weights for each model family; non-negative, often sum to 1 for interpretability. Tune on validation/OOV predictions.",
+      "precision": "fp32 vs mixed precision (fp16/bf16). Mixed precision can cut VRAM substantially; ensure numerically stable postprocessing.",
+      "cleanup_steps": "Whether to call gc.collect() and torch.cuda.empty_cache() after each fold/model; recommended True when sequentially loading multiple large models."
+    },
+    "when_to_use": "When performing inference or ensembling with large neural models (especially transformers) on limited VRAM, and you must evaluate multiple checkpoints (folds) and/or multiple model families sequentially. Particularly effective when predictions can be computed independently per fold/model and later aggregated, and when OOM or VRAM fragmentation occurs during long inference runs.",
+    "when_not_to_use": "Avoid if you have ample VRAM and need maximum throughput; sequential fold-wise loading will be slower than keeping models resident. Also less helpful when the bottleneck is CPU preprocessing or disk I/O rather than GPU memory, or when the model requires cross-model joint computation during inference.",
+    "example_impact": "Enabled an ensemble of three large transformer model families across multiple folds to run on limited Kaggle GPU memory; reported leaderboard score ~0.884, with end-to-end inference taking 5+ hours due to small batch sizes and sequential fold/model evaluation."
+  },
+  "source": {
+    "notebook_id": "25915051",
+    "notebook_title": "NBME - ensemble debertas",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/motloch_nbme-ensemble-debertas/nbme-ensemble-debertas.ipynb",
+    "competition": "NBME - Score Clinical Patient Notes",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Ensemble"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:12:21.464923",
+  "version": "3.0"
+}

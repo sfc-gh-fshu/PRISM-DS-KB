@@ -1,0 +1,113 @@
+{
+  "id": "0c1fe22553ba9d72",
+  "meta_tags": [
+    "scaling",
+    "grad_clip",
+    "lr_scheduler",
+    "checkpointing"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "Overfitting",
+    "solution_family": "Neural_Network",
+    "path": "Time_Series/Forecasting/Overfitting/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Robust training loop controls for RNN/LSTM forecasting",
+    "problem_type": "Neural forecasting where optimization is unstable (exploding gradients) and overfitting occurs due to autocorrelated samples",
+    "applicability": "Useful for RNN/LSTM/GRU/Transformer training on continuous targets, especially when targets/features have varying scales across series or time; applies whether training single-series or multi-series models",
+    "risk_warning": "Global scaling can leak if fit on all data instead of train-only; min-max scaling can be brittle with outliers. ReduceLROnPlateau depends on a representative validation window; checkpointing on a noisy val metric may save suboptimal models without smoothing.",
+    "expected_improvement": "Often 5-25% reduction in validation error vs. unscaled/unscheduled/unclipped training, plus better reproducibility",
+    "conditions": {
+      "max_samples": 20000000,
+      "min_samples": 500,
+      "max_features": 1000,
+      "min_features": 1,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Use train-fitted scaling for numeric stability, clip gradients (e.g., norm 1.0), reduce LR on plateau, and persist the best checkpoint by time-aware validation loss."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "mae"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "Slightly longer training due to validation and checkpoint I/O",
+      "expected_improvement": "5-25% improvement in validation RMSE via more stable convergence and reduced overfitting"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "training_loop",
+      "validation"
+    ],
+    "quick_tags": [
+      "stability",
+      "reproducible",
+      "neural_forecasting"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\nfrom torch import nn\nfrom sklearn.preprocessing import MinMaxScaler\n\ndef train_stable(model, X_train, y_train, X_val, y_val, epochs=200, lr=1e-3,\n                 clip_norm=1.0, patience=20, device=\"cuda\"):\n    model.to(device)\n    opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=1e-5)\n    sch = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, factor=0.5, patience=5, min_lr=1e-7)\n    loss_fn = nn.MSELoss()\n    best, bad = float(\"inf\"), 0\n    best_state = None\n    for _ in range(epochs):\n        model.train()\n        pred = model(X_train.to(device))\n        loss = loss_fn(pred, y_train.to(device))\n        opt.zero_grad(); loss.backward()\n        torch.nn.utils.clip_grad_norm_(model.parameters(), clip_norm)\n        opt.step()\n        model.eval()\n        with torch.no_grad():\n            vpred = model(X_val.to(device))\n            vloss = loss_fn(vpred, y_val.to(device)).item()\n        sch.step(vloss)\n        if vloss < best:\n            best, bad = vloss, 0\n            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}\n        else:\n            bad += 1\n            if bad >= patience:\n                break\n    if best_state is not None:\n        model.load_state_dict(best_state)\n    return model, best",
+    "usage_example": "model, best_val = train_stable(model, X_train_t, y_train_t, X_val_t, y_val_t)",
+    "integration_notes": "Fit scalers after raw preprocessing/feature engineering but before windowing into sequences (or scale per-feature before batching). Perform time-based split before fitting scalers to avoid leakage. Apply gradient clipping inside the training loop after backprop and before optimizer step. Drive LR scheduling and checkpointing using validation computed on the most recent (future) segment.",
+    "strategy_description": "Stabilize neural time-series training by (1) scaling inputs/targets to a bounded range, (2) clipping gradients to prevent exploding updates, (3) adapting the learning rate using validation-driven scheduling, and (4) saving/restoring the best checkpoint based on a time-ordered validation split. This combination reduces training instability, improves generalization by preventing overfitting to early epochs, and makes long training runs robust to plateaus and noisy gradients.",
+    "pseudocode": "1. Split time series into train/validation using chronological order (no shuffling)\n2. Fit scaler(s) on training portion only\n   a. X_scaled = scale(X_train_features)\n   b. y_scaled = scale(y_train) (optional separate scaler)\n3. Build sliding-window dataset\n   a. For t from 0 to T - lookback - horizon:\n      - X_win = X_scaled[t : t+lookback]\n      - y_lab = y_scaled[t+lookback : t+lookback+horizon]\n4. Initialize model, optimizer, loss\n5. Initialize LR scheduler that reacts to validation loss\n6. best_val = +inf\n7. For epoch in 1..max_epochs:\n   a. model.train()\n   b. For each batch (Xb, yb):\n      - pred = model(Xb)\n      - loss = criterion(pred, yb)\n      - optimizer.zero_grad()\n      - loss.backward()\n      - clip_grad_norm(model.parameters, max_norm)\n      - optimizer.step()\n   c. model.eval(); compute val_loss on validation loader\n   d. scheduler.step(val_loss)\n   e. If val_loss < best_val - min_delta:\n      - best_val = val_loss\n      - save model checkpoint (and optionally optimizer/scheduler state)\n      - reset early-stopping counter\n      Else:\n      - increment counter; if counter >= early_stop_patience: break\n8. Load best checkpoint\n9. Predict on desired split; inverse-transform y using target scaler; compute metrics",
+    "key_parameters": {
+      "scaling_method": "Type of scaling for numeric series/features; common choices: MinMaxScaler to [-1, 1] for tanh-like dynamics, or StandardScaler (mean=0,std=1). Fit on train only to avoid leakage.",
+      "lookback_window": "Number of past timesteps used as input (e.g., 14–365 depending on seasonality and sampling frequency).",
+      "forecast_horizon": "Number of future steps predicted (1 for one-step; >1 for multi-step).",
+      "batch_size": "Mini-batch size; 16–512 depending on GPU memory and sequence length. Smaller batches can stabilize RNN training on noisy series.",
+      "learning_rate": "Initial LR; typical 1e-4 to 3e-3 for Adam/AdamW. Tune jointly with batch size.",
+      "weight_decay": "L2 regularization for optimizer (e.g., 0 to 1e-3; commonly 1e-6 to 1e-4). Helps control overfitting.",
+      "grad_clip_max_norm": "Max global norm for gradient clipping; common 0.5–5.0 (often 1.0 for LSTMs/GRUs).",
+      "lr_scheduler": "Validation-driven scheduler such as ReduceLROnPlateau; lowers LR when val loss plateaus.",
+      "lr_patience": "Epochs to wait before reducing LR (e.g., 5–50). Larger for noisy validation curves.",
+      "lr_factor": "Multiplicative LR drop factor (e.g., 0.1–0.8; commonly 0.5).",
+      "min_lr": "Lower bound for LR (e.g., 1e-7 to 1e-6).",
+      "checkpoint_metric": "Metric for selecting best model; usually validation loss computed on time-based holdout.",
+      "early_stop_patience": "Stop if no improvement after N epochs (e.g., 10–100). Optional but recommended for long training.",
+      "min_delta": "Minimum improvement to qualify as 'better' (e.g., 0 to 1e-4 depending on loss scale).",
+      "time_split_ratio": "Fraction of earliest data used for training (e.g., 0.6–0.9) with the latest chunk as validation."
+    },
+    "when_to_use": "Use for neural forecasting models (RNN/LSTM/GRU/TCN/Transformer) when training is unstable (loss spikes, divergence), gradients can explode (long sequences), and overfitting occurs across epochs. Especially helpful on continuous-valued targets with non-stationary scale, and when you can afford a dedicated time-ordered validation period for checkpoint selection.",
+    "when_not_to_use": "Avoid if you cannot create a leakage-free time-based validation split (e.g., only one very short series with no holdout), or if the model is already strongly regularized and stable (simple linear/ETS baselines). Also avoid fitting scalers on full data (leakage), and be cautious with MinMax scaling if future values can exceed historical bounds (may saturate).",
+    "example_impact": "Not quantitatively reported in the source notebook; the technique is used to prevent NaN/unstable losses and to save the best validation-loss checkpoint during training."
+  },
+  "source": {
+    "notebook_id": "9080107",
+    "notebook_title": "Learning Pytorch LSTM Deep Learning with M5 Data",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/omershect_learning-pytorch-lstm-deep-learning-with-m5-data/learning-pytorch-lstm-deep-learning-with-m5-data.ipynb",
+    "competition": "M5 Forecasting - Accuracy",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Overfitting",
+    "Hyperparameter_Tuning"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:06:25.547592",
+  "version": "3.0"
+}

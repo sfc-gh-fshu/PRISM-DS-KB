@@ -1,0 +1,107 @@
+{
+  "id": "59a685b04a55eedb",
+  "meta_tags": [
+    "retrieval_rerank",
+    "candidate_generation",
+    "topk_ranking"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Ranking",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Tabular/Ranking/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Candidate generation + reranking (multi-source retrieval)",
+    "problem_type": "Ranking/recommendation where the item universe is too large to score exhaustively per query/user/session",
+    "applicability": "Works well when you can cheaply generate a few hundred plausible candidates per query from heuristics or approximate signals (history, popularity, co-occurrence), then apply a stronger reranker to select top-K",
+    "risk_warning": "Main failure mode is low recall in candidate generation (reranker cannot recover missing true items). Requires careful deduping and balancing sources so one source doesn't dominate. More moving parts than a single model.",
+    "expected_improvement": "Often 5-30% relative improvement on ranking metrics vs single-source retrieval or naive top-popularity baselines",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 100000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use multiple lightweight retrieval sources to maximize candidate recall, then apply deterministic rules or a learned model to rank and truncate to top-K."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map",
+        "ndcg"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Higher inference complexity and engineering overhead; latency can increase if candidate sets grow too large.",
+      "expected_improvement": "Typically improves MAP/NDCG by increasing candidate recall and improving top-K precision"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "high_recall",
+      "retrieval"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "collections",
+      "itertools"
+    ],
+    "code_snippet": "from collections import Counter\nimport numpy as np\n\ndef two_stage_rank(history, cooccur_tables, popular_items, K=20, C=200,\n                   action_w=None, source_boost=None, decay=0.8):\n    action_w = action_w or {\"low\": 1.0, \"mid\": 3.0, \"high\": 6.0}\n    source_boost = source_boost or {\"any\": 0.1, \"buy\": 0.2, \"click\": 0.05, \"pop\": 0.01}\n\n    # history: list of (item, action, ts) sorted ascending by ts\n    items = [it for it, _, _ in history]\n    actions = [ac for _, ac, _ in history]\n    recent_unique = list(dict.fromkeys(items[::-1]))\n\n    cand = []\n    cand.extend(recent_unique)\n    for it in recent_unique:\n        for src, tbl in cooccur_tables.items():\n            cand.extend(tbl.get(it, []))\n    for it in popular_items:\n        cand.append(it)\n        if len(cand) >= C:\n            break\n\n    seen, candidates = set(), []\n    for it in cand:\n        if it not in seen:\n            seen.add(it); candidates.append(it)\n        if len(candidates) >= C:\n            break\n\n    n = len(history)\n    time_w = (decay ** np.arange(n))[::-1]\n    base = Counter()\n    for (it, ac, _), w in zip(history, time_w):\n        base[it] += w * action_w.get(ac, 1.0)\n\n    scores = Counter(base)\n    for it in candidates:\n        for src, tbl in cooccur_tables.items():\n            if it in tbl.get(it, []):\n                scores[it] += source_boost.get(src, 0.0)\n        scores[it] += source_boost.get(\"pop\", 0.0)\n\n    return [it for it, _ in scores.most_common(K)]\n",
+    "usage_example": "topk = two_stage_rank(user_history, cooccur_tables, popular_items, K=20, C=200)",
+    "integration_notes": "Feature_engineering: compute and store co-occurrence/transition tables and popularity priors (optionally time-windowed) and prune to top-M neighbors. Inference: for each query/session, generate candidates via history + neighbor expansion + popularity backfill. Post_processing: deduplicate, apply weighted reranking, and format outputs; optionally run per-objective with different weights/sources.",
+    "strategy_description": "Build a two-stage ranking system: (1) a fast retriever generates a compact candidate set per query/session using behavioral signals (e.g., recent interactions, co-occurrence/transition statistics, popularity), then (2) a reranker selects the final top-K by combining recency, frequency, action-type importance, and candidate-source priors. This works because it preserves recall via broad candidate retrieval while keeping inference efficient by applying heavier scoring only on a small set. It is especially effective for large item catalogs where scoring every item is infeasible and user intent is expressed through short interaction sequences.",
+    "pseudocode": "1. Offline (feature_engineering): Build retrieval indices\n   a. Compute item popularity distribution (global and optionally time-windowed).\n   b. Compute co-occurrence / transition tables between items within the same user sequence:\n      - cooccur_any: items co-visited within a window\n      - cooccur_buy: items co-visited among high-intent actions\n      - cooccur_click: items co-visited among low-intent actions\n   c. Optionally apply time-decay and action-type weights when counting.\n   d. Keep only top-M neighbors per item per table to limit size.\n\n2. Online (inference): Candidate generation per query/session\n   For each query q with interaction history H = [(item_i, action_i, time_i), ...]:\n   a. Extract unique items in reverse chronological order: recent_items.\n   b. Initialize candidate_set with recent_items.\n   c. Expand candidates using retrieval indices:\n      - Add neighbors from cooccur_any for items in recent_items.\n      - If high-intent actions exist, also add neighbors from cooccur_buy for those items.\n      - Optionally add neighbors from cooccur_click for broader coverage.\n   d. If candidate_set size < C, backfill with globally popular items.\n   e. Deduplicate while preserving priority (recent first, then expansions, then popularity).\n\n3. Online (post_processing / rerank): Score and select top-K\n   a. Compute per-interaction weights (e.g., exponential/log time-decay across the sequence).\n   b. Compute action-type multipliers (higher for high-intent actions).\n   c. Aggregate candidate scores:\n      score[item] += sum_over_occurrences( time_weight * action_multiplier )\n      score[item] += neighbor_boost if item appears via co-occurrence expansions (optionally per-source weight)\n      score[item] += small popularity_prior\n   d. Return top-K items by score.\n\n4. If multiple objectives (e.g., different label types):\n   - Repeat steps 2–3 with objective-specific action multipliers and retrieval sources,\n     then output a top-K list per objective.",
+    "key_parameters": {
+      "K_final": "Number of final ranked items to output per query/objective. Typical: 10–50 (often 20).",
+      "C_candidates": "Target candidate pool size before reranking. Typical: 100–2000 depending on catalog size and reranker complexity.",
+      "M_neighbors": "Top neighbors stored per item in each co-occurrence table. Typical: 20–200; larger improves recall but increases memory.",
+      "cooccur_window": "Max distance/time window within a sequence to count co-occurrence. Typical: last 10–50 events or last 1–7 days.",
+      "time_decay": "Strength of recency weighting in scoring/counts (e.g., exponential base or logspace endpoints). Typical: mild to moderate; tune on validation.",
+      "action_type_weights": "Relative importance of interaction types for intent (e.g., view < cart < purchase). Use monotone increasing weights; tune per objective.",
+      "neighbor_source_boosts": "Additive or multiplicative boosts for candidates coming from different retrieval sources (cooccur_any/cooccur_buy/popularity). Typical: small additive (0.01–1.0) or learned.",
+      "backfill_popularity": "How many popular items to use when history is short/cold-start. Typical: K_final to 5*K_final.",
+      "min_history_for_rerank_mode": "Threshold above which you rely primarily on history-based rerank rather than expansion. Typical: when unique history >= K_final."
+    },
+    "when_to_use": "Use when the item catalog is large (high-cardinality items) and you need fast top-K ranking per user/query. Works best with sequential interaction logs where co-occurrence/transition signals exist and recency matters. Particularly useful when you have multiple objectives (e.g., different action targets) that benefit from different weighting schemes, and when you need a strong baseline without training a heavy model.",
+    "when_not_to_use": "Avoid when the candidate universe is already small enough to score exhaustively, or when interactions are extremely sparse with little repeat/co-occurrence signal (no meaningful neighbors). Also less effective if ranking quality depends primarily on rich content features (text/image) not captured by behavioral co-occurrence, unless you add a learned reranker using those features.",
+    "example_impact": "Leaderboard score reported in the source notebook: 0.577 (handcrafted two-stage candidate generation + reranking)."
+  },
+  "source": {
+    "notebook_id": "33733763",
+    "notebook_title": "OTTO: Tuning-pipeline2 [LB 0.577]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/utm529fg_otto-tuning-candidate-rerank-model-lb-0-577/otto-tuning-candidate-rerank-model-lb-0-577.ipynb",
+    "competition": "OTTO – Multi-Objective Recommender System",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "High_Cardinality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:59:49.203255",
+  "version": "3.0"
+}

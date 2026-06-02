@@ -1,0 +1,102 @@
+{
+  "id": "e50d53dbcb6268ac",
+  "meta_tags": [
+    "groupby-imputation",
+    "temporal-features",
+    "forward-fill"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Regression",
+    "challenge": "Missing_Values",
+    "solution_family": "Imputation",
+    "path": "Time_Series/Regression/Missing_Values/Imputation"
+  },
+  "preview_card": {
+    "method_name": "Calendar-group imputation for sparse time-series covariates",
+    "problem_type": "Systematic missingness in time-indexed auxiliary features (e.g., sensors/weather/telemetry) that are essential predictors",
+    "applicability": "Works well when data has a timestamp plus a natural grouping key (site/device/region/store) and missingness occurs in blocks or irregular gaps; assumes temporal patterns repeat by calendar units (day-of-month/month) or similar seasonal partitions",
+    "risk_warning": "Can leak information if you compute imputation statistics using future data relative to the prediction timestamp; can oversmooth rare events; forward-fill can propagate stale values across regime changes",
+    "expected_improvement": "1-5% error reduction (RMSE/RMSLE) when missing covariates are frequent and predictive",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 5000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.3,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Impute missing time-series covariates by grouping on (entity, calendar buckets) to compute stable means/medians and optionally applying within-entity forward fill for residual gaps."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse"
+      ],
+      "secondary_metrics": [
+        "mae"
+      ],
+      "trade_off_metrics": [],
+      "trade_off_description": "May reduce sensitivity to spikes/extremes if averages dominate or if forward-fill spans long gaps.",
+      "expected_improvement": "Often 1-5% lower RMSE by stabilizing key covariates and reducing missing-driven splits"
+    },
+    "code_stages": [
+      "data_cleaning",
+      "data_preprocessing",
+      "feature_engineering"
+    ],
+    "quick_tags": [
+      "scalable",
+      "handles_missing",
+      "time_aware"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy"
+    ],
+    "code_snippet": "import pandas as pd\nimport numpy as np\n\ndef impute_grouped_time(df, group_col, time_col, value_cols, freq=\"H\"):\n    df = df.copy()\n    df[time_col] = pd.to_datetime(df[time_col])\n    full_time = pd.date_range(df[time_col].min(), df[time_col].max(), freq=freq)\n\n    # expand to full grid per group\n    groups = df[group_col].unique()\n    grid = pd.MultiIndex.from_product([groups, full_time], names=[group_col, time_col]).to_frame(index=False)\n    out = grid.merge(df, on=[group_col, time_col], how=\"left\")\n\n    # calendar keys\n    out[\"dom\"] = out[time_col].dt.day\n    out[\"moy\"] = out[time_col].dt.month\n\n    for v in value_cols:\n        stats = out.groupby([group_col, \"dom\", \"moy\"])[v].mean()\n        miss = out[v].isna()\n        out.loc[miss, v] = out.loc[miss, [group_col, \"dom\", \"moy\"]].apply(lambda r: stats.get(tuple(r), np.nan), axis=1)\n        out = out.sort_values([group_col, time_col])\n        out[v] = out.groupby(group_col)[v].ffill()\n\n    return out.drop(columns=[\"dom\", \"moy\"])\n",
+    "usage_example": "df_imputed = impute_grouped_time(df, group_col=\"entity_id\", time_col=\"timestamp\", value_cols=[\"feature_1\",\"feature_2\"], freq=\"H\")",
+    "integration_notes": "Apply during data_cleaning/data_preprocessing before merging into the main modeling table or before feature engineering that depends on complete time continuity (lags/rolling stats). After imputation, proceed with standard feature generation (calendar features, lags) and model training; if using cross-validation, consider computing calendar aggregates on training folds only to prevent subtle temporal leakage when predicting strictly future periods.",
+    "strategy_description": "This strategy imputes missing values in time-indexed, group-structured data by first restoring a complete regular time grid per group, then filling missing measurements using calendar-aware aggregates (e.g., mean per group×day-of-month×month-of-year) and finally applying forward-fill to handle remaining gaps. It works because many real-world sensor/telemetry variables exhibit strong seasonal patterns within the calendar and temporal continuity within each group, so combining seasonal averages with temporal propagation yields stable, low-leakage imputations. The approach is robust when missingness occurs in blocks and when each group has enough historical coverage to estimate calendar statistics.",
+    "pseudocode": "1. Inputs: df with columns [group_id, timestamp, value_cols...]\n2. Convert timestamp to datetime; determine global start/end timestamps.\n3. Build a complete regular time index (e.g., hourly) between start and end.\n4. For each group in unique(group_id):\n   a. Create all rows = Cartesian product of {group} × {complete_time_index}\n   b. Left-join original group rows onto all rows to insert missing timestamps.\n5. Create calendar keys from timestamp (e.g., day_of_month, month_of_year; optionally hour_of_day).\n6. For each value column v in value_cols:\n   a. Compute seasonal_stats = mean(v) grouped by [group_id, day_of_month, month_of_year]\n   b. Fill missing v using seasonal_stats lookup (do not overwrite existing non-missing values).\n   c. Within each group_id, sort by timestamp and forward-fill v.\n   d. (Optional) Backward-fill remaining leading NaNs or fill with group/global median.\n7. Drop helper calendar columns; return imputed dataframe aligned to original schema (or keep full grid if desired).",
+    "key_parameters": {
+      "freq": "Time grid frequency used to restore missing timestamps (e.g., 'H' for hourly, 'D' for daily). Must match the natural sampling rate; wrong freq can create artificial gaps.",
+      "group_keys": "Columns defining independent series (e.g., entity_id/site_id/device_id). Imputation is performed within each group to avoid mixing distributions.",
+      "calendar_keys": "Calendar decomposition used for seasonal aggregates (commonly month_of_year + day_of_month; optionally hour_of_day, day_of_week). More keys capture finer seasonality but require more data to avoid sparse aggregates.",
+      "agg_func": "Aggregate used for calendar-aware fill (mean is typical; median is more robust to outliers). Recommended: median if heavy-tailed noise.",
+      "ffill_limit": "Maximum consecutive steps to forward-fill (None for unlimited). Use a finite limit when long gaps should not be bridged (e.g., 6–48 steps depending on domain).",
+      "fallback_strategy": "How to fill remaining NaNs after seasonal + ffill (e.g., group median, global median, or leave as NaN if model supports missing).",
+      "keep_full_grid": "Whether to return the expanded complete time grid or to filter back to original timestamps; keep_full_grid=true is useful if downstream models require regular spacing."
+    },
+    "when_to_use": "Use when you have grouped time series (multiple entities) with missing timestamps and missing sensor/weather-like features, where values show calendar seasonality (monthly/daily patterns) and short-term temporal persistence. Works well for tabular time-series regression/classification pipelines where models benefit from dense features and missingness is not itself the primary signal.",
+    "when_not_to_use": "Avoid when timestamps are irregular by design (event-driven data), when missingness is highly informative (MNAR) and should be modeled explicitly, or when groups have too little history to estimate calendar aggregates (sparse series). Also avoid aggressive forward-fill across long outages unless domain-justified, as it can create unrealistic constant segments.",
+    "example_impact": "Not reported in the source notebook (no before/after metric for the imputation step)."
+  },
+  "source": {
+    "notebook_id": "6706026",
+    "notebook_title": "ASHRAE- KFold LightGBM - without leak (1.08)",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/aitude_ashrae-kfold-lightgbm-without-leak-1-08/ashrae-kfold-lightgbm-without-leak-1-08.ipynb",
+    "competition": "ASHRAE - Great Energy Predictor III",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Missing_Values",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:07:53.500569",
+  "version": "3.0"
+}

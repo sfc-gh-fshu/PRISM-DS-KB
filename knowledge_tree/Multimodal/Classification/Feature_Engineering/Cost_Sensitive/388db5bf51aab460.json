@@ -1,0 +1,105 @@
+{
+  "id": "388db5bf51aab460",
+  "meta_tags": [
+    "custom-loss",
+    "metric-matching",
+    "constraints"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Classification",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Cost_Sensitive",
+    "path": "Multimodal/Classification/Feature_Engineering/Cost_Sensitive"
+  },
+  "preview_card": {
+    "method_name": "Metric-aligned weighted loss + constraint-based post-processing",
+    "problem_type": "Multi-output classification where different labels/levels (instance vs group) contribute unequally to the score and some label combinations are invalid",
+    "applicability": "Works best when the competition/product metric is a weighted combination of multiple losses or when domain rules define mutually exclusive or conditional labels; also helpful for severe class imbalance across labels",
+    "risk_warning": "Hard constraints can hurt if they are wrong/noisy; overly aggressive post-processing may reduce calibration; ensure constraints reflect true label logic and are validated on held-out data",
+    "expected_improvement": "0.5-3% logloss improvement and reduced invalid predictions; sometimes larger if baseline violates constraints frequently",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": 0.001,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Implement the evaluation objective (label weights, group aggregation, masking/padding) as the training loss; optionally apply light rule-based reconciliation to enforce logical consistency among outputs."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "logloss",
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "calibration"
+      ],
+      "trade_off_description": "Constraint enforcement can introduce discontinuities and reduce probability calibration.",
+      "expected_improvement": "Often lowers weighted logloss 1-3% by matching the scoring function"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop",
+      "post_processing",
+      "validation"
+    ],
+    "quick_tags": [
+      "metric-aligned",
+      "constraint-aware",
+      "multi-output"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "torch"
+    ],
+    "code_snippet": "import torch\nimport torch.nn.functional as F\n\ndef metric_aligned_loss(y_inst, y_grp, logit_inst, logit_grp, mask, w_grp, w_inst=0.5):\n    bce = torch.nn.BCEWithLogitsLoss(reduction='none')\n    total, denom = 0.0, 0.0\n    for i in range(y_grp.size(0)):\n        grp_loss = (bce(logit_grp[i], y_grp[i]) * w_grp).sum()\n        inst_loss = (bce(logit_inst[i, :, 0], y_inst[i, :, 0]) * mask[i]).sum()\n        pos_rate = (y_inst[i, :, 0] * mask[i]).sum() / (mask[i].sum() + 1e-6)\n        inst_w = w_inst * pos_rate\n        total += grp_loss + inst_w * inst_loss\n        denom += w_grp.sum() + inst_w * mask[i].sum()\n    return total / (denom + 1e-6)\n\ndef enforce_constraints(group_logits, inst_logits, idx_mutual_exclusive):\n    sub = group_logits[:, idx_mutual_exclusive]\n    sub = torch.log_softmax(sub, dim=1)  # stable; implies exclusivity in prob space\n    group_logits[:, idx_mutual_exclusive] = sub\n    return group_logits, inst_logits",
+    "usage_example": "loss = metric_aligned_loss(y_inst, y_grp, logit_inst, logit_grp, mask, w_grp)",
+    "integration_notes": "Define the metric-aligned loss during the model/training setup, and replace the standard criterion in the training loop. Apply constraint post-processing after the forward pass and before computing validation metrics and before producing final inference probabilities. If you use hard constraints, consider applying the same post-processing during validation to reflect deployment behavior.",
+    "strategy_description": "Train the model to directly optimize what the evaluator measures by replacing a generic loss (e.g., unweighted BCE) with a custom weighted loss that matches the metric’s per-target and per-sample weighting scheme. Then, enforce known logical constraints among labels at inference time via a lightweight post-processing step (e.g., mutually exclusive labels, implication rules, or “if any instance is positive then group must be positive”), which reduces invalid predictions that are penalized by the metric. This combination aligns gradient updates with the leaderboard objective while ensuring outputs respect domain invariants the model may otherwise violate.",
+    "pseudocode": "1. Define evaluation weights and structure\n   - target_weights: vector of length K for K labels (or per-component weights)\n   - optional: group_weighting rule (e.g., per-group normalization)\n   - optional: instance_weighting rule (e.g., weight positives higher)\n\n2. Implement custom weighted loss to mirror evaluation metric\n   For each batch:\n   - y_true_inst: (B, T, 1) instance-level targets (may be padded)\n   - y_pred_inst_logits: (B, T, 1)\n   - y_true_grp: (B, K) group-level targets\n   - y_pred_grp_logits: (B, K)\n   - mask: (B, T) indicates valid (non-padding) instances\n\n   For i in 1..B:\n     a) group_loss_i = sum_k target_weights[k] * BCEWithLogits(y_pred_grp_logits[i,k], y_true_grp[i,k])\n     b) inst_loss_raw = BCEWithLogits(y_pred_inst_logits[i,:,0], y_true_inst[i,:,0])\n     c) inst_loss_masked = sum_t mask[i,t] * inst_loss_raw[t]\n     d) compute dynamic instance weight (optional):\n         pos_rate_i = sum_t(mask*y_true_inst)/sum_t(mask)\n         inst_weight_i = instance_loss_weight * pos_rate_i\n     e) total_loss_i = group_loss_i + inst_weight_i * inst_loss_masked\n     f) total_weight_i = sum(target_weights) + inst_weight_i * sum_t(mask)\n\n   batch_loss = sum_i(total_loss_i) / sum_i(total_weight_i)\n\n3. Train with the custom loss\n   - Use standard optimizer/AMP/grad-accumulation as needed\n   - Track both weighted loss and unweighted diagnostics\n\n4. Post-process predictions to enforce constraints (logit-space recommended)\n   Input: group_logits (1, K), inst_logits (1, T, 1)\n   - Convert constraints into operations such as:\n     a) Mutual exclusivity: apply softmax over a subset and convert back to logits\n     b) At-least-one constraint: if all subset logits < threshold, boost the max element\n     c) Implication: if condition met, clamp prohibited logits <= 0 (prob <= 0.5)\n     d) Negative-group constraints: if group is predicted negative, force related labels low\n   Output: adjusted group_logits, inst_logits\n\n5. Validation / inference\n   - Run model forward\n   - Apply post-processing\n   - Apply sigmoid to get probabilities\n   - Compute metric-aligned weighted loss for reporting\n\n6. (Optional) Consistency checker\n   - After post-processing, verify constraints hold; log any violations for debugging",
+    "key_parameters": {
+      "target_weights": "Per-label weights in the loss to match the evaluation metric. Use the exact evaluator weights if known; otherwise tune via CV. Typical: normalized to sum to 1 or kept as raw evaluator weights.",
+      "instance_loss_weight": "Base scaling for instance-level component relative to group-level component. Start with 0.1–1.0; increase if instance predictions dominate the metric.",
+      "dynamic_instance_weighting": "Whether to scale instance loss per group by difficulty/positivity (e.g., positive rate). Use when evaluation weights depend on prevalence or when groups with positives should contribute more.",
+      "masking_strategy": "How to exclude padded/invalid instances from loss (binary mask). Must be correct whenever sequences/bags are padded.",
+      "constraint_threshold": "Threshold used in post-processing decisions (often 0.5 in probability space, 0 in logit space). Keep aligned with your decision boundary.",
+      "constraint_strength": "How aggressively to enforce constraints (e.g., clamp logits to <=0, or add a small boost to satisfy 'at least one'). Use minimal change to avoid over-correcting.",
+      "apply_constraints_stage": "Apply on logits (recommended) before sigmoid to keep numerically stable transformations; apply after sigmoid only if rules are probability-native."
+    },
+    "when_to_use": "Use when (1) the evaluation metric is a weighted/structured log-loss (or similar) that differs from standard losses, (2) labels have known logical relationships (mutual exclusion, hierarchy, implications), and/or (3) predictions are produced at multiple granularities (instance + group) and the metric combines them. Especially effective under class imbalance or when invalid label combinations incur disproportionate penalties.",
+    "when_not_to_use": "Avoid when constraints are uncertain/soft (risk injecting wrong rules), when the evaluation metric is already well-approximated by a standard loss (e.g., plain BCE for unweighted log-loss), or when post-processing could introduce distribution shift relative to training (e.g., enforcing hard rules that conflict with noisy labels). Also be cautious if constraints depend on unavailable metadata at inference.",
+    "example_impact": "Not reported in the source notebook (no before/after metric comparison provided)."
+  },
+  "source": {
+    "notebook_id": "12359774",
+    "notebook_title": "CNN-GRU Baseline- Stage2 Train+Inference",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/khyeh0719_cnn-gru-baseline-stage2-train-inference/cnn-gru-baseline-stage2-train-inference.ipynb",
+    "competition": "RSNA STR Pulmonary Embolism Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Imbalanced_Data",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:03:42.161203",
+  "version": "3.0"
+}

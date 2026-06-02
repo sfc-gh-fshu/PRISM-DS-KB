@@ -1,0 +1,105 @@
+{
+  "id": "e9416f87c25bb1bd",
+  "meta_tags": [
+    "dataset_coverage",
+    "cold_start_handling",
+    "mixture_of_regimes"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "Non_Stationarity",
+    "solution_family": "Other",
+    "path": "Time_Series/Forecasting/Non_Stationarity/Other"
+  },
+  "preview_card": {
+    "method_name": "Coverage-aware test segmentation",
+    "problem_type": "Heterogeneous generalization regimes where some evaluation entities have rich history, some are cold-start, and some are partially observed",
+    "applicability": "Works well when predictions are required for entity pairs (or groups) and the evaluation set includes mixtures of: (a) seen entity pairs with history, (b) new pairs with known entities, and/or (c) entirely new entities; common in panel time series, recommender-like forecasting, and hierarchical demand problems",
+    "risk_warning": "If segmentation rules leak target-time information or are derived from post-cutoff data, validation will be biased; multiple pipelines increase complexity and maintenance; incorrect segmentation can hurt performance more than a single robust model",
+    "expected_improvement": "1-5% error reduction (RMSE/RMSLE/MAE) from avoiding one-size-fits-all modeling and handling cold-start separately",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Most useful when evaluation includes cold-start entities/pairs; implement by tagging rows into coverage buckets and training/applying specialized models or fallback rules per bucket."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse"
+      ],
+      "secondary_metrics": [
+        "mae"
+      ],
+      "trade_off_metrics": [],
+      "trade_off_description": "May slightly worsen performance on fully-seen segments if the specialized logic is overly conservative.",
+      "expected_improvement": "Lower tail errors on cold-start and sparse-history segments; overall 1-5% improvement depending on cold-start prevalence"
+    },
+    "code_stages": [
+      "eda",
+      "feature_engineering",
+      "validation",
+      "inference"
+    ],
+    "quick_tags": [
+      "robust",
+      "cold_start",
+      "high_impact"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef segment_and_predict(history_df, score_df, key_cols, time_col, target_col,\n                        a_min=3, r_max=1, r_outdated=6, prior_weight=20):\n    current_t = history_df[time_col].max()\n    agg = (history_df.groupby(key_cols)\n           .agg(first_t=(time_col, 'min'), last_t=(time_col, 'max'),\n                active_periods=(time_col, 'nunique'), total=(target_col, 'sum'))\n           .reset_index())\n    agg['recency'] = current_t - agg['last_t']\n\n    score = score_df.merge(agg, on=key_cols, how='left')\n    score['active_periods'] = score['active_periods'].fillna(0)\n    score['recency'] = score['recency'].fillna(np.inf)\n\n    global_mean = history_df[target_col].mean()\n    key_mean = history_df.groupby(key_cols)[target_col].mean().reset_index(name='key_mean')\n    score = score.merge(key_mean, on=key_cols, how='left')\n\n    # segments\n    is_cold = score['active_periods'].eq(0)\n    is_outdated = score['recency'].gt(r_outdated)\n    is_sparse = score['active_periods'].between(1, a_min-1)\n    is_dense = score['active_periods'].ge(a_min) & score['recency'].le(r_max)\n\n    # predictions\n    score['pred'] = global_mean\n    # sparse: shrink toward global\n    score.loc[is_sparse, 'pred'] = (\n        (score.loc[is_sparse, 'active_periods'] * score.loc[is_sparse, 'key_mean'].fillna(global_mean) +\n         prior_weight * global_mean) /\n        (score.loc[is_sparse, 'active_periods'] + prior_weight)\n    )\n    # dense: use key mean as placeholder for a real TS model output\n    score.loc[is_dense, 'pred'] = score.loc[is_dense, 'key_mean'].fillna(global_mean)\n    # outdated: conservative\n    score.loc[is_outdated, 'pred'] = 0.0\n    # cold: keep global prior\n    score.loc[is_cold, 'pred'] = global_mean\n\n    return score['pred'].to_numpy()\n",
+    "usage_example": "y_pred = segment_and_predict(history_df, score_df, key_cols=['entity_id'], time_col='t', target_col='y')",
+    "integration_notes": "EDA: quantify coverage and recency distributions to justify segmentation. Feature engineering: compute per-entity coverage/recency features and aggregate priors. Validation: use time-based CV and report metrics per segment to tune thresholds and shrinkage. Inference: assign each scoring row to a segment using only training history, then apply the corresponding model/fallback logic and final post-processing.",
+    "strategy_description": "This strategy segments scoring (test) entities based on how much historical data exists for them (e.g., seen frequently, seen rarely, never seen, or not seen recently) and applies different prediction logic per segment. It works because a single model often fails to handle non-stationarity and cold-start cases: entities with no/limited history require stronger priors or hierarchical fallbacks, while well-covered entities benefit from rich time-series features. The approach reduces error by preventing overconfident forecasts where the model has little evidence and by explicitly handling \"inactive/outdated\" entities that are unlikely to generate future activity.",
+    "pseudocode": "1. Define entity keys for prediction (e.g., entity_id or composite keys like (group_id, entity_id)).\n2. From training history, compute coverage metrics per key:\n   a. first_seen_time, last_seen_time\n   b. active_periods = count of time windows with activity\n   c. total_volume, recency = current_time - last_seen_time\n3. Choose segmentation rules using thresholds on coverage/recency:\n   - SEG_A: well-covered (active_periods >= a_min AND recency <= r_max)\n   - SEG_B: sparse (0 < active_periods < a_min)\n   - SEG_C: cold-start (active_periods == 0)\n   - SEG_D: outdated/inactive (recency > r_outdated OR no activity in last k windows)\n4. Train/define prediction logic per segment:\n   - SEG_A: main time-series model with lags/rolling features\n   - SEG_B: shrinkage toward higher-level aggregates + limited lags\n   - SEG_C: hierarchical prior (global/category/region averages) or learned cold-start model using metadata\n   - SEG_D: predict near-zero or conservative baseline, optionally capped\n5. Validation:\n   a. Use time-based splits.\n   b. Compute metrics per segment.\n   c. Tune thresholds (a_min, r_max, r_outdated) and fallback weights to optimize segment-weighted metric.\n6. Inference:\n   a. For each scoring row, assign segment using coverage table.\n   b. Generate predictions with corresponding segment logic.\n   c. Apply global post-processing (clipping, non-negativity, caps) consistently across segments.\n7. Monitor:\n   - Track segment proportions and errors; adjust thresholds if distribution shifts.",
+    "key_parameters": {
+      "coverage_window": "Definition of the time granularity and how history is aggregated (e.g., daily/weekly/monthly). Choose to match the forecast horizon; common: same as target period.",
+      "a_min (min_active_periods)": "Minimum number of active periods to consider an entity well-covered. Typical range: 2–12 depending on seasonality and data length.",
+      "r_max (max_recency_for_active)": "Maximum allowed recency (in periods) for an entity to be considered currently active. Typical: 0–3.",
+      "r_outdated (outdated_recency_threshold)": "Recency beyond which entities are treated as inactive/outdated. Typical: 3–12 depending on churn patterns.",
+      "cold_start_fallback_level": "Which aggregate level to use for unseen entities (global mean; group mean; hierarchical blend). Options: ['global', 'one_level', 'multi_level_blend'].",
+      "shrinkage_strength": "How strongly sparse-history predictions are pulled toward aggregates. Typical: 5–100 (interpretable as pseudo-count/prior weight).",
+      "zero_floor / cap": "Post-processing bounds (e.g., non-negative, upper cap). Choose based on target definition and evaluation sensitivity.",
+      "segment_models": "Choice of model per segment (single model + rules vs separate models). Options: ['single_model_with_fallbacks', 'per_segment_models'].",
+      "segment_priority": "If multiple rules match, order of precedence (e.g., cold-start > outdated > sparse > well-covered)."
+    },
+    "when_to_use": "Use when scoring includes many entities with heterogeneous history coverage (some never seen, some rarely seen, some inactive recently) and the process is non-stationary over time (product churn, shop openings/closures, user churn, catalog changes). Especially effective in panel/time-series forecasting with high-cardinality keys and a large train–test mismatch in entity presence.",
+    "when_not_to_use": "Avoid when almost all scoring entities have similar and sufficient historical coverage, or when the target is not meaningfully tied to entity history (i.e., history provides little signal). Also less useful if you have a robust global model explicitly handling cold-start via strong metadata features and calibrated uncertainty, making segmentation redundant.",
+    "example_impact": "Not reported in the source notebook (EDA-only; no model metrics provided)."
+  },
+  "source": {
+    "notebook_id": "2397988",
+    "notebook_title": "1st place solution - Part 1 - \"Hands on Data\"",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/kyakovlev_1st-place-solution-part-1-hands-on-data/1st-place-solution-part-1-hands-on-data.ipynb",
+    "competition": "Predict Future Sales",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Non_Stationarity",
+    "High_Cardinality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:05:42.418336",
+  "version": "3.0"
+}

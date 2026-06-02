@@ -1,0 +1,110 @@
+{
+  "id": "45f7350f08194e32",
+  "meta_tags": [
+    "constrained_decoding",
+    "logprobs",
+    "multiple_choice"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Overfitting",
+    "solution_family": "Other",
+    "path": "NLP/Text_Classification/Overfitting/Other"
+  },
+  "preview_card": {
+    "method_name": "Multiple-choice constrained decoding with probability outputs",
+    "problem_type": "LLM classification where free-form generation can produce off-format answers or synonyms that break parsers and add noise",
+    "applicability": "Best when the label set is small and discrete (Yes/No or a handful of classes) and you need reliable, calibratable probabilities for downstream thresholding or ensembling",
+    "risk_warning": "Tokenization quirks (labels splitting into multiple tokens) can distort probabilities; ensure choices map to stable token(s) or use processor that handles multi-token labels; calibration may still be needed",
+    "expected_improvement": "0.5-3% absolute improvement from reduced formatting errors and lower prediction variance",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.05,
+      "compatible_models": [
+        "llm_chat_models",
+        "llm_instruction_tuned"
+      ],
+      "incompatible_models": [
+        "models_without_logprobs"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Force the model to choose from a fixed set of labels at decode time and compute normalized probabilities from returned logprobs rather than parsing generated text."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "logloss",
+        "auc"
+      ],
+      "secondary_metrics": [
+        "f1"
+      ],
+      "trade_off_metrics": [
+        "calibration_error"
+      ],
+      "trade_off_description": "If labels are not single tokens or are poorly chosen, probability estimates can be biased; may require label engineering (e.g., adding leading space) or multi-token handling.",
+      "expected_improvement": "1-5% reduction in logloss from fewer invalid outputs and more stable scores"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "reliability",
+      "probabilities",
+      "llm"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scipy",
+      "a text-generation inference engine that supports token logprobs and constrained decoding (e.g., vLLM / Transformers)",
+      "a logits processor / constraint utility (engine-specific)"
+    ],
+    "code_snippet": "import numpy as np\nfrom scipy.special import softmax\n\nclass ConstrainedLabelScorer:\n    def __init__(self, llm, tokenizer, labels, constrain_fn=None):\n        self.llm = llm\n        self.tok = tokenizer\n        self.labels = labels\n        self.constrain_fn = constrain_fn  # engine-specific masking/processor\n\n    def predict_proba(self, texts, prompt_fn):\n        prompts = [prompt_fn(t) for t in texts]\n        params = {\n            \"max_new_tokens\": 1,\n            \"logprobs\": max(10, len(self.labels)),\n            \"temperature\": 0.0,\n            \"constraints\": self.constrain_fn(self.labels) if self.constrain_fn else None,\n        }\n        outputs = self.llm.generate(prompts, **params)\n\n        scores = []\n        for out in outputs:\n            step_lp = out[\"logprobs\"][0]  # dict: token_str -> logprob at first step\n            s = [step_lp.get(lbl, -1e9) for lbl in self.labels]\n            scores.append(s)\n        return softmax(np.array(scores), axis=1)\n",
+    "usage_example": "probs = ConstrainedLabelScorer(llm, tokenizer, labels=[\"Yes\",\"No\"], constrain_fn=make_constraint).predict_proba(texts, prompt_fn)",
+    "integration_notes": "Fits in the inference + post-processing stages: after prompt construction and model loading, but before thresholding/ensembling/submission formatting. Replace free-form decoding with constrained decoding, then convert label logprobs to probabilities via softmax; optionally apply calibration or decision thresholds afterward.",
+    "strategy_description": "Convert an LLM text classification problem into constrained decoding over a small, fixed set of label tokens (e.g., {\"Yes\",\"No\"}) and score each label using the model’s token logprobs instead of letting the model generate free-form text. This reduces output variance, prevents off-format responses, and turns the LLM into a calibrated scorer by comparing label likelihoods directly. The final class probability can be obtained by softmax over label logprobs, yielding a stable, reproducible classifier head without training a separate linear layer.",
+    "pseudocode": "1. Define label set: labels = [L1, L2, ..., Lk] (short strings; ideally single-token each)\n2. Build a prompt template that clearly requests choosing one label (no extra text)\n3. For each input example x:\n   a. prompt = format_prompt(x)\n4. Initialize LLM inference with logprobs enabled\n5. Constrain decoding to labels:\n   a. If engine supports it, attach a logits processor / grammar that masks tokens not leading to any label\n   b. Set max_new_tokens = 1 (or minimal tokens needed for labels)\n6. Run batched generation to obtain per-step token logprobs\n7. Extract label scores:\n   a. If labels are single-token: score[label] = logprob(token(label)) at first generated position\n   b. If labels require multiple tokens: score[label] = sum logprobs across the label token sequence (teacher-forcing or constrained multi-step decode)\n8. Convert scores to probabilities:\n   probs = softmax([score[L1], ..., score[Lk]])\n9. Output:\n   a. predicted_label = argmax(probs)\n   b. predicted_probability = probs[target_class] (or full distribution)\n10. (Optional) Calibrate probabilities on a validation set (temperature scaling) if needed",
+    "key_parameters": {
+      "labels": "Set of allowed class strings. Prefer 2–10 labels, each as short as possible; ideally single-token in the model tokenizer.",
+      "max_new_tokens": "Number of tokens to generate. Use 1 for single-token labels; otherwise set to the maximum label token length.",
+      "logprobs": "How many top tokens’ logprobs to request per step. Must be >= number of competing label tokens at the first step (typical: k or a small buffer like 5–20).",
+      "logits_constraint_method": "Mechanism to restrict decoding (logits processor, token mask, grammar/JSON schema). Use strict masking to prevent off-label outputs.",
+      "prompt_format": "Instruction that forces a single-label answer (e.g., 'Answer with one of: ...'). Keep consistent across train/val/test to reduce distribution shift.",
+      "multi_token_label_handling": "If labels are multi-token, choose between (a) teacher-forced scoring of each label sequence, or (b) stepwise constrained decoding with cumulative logprob.",
+      "temperature": "Sampling temperature. For classification scoring, keep at 0 or very low (0–0.2) to avoid randomness; logits are still usable regardless.",
+      "batch_size / throughput_settings": "Inference batching and engine-specific memory settings. Larger batches improve throughput but must fit GPU memory.",
+      "probability_calibration": "Optional temperature scaling factor fit on validation (typical range 0.5–5) to improve probability calibration."
+    },
+    "when_to_use": "Use when the task is naturally framed as choosing from a small discrete label set (binary or multiclass) and you want deterministic, format-safe outputs. Especially effective when free-form generation often produces extra text, ambiguous answers, or inconsistent label formatting, or when you need probabilities for ensembling/thresholding. Works well with instruction-tuned LLMs and prompt-based or LoRA-adapted models during inference.",
+    "when_not_to_use": "Avoid when labels cannot be expressed as a small fixed vocabulary (open-ended extraction, summarization) or when the decision depends on generating long rationales that must be evaluated. Also be cautious if labels are highly multi-token/ambiguous under the tokenizer or if the inference stack cannot reliably provide token-level logprobs or enforce constraints.",
+    "example_impact": "Not reported in the source notebook (no metric deltas provided)."
+  },
+  "source": {
+    "notebook_id": "87847529",
+    "notebook_title": "Qwen2.5-LoRA-Finetune-Baseline-Inference",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/fuumin621_qwen2-5-lora-finetune-baseline-inference/qwen2-5-lora-finetune-baseline-inference.ipynb",
+    "competition": "Jigsaw - Agile Community Rules Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Overfitting",
+    "Noisy_Labels"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:15:55.235336",
+  "version": "3.0"
+}

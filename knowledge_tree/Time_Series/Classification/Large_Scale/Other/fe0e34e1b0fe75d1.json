@@ -1,0 +1,110 @@
+{
+  "id": "fe0e34e1b0fe75d1",
+  "meta_tags": [
+    "downsampling",
+    "windowing",
+    "anti_alias_filter"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Time_Series/Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Downsampled windowed inference for long sequences",
+    "problem_type": "Long high-frequency sequences where full-resolution inference is too slow/expensive but discriminative information is mostly low-frequency or locally stationary",
+    "applicability": "Works well when (1) the task is not sensitive to exact sample-level timing, (2) informative patterns persist over seconds/minutes, and (3) bandwidth-limited filtering can remove aliasing before downsampling",
+    "risk_warning": "Downsampling can destroy high-frequency cues and cause aliasing if you skip anti-alias filtering; cropping can miss rare short events unless you use multi-crop/TTA or training-time random windows",
+    "expected_improvement": "Often 2-10x faster inference with minimal metric loss; can also improve generalization if it acts as augmentation (random cropping) during training",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": 1,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.4,
+      "compatible_models": [
+        "cnn",
+        "rnn",
+        "transformer",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Use anti-alias low-pass filtering, then downsample and apply fixed-length windowing (center crop for test, random crop for train) to reduce compute while retaining salient structure."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "logloss",
+        "accuracy"
+      ],
+      "secondary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "trade_off_metrics": [
+        "recall"
+      ],
+      "trade_off_description": "May reduce recall for very short-lived events unless mitigated with multi-window inference.",
+      "expected_improvement": "Primarily efficiency: 2-10x speedup; metric change typically within ±0-2% relative if assumptions hold"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "fast",
+      "scalable",
+      "memory_efficient"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scipy",
+      "torch"
+    ],
+    "code_snippet": "import numpy as np\nfrom scipy.signal import butter, lfilter\nimport torch\n\ndef lowpass(x, fs, cutoff, order=4):\n    nyq = 0.5 * fs\n    b, a = butter(order, cutoff / nyq, btype='low')\n    return lfilter(b, a, x, axis=0)\n\ndef predict_downsample_crop(model, x_raw, fs, k=5, crop_len=2000, n_crops=1):\n    x = lowpass(x_raw, fs, cutoff=0.8 * fs/(2*k))\n    x = x[::k]\n    T = len(x)\n    if T < crop_len:\n        pad = np.zeros((crop_len - T, x.shape[1]), dtype=x.dtype)\n        x = np.vstack([x, pad]); T = crop_len\n    offsets = [(T - crop_len)//2] if n_crops == 1 else list(np.random.randint(0, T - crop_len + 1, size=n_crops))\n    probs = []\n    model.eval()\n    with torch.no_grad():\n        for off in offsets:\n            crop = x[off:off+crop_len]\n            inp = torch.tensor(crop, dtype=torch.float32).unsqueeze(0)\n            p = torch.softmax(model(inp), dim=-1).cpu().numpy()[0]\n            probs.append(p)\n    return np.mean(probs, axis=0)\n",
+    "usage_example": "p = predict_downsample_crop(model, x_raw, fs=original_fs, k=5, crop_len=desired_len, n_crops=5)",
+    "integration_notes": "Fits in data_preprocessing (anti-alias filter + downsample + crop + normalization) and inference (optionally multi-crop TTA + probability averaging). Ensure the model was trained on the same effective sampling rate and crop length (or is robust to these changes); otherwise, retrain or fine-tune with the same downsampling/cropping policy.",
+    "strategy_description": "To make inference compute-efficient on long time-series, first reduce temporal resolution with aggressive downsampling (often after low-pass filtering to avoid aliasing), then feed only a shorter window via center cropping (deterministic) or multiple random crops (stochastic test-time augmentation). This preserves label-relevant context when events are not strictly tied to exact timestamps while cutting FLOPs and memory proportional to the downsampling factor and crop length. Averaging predictions across a small number of crops recovers robustness lost from discarding parts of the sequence.",
+    "pseudocode": "1. Choose original sampling_rate and full_window_length (in samples) used during training data creation.\n2. Select a downsample_factor k (e.g., 2–10).\n3. Define crop_length_out = full_window_length / k (or a smaller fixed length in samples after downsampling).\n4. (Recommended) Apply an anti-alias low-pass filter with cutoff <= (sampling_rate/(2*k)) before downsampling.\n5. For each time-series example:\n   a. Load/stream raw signal: x_raw shape (T, C).\n   b. Extract a context window from the raw series (often the center window of length full_window_length).\n   c. Filter (optional but recommended): x_filt = lowpass(x_window).\n   d. Downsample: x_ds = x_filt[::k].\n   e. Crop after downsampling:\n      - If deterministic inference: take center crop of length crop_length_out.\n      - If TTA: sample N crop offsets uniformly in [0, len(x_ds)-crop_length_out] and take N crops.\n   f. Normalize/clip as used in training.\n   g. Run model on each crop and softmax.\n   h. Aggregate: average probabilities across crops (and across ensemble models if used).\n6. Return aggregated probabilities for each example.",
+    "key_parameters": {
+      "downsample_factor": "Stride for temporal decimation (typical 2–10). Larger = faster but higher risk of losing short events; start with 4–5 for 100–300 Hz signals if labels are coarse.",
+      "anti_alias_cutoff_hz": "Low-pass cutoff to prevent aliasing before downsampling; set to <= original_fs/(2*downsample_factor), often with some margin (e.g., 0.8 * fs/(2*k)).",
+      "filter_order": "Order of low-pass filter (e.g., 2–6). Higher order = sharper cutoff but more compute and potential ringing.",
+      "crop_length_seconds_or_samples": "Length of the window fed to the model after downsampling; should be long enough to capture discriminative patterns (commonly 5–60 seconds depending on domain).",
+      "crop_strategy": "One of {'center', 'random', 'multi_crop'}. Center is fastest and deterministic; multi-crop improves robustness.",
+      "num_crops_tta": "Number of random crops per example at inference (typical 2–10). More crops improves stability but increases runtime linearly.",
+      "offset_sampling": "How crop offsets are drawn: uniform, stratified, or fixed grid. Uniform is simplest; grid reduces variance.",
+      "normalization_and_clipping": "Amplitude clipping and scaling consistent with training; prevents extreme values dominating after downsampling.",
+      "aggregation": "How to combine crops/models: mean of probabilities is standard; optionally weighted mean if some crops/models are known better."
+    },
+    "when_to_use": "Effective when sequences are long, inference budget is tight, and labels depend on patterns that are stable under moderate temporal subsampling (e.g., spectral content, rhythms, sustained events) rather than exact sample-level timing. Works well when events can appear anywhere in the window and a center crop is likely to contain representative context, or when multi-crop TTA can cover uncertainty. Particularly useful for CNN/RNN/Transformer models where compute scales with sequence length.",
+    "when_not_to_use": "Avoid if the task depends on very short, high-frequency, or precisely timed transients that can be destroyed by downsampling or missed by cropping (e.g., rare spikes lasting a few samples). Also avoid if strong distribution shift exists in event location and you only use center crop, or if you cannot apply proper anti-alias filtering before decimation.",
+    "example_impact": "Notebook indicates an ensemble achieved ~0.32 leaderboard score; one component explicitly uses 1/5 temporal resolution for inference efficiency (no isolated before/after metric reported for downsampling alone)."
+  },
+  "source": {
+    "notebook_id": "53044818",
+    "notebook_title": "There Model Ensemble [LB 0.3]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/majiaqi111_there-model-ensemble-lb-0-3/there-model-ensemble-lb-0-3.ipynb",
+    "competition": "HMS - Harmful Brain Activity Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:55:58.221007",
+  "version": "3.0"
+}

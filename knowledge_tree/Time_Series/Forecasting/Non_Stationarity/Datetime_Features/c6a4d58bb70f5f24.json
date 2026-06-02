@@ -1,0 +1,104 @@
+{
+  "id": "c6a4d58bb70f5f24",
+  "meta_tags": [
+    "time_cutoff",
+    "timezone",
+    "leakage_prevention"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "Non_Stationarity",
+    "solution_family": "Datetime_Features",
+    "path": "Time_Series/Forecasting/Non_Stationarity/Datetime_Features"
+  },
+  "preview_card": {
+    "method_name": "Time alignment with release-time cutoffs (anti-leakage)",
+    "problem_type": "Multiple data sources use different timestamps (event time vs. effective date), risking label leakage and mis-joins",
+    "applicability": "Use when integrating features from asynchronous sources (events, reports, messages) into a prediction made at a fixed decision time; especially important if events occur throughout the day and must be assigned to the correct prediction window",
+    "risk_warning": "Incorrect cutoffs can silently leak future info or discard useful data; daylight savings/timezones can break alignment; requires careful definition of 'information available by time T'.",
+    "expected_improvement": "Prevents catastrophic leakage; can change offline validation by >10-30% if leakage was present; otherwise 1-3% improvement from cleaner joins",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Most valuable when labels correspond to a future window and auxiliary features arrive with intraday timing; proper alignment is required for realistic training/inference."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May lower offline scores if previous pipeline had leakage; improves true out-of-sample performance.",
+      "expected_improvement": "Often primarily improves validation realism and generalization rather than raw offline score"
+    },
+    "code_stages": [
+      "data_cleaning",
+      "feature_engineering",
+      "validation"
+    ],
+    "quick_tags": [
+      "anti_leakage",
+      "time_alignment",
+      "robust"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy"
+    ],
+    "code_snippet": "import pandas as pd\nimport numpy as np\n\ndef align_time(s, latency='0h', cutoff_hour=0, granularity='1D', aux_round='ceil', main_round='floor'):\n    # Shift by latency, then apply cutoff by subtracting cutoff_hour before rounding.\n    s2 = s - pd.to_timedelta(cutoff_hour, unit='h') + pd.to_timedelta(latency)\n    if aux_round == 'ceil':\n        return s2.dt.ceil(granularity)\n    return s2.dt.floor(granularity)\n\ndef build_aligned_features(main_df, aux_df, entity_col, main_time_col, aux_time_col, agg_map,\n                          latency='0h', cutoff_hour=0, granularity='1D'):\n    main = main_df.copy()\n    aux = aux_df.copy()\n\n    main['asof_time'] = (main[main_time_col] - pd.to_timedelta(cutoff_hour, 'h')).dt.floor(granularity)\n    aux['asof_time'] = align_time(aux[aux_time_col], latency, cutoff_hour, granularity, aux_round='ceil')\n\n    aux_agg = aux.groupby(['asof_time', entity_col]).agg(agg_map)\n    aux_agg.columns = ['__'.join(map(str, c)) for c in aux_agg.columns.to_flat_index()]\n\n    out = main.merge(aux_agg.reset_index(), on=['asof_time', entity_col], how='left')\n    return out.drop(columns=['asof_time'])",
+    "usage_example": "features_df = build_aligned_features(main_df, aux_df, entity_col='entity_id', main_time_col='t', aux_time_col='event_t', agg_map=agg_map, latency='22h', cutoff_hour=22, granularity='1D')",
+    "integration_notes": "Use during data_cleaning/feature_engineering before model fitting: (1) standardize timezones and datetime types, (2) define availability-safe alignment rules, (3) aggregate auxiliary events into aligned buckets, (4) join into the main training table, then (5) run time-aware validation where alignment/aggregation are computed within each fold to avoid leakage.",
+    "strategy_description": "When merging multiple time-stamped sources (e.g., events/news with market snapshots), align their timestamps using explicit cutoff and rounding rules that mimic what would have been known at prediction time. This prevents label leakage by ensuring only information available up to the decision timestamp is joined into features. The approach works by converting each source’s timestamps into a common “as-of” time index (typically day-level or interval-level), then performing an as-of join keyed by entity and aligned time.",
+    "pseudocode": "1. Choose a prediction timestamp convention for each target row (e.g., end-of-day, start-of-day, next-open).\n2. Define an explicit availability rule for each auxiliary source:\n   a. latency_offset: how long after event_time the data becomes usable\n   b. cutoff_time: boundary that determines whether an event belongs to the current vs next prediction window\n   c. rounding_rule: floor/ceil to the chosen granularity\n3. For each auxiliary table aux_df:\n   a. aux_df['asof_time'] = apply_alignment(aux_df['event_time'], latency_offset, cutoff_time, rounding_rule)\n   b. If an aux row maps to multiple entities, explode to (asof_time, entity_id, aux_features)\n   c. Aggregate aux features to (asof_time, entity_id) using robust stats (count/min/max/mean/std, etc.)\n4. For the main table main_df:\n   a. main_df['asof_time'] = round_to_granularity(main_df['target_time'], main_rounding_rule)\n5. Join:\n   a. features_df = main_df LEFT JOIN aux_agg_df ON ['asof_time', 'entity_id']\n6. Validate no leakage:\n   a. Sample-check that all joined aux event_time <= corresponding prediction_time - latency_offset\n   b. In time-based CV, recompute/fit all alignment and aggregations within each train fold only.\n7. Proceed with feature engineering (calendar features from asof_time) and model training/validation.",
+    "key_parameters": {
+      "latency_offset": "Time delta to shift auxiliary timestamps to when information is available (e.g., 0h to 48h). Larger values are safer against leakage but may reduce signal.",
+      "cutoff_time_of_day": "Time-of-day boundary used to assign late events to the next prediction window (e.g., market close/open). Use domain knowledge; common choices are close or a fixed UTC cutoff.",
+      "time_granularity": "Resolution for alignment (e.g., '1D', '1H', '15min'). Coarser reduces noise and join sparsity; finer preserves recency but increases missingness.",
+      "rounding_rule_aux": "How to map shifted auxiliary times to buckets (often ceil to ensure late-in-window events map forward to the next bucket). Typical: ceil for events, floor for main rows.",
+      "rounding_rule_main": "How to map main timestamps to buckets (often floor to represent the start of the decision window).",
+      "aggregation_functions": "Per-feature aggregations over all auxiliary events in the same (asof_time, entity) bucket (e.g., count/min/max/mean/std). Choose based on distribution and sparsity.",
+      "entity_explosion_policy": "How to handle auxiliary rows referencing multiple entities (explode vs keep set-based features). Explode enables per-entity joins but increases row count.",
+      "missing_fill_strategy": "How to handle unmatched joins (e.g., keep NaN, fill with 0, or sentinel). Prefer NaN + model handling unless algorithm requires numeric fills."
+    },
+    "when_to_use": "Use when you have multiple data sources with timestamps and you must ensure features reflect only information available at prediction time (online/streaming-like settings). Especially important when auxiliary events can occur after the main observation time or have publication delays, and when training/validation are time-ordered.",
+    "when_not_to_use": "Avoid when timestamps are unreliable/missing (alignment becomes arbitrary), when the task is purely retrospective (no need to simulate real-time constraints), or when all sources are already guaranteed to be synchronized and availability-safe. Also be cautious if aggressive rounding collapses meaningful intra-period dynamics needed for the target.",
+    "example_impact": "Not reported in the source notebook (no before/after metric comparing alignment vs no alignment)."
+  },
+  "source": {
+    "notebook_id": "1737526",
+    "notebook_title": "A simple model - using the market and news data",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/bguberfain_a-simple-model-using-the-market-and-news-data/a-simple-model-using-the-market-and-news-data.ipynb",
+    "competition": "Two Sigma: Using News to Predict Stock Movements",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Non_Stationarity",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:59:22.574996",
+  "version": "3.0"
+}

@@ -1,0 +1,110 @@
+{
+  "id": "8bd74366b81531f0",
+  "meta_tags": [
+    "io_bottleneck",
+    "caching",
+    "predecode"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Image_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Fast decode + caching to a simple format (I/O pipeline optimization)",
+    "problem_type": "Expensive/slow raw data decoding dominates runtime (compressed images, specialized container formats) and starves the GPU during inference/training",
+    "applicability": "When raw inputs require heavy parsing/decoding; when the same samples are accessed repeatedly; when disk space allows a cached representation (e.g., PNG/JPEG/NPY/LMDB/WebDataset shards)",
+    "risk_warning": "Caching can change preprocessing semantics if not carefully matched (e.g., different decode libraries, windowing/color handling); increased storage and one-time preprocessing cost",
+    "expected_improvement": "1.2-5x faster data loading / end-to-end runtime reduction depending on decode cost",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.6,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow",
+        "lightgbm (image features precomputed)"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Most effective when decode/parse is CPU-bound and repeated, and when the cached artifact preserves all information needed by the model."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "logloss"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "accuracy"
+      ],
+      "trade_off_description": "If caching introduces lossy conversion or inconsistent transforms, accuracy can drop.",
+      "expected_improvement": "0-1% metric change (usually neutral) while enabling higher resolution, larger batch, more epochs, or more TTA"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "fast",
+      "scalable",
+      "throughput"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "opencv-python (or pillow)",
+      "joblib (or multiprocessing)",
+      "torch",
+      "torchvision (optional)",
+      "tqdm"
+    ],
+    "code_snippet": "import os, json, hashlib\nimport numpy as np\nimport cv2\nfrom joblib import Parallel, delayed\nfrom torch.utils.data import Dataset\n\ndef _key(path, cfg):\n    s = path + '|' + json.dumps(cfg, sort_keys=True)\n    return hashlib.md5(s.encode()).hexdigest() + '.png'\n\ndef build_cache(raw_paths, cache_dir, cfg, n_jobs=8):\n    os.makedirs(cache_dir, exist_ok=True)\n    def _one(p):\n        out = os.path.join(cache_dir, _key(p, cfg))\n        if os.path.exists(out):\n            return\n        img = cv2.imread(p, cv2.IMREAD_ANYDEPTH)  # replace with fastest decoder\n        img = cv2.resize(img, cfg['size'], interpolation=cv2.INTER_LINEAR)\n        img = img.astype(np.float32)\n        img = (255 * (img - img.min()) / (img.ptp() + 1e-6)).astype(np.uint8)\n        cv2.imwrite(out, img)\n    Parallel(n_jobs=n_jobs)(delayed(_one)(p) for p in raw_paths)\n\nclass CachedImageDataset(Dataset):\n    def __init__(self, raw_paths, cache_dir, cfg):\n        self.keys = [os.path.join(cache_dir, _key(p, cfg)) for p in raw_paths]\n    def __len__(self):\n        return len(self.keys)\n    def __getitem__(self, i):\n        img = cv2.imread(self.keys[i], cv2.IMREAD_GRAYSCALE)\n        return img  # convert to tensor/normalize in collate or training loop\n",
+    "usage_example": "build_cache(raw_paths, cache_dir='cache_ir', cfg={'size': (1024, 1024)}, n_jobs=8)",
+    "integration_notes": "Fits between data_loading and inference: first run a one-time offline/initial step to materialize the cached IR, then switch the inference DataLoader/Dataset to read only from the cache. Keep any cheap, dynamic operations (TTA flips, batch padding, device casting) in the inference step, and keep deterministic heavy transforms (decode, resize, windowing/normalization) inside the cache builder to maximize reuse.",
+    "strategy_description": "Precompute expensive input decoding (e.g., compressed medical images, large PNG/JPEGs, video frames) into a fast, lightweight intermediate representation (IR) stored on local disk/SSD, then run model inference using only this cached IR. This decouples I/O-bound decoding from GPU-bound inference, eliminating data-loader bottlenecks and stabilizing throughput by ensuring each sample is decoded once and reused across multiple passes (TTA, ensembling, repeated submissions). The IR can be as simple as resized 8-bit images, memory-mapped arrays, or GPU-friendly tensors, chosen to minimize per-batch CPU work and disk overhead.",
+    "pseudocode": "1. Profile pipeline to confirm decoding/loading dominates end-to-end time (e.g., CPU utilization high, GPU underutilized).\n2. Define an intermediate representation (IR):\n   a. Decide output dtype (uint8/float16), resolution, channels, and normalization policy.\n   b. Choose storage format (PNG/JPEG, NPY, memmap, LMDB, WebDataset tar, etc.).\n3. Build a one-time caching job:\n   a. For each raw file path:\n      i. Decode with the fastest available backend (specialized codec if needed).\n      ii. Apply deterministic transforms required for inference (resize, orientation fixes, VOI/windowing if applicable).\n      iii. Convert to IR (e.g., uint8 scaled, or float16 tensor).\n      iv. Save IR to cache_path with stable key (e.g., hash of raw path + transform config).\n   b. Parallelize across CPU workers; optionally shard outputs.\n4. In inference:\n   a. Dataset.__getitem__ loads IR directly (no raw decode).\n   b. Apply only cheap, non-deterministic transforms at runtime if needed (flip TTA, minor normalization).\n   c. Use DataLoader settings optimized for fast reads (pin_memory, workers, prefetch).\n5. Add cache validation:\n   a. If cache exists and matches config/version, skip recompute.\n   b. Otherwise rebuild cache.\n6. (Optional) Warmup pass: sequentially touch IR files to populate OS page cache before timing-critical inference.\n7. Run inference/ensembling/TTA using cached IR; aggregate predictions.",
+    "key_parameters": {
+      "ir_format": "Storage type for cached IR. Options: 'png/jpeg' (portable, smaller), 'npy' (fast load, larger), 'memmap' (fastest for sequential access), 'lmdb/webdataset' (fast for many small items). Choose based on file count and random access needs.",
+      "ir_resolution": "Target size stored in cache. Larger improves accuracy but increases disk and bandwidth. Typically store the largest resolution needed across models to avoid multiple caches.",
+      "ir_dtype": "Data type in cache: uint8 (small, fast) vs float16/float32 (skip normalization later). Common: uint8 cache + convert to float16 on GPU during inference.",
+      "decode_backend": "Fastest available decoder for the raw format (e.g., specialized JPEG2000/NVJPEG, turbojpeg). Can be 2-10x faster than generic decoders.",
+      "num_cache_workers": "Parallelism for cache build. Usually 0.5–1.0 × CPU cores, tuned to avoid disk thrash.",
+      "cache_sharding": "Number/size of shards (if using tar/LMDB). More sharding improves parallel writes; too many hurts metadata overhead.",
+      "cache_versioning_key": "String/hash capturing transform config + code version. Prevents silent reuse of stale cache.",
+      "dataloader_num_workers": "Workers for loading cached IR. Often lower than raw decode pipeline because work per sample is small (e.g., 2–8).",
+      "pin_memory": "Enable to speed H2D transfer when returning CPU tensors (True recommended).",
+      "prefetch_factor_persistent_workers": "Improve throughput for many batches. Typical: prefetch_factor 2–4, persistent_workers True (PyTorch >=1.7)."
+    },
+    "when_to_use": "Use when inputs are expensive to decode or preprocess (compressed medical imaging, large high-res images, videos), when GPU inference is fast relative to I/O, when doing ensembling/TTA (re-reading the same inputs multiple times), or when repeated evaluation/submission cycles make one-time preprocessing amortize well. Especially effective if the runtime environment has fast local SSD and limited CPU time per batch.",
+    "when_not_to_use": "Avoid when datasets are small (decode overhead negligible), when storage is constrained (cache would be too large), when inputs change frequently (cache invalidation costs dominate), when preprocessing is highly stochastic and must differ every epoch (training augmentation-heavy pipelines), or when reading from a network filesystem where caching to local disk is not possible or slower.",
+    "example_impact": "Reported an inference-time improvement of ~1.5× after switching to an improved decoder + caching decoded images to disk (noted as a speedup vs prior version)."
+  },
+  "source": {
+    "notebook_id": "34018820",
+    "notebook_title": "3hr tensorRT NextVIT example",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/hengck23_3hr-tensorrt-nextvit-example/3hr-tensorrt-nextvit-example.ipynb",
+    "competition": "RSNA Screening Mammography Breast Cancer Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:06:16.567401",
+  "version": "3.0"
+}

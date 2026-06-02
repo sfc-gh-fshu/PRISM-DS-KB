@@ -1,0 +1,111 @@
+{
+  "id": "709d69cdac01ed0e",
+  "meta_tags": [
+    "surrogate_targets",
+    "rank_ensemble",
+    "oof_target_generation"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Ranking",
+    "challenge": "Ensemble",
+    "solution_family": "Ensemble_Tricks",
+    "path": "Tabular/Ranking/Ensemble/Ensemble_Tricks"
+  },
+  "preview_card": {
+    "method_name": "Multi-target survival surrogates + rank-averaged ensemble",
+    "problem_type": "Single target definition is noisy/biased; different models capture different aspects of time-to-event risk",
+    "applicability": "Useful when labels include (time, event) and you can derive several consistent risk/probability proxies; rank-ensembling is particularly effective when base models have different output scales",
+    "risk_warning": "Target leakage is possible if targets are created improperly (must be done in CV/OOF fashion). Over-ensembling correlated models yields diminishing returns. Rank-transform discards calibration.",
+    "expected_improvement": "0.5-3% relative improvement in ranking metrics versus a single target/model",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 2000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.5,
+      "compatible_models": [
+        "lightgbm",
+        "catboost",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Build several OOF-derived risk targets from survival analysis, train strong tabular learners per target, and ensemble predictions after rank-normalization to reduce scale issues."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "cindex"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time",
+        "interpretability"
+      ],
+      "trade_off_description": "More pipelines to maintain; rank-ensembling can slightly hurt calibrated probability metrics",
+      "expected_improvement": "0.003-0.02 absolute c-index in typical survival-tabular competitions"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "training_loop",
+      "validation",
+      "inference",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "robust",
+      "scale_invariant",
+      "low_risk"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scipy",
+      "scikit-learn",
+      "lifelines",
+      "lightgbm",
+      "catboost"
+    ],
+    "code_snippet": "import numpy as np\nfrom scipy.stats import rankdata\nfrom sklearn.model_selection import KFold\nfrom lifelines import KaplanMeierFitter, NelsonAalenFitter\n\ndef make_surrogates_oof(time, event, n_splits=5, seed=42):\n    kf = KFold(n_splits=n_splits, shuffle=True, random_state=seed)\n    y_km = np.zeros_like(time, dtype=float)\n    y_na = np.zeros_like(time, dtype=float)\n    for tr, va in kf.split(time):\n        km = KaplanMeierFitter().fit(time[tr], event_observed=event[tr])\n        na = NelsonAalenFitter().fit(time[tr], event_observed=event[tr])\n        y_km[va] = km.survival_function_at_times(time[va]).values\n        y_na[va] = -na.cumulative_hazard_at_times(time[va]).values\n    y_flip = time.astype(float).copy()\n    y_flip[event == 0] *= -1.0\n    return {\"km\": y_km, \"na\": y_na, \"flip\": y_flip}\n\ndef rank_ensemble(pred_list, weights=None):\n    ranks = np.vstack([rankdata(p) for p in pred_list])\n    if weights is None:\n        weights = np.ones(ranks.shape[0])\n    return weights @ ranks\n",
+    "usage_example": "final_test_pred = rank_ensemble([pred_km, pred_na, pred_flip], weights=[1, 1, 1])",
+    "integration_notes": "Feature engineering happens first as usual. Then, before training your main tabular models, create OOF surrogate targets using survival estimators (and any deterministic transforms like sign-flipped time). Train separate regressors per surrogate target with proper CV to obtain OOF/test predictions. Finally, apply rank transformation and weighted rank ensembling at the end of the pipeline (post-inference) to produce the final prediction.",
+    "strategy_description": "Train several models on different surrogate regression targets derived from classical survival estimators (e.g., Cox partial hazard, Kaplan–Meier survival probability at observed time, Nelson–Aalen cumulative hazard, and sign-flipped time-to-event). Because the evaluation is rank-based (concordance-like), you can safely rank-transform each model’s outputs to remove scale/monotonicity differences and then linearly combine the ranks. This diversifies inductive biases (parametric vs nonparametric vs time-based) while keeping the final ensemble aligned to ordering quality.",
+    "pseudocode": "1. Inputs: features X, event indicator e (1=event, 0=censored), time-to-event t\n2. Define K-fold splitter (prefer stratified/grouped if needed).\n3. For each fold k:\n   a. Fit survival estimator on training fold:\n      - Cox model (requires numeric design matrix; one-hot or target encoding for categoricals)\n      - Kaplan–Meier (nonparametric; uses only (t,e))\n      - Nelson–Aalen (nonparametric; uses only (t,e))\n   b. Create out-of-fold surrogate targets for validation fold:\n      - y_cox = Cox.predict_partial_hazard(X_val)\n      - y_km = KM.survival_prob_at_time(t_val)\n      - y_na = -NA.cum_hazard_at_time(t_val)\n      - y_flip = t; set y_flip[e==0] = -t (or another monotone sign/shift convention)\n   c. Store these OOF surrogate targets aligned to original row indices.\n4. For each surrogate target y_surr in {y_cox, y_km, y_na, y_flip}:\n   a. Train one or more tabular regressors on X -> y_surr using K-fold CV.\n   b. Collect OOF predictions p_surr_oof and test predictions p_surr_test.\n5. Rank-transform each model’s predictions:\n   - r_surr_oof = rank(p_surr_oof)\n   - r_surr_test = rank(p_surr_test)\n6. Ensemble:\n   - final_oof = sum_j w_j * r_j_oof\n   - final_test = sum_j w_j * r_j_test\n   (Optionally: average ranks across multiple submissions/models.)\n7. Use final_oof to tune weights w_j (grid/manual) using the task metric; output final_test as submission.\n",
+    "key_parameters": {
+      "surrogate_targets": "Which survival-derived targets to include. Common set: Cox partial hazard, KM survival prob at time, -Nelson–Aalen cum hazard at time, sign-flipped time. Use 3–6 targets for diversity.",
+      "cox_penalizer_or_regularization": "Stabilizes Cox fitting with many correlated/one-hot features. Typical 1e-4 to 1e-1; increase if convergence issues.",
+      "cv_folds": "Number of folds for OOF target creation and model training. Typical 5–10; more folds reduces variance but increases compute.",
+      "rank_method": "Ranking tie handling. 'average' is a safe default; 'dense' can change tie behavior. Keep consistent across models.",
+      "ensemble_weights": "Relative contribution of each ranked predictor. Start uniform; tune via small grid (e.g., integers 1–10) or simple optimization on OOF metric.",
+      "base_models_per_target": "One or multiple regressors per surrogate (e.g., GBDT variants). More models increases diversity but also complexity.",
+      "categorical_handling": "For Cox, often requires one-hot/encoding; for GBDTs can use native categorical support where available."
+    },
+    "when_to_use": "When the end metric is rank-based (c-index / concordance / pairwise ordering) and labels are survival-style (time + censoring) or otherwise partially ordered. Especially effective on tabular data where different modeling families (linear survival models + tree/boosting regressors) capture complementary structure, and prediction scales differ across targets/models.",
+    "when_not_to_use": "Avoid when the evaluation metric depends on calibrated probabilities/absolute risk (e.g., Brier score, log-likelihood) rather than ranking; rank-ensembling can destroy calibration. Also avoid if you cannot reliably compute survival estimators (very small sample size, extreme sparsity causing Cox non-convergence) or if your task is not meaningfully orderable.",
+    "example_impact": "Not reported numerically in the provided notebook excerpt (no before/after metric deltas for the surrogate-target rank ensemble were given)."
+  },
+  "source": {
+    "notebook_id": "77162150",
+    "notebook_title": "CIBMTR Ensemble",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/gogo4974_cibmtr-ensemble/cibmtr-ensemble.ipynb",
+    "competition": "CIBMTR - Equity in post-HCT Survival Predictions",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:55:56.210110",
+  "version": "3.0"
+}

@@ -1,0 +1,117 @@
+{
+  "id": "da29189fbb5b8db4",
+  "meta_tags": [
+    "metric_learning",
+    "nearest_neighbor",
+    "open_set_recognition"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Ranking",
+    "challenge": "High_Cardinality",
+    "solution_family": "Neural_Network",
+    "path": "CV/Ranking/High_Cardinality/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Embedding-based identification (metric learning + kNN retrieval)",
+    "problem_type": "Classification/ranking with thousands of classes, many rare classes, and possible unseen classes at inference (open-set)",
+    "applicability": "Works well when labels are extremely high-cardinality and long-tailed (many IDs with few examples), and when the evaluation cares about nearest matches (top-k) rather than calibrated class probabilities",
+    "risk_warning": "Requires careful validation matching the final retrieval metric; embedding collapse or over-dispersion can hurt generalization; naive kNN can be slow at scale without ANN indexing",
+    "expected_improvement": "3-15% relative improvement in top-k retrieval metrics vs plain softmax baselines in long-tailed/open-set settings",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow",
+        "timm_backbones",
+        "faiss_knn"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Learn an embedding space where same-identity samples are close and different identities are far; perform inference by retrieving nearest labeled neighbors and outputting their labels (top-k)."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map@k",
+        "recall@k",
+        "top_k_accuracy"
+      ],
+      "secondary_metrics": [
+        "ndcg@k"
+      ],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Inference may be slower due to neighbor search; mitigate with approximate nearest neighbors or caching embeddings.",
+      "expected_improvement": "Often improves Recall@K / MAP@K by increasing separation of identities and robustness to class imbalance"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop",
+      "inference",
+      "post_processing",
+      "validation"
+    ],
+    "quick_tags": [
+      "open_set",
+      "long_tail",
+      "retrieval",
+      "scalable_classes"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "torchvision",
+      "numpy",
+      "scikit-learn"
+    ],
+    "code_snippet": "import torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\nclass Embedder(nn.Module):\n    def __init__(self, backbone, emb_dim=256):\n        super().__init__()\n        self.backbone = backbone\n        self.proj = nn.Linear(backbone.out_dim, emb_dim)\n\n    def forward(self, x):\n        z = self.backbone(x)\n        z = self.proj(z)\n        return F.normalize(z, dim=-1)\n\ndef batch_all_contrastive_loss(emb, labels, margin=0.5):\n    # emb: [B, D], labels: [B]\n    dist = torch.cdist(emb, emb, p=2)  # [B,B]\n    same = labels[:, None].eq(labels[None, :])\n    eye = torch.eye(len(labels), device=labels.device, dtype=torch.bool)\n    same = same | eye\n    pos = dist[same]\n    neg = dist[~same]\n    loss_pos = (pos ** 2).mean()\n    loss_neg = (F.relu(margin - neg) ** 2).mean()\n    return loss_pos + loss_neg\n\n@torch.no_grad()\ndef knn_predict(query_emb, ref_emb, ref_labels, top_k=5):\n    d = torch.cdist(query_emb, ref_emb)\n    idx = d.topk(k=top_k, largest=False).indices\n    return ref_labels[idx], d.gather(1, idx)",
+    "usage_example": "pred_labels, pred_dists = knn_predict(model(x_query), ref_emb, ref_labels, top_k=5)",
+    "integration_notes": "Fits after standard image preprocessing/augmentation. Training replaces a softmax head with an embedding head and a metric-learning loss. Inference replaces argmax classification with embedding extraction + nearest-neighbor retrieval; optionally add an ANN index (e.g., FAISS) and an unknown-threshold calibration step using validation.",
+    "strategy_description": "Replace high-cardinality image classification with metric learning: train a network to map images into a fixed-dimensional embedding space where same-identity images are close and different-identity images are far apart. At inference, classify by nearest-neighbor retrieval among embedded training images, optionally using a distance threshold to reject unknown identities (open-set). This works well when many classes have few samples and when you expect new/unseen classes at test time, because retrieval does not require a fixed softmax over all identities.",
+    "pseudocode": "1. Prepare data\n   a. Split labeled images into train/validation.\n   b. Define image preprocessing (resize/crop) and augmentations.\n\n2. Build a metric-learning model\n   a. Backbone CNN encoder -> pooling -> projection head -> L2-normalize (optional).\n   b. Distance/metric function:\n      - Use Euclidean/cosine distance OR a learnable metric network that maps (delta, delta^2) -> scalar distance.\n\n3. Create a pair/triplet sampler per batch\n   a. For each anchor image in a batch:\n      - Sample a positive image with same label.\n      - Sample a negative image with different label.\n   b. Optionally perform hard-negative mining:\n      - Use current embeddings to pick negatives with smallest distance to the anchor.\n\n4. Training loop (batch-all contrastive style)\n   For each batch containing multiple images (anchors/positives/negatives):\n   a. Compute embeddings for all images in the batch.\n   b. Compute all-pairs distances within the batch (matrix D).\n   c. Build pair labels matrix Y where Y[i,j]=1 if same class else 0.\n   d. Compute loss:\n      - Positive pairs: minimize D for Y=1.\n      - Negative pairs: penalize distances below margin: max(0, margin - sqrt(D))^2.\n      - Optional compactness regularizer: small weight * mean(D^2) to prevent embedding blow-up.\n   e. Backprop + optimizer step (optionally mixed precision, gradient clipping).\n\n5. Embedding extraction (index building)\n   a. Run the trained encoder+head over all reference (train/gallery) images.\n   b. Store embeddings + corresponding labels.\n\n6. Inference via nearest neighbors (retrieval)\n   For each query image:\n   a. Compute query embedding.\n   b. Compute distances to all reference embeddings.\n   c. Retrieve top-K nearest reference labels.\n   d. Collapse duplicates (keep first occurrence per unique label) to form ranked predictions.\n\n7. Open-set handling (unknown class)\n   a. If nearest distance > threshold, insert/return an \"unknown\" label at the front (or within top-K).\n   b. Calibrate threshold on validation to optimize the task metric.\n\n8. Validation\n   a. Evaluate retrieval metric (e.g., top-K accuracy, MAP@K) using NN predictions on validation queries.\n   b. Tune: margin, threshold, mining strategy, K, embedding size, augmentation strength.",
+    "key_parameters": {
+      "embedding_dim": "Size of embedding vector. Typical 64–1024; larger can help fine-grained IDs but increases memory and retrieval cost.",
+      "distance_type": "cosine or Euclidean; cosine often pairs well with L2-normalized embeddings.",
+      "learnable_metric": "Whether to use a small network to map (delta, delta^2) to distance; can improve discrimination but adds complexity and calibration needs.",
+      "margin": "Contrastive/triplet separation margin. Typical 0.2–2.0 (cosine) or 1–30 (Euclidean depending on scaling). Tune on validation.",
+      "batch_size": "Larger batches improve batch-all pair coverage (O(B^2) comparisons). Use the largest that fits memory; mixed precision helps.",
+      "sampler": "How positives/negatives are chosen: random, semi-hard, hard. Hard mining boosts performance later but can destabilize early training.",
+      "hard_negative_k": "Number of candidate negatives to consider per anchor for mining; typical 16–128.",
+      "compactness_weight": "Regularization strength that prevents embedding explosion; typical 1e-6–1e-3 (depends on distance scaling).",
+      "top_k": "Number of retrieved labels to output (e.g., 5–20). For evaluation like MAP@K, match K to metric.",
+      "unknown_threshold": "Distance cutoff for open-set rejection; tune on validation by maximizing the target retrieval metric.",
+      "augmentation_strength": "Geometric + color augmentations; stronger augmentations improve invariance but can hurt if they alter identity cues."
+    },
+    "when_to_use": "Use when the number of classes/identities is large (hundreds to tens of thousands), class frequency is highly imbalanced, many classes have only 1–5 examples, and/or the test set can contain unseen identities (open-set). Particularly effective for fine-grained instance recognition (e.g., individuals, products, landmarks) where nearest-neighbor retrieval is a natural decision rule.",
+    "when_not_to_use": "Avoid when classes are few and well-sampled (softmax classifiers are simpler and often better calibrated), when you require well-calibrated class probabilities, when retrieval over the gallery is too expensive for latency constraints (unless you can use ANN indexing), or when labels are noisy enough that pulling same-label samples together corrupts the embedding space.",
+    "example_impact": "Reported improvements include: adding metric learning improved score from 0.606 to 0.655; adding a compactification term improved from ~0.74 to ~0.771; switching backbone improved from 0.771 to ~0.81 (public leaderboard metric)."
+  },
+  "source": {
+    "notebook_id": "2572072",
+    "notebook_title": "Similarity DenseNet",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/iafoss_similarity-densenet121-0-805lb-kernel-time-limit/similarity-densenet121-0-805lb-kernel-time-limit.ipynb",
+    "competition": "Humpback Whale Identification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "High_Cardinality",
+    "Imbalanced_Data"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:12:55.568864",
+  "version": "3.0"
+}

@@ -1,0 +1,106 @@
+{
+  "id": "4aa0cfdfdf757fcf",
+  "meta_tags": [
+    "offline_precompute",
+    "fp16_storage",
+    "io_optimization"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Regression",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Regression/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Offline compression pipeline (resize/crop + FP16 storage)",
+    "problem_type": "Training/inference bottleneck caused by very large tensor inputs and slow disk I/O",
+    "applicability": "Works well when the input resolution/length is higher than what the model needs for good performance, and when repeated loading of large arrays dominates epoch time (common in dense prediction or signal-to-image problems)",
+    "risk_warning": "Too much downsampling can erase small-scale information and cap performance; FP16 storage can introduce quantization artifacts; must ensure train/valid/test preprocessing is identical to avoid distribution shift",
+    "expected_improvement": "1.5-5x faster training throughput and 2-10x lower disk/memory footprint (often enabling larger batch sizes or more experiments)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.4,
+      "compatible_models": [
+        "pytorch_cnn",
+        "unet",
+        "transformer_backbone_unet",
+        "segmentation_models"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use when compute is available but data loading/memory is the limiting factor; especially helpful for dense outputs (segmentation-like) with large input tensors."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "mae",
+        "rmse"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "sharpness/detail_metrics"
+      ],
+      "trade_off_description": "Potential slight degradation if downsampling removes predictive fine details; validate resolution/precision choices.",
+      "expected_improvement": "Often indirect: 0-5% relative metric gain via more epochs/larger batch/ensembling enabled by speedups"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "data_loading",
+      "training_loop",
+      "inference"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "scalable",
+      "throughput"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch"
+    ],
+    "code_snippet": "import os\nimport numpy as np\nimport torch\nimport torch.nn.functional as F\n\n\ndef preprocess_and_save(raw_paths, out_dir, target_hw=(H, W)):\n    os.makedirs(out_dir, exist_ok=True)\n    for p in raw_paths:\n        x = np.load(p)                          # raw array\n        x = torch.from_numpy(x).float()         # to float32\n        x = F.interpolate(x, size=target_hw, mode=\"area\")\n        x = x.cpu().numpy().astype(np.float16)  # reduced-precision storage\n        out_path = os.path.join(out_dir, os.path.basename(p))\n        np.save(out_path, x)\n\n\ndef load_preprocessed(path, device=\"cuda\"):\n    x = np.load(path)\n    x = torch.from_numpy(x).to(device)         # float16 tensor\n    return x",
+    "usage_example": "preprocess_and_save(raw_train_paths, out_dir=\"preprocessed_train\", target_hw=(H, W))",
+    "integration_notes": "Fits in data_preprocessing (offline transform + save), simplifies data_loading (load preprocessed only), speeds up training_loop (less CPU work and I/O), and reduces inference latency (preprocess test offline when possible; otherwise apply only the minimal deterministic transform on-the-fly).",
+    "strategy_description": "Precompute a smaller, model-ready version of large raw samples (e.g., images/waveforms) offline by downsampling/cropping and then storing them in a reduced-precision format (typically FP16). This shifts expensive resizing work and heavy disk I/O out of the training loop, reducing dataloader latency and memory pressure so GPUs stay utilized. The approach works because many models are robust to moderate spatial/temporal resolution reduction, and FP16 storage greatly shrinks dataset size with minimal impact on learning for continuous-valued inputs.",
+    "pseudocode": "1. Define an offline transform pipeline T:\n   - Load raw sample from disk\n   - Downsample/resize to target resolution\n   - Optional: pad/crop to model-friendly size\n   - Cast to reduced precision (float16) for storage\n2. Offline preprocessing pass:\n   For each split in {train, valid, test(optional)}:\n     For each file in raw_files(split):\n       x_raw = load(file)\n       x_small = T(x_raw)\n       save_preprocessed(x_small, preprocessed_path(file))\n     Save an index/manifest mapping raw_id -> preprocessed_path\n3. Training dataloader:\n   - Load preprocessed tensors only (no heavy transforms)\n   - Convert to float32 or keep float16 depending on model stability\n   - Apply lightweight augmentations only (flips, small noise), ideally on GPU\n4. Inference:\n   - Prefer loading preprocessed test samples too\n   - If test cannot be preprocessed offline, run only the minimal T on-the-fly\n5. Validate equivalence:\n   - Randomly spot-check that online-T(raw) equals saved-preprocessed within tolerance\n   - Measure dataloader throughput (samples/sec) before vs after",
+    "key_parameters": {
+      "target_resolution": "Final spatial/temporal size after downsampling; choose the smallest size that preserves task-relevant detail (common starting point: 1/2 to 1/4 of original linear resolution).",
+      "resample_method": "Interpolation/decimation method (e.g., area/average pooling for downsampling continuous signals, bilinear for images). Prefer methods that reduce aliasing when downsampling.",
+      "padding_or_cropping": "Whether to pad/crop to meet model stride requirements; choose to avoid shape mismatches and reduce runtime padding costs.",
+      "storage_dtype": "Typically float16 for continuous inputs; consider int8/uint8 only if you can safely quantize (e.g., after normalization).",
+      "normalization_timing": "Normalize offline (faster training, fixed stats) vs online (safer if stats must be computed per-batch/per-sample).",
+      "file_format": "Numpy .npy, torch .pt, or sharded formats (e.g., WebDataset/LMDB) depending on scale; sharding helps for very large datasets.",
+      "num_workers_and_prefetch": "DataLoader workers/prefetch settings still matter, but required values are typically lower after offline preprocessing.",
+      "tolerance_for_equivalence_checks": "If comparing offline vs online transforms, use an absolute/relative tolerance appropriate for FP16 rounding (e.g., atol 1e-3 to 1e-2)."
+    },
+    "when_to_use": "Use when raw samples are large and expensive to load/transform (high-resolution images, long waveforms, volumetric data), training is I/O-bound (GPU utilization low while waiting for data), or memory is a bottleneck (cannot fit reasonable batches/caches). Especially effective when the preprocessing is deterministic and reused across many epochs or experiments.",
+    "when_not_to_use": "Avoid when the task critically depends on fine-grained high-frequency details that downsampling destroys, when preprocessing must be stochastic per-epoch (heavy random crops/warps that drive generalization), or when reduced precision introduces unacceptable error (e.g., extremely low-amplitude signals without proper scaling). Also less beneficial if data already fits in RAM/fast local SSD and the pipeline is compute-bound.",
+    "example_impact": "Reduced each input to ~4% of the original size via downsampling + FP16 storage (as reported in the source notebook)."
+  },
+  "source": {
+    "notebook_id": "82586737",
+    "notebook_title": "HGNet-V2 Starter",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/brendanartley_hgnet-v2-starter/hgnet-v2-starter.ipynb",
+    "competition": "Yale/UNC-CH - Geophysical Waveform Inversion",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:17:35.871510",
+  "version": "3.0"
+}

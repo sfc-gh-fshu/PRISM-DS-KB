@@ -1,0 +1,109 @@
+{
+  "id": "2687453b656c19a1",
+  "meta_tags": [
+    "group_effects",
+    "frequency_features",
+    "non_iid"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Interaction",
+    "path": "Tabular/Classification/Feature_Engineering/Interaction"
+  },
+  "preview_card": {
+    "method_name": "Group structure features (frequency, membership) for correlated rows",
+    "problem_type": "Tabular data where samples are not IID due to latent or explicit grouping, causing systematic prediction errors if treated independently",
+    "applicability": "Works when there exist identifiers or quasi-identifiers that link rows (transaction/session/customer, household, device, etc.); even simple group size/frequency features can capture meaningful dependence",
+    "risk_warning": "High leakage risk if group aggregates use the target without out-of-fold computation; group definitions can be brittle; group effects may differ between train/test (shift)",
+    "expected_improvement": "0.5-3% AUC/accuracy lift when non-IID group effects are present",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost",
+        "catboost",
+        "random_forest",
+        "logistic_regression"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Engineer group membership and group size/frequency features (and optionally cautious group-level priors) to account for dependencies among linked samples."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "accuracy"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "logloss"
+      ],
+      "trade_off_description": "If group definitions are noisy or shift between splits, logloss can worsen from overconfident group adjustments.",
+      "expected_improvement": "0.5-3% improvement when group dependence is real"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "validation"
+    ],
+    "quick_tags": [
+      "captures_non_iid",
+      "low_cost",
+      "high_cardinality_ready"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.model_selection import StratifiedKFold\nfrom sklearn.linear_model import LogisticRegression\n\ndef logit(p, eps=1e-6):\n    p = np.clip(p, eps, 1 - eps)\n    return np.log(p / (1 - p))\n\ndef group_adjusted_score(X, y, group_id, base_model=None, n_splits=5, prior_weight=20.0, alpha=1.0):\n    X = X.copy()\n    base_model = base_model or LogisticRegression(max_iter=200)\n    oof_base = np.zeros(len(X))\n    oof_adj  = np.zeros(len(X))\n    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=42)\n\n    global_rate = y.mean()\n    for tr, va in skf.split(X, y):\n        base_model.fit(X.iloc[tr], y.iloc[tr])\n        oof_base[va] = base_model.predict_proba(X.iloc[va])[:, 1]\n\n        stats = pd.DataFrame({'g': group_id.iloc[tr], 'y': y.iloc[tr]}).groupby('g')['y'].agg(['mean','count'])\n        smooth = (stats['count'] * stats['mean'] + prior_weight * global_rate) / (stats['count'] + prior_weight)\n        adj_map = logit(smooth).to_dict()\n        oof_adj[va] = group_id.iloc[va].map(adj_map).fillna(0.0).values\n\n    return logit(oof_base) + alpha * oof_adj\n",
+    "usage_example": "adjusted_log_odds = group_adjusted_score(X_train, y_train, group_id_train, prior_weight=20, alpha=0.8)",
+    "integration_notes": "Fit after basic cleaning/imputation and before final model training. Compute group identifiers and group size features during feature engineering; compute any target-derived group adjustments strictly within cross-validation folds (OOF) for validation and using train-only statistics for test. The adjusted score can be used as a single strong meta-feature (stacking-style) or concatenated with other features for a downstream classifier.",
+    "strategy_description": "Create features that explicitly encode relationships among rows that belong to the same real-world entity (e.g., people in the same transaction, household, booking, device, or session). First, derive group identifiers and group size/frequency signals from shared keys, then apply controlled, rule-based (or learned) group-level adjustments to a base predictive score or feature representation. This captures within-group dependency effects (shared outcomes, coordination constraints, contagion, or shared latent factors) without building a full relational model, often improving generalization when groups are small and repeated.",
+    "pseudocode": "1. Split data into train (X_train, y_train) and test (X_test)\n2. Optionally concatenate train+test into X_all for consistent preprocessing (do NOT use y_test)\n3. Define candidate group keys (group_keys) that may link related rows (e.g., shared identifier columns)\n4. For each key in group_keys:\n   a. Compute group_size[key] = count rows per group\n   b. Attach group_size and other group stats (e.g., nunique of a secondary field) as features\n5. Build a composite group_id per row using a prioritized rule set:\n   a. If strong grouping key available, use it\n   b. Else fall back to weaker keys only when their group_size is within [min_group_size, max_group_size]\n   c. Else assign a singleton group label\n6. Train a base model (or compute a base score) using non-leaky features:\n   a. In K-fold CV, fit base model on fold-train and generate out-of-fold base_score for fold-valid\n   b. Fit base model on full train to get base_score for test\n7. Compute group-aware adjustment signals from TRAIN ONLY (fold-wise to avoid leakage):\n   For each CV fold:\n   a. Using fold-train rows, compute group_target_rate[group_id] = mean(y_train) per group\n   b. Smooth group_target_rate toward global_rate (to avoid overfitting small groups)\n   c. Derive group_adjustment = transform(group_target_rate) (e.g., log-odds)\n   d. Map group_adjustment onto fold-valid rows by group_id\n   e. For unseen groups in fold-valid, use 0 adjustment (or global prior)\n8. Combine base_score with group_adjustment:\n   adjusted_score = base_score + alpha * group_adjustment + beta * f(group_size)\n   (Optionally apply additional deterministic rules, e.g., penalize very large groups)\n9. Train final classifier on train using adjusted_score (or use adjusted_score directly with a threshold)\n10. Validate via CV on train; select alpha/beta/smoothing by maximizing metric while controlling variance\n11. Refit group stats on full train and apply to test; generate predictions",
+    "key_parameters": {
+      "group_keys": "List of columns or derived identifiers used to define related-row groups. Prefer keys with real shared-entity meaning; consider multiple keys with a priority/fallback scheme.",
+      "min_group_size": "Minimum group size to consider a key as a valid group (typical: 2). Avoid treating singletons as informative groups.",
+      "max_group_size": "Maximum group size to treat as a coherent group (typical: 10–50 depending on domain). Very large groups often reflect broad categories and may add noise.",
+      "smoothing_strength (prior_weight)": "How strongly to shrink group target rate toward the global target rate. Typical: 5–50; increase when data is small or many small groups exist.",
+      "alpha (group_adjustment_weight)": "Strength of group adjustment added to the base score. Typical: 0.2–2.0; tune with CV and prefer smaller values when risk of leakage/overfit is high.",
+      "beta (group_size_effect_weight)": "Weight on group-size-derived adjustment (penalize or reward certain group sizes). Typical: -1.0 to 1.0; often negative if larger groups reduce positive outcomes.",
+      "adjustment_transform": "Transform for group rates to additive space, e.g., logit/log-odds, or z-score vs global. Logit is common for binary targets.",
+      "apply_adjustment_scope": "Whether to apply group adjustments to all rows or only to rows requiring prediction / uncertain cases. Applying broadly can increase CV mean but also increase CV variance; choose the scope that improves stability.",
+      "cv_scheme": "Group-agnostic KFold vs GroupKFold depending on evaluation goal. If leakage across groups is a concern, use GroupKFold on group_id."
+    },
+    "when_to_use": "Use when the dataset contains repeated/shared identifiers that plausibly induce dependency between rows (multiple records per entity, co-traveling/co-purchased items, household members, session events). Especially effective on small-to-medium tabular classification tasks where simple per-row features miss latent group structure, and when groups are mostly small (so group behavior is coherent) but frequent enough to learn stable patterns with smoothing.",
+    "when_not_to_use": "Avoid when group keys are noisy proxies (e.g., hash-like IDs with no repeat structure), when almost all groups are singletons (no signal), or when the group identifier is directly correlated with the label in a way that will not exist at inference (high leakage risk). Also avoid naïve group target encoding without strict fold-wise computation and smoothing, as it can massively overfit.",
+    "example_impact": "Cross-validated accuracy ~0.826 with a held-out/public evaluation score of 0.82296 after adding group-aware features and controlled group-level score adjustments."
+  },
+  "source": {
+    "notebook_id": "275383",
+    "notebook_title": "Divide and Conquer [0.82296]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/pliptor_divide-and-conquer-0-82296/divide-and-conquer-0-82296.py",
+    "competition": "Titanic - Machine Learning from Disaster",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "High_Cardinality",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:19:15.567784",
+  "version": "3.0"
+}

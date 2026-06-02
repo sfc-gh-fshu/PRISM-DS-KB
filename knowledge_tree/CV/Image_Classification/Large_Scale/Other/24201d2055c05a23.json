@@ -1,0 +1,109 @@
+{
+  "id": "24201d2055c05a23",
+  "meta_tags": [
+    "streaming_inference",
+    "sharded_data",
+    "no_grad"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Image_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Chunked/streaming inference with DataLoader",
+    "problem_type": "Memory-constrained inference on large test sets or oversized file formats (parquet/shards) where loading everything at once is infeasible",
+    "applicability": "Works well when test data is naturally partitioned (multiple files) or can be iterated sequentially; useful for GPU inference where throughput matters",
+    "risk_warning": "I/O can become the bottleneck; ensure deterministic ordering across chunks; watch for CPU-GPU transfer overhead and too many workers causing RAM pressure",
+    "expected_improvement": "Enables inference that otherwise OOMs; often 1.2-3x faster wall-clock vs naive per-row loading",
+    "conditions": {
+      "max_samples": 100000000,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.5,
+      "compatible_models": [
+        "pytorch_cnn",
+        "tensorflow_keras",
+        "onnx_runtime"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Iterate over test data in file shards or fixed-size chunks using batched loaders, run model.eval() with torch.no_grad(), and accumulate outputs incrementally."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "none"
+      ],
+      "secondary_metrics": [
+        "latency",
+        "throughput"
+      ],
+      "trade_off_metrics": [
+        "determinism"
+      ],
+      "trade_off_description": "Aggressive multiprocessing and pinned memory can introduce instability or memory spikes if misconfigured.",
+      "expected_improvement": "0% metric change; 20-70% runtime reduction and fewer OOM failures"
+    },
+    "code_stages": [
+      "data_loading",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "memory_efficient",
+      "throughput"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "torch",
+      "torchvision",
+      "opencv-python (optional, for image decoding/preprocessing)",
+      "tqdm"
+    ],
+    "code_snippet": "import torch\nfrom torch.utils.data import Dataset, DataLoader\n\nclass ShardDataset(Dataset):\n    def __init__(self, shard_table, transform=None):\n        self.ids = shard_table[\"id\"].values\n        self.images = shard_table[\"image\"].values  # pre-decoded arrays or paths\n        self.transform = transform\n    def __len__(self):\n        return len(self.ids)\n    def __getitem__(self, i):\n        x = self.images[i]\n        if self.transform: x = self.transform(x)\n        return self.ids[i], x\n\ndef stream_infer(model, shard_iter, transform, batch_size=64, num_workers=4, device=\"cuda\"):\n    model.eval().to(device)\n    all_ids, all_pred = [], []\n    with torch.no_grad():\n        for shard in shard_iter:\n            ds = ShardDataset(shard, transform)\n            dl = DataLoader(ds, batch_size=batch_size, shuffle=False,\n                            num_workers=num_workers, pin_memory=(device.startswith(\"cuda\")))\n            for ids, xb in dl:\n                xb = xb.to(device, non_blocking=True)\n                logits = model(xb)\n                pred = logits.argmax(1).cpu()\n                all_ids.extend(list(ids))\n                all_pred.extend(pred.tolist())\n    return all_ids, all_pred\n",
+    "usage_example": "ids, preds = stream_infer(model, shard_iter=iterate_shards(data_dir), transform=infer_transform, batch_size=128, num_workers=8, device=device)",
+    "integration_notes": "Fits in the inference stage after model loading and defining inference-time transforms. Post-processing (softmax/argmax/thresholding, formatting outputs) happens per batch or per shard; final aggregation and export happens after all shards complete.",
+    "strategy_description": "Stream inference over very large image datasets by loading data in sequential shards/chunks, constructing a lightweight Dataset/DataLoader per shard, and running the model in eval() with no_grad() to minimize memory use and maximize throughput. This works because only a small portion of the dataset is resident in RAM/GPU at any time, while batched DataLoader iteration keeps the GPU busy. Separating preprocessing, inference, and post-processing per shard also reduces peak memory and allows robust progress tracking and recovery.",
+    "pseudocode": "1. Load trained model weights; move model to device; set model.eval().\n2. Define inference transforms (e.g., ToTensor + Normalize) matching training.\n3. Implement a lightweight Dataset that:\n   a. Retrieves sample identifiers\n   b. Decodes/loads image arrays from the current shard\n   c. Applies minimal CPU preprocessing and transforms\n   d. Returns (sample_id, image_tensor)\n4. For each shard in list_shards(data_path):\n   a. Load shard metadata/table from disk (do not load all shards at once).\n   b. Create Dataset(shard) and DataLoader(dataset, batch_size, num_workers, pin_memory, shuffle=False).\n   c. For each batch in DataLoader:\n      i. Move images to device (optionally non_blocking=True)\n      ii. with no_grad(): logits = model(images)\n      iii. Convert logits to probabilities if needed (softmax/sigmoid)\n      iv. Compute predictions (argmax/topk/threshold)\n      v. Append predictions and sample_ids to running lists (or write incremental results to disk)\n   d. Optionally free shard objects / run garbage collection.\n5. After all shards processed:\n   a. Concatenate all predictions in original sample order\n   b. Build output table in required submission/serving format\n   c. Save to disk.",
+    "key_parameters": {
+      "shard_count_or_shard_paths": "How the dataset is partitioned on disk. Use natural storage shards (multiple files) or create fixed-size chunks. More shards reduce peak RAM but add overhead.",
+      "batch_size": "Controls GPU utilization vs. memory. Typical range 8–512 depending on image size/model; pick the largest that avoids OOM.",
+      "num_workers": "CPU workers for prefetching/decoding. Typical 2–16; increase until CPU saturates or diminishing returns.",
+      "pin_memory": "If using CUDA, set True to speed host->device transfers; keep False for CPU-only inference.",
+      "prefetch_factor/persistent_workers": "If available, improves throughput for many batches; persistent_workers=True helps when iterating multiple shards.",
+      "device": "cuda/cpu; optionally use mixed precision (autocast) to speed up inference on supported GPUs.",
+      "post_processing_method": "softmax+argmax for single-label; sigmoid+threshold for multi-label; top-k if needed for downstream logic."
+    },
+    "when_to_use": "When inference dataset is too large to load into memory at once, stored as multiple files/shards, or when you need stable, fast batch inference on GPU/CPU. Especially useful for high-resolution images, large models, or hosted environments with strict RAM limits.",
+    "when_not_to_use": "Avoid if the entire dataset comfortably fits in memory and file I/O overhead dominates (very small datasets), or if you require global operations across all samples during inference (e.g., dataset-wide normalization computed at inference time). Also not ideal if per-sample preprocessing is extremely heavy and cannot be parallelized (then optimize preprocessing first).",
+    "example_impact": "Source notebook reports a score of 0.9696 using shard-wise streamed inference with no-grad evaluation."
+  },
+  "source": {
+    "notebook_id": "7840452",
+    "notebook_title": "version1 : 0.9696",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/h030162_version1-0-9696/version1-0-9696.ipynb",
+    "competition": "Bengali.AI Handwritten Grapheme Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:58:29.253831",
+  "version": "3.0"
+}

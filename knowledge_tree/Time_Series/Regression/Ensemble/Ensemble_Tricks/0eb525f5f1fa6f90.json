@@ -1,0 +1,119 @@
+{
+  "id": "0eb525f5f1fa6f90",
+  "meta_tags": [
+    "cosine_annealing",
+    "warm_restarts",
+    "fold_ensemble",
+    "median_ensemble"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Regression",
+    "challenge": "Ensemble",
+    "solution_family": "Ensemble_Tricks",
+    "path": "Time_Series/Regression/Ensemble/Ensemble_Tricks"
+  },
+  "preview_card": {
+    "method_name": "Cosine LR with restarts + cross-validated deep ensemble (robust aggregation)",
+    "problem_type": "Deep neural regression where performance depends heavily on optimization dynamics and variance reduction",
+    "applicability": "Best when training is long enough to benefit from multiple exploration/exploitation cycles; especially useful for transformers/RNNs/MLPs where different folds/seeds land in different local minima and ensembling reduces error variance",
+    "risk_warning": "Compute-expensive; gains diminish after a point; restarts require tuning of cycle lengths and LR bounds; ensembling many folds can hide CV leakage issues if folds are wrong",
+    "expected_improvement": "2-10% relative metric improvement from (a) better convergence and (b) variance reduction via ensembling (highly budget-dependent)",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 5000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 5.0,
+      "compatible_models": [
+        "tensorflow",
+        "pytorch",
+        "transformer",
+        "rnn",
+        "mlp"
+      ],
+      "incompatible_models": [
+        "most_tree_models_without_lr_schedule"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use when you can afford multiple trainings and the model is sensitive to initialization/optimization; robust aggregation (median) helps if some members are occasionally overfit/outlier."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "mae",
+        "rmse",
+        "logloss"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time",
+        "inference_time"
+      ],
+      "trade_off_description": "Higher compute and slower inference; must manage reproducibility and fold correctness.",
+      "expected_improvement": "LR restarts: ~1-5% improvement; ensembling across folds/seeds: additional ~1-6% depending on diversity"
+    },
+    "code_stages": [
+      "training_loop",
+      "hyperparameter_tuning",
+      "validation",
+      "inference",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "compute_heavy",
+      "strong_baseline_for_dl",
+      "variance_reduction"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scikit-learn",
+      "tensorflow"
+    ],
+    "code_snippet": "import numpy as np\nimport tensorflow as tf\nfrom sklearn.model_selection import KFold\n\ndef make_cosine_restarts(lr_max, lr_min, cycle_lengths, warmup=0):\n    cum = np.cumsum([0] + list(cycle_lengths))\n    def lr_fn(epoch):\n        c = np.searchsorted(cum[1:], epoch, side='right')\n        e0, e1 = cum[c], cum[c+1]\n        t = epoch - e0\n        L = e1 - e0\n        if warmup and t < warmup:\n            return lr_min + (lr_max - lr_min) * (t / max(1, warmup))\n        tt = (t - warmup) / max(1, (L - warmup - 1))\n        return lr_min + 0.5 * (lr_max - lr_min) * (1 + np.cos(np.pi * np.clip(tt, 0, 1)))\n    return lr_fn\n\ndef cv_train_predict(X, y, X_test, build_model, n_folds=5):\n    kf = KFold(n_splits=n_folds, shuffle=True, random_state=42)\n    test_fold_preds, oof = [], np.zeros((len(X),))\n    lr_fn = make_cosine_restarts(3e-4, 1e-6, [50, 100, 200], warmup=0)\n    for tr_idx, va_idx in kf.split(X):\n        model = build_model()\n        model.compile(optimizer=tf.keras.optimizers.Adam(), loss='mae')\n        cb = [tf.keras.callbacks.LearningRateScheduler(lr_fn),\n              tf.keras.callbacks.ModelCheckpoint('tmp.weights.h5', save_best_only=True,\n                                                 save_weights_only=True, monitor='val_loss')]\n        model.fit(X[tr_idx], y[tr_idx], validation_data=(X[va_idx], y[va_idx]),\n                  epochs=sum([50,100,200]), batch_size=64, callbacks=cb, verbose=0)\n        model.load_weights('tmp.weights.h5')\n        oof[va_idx] = model.predict(X[va_idx], verbose=0).reshape(-1)\n        test_fold_preds.append(model.predict(X_test, verbose=0).reshape(-1))\n    test_pred = np.median(np.stack(test_fold_preds, axis=0), axis=0)\n    return oof, test_pred\n",
+    "usage_example": "oof_pred, test_pred = cv_train_predict(X_train, y_train, X_test, build_model, n_folds=10)",
+    "integration_notes": "Use during training_loop (LR scheduling + checkpointing), validation (K-fold OOF evaluation), and inference (fold ensembling + robust aggregation). Typically applied after preprocessing/feature engineering and before any final post-processing of outputs.",
+    "strategy_description": "Train deep neural networks for many epochs using a cosine learning-rate schedule with warm restarts (multiple cosine cycles) to repeatedly escape sharp minima and improve final generalization without manual LR tuning. Combine this with K-fold ensembling and aggregate predictions robustly (e.g., median) to reduce variance and limit the influence of occasional bad folds or unstable checkpoints. This is especially effective when training is long, optimization is sensitive to learning rate, and model variance across folds is non-trivial.",
+    "pseudocode": "1. Choose cross-validation scheme (e.g., KFold) and define number_of_folds.\n2. Define a multi-cycle cosine LR schedule:\n   a. Split total_epochs into cycle_lengths (e.g., [c1, c2, c3, ...]).\n   b. For each epoch, map epoch -> (cycle_id, epoch_in_cycle).\n   c. Compute lr(epoch) = lr_min + 0.5*(lr_max - lr_min)*(1 + cos(pi * t)) where t is normalized progress in the current cycle.\n   d. Optionally add warmup for first few epochs of each cycle.\n3. For each fold in CV:\n   a. Split data into (X_tr, y_tr) and (X_va, y_va).\n   b. Initialize and compile model.\n   c. Train for total_epochs with:\n      - LearningRateScheduler(lr_fn)\n      - ModelCheckpoint(save_best_only=True on val metric)\n   d. Load best checkpoint weights.\n   e. Predict on validation set -> oof_pred_fold.\n   f. Predict on test/unlabeled set -> test_pred_fold.\n4. Aggregate fold predictions:\n   a. For OOF: concatenate oof_pred_fold aligned to original indices.\n   b. For test: stack fold predictions and aggregate using median (or trimmed mean).\n5. (Optional) Apply output post-processing consistent with target domain constraints (e.g., rounding to known resolution).\n6. Report CV metric on OOF and produce final predictions from the aggregated ensemble.",
+    "key_parameters": {
+      "total_epochs": "Total training epochs across all cycles; typical 100–1000 for long training. Must be large enough for multiple cosine cycles to matter.",
+      "cycle_lengths": "List of epoch counts per restart cycle (e.g., [50, 100, 200] or geometric growth). More/shorter cycles increase exploration; fewer/longer cycles emphasize convergence.",
+      "lr_max": "Peak LR at start (or after warmup) of each cycle; tune log-scale (e.g., 1e-4 to 3e-3 for Adam-like optimizers).",
+      "lr_min": "Floor LR at end of each cycle; typically 10–1000× smaller than lr_max (e.g., 1e-6 to 1e-5).",
+      "warmup_epochs": "Optional ramp-up epochs at cycle start (0–10% of cycle). Helps stability for very deep nets or large batch sizes.",
+      "optimizer": "Adam/AdamW commonly used; weight_decay (0–1e-2) can improve generalization for long training.",
+      "batch_size": "Controls gradient noise and throughput; larger batches may need higher lr_max. Typical 16–512 depending on model and memory.",
+      "num_folds": "Ensemble size via CV; common 5–20. More folds usually improves stability but increases compute.",
+      "aggregation": "Median is robust to outlier folds; mean can be better when folds are consistently strong. Consider trimmed mean (e.g., drop top/bottom 10%).",
+      "checkpoint_metric": "Validation metric aligned with objective (e.g., MAE/RMSE); use save_best_only to avoid late-epoch overfitting.",
+      "seed_control": "Random seeds for split and initialization; stabilize fold variance and make improvements measurable."
+    },
+    "when_to_use": "Use when (1) training deep models for many epochs is feasible, (2) performance is sensitive to learning rate or shows multiple local minima, (3) fold-to-fold variance is noticeable, and (4) the task benefits from strong generalization (e.g., noisy regression/time-series/tabular/sequences). Works well when you can afford multi-fold training and want a robust ensemble without heavy hyperparameter search.",
+    "when_not_to_use": "Avoid when compute budget is tight (since long training + many folds is expensive), when the model converges in very few epochs (restarts add little), when data leakage risks make CV unreliable, or when the base learner is already extremely stable across folds (median/ensemble may not justify cost). Also avoid median aggregation if you need calibrated probabilistic outputs (classification probabilities) where averaging is typically preferable.",
+    "example_impact": "In the source notebook, switching from a single cosine schedule to cosine with warm restarts improved cross-validation/leaderboard by approximately +0.020 (e.g., LB improved from ~0.131 with 1 fold to ~0.112 with a large multi-fold median ensemble)."
+  },
+  "source": {
+    "notebook_id": "21749012",
+    "notebook_title": "TensorFlow Transformer - [0.112]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/cdeotte_tensorflow-transformer-0-112/tensorflow-transformer-0-112.ipynb",
+    "competition": "Google Brain - Ventilator Pressure Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Hyperparameter_Tuning",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:02:53.577735",
+  "version": "3.0"
+}

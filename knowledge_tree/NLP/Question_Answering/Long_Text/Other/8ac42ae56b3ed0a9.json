@@ -1,0 +1,105 @@
+{
+  "id": "8ac42ae56b3ed0a9",
+  "meta_tags": [
+    "n_best",
+    "span_search",
+    "logit_scoring",
+    "aggregation"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Long_Text",
+    "solution_family": "Other",
+    "path": "NLP/Question_Answering/Long_Text/Other"
+  },
+  "preview_card": {
+    "method_name": "N-best span search and cross-window aggregation",
+    "problem_type": "Multiple candidate spans per example due to windowing; need a robust way to select the final answer text",
+    "applicability": "Extractive QA with sliding windows, especially when answers may appear in more than one window or logits contain multiple plausible spans",
+    "risk_warning": "If max_answer_length is too small, truncates legitimate answers; if too large, increases false positives; exhaustive n-best pairing can be compute-heavy if n_best_size is large",
+    "expected_improvement": "1-8% relative improvement vs single best token argmax decoding (depends on ambiguity and windowing)",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "bert",
+        "roberta",
+        "xlm-roberta",
+        "deberta"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "For each feature window, consider top-n start and end indices; filter invalid spans using offset_mapping and max_answer_length; score spans by start_logit+end_logit; choose the best across all windows for the example."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [
+        "exact_match"
+      ],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Slightly higher CPU postprocessing time; tune n_best_size/max_answer_length to balance speed and accuracy.",
+      "expected_improvement": "More stable and accurate span selection than naive argmax; fewer boundary errors"
+    },
+    "code_stages": [
+      "post_processing",
+      "validation",
+      "inference"
+    ],
+    "quick_tags": [
+      "robust_decoding",
+      "tunable",
+      "window_aware"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy"
+    ],
+    "code_snippet": "import numpy as np\n\ndef aggregate_spans(examples, features, start_logits, end_logits,\n                    n_best_size=20, max_answer_tokens=30):\n    ex2feat = {}\n    for i, f in enumerate(features):\n        ex2feat.setdefault(f[\"example_id\"], []).append(i)\n\n    preds = {}\n    for ex in examples:\n        ctx = ex[\"context\"]\n        best_text, best_score = \"\", -1e18\n        for fi in ex2feat.get(ex[\"id\"], []):\n            offsets = features[fi][\"offset_mapping\"]\n            s_top = np.argsort(start_logits[fi])[-n_best_size:][::-1]\n            e_top = np.argsort(end_logits[fi])[-n_best_size:][::-1]\n            for s in s_top:\n                for e in e_top:\n                    if e < s or (e - s + 1) > max_answer_tokens:\n                        continue\n                    if s >= len(offsets) or e >= len(offsets):\n                        continue\n                    if offsets[s] is None or offsets[e] is None:\n                        continue\n                    cs, ce = offsets[s][0], offsets[e][1]\n                    score = start_logits[fi][s] + end_logits[fi][e]\n                    if score > best_score:\n                        best_score, best_text = score, ctx[cs:ce]\n        preds[ex[\"id\"]] = best_text\n    return preds\n",
+    "usage_example": "pred_dict = aggregate_spans(eval_examples, eval_features, start_logits, end_logits, n_best_size=20, max_answer_tokens=30)",
+    "integration_notes": "Fits after model inference on tokenized sliding-window features and after constructing offset mappings for context tokens. Runs as a post-processing/validation step to convert per-feature logits into per-example text spans in original character space, and before metric computation or submission/export.",
+    "strategy_description": "For extractive question answering over long documents, split each (question, context) pair into multiple overlapping context windows and run the model on each window. Then aggregate window-level start/end logits by enumerating the top-n start and end positions per window, filtering to valid spans (in-context offsets, start<=end, max length), and selecting the single highest-scoring span across all windows. This works because the correct answer may appear in only one window, and n-best span enumeration provides a robust way to recover high-probability spans without committing to a single window boundary.",
+    "pseudocode": "1. Tokenize each example with sliding windows over the context:\n   a. Use max_seq_len and doc_stride to create multiple features per example\n   b. Store for each feature: example_id, input_ids, offset_mapping (char spans for context tokens; None for non-context tokens)\n2. Run QA model inference on all features to obtain start_logits[feature_idx], end_logits[feature_idx]\n3. Build mapping: features_per_example[example_id] -> list of feature indices\n4. For each example_id:\n   a. valid_spans = []\n   b. For each feature_idx in features_per_example[example_id]:\n      i. start_top = indices of top n_best_size values in start_logits[feature_idx]\n     ii. end_top   = indices of top n_best_size values in end_logits[feature_idx]\n    iii. For each s in start_top:\n           For each e in end_top:\n              - If s/e out of bounds: continue\n              - If offset_mapping[s] or offset_mapping[e] is None: continue  # not in context\n              - If e < s: continue\n              - If (e - s + 1) > max_answer_tokens: continue\n              - char_s = offset_mapping[s].start\n              - char_e = offset_mapping[e].end\n              - span_text = raw_context[char_s:char_e]\n              - span_score = start_logits[s] + end_logits[e]\n              - Append {text: span_text, score: span_score} to valid_spans\n   c. If valid_spans not empty: pick span with max score\n      Else: output empty string (or a fallback policy)\n5. Return predictions: example_id -> chosen span_text",
+    "key_parameters": {
+      "max_seq_len": "Maximum token length per window (typical 256–512). Larger captures more context but increases compute/memory.",
+      "doc_stride": "Overlap between consecutive windows (typical 64–256). Higher reduces boundary misses but increases number of windows and latency.",
+      "n_best_size": "How many top start and end indices to consider per window (typical 10–50). Higher improves recall but increases O(n^2) span combinations.",
+      "max_answer_tokens": "Maximum allowed answer length in tokens (typical 15–50). Prevents selecting long, diffuse spans; tune by expected answer length distribution.",
+      "score_fn": "Span scoring function (default start_logit + end_logit). Alternatives include adding length penalty or using log-softmax; keep consistent across windows.",
+      "null_answer_handling": "If model supports no-answer, compare best span score vs CLS/null score with a threshold; otherwise omit. Threshold typically tuned on validation."
+    },
+    "when_to_use": "Use for extractive QA where contexts can exceed the model’s maximum sequence length, requiring sliding-window inference. Especially effective when answers can appear anywhere in the document and may fall near window boundaries, and when you need a single best contiguous span in the original text.",
+    "when_not_to_use": "Avoid for generative/abstractive QA where the answer is not a contiguous span from the context. Also less helpful when contexts are always short enough for a single pass, or when you need multi-span answers (lists, discontiguous evidence) unless you extend the aggregation logic.",
+    "example_impact": "Achieved ~0.47 mean Jaccard on a held-out validation split in the source notebook using this post-processing aggregation."
+  },
+  "source": {
+    "notebook_id": "19532119",
+    "notebook_title": "ChAII - EDA & Baseline",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/thedrcat_chaii-eda-baseline/chaii-eda-baseline.ipynb",
+    "competition": "chaii - Hindi and Tamil Question Answering",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Long_Text",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:11:12.910532",
+  "version": "3.0"
+}

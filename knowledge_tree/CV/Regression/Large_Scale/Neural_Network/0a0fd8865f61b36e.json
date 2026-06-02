@@ -1,0 +1,107 @@
+{
+  "id": "0a0fd8865f61b36e",
+  "meta_tags": [
+    "instancenorm",
+    "layernorm",
+    "groupnorm"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Regression",
+    "challenge": "Large_Scale",
+    "solution_family": "Neural_Network",
+    "path": "CV/Regression/Large_Scale/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Swap BatchNorm for batch-independent normalization",
+    "problem_type": "Training instability or degraded generalization when batch size is small (due to memory limits) or batches are heterogeneous",
+    "applicability": "Works well for CNN/encoder-decoder models when GPU memory constrains batch size (common with high-res inputs) or when batch statistics vary strongly across samples; also useful in multi-GPU settings with small per-GPU batch",
+    "risk_warning": "May reduce peak accuracy in some regimes where BatchNorm is beneficial; requires tuning learning rate/weight decay; ensure correct normalization placement and affine parameters",
+    "expected_improvement": "0-3% relative error reduction and/or noticeably smoother validation curves; enables 2-8x smaller batches without performance collapse",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.0,
+      "compatible_models": [
+        "cnn",
+        "unet",
+        "convnext",
+        "resnet",
+        "efficientnet"
+      ],
+      "incompatible_models": [
+        "tree_based",
+        "linear_model"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": false,
+      "description": "Best when per-device batch size is small or data distribution shifts across batches; use InstanceNorm/LayerNorm/GroupNorm to decouple from batch statistics."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "mae",
+        "rmse",
+        "logloss"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_speed"
+      ],
+      "trade_off_description": "Sometimes slightly slower or requires retuning optimizer hyperparameters.",
+      "expected_improvement": "Improves stability; can modestly improve MAE/RMSE and reduce validation variance"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "small_batch",
+      "stability",
+      "memory_friendly"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch"
+    ],
+    "code_snippet": "import torch\nimport torch.nn as nn\n\nclass LayerNorm2d(nn.Module):\n    def __init__(self, c, eps=1e-6, affine=True):\n        super().__init__()\n        self.ln = nn.LayerNorm(c, eps=eps, elementwise_affine=affine)\n    def forward(self, x):\n        # x: (N,C,H,W) -> LN over C in channels-last\n        return self.ln(x.permute(0,2,3,1)).permute(0,3,1,2)\n\ndef replace_bn(module, norm=\"in\", eps=1e-5, groups=32):\n    for name, child in list(module.named_children()):\n        if isinstance(child, (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d)):\n            c = child.num_features\n            if norm == \"in\": new = nn.InstanceNorm2d(c, eps=eps, affine=True, track_running_stats=False)\n            elif norm == \"gn\": new = nn.GroupNorm(num_groups=min(groups, c), num_channels=c, eps=eps, affine=True)\n            else: new = LayerNorm2d(c, eps=eps, affine=True)\n            setattr(module, name, new)\n        else:\n            replace_bn(child, norm=norm, eps=eps, groups=groups)\n    return module\n\n# usage: model = replace_bn(model, norm=\"in\")\n",
+    "usage_example": "model = replace_bn(model, norm=\"in\")",
+    "integration_notes": "Apply during model_definition (right after constructing the backbone/head, before optimizer creation). In the training_loop, no special handling is required beyond normal mixed-precision and distributed settings; this change primarily affects stability and allows reducing batch size while keeping normalization behavior consistent.",
+    "strategy_description": "Replace batch-dependent normalization (e.g., BatchNorm) with batch-independent normalization (e.g., InstanceNorm, LayerNorm, GroupNorm) so the model’s normalization does not rely on minibatch statistics. This stabilizes optimization when batches are small, batch composition varies, or distributed training makes per-GPU batch sizes tiny. It often reduces training/validation jitter and helps prevent divergence (e.g., NaNs) in mixed precision by making activation statistics more predictable.",
+    "pseudocode": "1. Inspect the model for batch-dependent normalization layers (BatchNorm1d/2d/3d, SyncBatchNorm).\n2. Choose a batch-independent normalization type based on architecture:\n   - CNN: InstanceNorm2d or GroupNorm\n   - Transformer/ConvNeXt-style: LayerNorm (channel-last) or LayerNorm2d equivalent\n3. Replace each BatchNorm layer with the chosen batch-independent norm:\n   a. Preserve the number of channels/features\n   b. Set affine/elementwise_affine = True (usually)\n   c. Decide whether to track running stats (InstanceNorm: usually False)\n4. Ensure tensor layout matches the norm:\n   - If using LayerNorm with CNN tensors, either permute to channels-last or use a 2D LN wrapper.\n5. Train as usual; optionally reduce batch size to fit memory.\n6. Validate stability:\n   - Monitor loss for spikes/NaNs\n   - Compare train/val curves before vs after swap\n7. (Optional) Tune learning rate and weight decay after normalization changes, as optimal values can shift.",
+    "key_parameters": {
+      "norm_type": "Which batch-independent norm to use. Common choices: 'instancenorm' (CNN regression/segmentation), 'layernorm' (ConvNeXt/Transformer-like blocks), 'groupnorm' (robust general CNN default).",
+      "affine_or_elementwise_affine": "Whether the norm has learnable scale/shift. Recommended: True for most deep nets; can be False for some regularization-heavy setups.",
+      "eps": "Numerical stability constant. Typical: 1e-5 to 1e-6; increase (e.g., 1e-4) if mixed-precision instability occurs.",
+      "momentum_or_running_stats": "Relevant mainly for InstanceNorm variants. Recommended: do not rely on running stats (track_running_stats=False) when the goal is batch independence.",
+      "num_groups (GroupNorm)": "Number of groups for GroupNorm. Typical: 8, 16, or 32; must divide channel count. 32 is a common starting point.",
+      "data_format (LayerNorm)": "Whether LayerNorm expects channels-last (NHWC) or channels-first (NCHW). Ensure consistency via permutes or a dedicated LN2d wrapper."
+    },
+    "when_to_use": "Use when per-device batch sizes are small (e.g., <= 16 for CNNs, or even smaller for high-resolution inputs), when training is unstable or validation is noisy due to batch-statistics drift, when using multi-GPU where each GPU sees a tiny micro-batch, or when mixed precision triggers occasional divergence. Particularly helpful for dense prediction/regression tasks and high-resolution vision models where memory constraints force small batches.",
+    "when_not_to_use": "Avoid if you can reliably train with large, stable batch sizes and BatchNorm is known to be beneficial for the architecture (some classic CNN baselines). Also avoid careless LayerNorm swaps in pure CNNs without handling tensor layout correctly, as it can degrade performance. If the model heavily depends on BatchNorm’s implicit regularization and you have ample batch size, swapping may reduce accuracy unless other regularization is added.",
+    "example_impact": "Notebook reports that swapping to batch-independent normalization (InstanceNorm2d) improved convergence speed and stabilized validation; additionally, it enabled training with batch size 16 at ~9GB VRAM without a drop in performance. Provided pretrained checkpoints achieved validation MAE of ~34."
+  },
+  "source": {
+    "notebook_id": "83325343",
+    "notebook_title": "ConvNeXt - Full Resolution Baseline",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/brendanartley_convnext-full-resolution-baseline/convnext-full-resolution-baseline.ipynb",
+    "competition": "Yale/UNC-CH - Geophysical Waveform Inversion",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Hyperparameter_Tuning"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:57:48.098672",
+  "version": "3.0"
+}

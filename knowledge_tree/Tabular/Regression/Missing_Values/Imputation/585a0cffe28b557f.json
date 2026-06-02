@@ -1,0 +1,105 @@
+{
+  "id": "585a0cffe28b557f",
+  "meta_tags": [
+    "combine-train-test-prep",
+    "groupwise-imputation",
+    "na-as-signal"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Missing_Values",
+    "solution_family": "Imputation",
+    "path": "Tabular/Regression/Missing_Values/Imputation"
+  },
+  "preview_card": {
+    "method_name": "Semantics-aware imputation on combined datasets",
+    "problem_type": "Systematic missingness where NA often encodes a meaningful state (e.g., absence of an attribute) rather than random missing data",
+    "applicability": "Works well in tabular problems with many mixed-type columns where missingness is non-random and can be inferred from documentation, domain logic, or correlated group structure (e.g., fill numeric with 0 only when 'not applicable')",
+    "risk_warning": "Combining train and test for preprocessing can leak distributional information if you compute target-informed statistics or do target encoding; also, incorrect assumptions about NA semantics can introduce bias. Keep all imputations unsupervised (no target usage) and validate with CV.",
+    "expected_improvement": "1-5% error reduction (e.g., RMSE/RMSLE) from stabilizing feature availability and reducing train/test schema mismatch",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": 20,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use feature documentation and 'not applicable' logic to choose between sentinel categories (\"None\"), zeros, mode/median, and group-wise statistics; apply consistently across train/test to avoid one-hot/encoding drift."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "rmsle"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "calibration"
+      ],
+      "trade_off_description": "If NA semantics are misread, may worsen generalization and distort calibration.",
+      "expected_improvement": "Typically 1-5% reduction in validation error when missingness is structured"
+    },
+    "code_stages": [
+      "data_cleaning",
+      "data_preprocessing",
+      "feature_engineering"
+    ],
+    "quick_tags": [
+      "robust",
+      "schema_consistent",
+      "high_impact"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.compose import ColumnTransformer\nfrom sklearn.pipeline import Pipeline\nfrom sklearn.preprocessing import OneHotEncoder\nfrom sklearn.impute import SimpleImputer\n\ndef unified_semantic_preprocess(X_train, X_infer, *, absent_cat=None, absent_num=None,\n                                group_impute=None):\n    absent_cat = absent_cat or []\n    absent_num = absent_num or []\n    group_impute = group_impute or []  # list of (num_col, group_col)\n\n    n_train = len(X_train)\n    X_all = pd.concat([X_train.copy(), X_infer.copy()], axis=0, ignore_index=True)\n\n    for c in absent_cat:\n        X_all[c] = X_all[c].fillna('None')\n    for c in absent_num:\n        X_all[c] = X_all[c].fillna(0)\n    for num_c, grp_c in group_impute:\n        med = X_all.groupby(grp_c)[num_c].transform(lambda s: s.fillna(s.median()))\n        X_all[num_c] = med.fillna(X_all[num_c].median())\n\n    cat_cols = X_all.select_dtypes(include=['object', 'category']).columns\n    num_cols = X_all.columns.difference(cat_cols)\n\n    pre = ColumnTransformer([\n        ('num', SimpleImputer(strategy='median'), num_cols),\n        ('cat', Pipeline([\n            ('imp', SimpleImputer(strategy='most_frequent')),\n            ('oh', OneHotEncoder(handle_unknown='ignore')),\n        ]), cat_cols)\n    ])\n\n    X_all_t = pre.fit_transform(X_all)\n    return X_all_t[:n_train], X_all_t[n_train:], pre\n",
+    "usage_example": "X_train_t, X_test_t, preprocessor = unified_semantic_preprocess(X_train, X_test, absent_cat=cat_absent_cols, absent_num=num_absent_cols, group_impute=[(num_col, group_col)])",
+    "integration_notes": "Use during data_cleaning/data_preprocessing before any model fitting and before feature selection. Perform semantics-aware imputation first (to preserve meaning), then categorical encoding (ordinal/one-hot) on the unified table to guarantee identical feature columns, then split back into train/inference matrices. In cross-validation, prefer fitting the preprocessor within each fold (Pipeline) to avoid leakage; if you concatenate, do so only within the training fold + its validation/inference portion, not using held-out labels.",
+    "strategy_description": "Concatenate training and inference (test/production) feature tables before preprocessing so that all transformations (type casting, category handling, and one-hot encoding) produce a consistent feature space and avoid train/test schema drift. Then impute missing values using feature semantics rather than a single global rule (e.g., use explicit \"missing means absence\" tokens for absence-indicating categoricals, zeros for true-count/area-like measures, and groupwise statistics for location-dependent continuous variables). This reduces leakage risk from inconsistent preprocessing, preserves meaning in missingness patterns, and improves downstream model stability by ensuring identical columns and encodings across splits.",
+    "pseudocode": "1. Split inputs into features and target:\n   - X_train_raw, y_train\n   - X_infer_raw  (test/production batch)\n2. Align preprocessing by combining:\n   - X_all = concat_rows(X_train_raw, X_infer_raw)\n3. Profile missingness:\n   - missing_rate = percent_nulls_per_column(X_all)\n   - (optional) inspect high-missing columns to decide semantic rules\n4. Define semantics-aware imputation rules:\n   a. For categorical columns where NA represents \"not present\" (domain-known): fill NA with token 'None'\n   b. For numeric columns where NA represents \"not present / 0 quantity\": fill NA with 0\n   c. For continuous columns whose value depends on a grouping variable (e.g., region/segment):\n        fill NA with group_median(column | group_col)\n        fallback to global_median if group is unseen or all-missing\n   d. For remaining categorical columns with low missingness: fill NA with mode\n   e. For remaining numeric columns: fill NA with median (or robust statistic)\n5. Optional cleanup:\n   - Drop columns that are near-constant, uninformative, or have extremely low variance AND no domain value\n   - Convert integer-coded categories to string/object before encoding\n   - Convert ordered quality/grade categories using ordinal encoding (preserve order)\n6. Encode categoricals consistently on X_all:\n   - For ordered categoricals: OrdinalEncode with fixed order\n   - For nominal categoricals: OneHotEncode(handle_unknown='ignore')\n7. (Optional) Feature engineering after imputation/encoding:\n   - Create aggregate features (e.g., sums of related areas)\n8. Split back:\n   - X_train = X_all_transformed[0:n_train]\n   - X_infer = X_all_transformed[n_train:]\n9. Fit model on X_train, y_train; predict on X_infer\n10. Persist preprocessing objects (imputation maps, encoders) for reproducible inference",
+    "key_parameters": {
+      "combine_before_preprocess": "Whether to concatenate train + inference features prior to encoding/imputation to enforce identical schema. Recommended: true for one-hot encoding and label/ordinal encoding pipelines.",
+      "absence_token": "String token used for categoricals where missing means \"feature absent\" (e.g., 'None', 'Missing'). Recommended: 'None' to distinguish from truly unknown/missing when that has separate meaning.",
+      "groupwise_imputation_columns": "List of (numeric_col, group_col) pairs for group-median/mean imputation when the numeric distribution varies by segment. Recommended when group_col has adequate support (e.g., median group size >= 20).",
+      "group_statistic": "Statistic for groupwise fill ('median' preferred for robustness; 'mean' if distributions are symmetric). Recommended: 'median'.",
+      "fallback_statistic": "Global statistic used if groupwise fill fails due to unseen group or all-missing group. Recommended: global median for numeric, global mode for categorical.",
+      "rare_category_threshold": "Optional threshold to bucket rare categories before one-hot (e.g., min_count=10 or min_freq=0.5%). Helps reduce dimensionality and overfitting.",
+      "one_hot_handle_unknown": "Behavior for unseen categories at inference. Recommended: 'ignore' to prevent errors and keep feature count stable.",
+      "drop_low_value_columns": "Optional rule to drop columns with near-zero variance or single dominant level (e.g., >99.5% same). Use only when domain suggests no predictive signal.",
+      "ordinal_mappings": "Explicit ordered category mapping for quality/grade-like features. Recommended: provide fixed order list; do not infer from data to avoid fold-dependent ordering."
+    },
+    "when_to_use": "Use for tabular regression/classification when you have a separate inference/test set (or expect future production batches) and preprocessing includes categorical encoding that can create mismatched columns. Especially effective when missing values are not random but encode real-world absence (e.g., \"no feature present\") or when some continuous features vary systematically by a grouping variable (region/segment/product line). Works well with linear models and tree/boosting models that benefit from stable, meaningful imputations.",
+    "when_not_to_use": "Avoid concatenating train+test if you must keep inference data completely isolated for strict evaluation protocols that forbid using any test distributional information (rare in practical production, but can matter in certain benchmarks). Also avoid naive 'None/0' imputation when missingness truly means 'unknown' rather than 'absent', or when the semantics are unclear—mislabeling missingness can introduce bias. If you have a full sklearn Pipeline with ColumnTransformer fitted only on training folds, you can achieve schema stability without concatenating (preferred in strict CV/MLops settings).",
+    "example_impact": "Not explicitly quantified in the notebook for this preprocessing step; no before/after metric was reported specifically for semantics-aware unified imputation."
+  },
+  "source": {
+    "notebook_id": "338740",
+    "notebook_title": "Predicting House Prices with Machine Learning",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/erick5_predicting-house-prices-with-machine-learning/predicting-house-prices-with-machine-learning.ipynb",
+    "competition": "House Prices - Advanced Regression Techniques",
+    "medal": "silver",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Missing_Values"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:17:19.686799",
+  "version": "3.0"
+}

@@ -1,0 +1,99 @@
+{
+  "id": "a5e9047867424325",
+  "meta_tags": [
+    "alignment",
+    "fallback",
+    "schema_compliance"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Missing_Values",
+    "solution_family": "Other",
+    "path": "Tabular/Regression/Missing_Values/Other"
+  },
+  "preview_card": {
+    "method_name": "Fail-safe inference + submission builder",
+    "problem_type": "Test-time missing predictions, partial coverage, or variable-sized outputs that must be converted into a fixed submission schema",
+    "applicability": "Useful whenever some items may not receive valid predictions (model errors, retrieval misses) or outputs need padding/clipping to match required dimensions/IDs",
+    "risk_warning": "Fallback predictions can drag the score if too frequent; alignment bugs (off-by-one IDs, truncation) can invalidate submissions; always validate shapes and row counts",
+    "expected_improvement": "Prevents catastrophic leaderboard drops (invalid submissions) and typically improves stability; metric gains depend on fallback quality (often 0-10% vs. crashing/zeros)",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Always produce a valid submission by providing defaults for missing predictions and enforcing strict alignment with the submission specification."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "mae",
+        "logloss"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "If fallback is simplistic, may slightly reduce peak metric compared to dropping hard cases (when allowed)",
+      "expected_improvement": "Avoids invalid/penalized submissions; improves reliability of evaluation"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "robust",
+      "submission_safe",
+      "low_risk"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef assemble_outputs(items, pred_store, num_heads=1, fallback=0.0):\n    solution = {}\n    for it in items:\n        uid = it[\"id\"]\n        L = int(it[\"expected_length\"])\n        solution[uid] = np.full((num_heads, L, it[\"dim\"]), fallback, dtype=np.float32)\n\n    for it in items:\n        uid = it[\"id\"]\n        key = it.get(\"lookup_key\", uid)\n        pred = pred_store.get(key)\n        if pred is None or len(pred) == 0:\n            continue\n        # pred: (num_heads, pred_L, dim)\n        pred = np.asarray(pred)\n        H = min(solution[uid].shape[0], pred.shape[0])\n        align_L = min(solution[uid].shape[1], pred.shape[1])\n        solution[uid][:H, :align_L, :] = pred[:H, :align_L, :]\n\n    rows = []\n    for uid, arr in solution.items():\n        H, L, D = arr.shape\n        for i in range(L):\n            row = {\"id\": f\"{uid}_{i+1}\"}\n            for h in range(H):\n                for d in range(D):\n                    row[f\"out_{h+1}_{d+1}\"] = float(arr[h, i, d])\n            rows.append(row)\n    return pd.DataFrame(rows)\n",
+    "usage_example": "submit_df = assemble_outputs(items=test_items, pred_store=predictions_dict, num_heads=5, fallback=0.0)",
+    "integration_notes": "Fits in the inference + post-processing stages: after generating/loading per-sample predictions (possibly from multiple sources) and before writing the final submission/output file. Add integrity validation immediately before saving; keep fallback initialization as the first step to guarantee completeness.",
+    "strategy_description": "Assemble the final prediction/submission artifact by starting from a complete, valid \"skeleton\" output for every sample, then selectively overwriting parts with available model predictions. This makes inference robust to missing predictions (e.g., lookup misses, failed models, partial outputs) and prevents shape/length mismatches by aligning outputs to the expected size before merging. The result is a submission that is always well-formed, even when some predictions are absent or shorter/longer than required.",
+    "pseudocode": "1. Load inference inputs (list of items with unique_id and optional metadata like expected_length).\n2. Initialize solution = empty mapping unique_id -> output_container.\n3. For each item in inputs:\n   a. Create a default output_container with the required schema and safe fallback values (e.g., zeros/means) sized to expected_length.\n   b. Store in solution[unique_id] = output_container.\n4. Load external predictions (e.g., dict keyed by lookup_key) from one or more sources.\n5. For each item in inputs:\n   a. Retrieve predicted_output using a stable key (unique_id or a derived key).\n   b. If predicted_output missing or empty: continue (keep defaults).\n   c. Determine align_len = min(expected_length, predicted_length).\n   d. Copy/overwrite only the valid aligned slice into solution[unique_id] (e.g., first align_len rows).\n   e. If multiple prediction heads/conformations: repeat overwrite for each head that exists; keep defaults for missing heads.\n6. Convert solution mapping into final submission table/file:\n   a. Expand per-item structured output into rows with required identifiers.\n   b. Ensure all required columns exist; fill any remaining missing values with fallback.\n7. Validate submission integrity:\n   a. Row count matches sum of expected_length across items.\n   b. No NaNs (unless allowed), correct dtypes, correct column order.\n8. Save submission artifact.",
+    "key_parameters": {
+      "fallback_value": "Value used when predictions are missing (e.g., 0.0, global mean, or a simple baseline). Choose based on metric sensitivity; common defaults: 0.0 or training-set mean.",
+      "num_outputs_per_item": "How many parallel predictions per sample (e.g., ensembles, quantiles, conformations). Must match the required schema; typical: 1-10.",
+      "alignment_mode": "How to reconcile length/shape mismatch. Recommended: 'truncate_to_min' (safe), alternatives: 'pad_with_fallback' when outputs are shorter than required.",
+      "lookup_key_fn": "Function mapping an input item to the key used to retrieve predictions (e.g., unique_id, hash of features). Must be deterministic and collision-free.",
+      "overwrite_policy": "Which parts to overwrite when partial predictions exist (e.g., only first align_len, only non-missing positions, or confidence-thresholded overwrite).",
+      "validation_strictness": "Level of checks before saving (e.g., assert exact shapes/columns vs. warn and continue). Recommended: strict in production submissions."
+    },
+    "when_to_use": "When producing a required-format submission/output where every sample must be present, but inference may return missing/partial predictions (e.g., cached retrieval, multi-model pipelines, variable-length sequence/series regression, occasional model failures). Especially useful when output shapes depend on per-sample lengths and the evaluation system is strict about schema and completeness.",
+    "when_not_to_use": "When missing predictions should explicitly propagate as missing (e.g., downstream system expects NaNs) or when truncation/padding would significantly distort the task (e.g., length itself is part of the target and must be predicted, not aligned). Avoid if you cannot define a meaningful fallback baseline and silent defaults would hide systemic inference errors.",
+    "example_impact": "Not reported in the source notebook (technique focuses on robustness and submission validity rather than a measured metric gain)."
+  },
+  "source": {
+    "notebook_id": "79006410",
+    "notebook_title": "vfold baseline - offline",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/hengck23_vfold-baseline-offline/vfold-baseline-offline.ipynb",
+    "competition": "Stanford RNA 3D Folding",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Missing_Values"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:10:43.144014",
+  "version": "3.0"
+}

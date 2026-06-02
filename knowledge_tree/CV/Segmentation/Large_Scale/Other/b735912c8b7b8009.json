@@ -1,0 +1,110 @@
+{
+  "id": "b735912c8b7b8009",
+  "meta_tags": [
+    "tiling",
+    "stitching",
+    "sliding_window_inference"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Segmentation/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Tiled (patch-wise) segmentation pipeline",
+    "problem_type": "Segmentation when full-resolution images/volumes do not fit in GPU memory and objects may appear anywhere in the field of view",
+    "applicability": "Works well for 2D/3D medical/scientific/remote-sensing segmentation where inputs are large and you can assume local context (e.g., 64–256 px/voxels) is sufficient for prediction",
+    "risk_warning": "Edge artifacts and inconsistencies at patch borders; naive stitching (overwrite) can degrade quality—use overlap + blending/averaging or test-time padding. Patch sampling can bias toward frequent regions if not designed carefully.",
+    "expected_improvement": "Enables training/inference at native resolution (often the difference between failing and a working solution); quality gains typically 1-10% Dice/IoU vs aggressive downsampling",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "unet",
+        "deeplabv3",
+        "fcn",
+        "swin_unet",
+        "3d_unet",
+        "nnunet"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use fixed-size patches for training and deterministic tiling for validation/test; stitch predictions back into the original canvas with overlap handling."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "dice",
+        "iou"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Inference time increases roughly linearly with number of tiles; overlap/blending increases compute further.",
+      "expected_improvement": "1-10% Dice/IoU vs downsampled baselines; major stability gains from being able to run end-to-end reliably"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "training_loop",
+      "validation",
+      "inference"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "scalable",
+      "robust"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\n\ndef tile_starts(dim, ps):\n    if dim <= ps: return [0]\n    n = int(np.ceil(dim / ps))\n    if n == 1: return [0]\n    overlap = (n * ps - dim) / (n - 1)\n    starts = []\n    for i in range(n):\n        s = int(round(i * (ps - overlap)))\n        s = min(s, dim - ps)\n        if not starts or s != starts[-1]:\n            starts.append(s)\n    return starts\n\ndef sliding_window_predict(volume, model, ps, device='cuda'):\n    D,H,W = volume.shape\n    xs,ys,zs = tile_starts(D,ps), tile_starts(H,ps), tile_starts(W,ps)\n    out = np.zeros((D,H,W), np.float32)\n    wt  = np.zeros((D,H,W), np.float32)\n    win = np.ones((ps,ps,ps), np.float32)  # replace with Gaussian/Hann for fewer seams\n    model.eval()\n    with torch.no_grad():\n        for x in xs:\n            for y in ys:\n                for z in zs:\n                    patch = volume[x:x+ps, y:y+ps, z:z+ps]\n                    inp = torch.from_numpy(patch[None,None]).to(device).float()\n                    pred = model(inp)[0,0].detach().cpu().numpy()  # generic single-channel\n                    out[x:x+ps, y:y+ps, z:z+ps] += pred * win\n                    wt[x:x+ps, y:y+ps, z:z+ps]  += win\n    return out / (wt + 1e-8)\n",
+    "usage_example": "full_pred = sliding_window_predict(X_test_volume, model, ps=96, device='cuda')",
+    "integration_notes": "Data_preprocessing: add deterministic tiling utilities and (optionally) cache non-random preprocessing per volume. Training_loop: train on randomly sampled or pre-extracted patches; keep augmentations here. Validation: use deterministic full-coverage patch grid to avoid noisy/random validation. Inference: run sliding-window prediction over patches, then stitch with averaging/windowing before any downstream post-processing.",
+    "strategy_description": "Patch-based training and inference splits large 2D/3D images/volumes into smaller fixed-size tiles so models can train and predict within memory/compute limits. A deterministic tiling scheme (minimal-overlap or fixed-stride) ensures full spatial coverage, while stitching reconstructs a full-resolution prediction by merging patch outputs. This works because segmentation models are typically translation-equivariant locally, so learning on sub-volumes transfers to full images, and consistent tiling avoids validation/inference randomness. The approach also enables consistent validation by evaluating over a fixed grid of patches instead of random crops.",
+    "pseudocode": "1. Choose patch_size (and optionally overlap or stride) based on GPU memory and model receptive field.\n2. Define a deterministic tiling function per dimension:\n   a. If dim <= patch_size: starts = [0]\n   b. Else compute a list of start indices that covers [0, dim) with minimal overlap (or fixed stride), ensuring last patch aligns to the boundary.\n3. Patch extraction (for each image/volume and optional label):\n   a. Compute starts_x, starts_y (, starts_z)\n   b. For each coordinate in Cartesian product of starts:\n      - Extract patch = X[x:x+ps, y:y+ps (, z:z+ps)]\n      - Extract label_patch similarly (training/validation)\n      - Save (patch, label_patch, coordinate)\n4. Training:\n   a. Apply global non-random preprocessing (channeling, normalization, orientation) either before patching or per patch.\n   b. Sample training patches either:\n      - Randomly (e.g., class-balanced random crops) for augmentation, OR\n      - From a pool of extracted patches.\n   c. Train segmentation model on patches.\n5. Validation (deterministic):\n   a. Extract a fixed set of patches that fully covers each validation volume.\n   b. Run model on all validation patches and compute metrics per patch; aggregate across patches/volumes.\n6. Inference:\n   a. Extract deterministic patches covering each test image/volume.\n   b. Predict per patch (optionally store probabilities or logits).\n   c. Stitch patches back to full resolution:\n      - Initialize output_volume and (optional) weight_volume.\n      - For each patch prediction at coordinate:\n         * If using averaging: output += pred * window; weight += window\n         * Else (simple overwrite): output[region] = pred\n      - If averaging: output /= (weight + eps)\n   d. (Optional) Post-process full prediction (e.g., argmax, thresholding, connected components).\n7. Ensure patch extraction and reconstruction use the SAME coordinates and patch_size for correctness.",
+    "key_parameters": {
+      "patch_size": "Spatial size of each tile (2D: [H,W], 3D: [D,H,W] or cubic). Larger improves context but increases memory. Typical ranges: 64–256 (2D), 64–128 (3D) depending on spacing and GPU.",
+      "overlap_or_stride": "Controls redundancy and seam artifacts. 0–50% overlap is common. Minimal-overlap tiling reduces compute; higher overlap + averaging reduces boundary artifacts.",
+      "tiling_policy": "How start indices are generated: 'minimal_overlap' (covers boundaries with minimal duplication) or 'fixed_stride'. Must be deterministic for validation/inference reproducibility.",
+      "merge_method": "How to combine overlapping predictions: 'overwrite' (fast, can create seams), 'average' (recommended), 'gaussian_weighted' (best seam reduction), or 'max'.",
+      "window_function": "If averaging, weighting mask per patch (uniform, Hann/Hamming, Gaussian). Windowing reduces edge artifacts; values in [0,1].",
+      "batch_size_inference": "Number of patches per forward pass. Limited by GPU RAM; typically higher than training if no gradients.",
+      "normalization_scope": "Per-volume vs per-patch intensity normalization. Per-volume is more consistent; per-patch can drift if patches have different intensity distributions.",
+      "augmentation_strength": "Training-time random flips/rotations/crops. Strong augmentations help generalization but must not leak into deterministic validation tiling.",
+      "cache_policy": "Whether to cache non-random preprocessing outputs (e.g., decoded volumes, normalized volumes) to speed up repeated patch sampling."
+    },
+    "when_to_use": "Use when images/volumes are too large to process end-to-end due to GPU memory limits, or when full-resolution inference is needed but model input size is fixed. Especially effective for 3D medical/remote-sensing/microscopy segmentation, sparse-object segmentation, and any setting where deterministic, full-coverage validation is desired. Helpful when training benefits from class-balanced sampling of patches (e.g., rare foreground).",
+    "when_not_to_use": "Avoid when global context is essential for correct labeling (e.g., tasks requiring whole-image reasoning) unless you add context via larger patches, overlap, multi-scale inputs, or a second-stage global model. Not ideal if stitching artifacts cannot be tolerated and overlap/averaging is not implemented. Less beneficial when inputs already fit comfortably in memory or when the model natively supports sliding-window inference utilities that you can directly use.",
+    "example_impact": "Not reported in the source notebook (no before/after metric or runtime comparison provided)."
+  },
+  "source": {
+    "notebook_id": "70260623",
+    "notebook_title": "Baseline UNet train + submit",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/fnands_baseline-unet-train-submit/baseline-unet-train-submit.ipynb",
+    "competition": "CZII - CryoET Object Identification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "High_Dimensionality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:06:52.843420",
+  "version": "3.0"
+}

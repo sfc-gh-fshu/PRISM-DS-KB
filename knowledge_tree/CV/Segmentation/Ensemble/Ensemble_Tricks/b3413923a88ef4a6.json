@@ -1,0 +1,108 @@
+{
+  "id": "b3413923a88ef4a6",
+  "meta_tags": [
+    "tta",
+    "checkpoint_ensemble",
+    "variance_reduction"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Ensemble",
+    "solution_family": "Ensemble_Tricks",
+    "path": "CV/Segmentation/Ensemble/Ensemble_Tricks"
+  },
+  "preview_card": {
+    "method_name": "Flip-TTA + multi-checkpoint averaging",
+    "problem_type": "Model variance and brittle predictions in segmentation, especially near boundaries or on out-of-distribution orientations",
+    "applicability": "Effective when the task is approximately equivariant to simple spatial transforms (e.g., flips/rotations) and when multiple strong checkpoints/folds are available",
+    "risk_warning": "Increases inference cost linearly with number of augmentations and checkpoints; can hurt if transforms violate data semantics (e.g., left/right anatomical meaning, text direction, gravity-dependent scenes)",
+    "expected_improvement": "Typical 0.5-3% Dice/IoU improvement; sometimes more on noisy or small datasets",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 4.0,
+      "compatible_models": [
+        "unet",
+        "deeplab",
+        "fcn",
+        "transformer_segmentation_models"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Average predictions across (a) simple geometric TTAs and (b) multiple independently-trained checkpoints/folds to stabilize outputs."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "dice",
+        "iou"
+      ],
+      "secondary_metrics": [
+        "calibration"
+      ],
+      "trade_off_metrics": [
+        "latency",
+        "throughput"
+      ],
+      "trade_off_description": "Compute cost increases proportional to (num_checkpoints × num_TTAs).",
+      "expected_improvement": "0.5-3% Dice/IoU improvement from reduced variance and smoother masks"
+    },
+    "code_stages": [
+      "inference",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "high_roi",
+      "easy_to_add",
+      "compute_heavy"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch"
+    ],
+    "code_snippet": "import torch\n\ndef predict_with_tta_and_ensemble(model, x, ckpt_paths, tta_fns, infer_fn):\n    # tta_fns: list of (apply_fn, invert_fn)\n    model.eval()\n    prob_sum, count = None, 0\n    with torch.no_grad():\n        for ckpt in ckpt_paths:\n            state = torch.load(ckpt, map_location=x.device)\n            model.load_state_dict(state)\n            for apply_fn, invert_fn in [ (lambda z: z, lambda z: z) ] + tta_fns:\n                x_aug = apply_fn(x)\n                p_aug = infer_fn(model, x_aug)   # returns probabilities or logits\n                p = invert_fn(p_aug)\n                prob_sum = p if prob_sum is None else (prob_sum + p)\n                count += 1\n    return prob_sum / max(count, 1)\n",
+    "usage_example": "prob_map = predict_with_tta_and_ensemble(model, x_batch, ckpt_paths, tta_fns, infer_fn)",
+    "integration_notes": "Integrate at inference time after training is complete: replace the single forward pass with (1) multiple checkpoint loads (or multiple instantiated models) and (2) multiple forward passes per sample under invertible augmentations, then aggregate outputs before final thresholding/argmax and post-processing. If using sliding-window inference for large inputs, apply TTA to the input before tiling and invert the stitched prediction afterward.",
+    "strategy_description": "Combine test-time augmentation (TTA) and checkpoint ensembling at inference for segmentation: run the same model on multiple augmented views of each input (e.g., flips), invert the transforms on predictions, then average probabilities across TTA views and across multiple saved model checkpoints. This reduces prediction variance and smooths out idiosyncratic errors from a single orientation or a single set of weights, typically improving robustness and boundary consistency without retraining.",
+    "pseudocode": "1. Define a list of trained model checkpoints: ckpt_paths\n2. Define a list of invertible test-time transforms (e.g., flips over spatial axes): tta_transforms\n3. For each input volume/image in test_loader:\n   a. Initialize prob_sum = 0, count = 0\n   b. For each ckpt in ckpt_paths:\n      i. Load model weights from ckpt; set model to eval mode\n      ii. For each transform T in [identity] + tta_transforms:\n          - x_aug = T.apply(x)\n          - p_aug = model_inference(x_aug)  # possibly sliding-window for large 3D\n          - p = T.invert(p_aug)             # bring prediction back to original orientation\n          - prob_sum += p                   # accumulate probabilities/logits consistently\n          - count += 1\n   c. prob_avg = prob_sum / count\n   d. Convert prob_avg to final mask(s): threshold/argmax\n   e. (Optional) Apply light post-processing (e.g., keep largest component per class)\n   f. Save/export predictions\nNotes:\n- Average probabilities (preferred) rather than hard masks.\n- Ensure all TTA transforms are exactly invertible for predictions.",
+    "key_parameters": {
+      "tta_transforms": "Which augmentations to use at inference. Start with left-right / up-down flips on spatial axes; optionally add 90° rotations if orientation is consistent and invertible. Keep set small (2–8 views) to control latency.",
+      "num_checkpoints": "How many checkpoints to ensemble. Common: 3–10 best checkpoints (by validation metric) or EMA/SWA variants. More helps diminishingly but increases runtime/memory.",
+      "checkpoint_selection": "Rule for picking checkpoints (best-k, last-k, different folds, different seeds). Prefer diverse yet strong checkpoints (different folds/seeds) for variance reduction.",
+      "aggregation_method": "How to combine outputs: mean of probabilities (default), mean of logits (sometimes better-calibrated), or weighted mean (weights from validation scores). Avoid majority vote on binarized masks unless needed.",
+      "inference_tiling": "If inputs are large, use sliding-window/tiling with overlap. Key knobs: patch/window size, overlap (e.g., 0.25–0.75), and batch size for windows to fit GPU memory.",
+      "output_activation": "Sigmoid for multi-label (independent classes) vs softmax for mutually exclusive classes. Must match training loss/heads.",
+      "threshold_or_argmax": "For sigmoid outputs pick per-class threshold (often 0.3–0.7; start at 0.5). For softmax use argmax; optional per-class probability floor.",
+      "precision": "Mixed precision (fp16/bf16) can speed up inference; ensure numerical stability when averaging many views (accumulate in fp32)."
+    },
+    "when_to_use": "Use when segmentation predictions are noisy/variable across nearby slices/tiles, when validation performance varies noticeably across epochs/checkpoints, or when the test distribution may differ slightly in orientation/appearance. Especially effective for small-to-medium datasets, high-resolution 2D/3D medical or satellite imagery, and any setting where inference-time compute is acceptable in exchange for accuracy/robustness.",
+    "when_not_to_use": "Avoid when inference latency is strict (real-time constraints), when the problem is not invariant to the chosen transforms (e.g., flips change semantics due to known anatomical laterality constraints or directional labels), or when checkpoints are highly correlated (same seed/fold/epoch) offering little diversity. Also avoid if post-processing or downstream steps assume a specific orientation and TTA inversion could be mishandled.",
+    "example_impact": "Not reported in the source notebook (no baseline vs improved metric provided)."
+  },
+  "source": {
+    "notebook_id": "27133081",
+    "notebook_title": "3D Solution with MONAI [Infer]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/yiheng_3d-solution-with-monai-infer/3d-solution-with-monai-infer.ipynb",
+    "competition": "UW-Madison GI Tract Image Segmentation",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:14:40.624917",
+  "version": "3.0"
+}

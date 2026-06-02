@@ -1,0 +1,105 @@
+{
+  "id": "5cee261ad051d21d",
+  "meta_tags": [
+    "downcasting",
+    "bounded_cache",
+    "production_inference"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Time_Series/Forecasting/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Memory/time bounded feature pipeline",
+    "problem_type": "Compute and memory constraints when training/inferencing on large tabular/time-series datasets (including streaming evaluation)",
+    "applicability": "Works well when datasets are large, feature engineering is heavy, or inference is iterative/streaming; particularly useful when only a recent window is needed for lag features.",
+    "risk_warning": "Downcasting can overflow or reduce precision if not validated; bounded caches can break features that require long history; must ensure consistent dtypes between train and inference.",
+    "expected_improvement": "2-10x reduction in RAM; 1.2-3x speedup; fewer OOM/timeouts",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 100000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.7,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Reduce RAM by downcasting numeric columns, and in streaming inference keep only the most recent N records per entity needed to compute lag/rolling features."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "latency"
+      ],
+      "secondary_metrics": [
+        "throughput"
+      ],
+      "trade_off_metrics": [
+        "numerical_precision"
+      ],
+      "trade_off_description": "Slight precision loss or feature drift if cache window is too short.",
+      "expected_improvement": "Enables heavier feature sets within strict time/memory limits; indirect metric gains via better features and fewer failures"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "inference",
+      "feature_engineering"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "streaming",
+      "fast_inference"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "gc (standard library)"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nimport gc\n\ndef reduce_memory(df: pd.DataFrame) -> pd.DataFrame:\n    for c in df.columns:\n        if pd.api.types.is_integer_dtype(df[c]):\n            mn, mx = df[c].min(), df[c].max()\n            for dt in (np.int8, np.int16, np.int32, np.int64):\n                if mn >= np.iinfo(dt).min and mx <= np.iinfo(dt).max:\n                    df[c] = df[c].astype(dt); break\n        elif pd.api.types.is_float_dtype(df[c]):\n            df[c] = df[c].astype(np.float32)\n    return df\n\ndef update_cache(cache, batch, entity_key, time_keys, max_history):\n    cache = pd.concat([cache, batch], ignore_index=True)\n    cache = cache.sort_values(time_keys + [entity_key])\n    cache = cache.groupby(entity_key, sort=False).tail(max_history).reset_index(drop=True)\n    return cache\n\ndef streaming_predict(batches, model, feature_fn, entity_key, time_keys, max_history=50):\n    cache = pd.DataFrame()\n    for X_batch in batches:\n        X_batch = reduce_memory(X_batch)\n        cache = update_cache(cache, X_batch, entity_key, time_keys, max_history)\n        F = feature_fn(cache)\n        F_batch = F.iloc[-len(X_batch):]\n        yield model.predict(F_batch)\n        gc.collect()\n",
+    "usage_example": "preds_iter = streaming_predict(batches, model, feature_fn, entity_key='entity_id', time_keys=['timestamp'], max_history=64)",
+    "integration_notes": "Apply dtype downcasting immediately after reading/receiving each chunk (data_preprocessing). Maintain/update the bounded cache inside the online inference loop (inference). Run feature engineering on the cache and slice the newest rows for prediction (feature_engineering → inference). If training uses the same features, keep a consistent definition of lookback windows so the online cache length covers all required lags/rollings.",
+    "strategy_description": "Build a resource-aware inference pipeline by (1) aggressively downcasting numeric dtypes to reduce memory bandwidth and allocation overhead, and (2) maintaining a bounded per-entity history cache so feature engineering can be recomputed on only the most recent context needed for streaming/online predictions. This works because most online features depend on a limited lookback window; keeping only that window prevents unbounded growth in state while downcasting reduces latency from pandas/NumPy operations and GC pressure. The result is more stable throughput (QPS) and lower RAM usage during iterative inference.",
+    "pseudocode": "1. Define reduce_memory(df):\n   a. For each numeric column:\n      - Inspect min/max\n      - Cast to smallest safe integer type, or float32 (optionally float16 if safe)\n   b. Return df\n\n2. Define update_cache(cache, new_batch, entity_key, time_keys, max_history):\n   a. Append new_batch to cache\n   b. For each entity in entity_key:\n      - Keep only the last max_history rows (based on time_keys sort)\n   c. Sort cache by time_keys + entity_key\n   d. Return cache\n\n3. Define compute_features(cache):\n   a. Compute features that may require lag/rolling/groupby operations using cache\n   b. Return feature_matrix aligned with cache rows\n\n4. Streaming inference loop:\n   a. Initialize empty cache\n   b. For each arriving batch X_batch:\n      i. X_batch = reduce_memory(X_batch)\n     ii. cache = update_cache(cache, X_batch, entity_key, time_keys, max_history)\n    iii. F_cache = compute_features(cache)\n     iv. F_batch = last rows of F_cache corresponding to X_batch length\n      v. preds = model.predict(F_batch)\n     vi. (Optional) postprocess preds (clip/center/constraints)\n    vii. Emit preds\n\n5. (Optional) Periodically call garbage collection or clear intermediate objects to avoid fragmentation.",
+    "key_parameters": {
+      "max_history": "Maximum rows to keep per entity in the cache (controls memory vs. feature correctness). Set to (max required lookback for any feature) + a small buffer; typical 10–200 depending on lag/rolling windows.",
+      "float_dtype": "Target float dtype for downcasting. Usually float32 for safety/speed; consider float16 only if model/feature precision tolerates it.",
+      "int_dtype_floor": "Smallest integer dtype allowed (e.g., int8/int16). Use smallest safe based on observed min/max to prevent overflow.",
+      "entity_key": "Column(s) that define independent time series/entities for caching (e.g., user_id, device_id, instrument_id).",
+      "time_keys": "Column(s) defining ordering within entity (e.g., timestamp, sequence index). Must be sortable and consistent.",
+      "gc_interval": "How often to explicitly free intermediates / call gc.collect() (e.g., every N batches). Use if memory grows due to fragmentation.",
+      "feature_recompute_scope": "Whether to recompute features on entire cache each batch (simpler) or incrementally update only new rows (faster but more complex)."
+    },
+    "when_to_use": "Use for streaming/online inference or very large batch inference where data arrives in chunks and features depend on recent history (lags, diffs, rolling stats, groupby-based deltas). Especially effective when RAM is constrained, when pandas operations dominate runtime, or when the number of entities is large and naïvely caching all history would grow unbounded.",
+    "when_not_to_use": "Avoid if features require full-history statistics that cannot be approximated with bounded windows (unless you maintain incremental aggregates separately). Also less useful when the dataset is small, inference is one-shot (no streaming loop), or when using frameworks that already manage memory tightly and don’t rely on pandas/NumPy for heavy transformations.",
+    "example_impact": "Not quantitatively reported in the notebook; the author tracked per-batch timing (QPS) and printed an estimated total runtime, but no before/after metric was provided."
+  },
+  "source": {
+    "notebook_id": "44076773",
+    "notebook_title": "Optiver| Trading at the close Sub",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/siddhvr_optiver-trading-at-the-close-sub/optiver-trading-at-the-close-sub.ipynb",
+    "competition": "Optiver - Trading at the Close",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:02:39.967555",
+  "version": "3.0"
+}

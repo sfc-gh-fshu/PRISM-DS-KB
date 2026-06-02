@@ -1,0 +1,107 @@
+{
+  "id": "76035821431ce248",
+  "meta_tags": [
+    "periodicity",
+    "spectral_features",
+    "aliasing_risk"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Datetime_Features",
+    "path": "Time_Series/Classification/Feature_Engineering/Datetime_Features"
+  },
+  "preview_card": {
+    "method_name": "Uneven-sampling periodicity estimation with bounded period search",
+    "problem_type": "Classification where some classes exhibit periodic behavior but the time grid is irregular and includes gaps",
+    "applicability": "Works well when timestamps are not evenly spaced and you expect periodic components; bounding the search space using cadence and total span reduces compute and false peaks",
+    "risk_warning": "Computationally heavier than simple aggregates; aliases and harmonics can mislead; period features can leak if derived using future data in time-dependent splits",
+    "expected_improvement": "2-12% relative improvement when periodic classes exist and are otherwise confusable",
+    "conditions": {
+      "max_samples": 300000,
+      "min_samples": 200,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Use Lomb–Scargle (single- or multi-channel) to estimate best period/power for each entity; constrain candidate periods using (a) median sampling interval as a lower bound and (b) a fraction of the observation span as an upper bound."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [
+        "auc"
+      ],
+      "trade_off_metrics": [
+        "runtime"
+      ],
+      "trade_off_description": "Runtime can increase 2-5x if period search is not tightly bounded",
+      "expected_improvement": "5-20% improvement on recall for periodic subclasses"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "validation"
+    ],
+    "quick_tags": [
+      "high_signal",
+      "compute_heavy",
+      "irregular_sampling"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scipy",
+      "astropy (optional: LombScargle)",
+      "gatspy (optional: LombScargleMultiband)",
+      "pandas (optional)"
+    ],
+    "code_snippet": "import numpy as np\n\ntry:\n    from astropy.timeseries import LombScargle\nexcept ImportError:\n    LombScargle = None\n\ndef periodic_features(time, value, error=None):\n    t = np.asarray(time)\n    y = np.asarray(value)\n    if len(t) < 10 or LombScargle is None:\n        return {\"best_period\": np.nan, \"peak_power\": np.nan, \"power_ratio\": np.nan}\n\n    idx = np.argsort(t)\n    t, y = t[idx], y[idx]\n    dy = None if error is None else np.asarray(error)[idx]\n\n    dt = np.diff(t)\n    cadence = np.median(dt[dt > 0]) if np.any(dt > 0) else np.nan\n    span = t.max() - t.min()\n\n    if not np.isfinite(cadence) or span <= 0:\n        return {\"best_period\": np.nan, \"peak_power\": np.nan, \"power_ratio\": np.nan}\n\n    p_min = max(2.0 * cadence, 1e-3)\n    p_max = max(p_min * 1.01, 0.5 * span)\n\n    ls = LombScargle(t, y, dy=dy)\n    freq, power = ls.autopower(minimum_frequency=1.0 / p_max,\n                               maximum_frequency=1.0 / p_min)\n\n    k = int(np.argmax(power))\n    best_period = 1.0 / freq[k]\n    peak = float(power[k])\n    ratio = peak / (float(np.median(power)) + 1e-12)\n\n    return {\"best_period\": float(best_period), \"peak_power\": peak, \"power_ratio\": float(ratio)}\n",
+    "usage_example": "feat_dict = periodic_features(time_array, value_array, error_array)",
+    "integration_notes": "Apply during feature engineering after basic cleaning (sorting by time, handling missing values/outliers) and optional detrending/normalization. Generate per-entity features, merge into the tabular training matrix, then proceed to model training and cross-validation. For scalability, compute features in parallel per entity and cache results; treat failures/low-data entities by emitting NaNs and letting the downstream model handle missingness.",
+    "strategy_description": "Compute periodicity-related features from unevenly sampled time series by fitting a Lomb–Scargle (or multiband/generalized) periodogram and extracting the best-fit period and quality metrics. Bounding the period search space using the observation cadence (typical time gap) and total time span reduces aliasing, speeds optimization, and avoids implausible periods that the sampling cannot resolve. The resulting period and associated scores become informative features for downstream classification models, especially when classes differ in periodic vs non-periodic behavior.",
+    "pseudocode": "1. Input: time series table with columns: entity_id, time, value, value_error (optional), channel/band (optional)\n2. For each entity_id:\n   a. Sort observations by time\n   b. Compute sampling_cadence = robust_statistic(diff(time))  # e.g., median of time gaps\n   c. Compute span = max(time) - min(time)\n   d. Set period_min = f_min(sampling_cadence)  # e.g., >= 2 * cadence; enforce a small floor\n   e. Set period_max = f_max(span)              # e.g., <= span / 2 (or span)\n   f. If period_max <= period_min or too few points: return NaNs/defaults for periodic features\n   g. Fit Lomb–Scargle model (single-channel or multichannel) with search range [period_min, period_max]\n      - Optionally run a coarse-to-fine search (first pass coverage / grid) then refine near best peak\n   h. Extract features:\n      - best_period\n      - best_frequency = 1 / best_period\n      - periodogram_peak_power (or log-likelihood improvement)\n      - power_ratio = peak_power / median_power (or SNR-like metric)\n      - top_k_peak_periods and their powers (optional)\n      - model_fit_quality (e.g., reduced chi^2, residual std) (optional)\n   i. (Optional) Phase-fold: phase = (time / best_period) mod 1\n      - Compute phase-binned stats (amplitude, scatter, skew) as additional features\n3. Assemble per-entity periodicity features into a feature matrix\n4. During validation / CV:\n   - Compute all period features inside each training fold (no label leakage risk, but keep pipeline consistent)\n   - Apply same feature computation to validation fold entities\n5. Train classifier on engineered features; evaluate and iterate on bounds and scoring metrics",
+    "key_parameters": {
+      "period_min_rule": "Lower bound on searched period derived from cadence; common choices: 2–5×(median sampling interval) to avoid periods shorter than what the data can resolve. Also apply an absolute floor to prevent numerical issues.",
+      "period_max_rule": "Upper bound on searched period derived from observation span; typical: span/2 to require at least ~2 cycles observed, or span for permissive search when partial cycles are informative.",
+      "optimizer_search_density": "Controls grid/coarse search coverage and refinement; higher density improves accuracy but increases compute. Use coarse-to-fine search when scaling to many entities.",
+      "multichannel_mode": "Whether to fit a shared period across channels/bands with per-channel offsets/amplitudes (multiband Lomb–Scargle) vs fitting per-channel periods; shared period is usually preferred when channels observe the same underlying variability.",
+      "minimum_points": "Minimum observations required to attempt period finding (often 10–20+ depending on noise and desired reliability). If below, return missing/neutral features.",
+      "error_handling": "Whether to use measurement errors as weights; recommended to include when available to reduce sensitivity to noisy points.",
+      "detrending": "Optional preprocessing (remove mean, linear trend, or apply robust scaling) to reduce spurious long-period peaks; enable if strong baseline drift exists.",
+      "top_k_peaks": "Number of additional candidate peaks to record (e.g., 3–5) to capture ambiguity/aliases as features."
+    },
+    "when_to_use": "Use when you have irregularly sampled time series (possibly multi-channel) and expect some classes to exhibit periodic or quasi-periodic behavior. Especially effective when observation times span multiple cycles for periodic sources, and when measurement uncertainties are available for weighting. Useful as feature engineering before tree models, linear models, or neural nets operating on tabular summaries.",
+    "when_not_to_use": "Avoid or downweight when series are extremely short-span relative to expected periods (less than ~1–2 cycles), have very few observations, or are dominated by one-off transient events where periodicity is not meaningful. Also be cautious when sampling introduces strong aliases (highly regular gaps, day/night windows) unless you include alias-robust features (e.g., multiple peaks).",
+    "example_impact": "Not reported in the source notebook (no quantitative before/after metric was provided)."
+  },
+  "source": {
+    "notebook_id": "1636471",
+    "notebook_title": "plasticc_astro_starter_kit",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/michaelapers_the-plasticc-astronomy-starter-kit/the-plasticc-astronomy-starter-kit.ipynb",
+    "competition": "PLAsTiCC Astronomical Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Non_Stationarity"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:09:24.903595",
+  "version": "3.0"
+}

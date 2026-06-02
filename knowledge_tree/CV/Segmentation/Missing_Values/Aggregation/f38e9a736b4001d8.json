@@ -1,0 +1,99 @@
+{
+  "id": "f38e9a736b4001d8",
+  "meta_tags": [
+    "annotation_parsing",
+    "multi_instance",
+    "empty_masks"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Missing_Values",
+    "solution_family": "Aggregation",
+    "path": "CV/Segmentation/Missing_Values/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Aggregate instance annotations into a single training target + explicit empty-target handling",
+    "problem_type": "Segmentation datasets where each image may have zero, one, or many annotated instances and missing labels are represented implicitly (e.g., null/empty entries)",
+    "applicability": "Works well when training requires a single per-pixel target (semantic mask) but labels are stored as multiple instance encodings/rows per image; also useful when computing per-image label summaries for stratification",
+    "risk_warning": "Incorrect aggregation can cause label leakage or misalignment (e.g., transpose/coordinate conventions); needs unit tests/spot checks via overlays; can be computationally heavy without caching",
+    "expected_improvement": "Prevents catastrophic training signal corruption; commonly yields large gains vs. buggy pipelines (often >10% relative on overlap-based metrics)",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 100,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Combine all instance masks for an image into a single union mask; ensure images with no annotations map to an all-zero mask and treat missing entries explicitly."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "No inherent trade-off; main risk is computational overhead if not cached.",
+      "expected_improvement": "5-30% improvement vs. common annotation-parsing bugs; smaller (1-5%) when pipeline was already correct"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_cleaning",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "robust",
+      "bug_prevention",
+      "foundational"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef aggregate_masks(ann_df, decode_fn, mask_shape):\n    records = []\n    for image_id, g in ann_df.groupby('image_id', sort=False):\n        masks = [m for m in g['encoded_mask'].tolist() if pd.notna(m)]\n        if len(masks) == 0:\n            agg = np.zeros(mask_shape, dtype=np.uint8)\n            cnt = 0\n        else:\n            agg = np.zeros(mask_shape, dtype=np.uint8)\n            cnt = 0\n            for rle in masks:\n                agg = np.clip(agg + decode_fn(rle, mask_shape), 0, 1).astype(np.uint8)\n                cnt += 1\n        records.append({'image_id': image_id, 'mask': agg, 'object_count': cnt, 'has_object': cnt > 0})\n    return pd.DataFrame(records)\n",
+    "usage_example": "targets_df = aggregate_masks(ann_df, decode_fn=rle_decode, mask_shape=(H, W))",
+    "integration_notes": "Fits in data_loading/data_cleaning: perform immediately after reading annotations and before splitting, sampling, visualization, augmentation, or dataset/dataloader construction. Produces per-image targets that can be cached to disk for faster training and used for stratified train/validation splits (e.g., by has_object or binned object_count).",
+    "strategy_description": "Convert sparse, multi-row segmentation annotations into stable per-image targets by aggregating all instance masks belonging to the same image and explicitly handling missing annotations as true negatives (empty masks). This prevents downstream code from breaking on null/absent labels, aligns supervision with the image-level training unit, and ensures that multiple objects contribute to a single training target (e.g., a union mask or an instance count). The approach improves data integrity by enforcing one canonical target representation per image regardless of how annotations are stored.",
+    "pseudocode": "1. Load annotation table with at least: image_id, encoded_mask (may be null), and possibly multiple rows per image_id\n2. Group annotations by image_id\n3. For each image_id group:\n   a. If all encoded_mask entries are missing:\n      - set aggregated_mask = zeros(H, W)\n      - set object_count = 0\n   b. Else:\n      - initialize aggregated_mask = zeros(H, W)\n      - object_count = 0\n      - for each encoded_mask in group where not missing:\n          i. decode to binary_mask (H, W)\n         ii. aggregated_mask = clip(aggregated_mask + binary_mask, 0, 1)  # union\n        iii. object_count += 1\n   c. Save per-image target record: {image_id, aggregated_mask, object_count, has_object = (object_count>0)}\n4. (Optional) Join per-image targets back to an image index so every image has exactly one target\n5. Use aggregated_mask for segmentation training; use object_count/has_object for stratification, sampling, or auxiliary heads",
+    "key_parameters": {
+      "mask_shape": "Height/width of decoded masks used to initialize empty masks and decode RLE; must match the training image spatial size. Typical: (H, W) from the dataset metadata.",
+      "aggregation_op": "How to combine multiple instance masks into a single target. Common: 'union' (pixelwise OR/clip to {0,1}); alternatives: 'sum' (keeps overlaps/counts), or 'stack' (keeps instances separate). Recommended: union for single-channel segmentation.",
+      "missing_annotation_policy": "How to interpret missing/empty labels. Recommended: treat missing as no-object (empty mask) when the dataset guarantees negatives are unlabeled; otherwise mark as 'unknown' and exclude or semi-supervise.",
+      "binarization_threshold": "If aggregation produces non-binary values (e.g., sum), threshold to create final binary mask. Recommended: 0.5 for normalized masks or >0 for sums.",
+      "max_instances_per_image (optional)": "If stacking instances, cap the number of instances to control tensor size; typical 50-200 depending on memory.",
+      "dtype": "Datatype for masks to control memory/speed. Recommended: uint8/bool for binary masks; float32 only if required by augmentation pipeline."
+    },
+    "when_to_use": "Use when labels are stored in a long/table format with multiple rows per image (multiple object instances) and some images have missing/empty annotations (true negatives) or inconsistent label presence. Especially useful for segmentation pipelines expecting exactly one target per image, for stratified splitting by object presence/count, and for robust visualization/EDA without null-related crashes.",
+    "when_not_to_use": "Avoid when missing annotations do not mean absence (e.g., partially labeled datasets, weak labels, or known label dropouts), because converting missing to empty masks introduces false negatives. Also avoid union aggregation if you need instance-level supervision (instance segmentation) or per-object metrics—use stacking/instance IDs instead.",
+    "example_impact": "Not reported in the source notebook (visualization/EDA-focused; no model metrics provided)."
+  },
+  "source": {
+    "notebook_id": "1374303",
+    "notebook_title": "Airbus Ship Detection: Data Visualization",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/meaninglesslives_airbus-ship-detection-data-visualization/airbus-ship-detection-data-visualization.ipynb",
+    "competition": "Airbus Ship Detection Challenge",
+    "medal": "silver",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Missing_Values",
+    "Imbalanced_Data"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:17:04.979873",
+  "version": "3.0"
+}

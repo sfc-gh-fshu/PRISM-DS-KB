@@ -1,0 +1,105 @@
+{
+  "id": "86f2782fac0b173f",
+  "meta_tags": [
+    "prompt_format",
+    "chat_template",
+    "token_hygiene"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Long_Text",
+    "solution_family": "Text_Features",
+    "path": "NLP/Question_Answering/Long_Text/Text_Features"
+  },
+  "preview_card": {
+    "method_name": "Chat-template alignment and special-token consistency",
+    "problem_type": "Instruction tuning fails or degrades due to mismatched prompt formatting and special tokens",
+    "applicability": "Use when training or evaluating instruction-tuned/chat models on multi-turn data from heterogeneous sources (ShareGPT-style, ChatML, Alpaca, etc.); particularly important when mixing datasets or swapping base models",
+    "risk_warning": "Incorrect templates (turn markers, generation prompt, BOS/EOS placement) can silently poison training; mixed templates in one run can cause instability; truncation at max_seq_length can remove crucial turns",
+    "expected_improvement": "Often 5-20% relative improvement in instruction-following / reduced format errors compared to ad-hoc formatting",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 100,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "chat_llms",
+        "instruction_tuned_llms"
+      ],
+      "incompatible_models": [
+        "fixed-format_classifiers"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Critical whenever training chat models: the exact turn delimiters and BOS/EOS conventions must match what the base model saw in pretraining/IT"
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy"
+      ],
+      "secondary_metrics": [
+        "rouge"
+      ],
+      "trade_off_metrics": [
+        "context_length"
+      ],
+      "trade_off_description": "More tokens spent on turn markers reduces effective context window slightly",
+      "expected_improvement": "Fewer malformed generations and better adherence to roles; improves downstream eval pass rates on format-sensitive benchmarks"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "data_cleaning"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "low_cost",
+      "format_safety"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "transformers",
+      "datasets"
+    ],
+    "code_snippet": "def standardize_and_render_chat(ds, tokenizer, template_name, ignore_index=-100):\n    tokenizer.chat_template = load_template_by_name(template_name)\n\n    def normalize(example):\n        msgs = coerce_to_messages(example)  # roles + ordered content blocks\n        msgs = clean_roles_and_blocks(msgs) # strip/merge/escape special tokens\n        text = tokenizer.apply_chat_template(\n            msgs, add_generation_prompt=False, tokenize=False\n        )\n        if text.startswith(tokenizer.bos_token or \"\"):\n            text = text[len(tokenizer.bos_token):]\n        return {\"text\": text}\n\n    ds = ds.map(normalize)\n\n    def tokenize_and_mask(example):\n        enc = tokenizer(example[\"text\"], truncation=True)\n        labels = enc[\"input_ids\"].copy()\n        resp_mask = compute_response_token_mask(enc, tokenizer)  # True on assistant tokens\n        labels = [t if m else ignore_index for t, m in zip(labels, resp_mask)]\n        enc[\"labels\"] = labels\n        return enc\n\n    return ds.map(tokenize_and_mask)",
+    "usage_example": "train_ds = standardize_and_render_chat(train_ds, tokenizer, template_name=\"target_model_template\")",
+    "integration_notes": "Use during data_cleaning/data_preprocessing after loading raw conversation data and before training dataset collation. Apply the same chat template configuration for inference; for generation, enable the generation prompt so decoding starts at the assistant turn. If using response-only loss, compute labels after tokenization and before the trainer consumes batches.",
+    "strategy_description": "Convert conversational training data into the exact chat format expected by the target LLM (roles, turn delimiters, and modality blocks) and ensure token-level hygiene (BOS/EOS/pad tokens, generation prompts, and loss masking). This prevents silent format mismatches that degrade instruction-following, avoids duplicated special tokens (e.g., double BOS), and makes training/inference behavior consistent because the model sees the same prompt structure it was pretrained/instruct-tuned on.",
+    "pseudocode": "1. Load base tokenizer and select the model-specific chat template (e.g., model_family_template).\n2. Normalize raw conversation examples into a canonical message schema:\n   - Each example is a list of messages.\n   - Each message has a role in {system, user, assistant/model}.\n   - Each message content is an ordered list of blocks: {type: text/image/audio, payload}.\n3. Validate and clean messages:\n   a. Drop or fix messages with unknown roles.\n   b. Ensure alternating turns (optional but recommended).\n   c. Merge adjacent text blocks; strip whitespace-only blocks.\n   d. Remove/escape any literal special tokens present in raw text (BOS/EOS/turn markers).\n4. Render each example using tokenizer.apply_chat_template(messages, add_generation_prompt = False, tokenize = False).\n5. Special-token hygiene:\n   a. If the renderer inserts BOS but your training pipeline adds BOS again, remove the leading BOS from rendered text.\n   b. Ensure exactly one BOS at sequence start (post-tokenization), and avoid stray EOS mid-sequence.\n6. Tokenize rendered text into input_ids and attention_mask.\n7. (Optional but common) Train-on-responses-only masking:\n   - Create labels = input_ids.\n   - For all tokens belonging to non-assistant spans (system/user or instruction prefix), set labels to ignore_index (e.g., -100).\n8. Save back to dataset fields used by the trainer (e.g., a single 'text' field or tokenized fields).\n9. At inference time, use the same chat template and set add_generation_prompt = True so the model sees the correct \"assistant begins\" marker before generation.",
+    "key_parameters": {
+      "chat_template_name": "Which formatting rules to use for the target model family (must match the model's instruct/chat format). Typical values are model-family specific; always prefer the official template when available.",
+      "add_generation_prompt": "Whether to append the assistant-start marker for generation. Use True for inference generation; usually False when creating fixed supervised training text.",
+      "tokenize": "Whether to return tokens or rendered text. Use False when building a text dataset; True when you want immediate tensors for inference or custom collation.",
+      "special_token_hygiene_mode": "How to handle BOS/EOS duplication (e.g., remove leading BOS from rendered text, or disable auto-adding BOS in the tokenizer if supported). Goal: exactly one BOS at sequence start.",
+      "ignore_index": "Label value to mask out tokens from loss (commonly -100).",
+      "response_span_markers": "Strings/tokens that delimit where assistant responses begin/end in the rendered template; required to mask loss correctly when doing response-only training.",
+      "max_seq_length": "Truncation length for tokenization/collation; choose based on context needs and GPU memory."
+    },
+    "when_to_use": "When fine-tuning or evaluating chat/instruct LLMs on multi-turn conversations; when datasets come in heterogeneous schemas (ShareGPT-like, OpenAI-like, custom JSON); when mixing modalities (text/image/audio) that must be represented as structured content blocks; when you observe weak instruction-following or inconsistent inference outputs that may stem from prompt-format mismatch.",
+    "when_not_to_use": "When training a plain causal LM on raw contiguous text (non-chat) where no role/turn structure is needed; when your dataset is already guaranteed to be rendered exactly in the target model’s template and you have verified special-token behavior end-to-end; when you cannot reliably identify assistant spans (response-only masking may be unsafe).",
+    "example_impact": "Not quantified in the source notebook (no before/after metric reported)."
+  },
+  "source": {
+    "notebook_id": "86279270",
+    "notebook_title": "Gemma 3N 4B Multimodal finetuning + inference",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/danielhanchen_gemma-3n-4b-multimodal-finetuning-inference/gemma-3n-4b-multimodal-finetuning-inference.ipynb",
+    "competition": "Google - The Gemma 3n Impact Challenge",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Long_Text",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:57:33.017199",
+  "version": "3.0"
+}

@@ -1,0 +1,104 @@
+{
+  "id": "c886d7a6acd47696",
+  "meta_tags": [
+    "batching",
+    "tensor_parallel",
+    "prefix_caching"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "NLP/Question_Answering/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Budget-aware batched LLM decoding (TP + prefix caching)",
+    "problem_type": "Serving generative QA where each query must finish within a hard time limit while maximizing answer quality",
+    "applicability": "Works well when (1) you can run multiple prompts in parallel per query, (2) GPU memory is the bottleneck, and (3) prompts share a large common prefix (system/tooling instructions), enabling prefix caching",
+    "risk_warning": "Aggressive GPU utilization and long context limits can cause OOMs; batching too many sequences can increase tail latency; caching effectiveness drops when prompts differ substantially",
+    "expected_improvement": "1.5-4x throughput or 20-50% latency reduction at similar output quality",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.6,
+      "compatible_models": [
+        "vllm",
+        "transformers"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when running LLM inference at scale/under deadlines and you can parallelize multiple candidate generations per query."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "More parallel candidates can raise average compute per query and worsen worst-case latency if not budgeted.",
+      "expected_improvement": "Higher accuracy at fixed wall-clock budget via more candidates, or lower latency at fixed accuracy"
+    },
+    "code_stages": [
+      "inference"
+    ],
+    "quick_tags": [
+      "scalable",
+      "gpu",
+      "latency_aware"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "vllm",
+      "torch",
+      "numpy"
+    ],
+    "code_snippet": "from vllm import LLM, SamplingParams\n\nclass BatchedLLMInfer:\n    def __init__(self, model_path, num_gpus=4, max_len=8192, max_seqs=32):\n        self.llm = LLM(\n            model_path,\n            tensor_parallel_size=num_gpus,\n            max_model_len=max_len,\n            max_num_seqs=max_seqs,\n            gpu_memory_utilization=0.95,\n            enable_prefix_caching=True,\n            trust_remote_code=True,\n        )\n        self.tok = self.llm.get_tokenizer()\n        self.max_len = max_len\n\n    def _n_tokens(self, text):\n        return len(self.tok.encode(text))\n\n    def generate_batch(self, prompts, reserved_tokens=0, stop=None, temperature=0.6):\n        params = []\n        for p in prompts:\n            max_out = max(1, self.max_len - self._n_tokens(p) - reserved_tokens)\n            params.append(SamplingParams(temperature=temperature, max_tokens=max_out, stop=stop or []))\n        outs = self.llm.generate(prompts=prompts, sampling_params=params)\n        return [p + o.outputs[0].text for p, o in zip(prompts, outs)]\n",
+    "usage_example": "texts = BatchedLLMInfer(model_path).generate_batch(prompt_list, reserved_tokens=512, stop=[\"</think>\"])",
+    "integration_notes": "Fits in the inference stage after prompt construction and before post-processing. Pair with an answer parser and an aggregation step (majority vote/self-consistency). Add a dynamic time/memory budget controller to adapt batch size and max_tokens as runtime constraints tighten.",
+    "strategy_description": "Run high-throughput LLM inference by maximizing GPU utilization while respecting strict per-request latency and memory limits. The core idea is to batch many prompts together (batched decoding), distribute model computation across multiple GPUs (tensor parallelism), and reuse shared prompt KV states (prefix caching) so repeated or templated prefixes don’t get recomputed. This increases tokens/sec and reduces tail latency, enabling multi-sample decoding or self-consistency under tight time budgets.",
+    "pseudocode": "1. Configure runtime\n   a. Set visible GPUs and disable tokenizer parallelism if it causes contention\n   b. Choose model path, quantization format (optional), and global time/memory budgets\n2. Initialize vLLM (or similar engine)\n   a. Set tensor_parallel_size = num_gpus\n   b. Set gpu_memory_utilization close to limit (e.g., 0.90–0.97)\n   c. Enable prefix caching\n   d. Set max_model_len and max_num_seqs (batch size)\n3. Build prompt constructor\n   a. Define a stable prompt template with a long shared prefix (system/user instructions)\n   b. For each request, create N variants (temperature/self-consistency) reusing the same prefix\n4. Batched generation function\n   a. For each prompt in batch:\n      - compute remaining_tokens = max_model_len - token_count(prompt) - reserved_tokens\n      - create SamplingParams with max_tokens = remaining_tokens and stop sequences\n   b. Call engine.generate(prompts, sampling_params_list)\n   c. Optionally sort results by generated length to improve scheduling for the next stage\n5. Two-stage decode (optional but common under latency constraints)\n   a. Stage 1: generate reasoning up to a stop token\n   b. Parse candidate final answers from outputs\n   c. If parsing fails or confidence is low and time remains:\n      - Stage 2: append a short \"final answer\" forcing suffix and decode briefly\n      - re-parse\n6. Aggregate answers\n   a. Normalize extracted answers\n   b. Use majority vote / weighted vote across N samples\n   c. If still unresolved, fall back to a safe default or a cheap heuristic\n7. Dynamic budgeting\n   a. Track elapsed time\n   b. As deadline approaches, reduce N (max_num_seqs), reduce reserved_tokens, reduce max_tokens, or skip stage-2\n   c. Return early when out of budget",
+    "key_parameters": {
+      "max_num_seqs": "Batch size / number of concurrent sequences per decoding iteration. Typical 8–128; increase until GPU is saturated but not OOM. Use smaller values when prompts are long or latency is strict.",
+      "max_model_len": "Maximum context length. Set to the task’s maximum prompt+generation budget; larger increases KV cache memory. Typical 4k–32k depending on model support and GPU memory.",
+      "tensor_parallel_size": "Number of GPUs used for tensor parallelism. Set to available GPUs (1,2,4,8). Larger improves throughput for big models but adds interconnect overhead.",
+      "gpu_memory_utilization": "Fraction of GPU memory reserved for vLLM. Typical 0.85–0.97; push higher for throughput but leave headroom to avoid fragmentation/OOM.",
+      "enable_prefix_caching": "Whether to reuse KV cache for repeated prompt prefixes. Enable when prompts share long templates/prefixes; can materially reduce prefill cost.",
+      "temperature": "Sampling randomness. Typical 0.0–0.8; higher improves diversity for self-consistency but can reduce correctness per sample.",
+      "min_p / top_p / top_k": "Sampling truncation controls. Use min_p ~0.01–0.1 or top_p ~0.9–1.0 to stabilize sampling while retaining diversity.",
+      "stop_sequences": "Stop tokens/strings to cap generation at a boundary (e.g., end-of-thought tag). Crucial to control latency and prevent runaway decoding.",
+      "reserved_tokens": "Tokens kept in reserve to allow a second-stage completion or to avoid hitting max length. Typical 256–4096 depending on task and deadlines.",
+      "num_samples_per_request": "Self-consistency width. Typical 4–64; scale down near deadlines or when prompts are long.",
+      "seed": "Controls reproducibility. Fix for deterministic benchmarking; vary for ensemble diversity."
+    },
+    "when_to_use": "Use when you must serve LLM generations under strict latency constraints (online inference) and want higher throughput or multi-sample decoding for better accuracy. Especially effective when prompts share a large common prefix (templated instructions), when you have multiple GPUs available, and when the model is large enough that single-request decoding underutilizes hardware.",
+    "when_not_to_use": "Avoid when requests are too heterogeneous (little shared prefix, reducing caching benefit), when only CPU or a single low-memory GPU is available, or when latency per request is dominated by external I/O rather than decoding. Also avoid aggressive batching if you need ultra-low p99 latency for single queries and cannot tolerate queueing delays.",
+    "example_impact": "Not reported in the source notebook (no quantitative throughput/latency/score deltas provided)."
+  },
+  "source": {
+    "notebook_id": "76282423",
+    "notebook_title": "thought-engineering-r1-distill-qwen-7b-awq",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/huikang_thought-engineering-r1-distill-qwen-7b-awq/thought-engineering-r1-distill-qwen-7b-awq.ipynb",
+    "competition": "AI Mathematical Olympiad - Progress Prize 2",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:59:25.377345",
+  "version": "3.0"
+}

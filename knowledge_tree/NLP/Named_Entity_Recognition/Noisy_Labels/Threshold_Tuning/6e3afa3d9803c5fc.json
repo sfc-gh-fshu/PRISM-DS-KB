@@ -1,0 +1,106 @@
+{
+  "id": "6e3afa3d9803c5fc",
+  "meta_tags": [
+    "span_aggregation",
+    "boundary_cleanup",
+    "rule_based_filtering"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Named_Entity_Recognition",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Threshold_Tuning",
+    "path": "NLP/Named_Entity_Recognition/Noisy_Labels/Threshold_Tuning"
+  },
+  "preview_card": {
+    "method_name": "Span construction + denoising from token predictions",
+    "problem_type": "Token-level predictions are locally noisy, producing fragmented or spurious entities that hurt span-level evaluation",
+    "applicability": "Works when the evaluation or downstream use is span-based; especially helpful when models produce many short, low-quality fragments or label flicker inside entities",
+    "risk_warning": "Over-aggressive filtering can reduce recall and bias against genuinely short entities. Rules must be validated per dataset/task and ideally tuned on a validation set.",
+    "expected_improvement": "0.5-3% absolute F1 improvement from cleaner span boundaries and fewer false positives",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 100,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.05,
+      "compatible_models": [
+        "bert",
+        "roberta",
+        "deberta",
+        "bigbird",
+        "longformer"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Group consecutive identical entity tags into spans, normalize illegal transitions (e.g., treat lone I- as entity), and apply lightweight span filters (e.g., minimum length) tuned on validation."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "recall"
+      ],
+      "trade_off_description": "May reduce recall if minimum-span constraints are too strict.",
+      "expected_improvement": "Often increases precision by reducing fragments; net +0.5-3% F1 when tuned"
+    },
+    "code_stages": [
+      "post_processing",
+      "validation",
+      "inference"
+    ],
+    "quick_tags": [
+      "simple_rules",
+      "precision_boost",
+      "span_level"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "torch",
+      "transformers"
+    ],
+    "code_snippet": "def tags_to_spans(word_tags, word_scores=None, min_len=3, conf_th=None, bio_fix='convert_to_B'):\n    spans = []\n    n = len(word_tags)\n    def split_tag(t):\n        if t == 'O': return ('O', None)\n        p, typ = t.split('-', 1)\n        return (p, typ)\n\n    i = 0\n    while i < n:\n        p, typ = split_tag(word_tags[i])\n        if p == 'O':\n            i += 1; continue\n        if p == 'I' and (i == 0 or split_tag(word_tags[i-1])[1] != typ):\n            if bio_fix == 'convert_to_O': i += 1; continue\n        start = i\n        j = i + 1\n        while j < n:\n            pj, tj = split_tag(word_tags[j])\n            if pj == 'O' or tj != typ: break\n            j += 1\n        end = j\n        length = end - start\n        score = None if word_scores is None else sum(word_scores[start:end]) / length\n        keep = (length >= min_len) and (conf_th is None or (score is not None and score >= conf_th))\n        if keep:\n            spans.append({'type': typ, 'start': start, 'end': end, 'score': score})\n        i = end\n    return spans",
+    "usage_example": "spans = tags_to_spans(word_tags=pred_tags, word_scores=pred_probs, min_len=8, conf_th=0.55)",
+    "integration_notes": "Fits in post-processing after model forward pass and decoding (argmax/CRF). Use the same function during validation to compute span-level metrics and during inference to generate final structured outputs. If using subword tokenizers, insert a word-alignment step before span extraction to avoid counting subtokens as separate words.",
+    "strategy_description": "Convert per-token (or per-subtoken) NER tag predictions into contiguous entity spans, then apply structured filtering rules to suppress noisy outputs. This works because sequence taggers often emit fragmented, single-token spans; grouping by BIO-consistent runs and removing spans below a minimum length (and/or other confidence constraints) reduces false positives and improves span-level precision. The approach is model-agnostic and can be used both for validation scoring and for producing cleaner inference outputs.",
+    "pseudocode": "1. Run model on a batch to obtain per-token label predictions (and optionally per-token probabilities).\n2. If using subword tokenization:\n   a. Map subtoken predictions back to word-level predictions using tokenizer word IDs.\n   b. Keep one label per word (e.g., first subtoken, or majority vote).\n3. Convert the word-level label sequence into spans:\n   a. Initialize spans = []\n   b. Iterate index i from 0..N-1:\n      - If label[i] is Outside: i += 1; continue\n      - Let entity_type = type(label[i])\n      - Start = i\n      - Advance j while j < N and label[j] indicates same entity continuation (BIO-consistent): j += 1\n      - End = j (exclusive)\n      - spans.append({type: entity_type, start: Start, end: End})\n      - i = End\n4. Post-process spans to reduce noise:\n   a. Drop spans with length < min_span_len[type] (or global min_span_len).\n   b. (Optional) Drop spans whose mean/max token confidence < conf_threshold[type].\n   c. (Optional) Resolve overlaps by keeping higher-confidence span.\n   d. (Optional) Enforce label constraints (e.g., convert illegal I- starts to B- or treat as O).\n5. Convert spans to the task’s required output format (e.g., start/end offsets or token index ranges).\n6. Use the same span conversion and filtering for:\n   - validation: compute span-level metrics\n   - inference: generate final predictions",
+    "key_parameters": {
+      "subtoken_to_word_strategy": "How to collapse subtoken tags into a single word tag. Common options: 'first' (fast, strong baseline), 'majority_vote', 'max_confidence'. Default: 'first'.",
+      "min_span_len": "Minimum span length (in words/tokens) to keep; can be global int or per-class dict. Typical range: 2–15 depending on label noise and average entity length. Higher values increase precision but may reduce recall.",
+      "bio_fix_policy": "How to handle illegal transitions (e.g., I- without preceding B-/I- of same type). Options: 'convert_to_B', 'convert_to_O', 'keep'. Default: 'convert_to_B'.",
+      "conf_threshold": "Optional probability threshold for keeping spans, applied to mean/max span confidence. Typical range: 0.3–0.9; tune on validation.",
+      "max_gap_merge": "Optional merging of same-type spans separated by small gaps of Outside tokens. Typical range: 0–3. Use cautiously to avoid over-merging.",
+      "overlap_resolution": "Policy when spans overlap (common in multi-label or heuristic merges). Options: 'keep_highest_conf', 'keep_longest', 'allow'. Default: 'keep_highest_conf'."
+    },
+    "when_to_use": "Use when the evaluation/output is span-based (entities are contiguous segments) and token-level models produce fragmented predictions or many short false positives. Especially effective with noisy labels, long documents, subword tokenization (where word boundaries matter), or when classes have typical minimum lengths.",
+    "when_not_to_use": "Avoid aggressive length/confidence filtering when true entities are often very short (1–2 tokens) or when recall is the primary objective. Also avoid if the task allows discontinuous entities (non-contiguous spans), since simple run-length grouping will miss them without additional logic.",
+    "example_impact": "Validation micro-F1 reported in the source notebook: 0.615 (span extraction included a minimum-length filter on predicted spans)."
+  },
+  "source": {
+    "notebook_id": "23034912",
+    "notebook_title": "PyTorch - BigBird - NER - [CV 0.615]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/cdeotte_pytorch-bigbird-ner-cv-0-615/pytorch-bigbird-ner-cv-0-615.ipynb",
+    "competition": "Feedback Prize - Evaluating Student Writing",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels",
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:03:13.040667",
+  "version": "3.0"
+}

@@ -1,0 +1,107 @@
+{
+  "id": "56bb98f562c249f8",
+  "meta_tags": [
+    "parallel_inference",
+    "token_budgeting",
+    "throughput"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Ranking",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "NLP/Ranking/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Parallelized embedding inference + token budget control",
+    "problem_type": "High-throughput embedding generation where latency and truncation can dominate performance",
+    "applicability": "Works when you must embed many texts (queries + candidates) and have multiple GPUs/accelerators or can shard work; also important when prompts are near context limits",
+    "risk_warning": "Multi-process/GPU sharding adds orchestration complexity and potential nondeterminism; aggressive truncation can silently degrade retrieval; storing embeddings can increase disk/memory usage",
+    "expected_improvement": "Mostly operational: 2-10x faster throughput; indirect metric gains by preventing harmful truncation",
+    "conditions": {
+      "max_samples": 100000000,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.5,
+      "compatible_models": [
+        "transformers",
+        "sentence-transformers"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Shard embedding workloads, persist outputs, and explicitly compute token budgets (prefix/suffix/query) to control truncation."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map",
+        "recall"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency",
+        "cost"
+      ],
+      "trade_off_description": "Higher infra complexity and GPU cost.",
+      "expected_improvement": "Metric improvements primarily come from avoiding truncation-induced relevance loss; throughput improvements enable larger models or more ensembling"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "throughput",
+      "gpu"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "transformers",
+      "numpy",
+      "pandas"
+    ],
+    "code_snippet": "def embed_parallel(texts, embed_fn, num_workers=2):\n    # texts: list[str]; embed_fn: (list[str]) -> torch.Tensor [B, dim]\n    import math, torch\n    shards = [texts[i::num_workers] for i in range(num_workers)]\n    outputs = [None] * num_workers\n    # Pseudocode: replace threads with processes / multi-GPU runners in practice\n    for w in range(num_workers):\n        outputs[w] = embed_fn(shards[w])\n    # Reconstruct original order\n    dim = outputs[0].shape[1]\n    embs = torch.empty((len(texts), dim), dtype=outputs[0].dtype)\n    for w, out in enumerate(outputs):\n        embs[w::num_workers] = out\n    return embs\n\ndef budget_and_wrap(text_list, tokenizer, max_tokens, prefix='', suffix=''):\n    pre = len(tokenizer(prefix, add_special_tokens=False)['input_ids'])\n    suf = len(tokenizer(suffix, add_special_tokens=False)['input_ids'])\n    budget = max(1, max_tokens - pre - suf)\n    tok = tokenizer(text_list, truncation=True, max_length=budget,\n                    add_special_tokens=False)\n    clipped = tokenizer.batch_decode(tok['input_ids'])\n    return [prefix + t + suffix for t in clipped]\n\n# Usage: queries_wrapped = budget_and_wrap(queries, tok, 256, prefix=instr, suffix='\\n<response>')\n#        docs_wrapped   = budget_and_wrap(docs, tok, 64)\n#        Q = embed_parallel(queries_wrapped, embed_fn, num_workers=2)\n#        D = embed_parallel(docs_wrapped, embed_fn, num_workers=2)\n#        topk = (Q @ D.T).topk(k=25, dim=1).indices",
+    "usage_example": "topk_indices = (Q @ D.T).topk(k=K, dim=1).indices",
+    "integration_notes": "Fits in the inference stage of embedding-based retrieval pipelines: after text normalization/prompt construction and before similarity scoring and top-K selection. The token budgeting step should happen immediately before tokenization/embedding to ensure the final embedded text matches the intended structure; parallel embedding happens during inference and is followed by post-processing to format ranked outputs.",
+    "strategy_description": "This strategy accelerates large-scale embedding-based retrieval at inference time by computing embeddings in parallel (e.g., across GPUs/processes) and by explicitly budgeting token lengths for each text segment (prefix/query/suffix) to prevent truncation artifacts. It works because throughput is dominated by embedding forward passes and I/O, so parallelization reduces wall-clock time, while careful max-length planning preserves critical query/document information that would otherwise be cut off, improving ranking stability. The result is faster, more reliable similarity scoring (e.g., dot-product or cosine) for top-K retrieval tasks.",
+    "pseudocode": "1. Define an instruction/prompt template that concatenates: optional prefix (instructions/examples) + query text + optional suffix.\n2. Initialize tokenizer for the embedding model.\n3. Set length budgets:\n   a. query_max_tokens (budget for query content)\n   b. doc_max_tokens (budget for document content)\n   c. reserved_tokens_for_prefix_suffix (computed by tokenizing prefix/suffix)\n4. Pre-tokenize prefix and suffix once to measure their token lengths.\n5. For each query:\n   a. Tokenize query content with truncation to (query_max_tokens - reserved_tokens_for_prefix_suffix)\n   b. Decode back to text (or keep token IDs if embedding pipeline accepts IDs)\n   c. Rebuild final query string = prefix + truncated_query + suffix\n6. For each document:\n   a. Tokenize with truncation to doc_max_tokens\n   b. Decode back to text (or keep token IDs)\n7. (Optional) Round chosen max lengths up to a multiple (e.g., 8/16) to reduce padding inefficiency.\n8. Combine all texts to embed (queries + documents).\n9. Parallel embedding computation:\n   a. Split combined texts into N shards (N = number of GPUs/processes)\n   b. Launch N workers, each embeds its shard and saves results to disk (or returns via IPC)\n10. Collect embeddings from all workers; restore original ordering.\n11. Build matrices: Q = [num_queries, dim], D = [num_docs, dim].\n12. Similarity scoring: S = Q @ D^T (or cosine similarity).\n13. For each query, argsort scores descending; take top-K indices.\n14. Output rankings (and optionally apply downstream reranking/post-processing).",
+    "key_parameters": {
+      "query_max_tokens": "Maximum total token budget for query-side text (including any reserved/prompt tokens). Typical 128–512; increase if queries are long and truncation hurts retrieval.",
+      "doc_max_tokens": "Maximum token budget for document-side text. Typical 32–256 depending on document length distribution and latency constraints.",
+      "prefix_text / suffix_text": "Fixed strings added around query (e.g., instruction + response marker). Must be token-counted and subtracted from the query content budget to avoid unexpected truncation.",
+      "length_rounding_multiple": "Round max lengths up to a multiple (commonly 8 or 16) to improve GPU efficiency and reduce padding waste; set 1 to disable.",
+      "num_workers / num_gpus": "Parallelism level for embedding. Set to available GPUs or CPU processes; usually 1–8+ depending on hardware.",
+      "batch_size": "Embedding batch size per worker. Tune to maximize throughput without OOM; common 8–256 depending on model and sequence length.",
+      "pooling_method": "How to obtain a single embedding (e.g., CLS, mean pooling, last token, model-specific). Must match training/inference convention.",
+      "embedding_dtype": "Precision for inference (fp16/bf16/int8). Lower precision increases throughput but can slightly change similarity scores.",
+      "similarity_metric": "Dot-product vs cosine. If cosine, normalize embeddings; dot-product often used if model trained for it."
+    },
+    "when_to_use": "Use for embedding-based retrieval/ranking when (a) you must embed many queries and/or a large document catalog at inference time, (b) you have multi-GPU or multi-process capacity, and (c) prompts or long inputs risk truncation that could remove key semantics. Particularly effective when latency is dominated by embedding forward passes and when stable top-K rankings matter.",
+    "when_not_to_use": "Avoid when the dataset is small (parallel overhead outweighs gains), when inputs are already short (truncation unlikely), when embeddings are precomputed and cached (no runtime embedding bottleneck), or when the embedding model/API does not permit deterministic token budgeting (e.g., opaque hosted APIs). Also less helpful if ranking quality is dominated by a reranker/LLM stage rather than initial retrieval.",
+    "example_impact": "Not reported in the source notebook (no before/after timing or metric deltas were logged for this specific optimization)."
+  },
+  "source": {
+    "notebook_id": "71341107",
+    "notebook_title": "EEDI_11_21_14B",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/anhvth226_eedi-11-21-14b/eedi-11-21-14b.ipynb",
+    "competition": "Eedi - Mining Misconceptions in Mathematics",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:04:10.681857",
+  "version": "3.0"
+}

@@ -1,0 +1,102 @@
+{
+  "id": "92a794e1e15d26dd",
+  "meta_tags": [
+    "confidence_scoring",
+    "no_answer_handling",
+    "logit_margin"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Threshold_Tuning",
+    "path": "NLP/Question_Answering/Noisy_Labels/Threshold_Tuning"
+  },
+  "preview_card": {
+    "method_name": "Null-calibrated span scoring (CLS margin)",
+    "problem_type": "Extractive QA with ambiguous evidence or unanswerable questions where raw start/end logits overpredict spans",
+    "applicability": "Useful when the model produces logits for tokens including a designated null token (often [CLS]) and you need a principled confidence score to compare candidate spans vs predicting no-answer",
+    "risk_warning": "Margin scores can be poorly calibrated across documents/models; requires validation to choose operating points; may under-predict answers if overly conservative",
+    "expected_improvement": "1-4% relative improvement on QA metrics by reducing false positive spans",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.05,
+      "compatible_models": [
+        "bert",
+        "roberta",
+        "deberta",
+        "electra"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Works when a null/CLS token represents 'no answer' and you can compute a comparable null score from the same logits."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "recall"
+      ],
+      "trade_off_description": "May reduce recall if the margin thresholding is too strict.",
+      "expected_improvement": "Often improves precision of predicted spans and overall F1 by filtering weak spans"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing",
+      "validation"
+    ],
+    "quick_tags": [
+      "calibration",
+      "robust",
+      "low_overhead"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy"
+    ],
+    "code_snippet": "import numpy as np\n\ndef best_span_with_null(start_logits, end_logits, valid_mask, null_index=0,\n                        n_best_size=20, max_answer_length=30,\n                        no_answer_threshold=0.0):\n    start_logits = np.asarray(start_logits)\n    end_logits = np.asarray(end_logits)\n    valid_idx = np.where(valid_mask)[0]\n\n    null_score = start_logits[null_index] + end_logits[null_index]\n\n    def topk(logits):\n        idx = valid_idx[np.argsort(logits[valid_idx])[-n_best_size:]]\n        return idx\n\n    starts, ends = topk(start_logits), topk(end_logits)\n\n    best = (float(\"-inf\"), -1, -1)  # (cal_score, s, e)\n    for s in starts:\n        for e in ends:\n            if e < s or (e - s + 1) > max_answer_length:\n                continue\n            cal = (start_logits[s] + end_logits[e]) - null_score\n            if cal > best[0]:\n                best = (cal, int(s), int(e))\n\n    cal_score, s, e = best\n    if cal_score < no_answer_threshold:\n        return {\"has_answer\": False, \"score\": float(cal_score), \"start\": -1, \"end\": -1}\n    return {\"has_answer\": True, \"score\": float(cal_score), \"start\": s, \"end\": e}\n",
+    "usage_example": "pred = best_span_with_null(start_logits, end_logits, valid_mask, no_answer_threshold=thr)",
+    "integration_notes": "Fits in inference/post-processing: run the model to get start/end logits, then compute calibrated span scores by subtracting the null baseline, then apply a tuned threshold to decide empty vs extracted span. Threshold tuning belongs in validation; final application belongs in test-time post-processing.",
+    "strategy_description": "For extractive QA models that output start/end logits over tokens, calibrate candidate span confidence against the model's built-in \"no-answer\" baseline (often the [CLS] token). Compute each span score as (start_logit + end_logit) − (null_start_logit + null_end_logit), which turns raw logits into a relative preference for answering vs abstaining. This improves robustness to noisy labels and varying logit scales across examples, and enables a principled threshold to decide when to return an empty answer.",
+    "pseudocode": "1. Run model inference to obtain start_logits[seq_len], end_logits[seq_len] for each feature/window of an example.\n2. For each feature/window:\n   a. null_score = start_logits[null_index] + end_logits[null_index]  # typically null_index=0\n   b. Select candidate start indices = topK(valid_token_positions(start_logits), K)\n   c. Select candidate end indices   = topK(valid_token_positions(end_logits), K)\n   d. For each (s, e) in cartesian_product(starts, ends):\n        - Skip if e < s\n        - Skip if (e - s + 1) > max_answer_length\n        - span_score_raw = start_logits[s] + end_logits[e]\n        - span_score_cal = span_score_raw - null_score\n        - Keep best span by span_score_cal (tie-break deterministically)\n3. Aggregate across windows/features for the same original example by taking the overall best span_score_cal.\n4. Post-process:\n   a. Map token indices back to original text offsets using a token-to-text mapping.\n   b. If best_span_score_cal < no_answer_threshold: output empty/NULL span.\n   c. Otherwise output the best span.\n5. Validation:\n   a. Tune no_answer_threshold (and possibly K, max_answer_length) on a validation set to optimize the target metric.\n   b. Optionally calibrate threshold per question type or answer-type head, but keep the core span-vs-null subtraction.",
+    "key_parameters": {
+      "null_index": "Token index used as the no-answer baseline (commonly 0 for [CLS]). Keep fixed to the model's convention.",
+      "n_best_size (K)": "How many top start/end positions to consider before forming spans. Typical 10–50; larger increases recall but costs O(K^2).",
+      "max_answer_length": "Maximum token length of extracted spans. Typical 15–50 depending on task; smaller reduces false positives.",
+      "no_answer_threshold": "Minimum calibrated score required to emit an answer. Tune on validation; common search range ~[-5, +10] depending on logit scale.",
+      "valid_token_mask / token_map": "Mask or mapping that excludes non-text tokens (padding, special tokens, non-mappable wordpieces). Must be applied before top-K selection.",
+      "tie_breaker": "Deterministic rule when scores tie (e.g., prefer shorter span, earlier start, or stable insertion index) for reproducibility."
+    },
+    "when_to_use": "Use for extractive QA (or span extraction) where the model can represent \"no answer\" via a dedicated token/pair (e.g., [CLS] start/end) and where many queries may be unanswerable or labels are noisy. Particularly effective when raw logits are poorly calibrated across examples/windows and you need a single global threshold to decide abstention.",
+    "when_not_to_use": "Avoid when the task always has an answer (forced-answer extraction) or when the model does not have a meaningful null/no-answer mechanism. Also less useful if you already have well-calibrated probabilities for answerability from a separate head and do not need span-vs-null relative scoring.",
+    "example_impact": "Not reported in the source notebook (no before/after metric values provided)."
+  },
+  "source": {
+    "notebook_id": "6668448",
+    "notebook_title": "TensorFlow 2.0 - Bert YES/NO Answers",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/mmmarchetti_tensorflow-2-0-bert-yes-no-answers/tensorflow-2-0-bert-yes-no-answers.ipynb",
+    "competition": "TensorFlow 2.0 Question Answering",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels",
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:13:33.134765",
+  "version": "3.0"
+}

@@ -1,0 +1,109 @@
+{
+  "id": "0226f57ba6142163",
+  "meta_tags": [
+    "cooccurrence",
+    "association_rules",
+    "topK"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Ranking",
+    "challenge": "Large_Scale",
+    "solution_family": "Interaction",
+    "path": "Tabular/Ranking/Large_Scale/Interaction"
+  },
+  "preview_card": {
+    "method_name": "Item-item co-occurrence mining (\"customers who did X also did Y\")",
+    "problem_type": "Generating strong candidate recommendations/signals from high-volume interaction logs",
+    "applicability": "Works well when you have user–item interaction events (clicks, purchases, views) and want scalable candidate generation or fallback recommendations, especially with sparse user histories.",
+    "risk_warning": "Popular-item bias can dominate; co-occurrence can reflect exposure rather than preference; can be expensive if computed naively (O(items × users)). Consider filtering to frequent anchors and using time windows or normalization.",
+    "expected_improvement": "1-5% improvement in ranking metrics (e.g., MAP/NDCG) as a candidate generator or feature; larger gains when baseline candidate generation is weak.",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 100000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use interaction logs to compute top-K co-occurring items per anchor item; use as candidate generation and/or as features (co-occurrence count, PMI/lift, conditional probability)."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map",
+        "ndcg"
+      ],
+      "secondary_metrics": [
+        "recall"
+      ],
+      "trade_off_metrics": [
+        "diversity"
+      ],
+      "trade_off_description": "May reduce catalog diversity and personalization if not re-ranked with user signals.",
+      "expected_improvement": "2-10% improvement in Recall@K for candidate generation"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "candidate_generation",
+      "strong_baseline"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas or polars (tabular ops)",
+      "numpy",
+      "scipy.sparse (optional for matrix-based co-occurrence)",
+      "joblib (optional for parallelism)"
+    ],
+    "code_snippet": "from collections import defaultdict\nimport math\n\ndef build_item_neighbors(interactions, user_col, item_col, topk=50, min_pair=2):\n    user_items = defaultdict(set)\n    for u, it in zip(interactions[user_col], interactions[item_col]):\n        user_items[u].add(it)\n\n    item_cnt = defaultdict(int)\n    pair_cnt = defaultdict(int)\n\n    for items in user_items.values():\n        items = list(items)\n        for i in items:\n            item_cnt[i] += 1\n        for a in range(len(items)):\n            for b in range(a + 1, len(items)):\n                i, j = items[a], items[b]\n                pair_cnt[(i, j)] += 1\n\n    neigh = defaultdict(list)\n    for (i, j), c in pair_cnt.items():\n        if c < min_pair:\n            continue\n        # cosine association\n        s = c / math.sqrt(item_cnt[i] * item_cnt[j])\n        neigh[i].append((j, s))\n        neigh[j].append((i, s))\n\n    for i in list(neigh.keys()):\n        neigh[i].sort(key=lambda x: x[1], reverse=True)\n        neigh[i] = neigh[i][:topk]\n    return neigh\n\ndef recommend_from_history(history_items, neighbors, topn=100):\n    scores = defaultdict(float)\n    for it in history_items:\n        for nb, s in neighbors.get(it, []):\n            scores[nb] += s\n    return sorted(scores, key=scores.get, reverse=True)[:topn]\n",
+    "usage_example": "neighbors = build_item_neighbors(interactions=df, user_col='user_id', item_col='item_id'); recs = recommend_from_history(user_history, neighbors, topn=100)",
+    "integration_notes": "Feature engineering: precompute item-to-item neighbor tables and/or pair statistics from training interactions only (time-aware split to avoid leakage). Inference: use recent user history to generate and score candidates; optionally pass candidates to a learned ranker with co-occurrence aggregate features. Post-processing: filter seen items, apply business rules/diversity, and blend with other recommenders.",
+    "strategy_description": "Compute item-to-item co-occurrence statistics from historical user–item interactions and use them as candidate generators and/or ranking features. The core idea is that items frequently appearing together in the same user history (or within the same session/window) provide a strong collaborative signal of complementarity or substitutability. These association features are simple, scalable, and often yield strong lift when combined with popularity and personalization signals in a recommender/ranker.",
+    "pseudocode": "1. Input interactions table with at least (user_id, item_id, timestamp optional)\n2. (Optional) Define a co-occurrence context:\n   a. All-time user history, or\n   b. Session-based, or\n   c. Time-window around an event\n3. Build item-to-item co-occurrence counts:\n   a. For each user (and context), collect unique items interacted\n   b. For each unordered pair (i, j) in that set:\n      - co_count[i, j] += 1\n      - item_count[i] += 1; item_count[j] += 1\n4. Convert counts to association strengths (choose one):\n   a. confidence(i->j) = co_count(i,j) / item_count(i)\n   b. lift(i,j) = co_count(i,j) / (item_count(i) * item_count(j) / N_users)\n   c. PMI(i,j) = log( (co_count(i,j) * N_users) / (item_count(i) * item_count(j)) )\n   d. cosine(i,j) = co_count(i,j) / sqrt(item_count(i)*item_count(j))\n5. Prune and store top-K neighbors per anchor item i by chosen score\n6. Inference / candidate generation:\n   a. For each target user, take their recent (or weighted) interacted items A\n   b. Gather neighbors of each a in A, aggregate scores per candidate item c:\n      - score_c = sum_a w(a)*assoc_score(a, c)\n      - optionally de-duplicate and filter already-seen items\n   c. Keep top-N candidates\n7. Ranking feature engineering (if training a ranker):\n   a. For each (user, candidate_item) pair, compute features such as:\n      - max/mean/sum assoc_score between candidate and user’s history\n      - count of history items that connect to candidate (>= threshold)\n      - recency-weighted association sum\n8. Post-processing:\n   a. Apply diversity/novelty rules if needed\n   b. Blend with other candidate sources (popularity, content-based, model-based)",
+    "key_parameters": {
+      "context_definition": "How co-occurrence is defined (all-time per user, per session, or within a time window). Use sessions/windows when sequences matter; otherwise all-time for simplicity.",
+      "min_item_support": "Minimum interactions/users for an item to be considered (e.g., 20–500). Higher values reduce noise and memory use.",
+      "min_pair_support": "Minimum co-occurrence count to keep a pair (e.g., 2–50). Prevents spurious associations.",
+      "association_metric": "One of {confidence, lift, PMI, cosine}. Confidence works well for 'also-buy'; lift/PMI reduce popularity bias; cosine is a strong default for similarity-like behavior.",
+      "topk_neighbors_per_item": "Number of neighbors stored per anchor item (e.g., 20–200). Larger improves recall but increases memory/latency.",
+      "user_history_length": "How many recent interactions to use at inference (e.g., 3–50). Shorter emphasizes recency; longer increases coverage.",
+      "recency_weighting": "Weights for history items (e.g., exponential decay with half-life 7–30 days or position-based decay). Improves relevance when tastes shift.",
+      "candidate_limit": "How many candidates to output before ranking (e.g., 100–2000). Trade-off between recall and compute.",
+      "dedup_and_filter_seen": "Whether to remove items already interacted with; usually true for next-item recommendation tasks."
+    },
+    "when_to_use": "Use when you have implicit/explicit interaction logs with many users and items, and you need scalable candidate generation or strong, low-complexity ranking features. Especially effective for retail/media where baskets/sessions imply complementary relationships, and when model latency/memory constraints favor precomputed neighbor tables.",
+    "when_not_to_use": "Avoid as the sole method when interactions are extremely sparse (few users, few interactions per user), when cold-start dominates (many new items/users with no history), or when strict sequential dynamics are critical (then prefer sequence models or session graphs). Also be cautious if co-occurrence reflects confounding (e.g., promotions) without debiasing.",
+    "example_impact": "Not reported in the source notebook (exploratory visualization; no offline metric or leaderboard score provided)."
+  },
+  "source": {
+    "notebook_id": "24771889",
+    "notebook_title": "Customers Who Bought This Frequently Buy This!",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/cdeotte_customers-who-bought-this-frequently-buy-this/customers-who-bought-this-frequently-buy-this.ipynb",
+    "competition": "H&M Personalized Fashion Recommendations",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "High_Cardinality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:04:09.083936",
+  "version": "3.0"
+}

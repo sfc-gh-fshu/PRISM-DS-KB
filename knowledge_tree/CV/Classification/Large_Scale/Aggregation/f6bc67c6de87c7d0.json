@@ -1,0 +1,105 @@
+{
+  "id": "f6bc67c6de87c7d0",
+  "meta_tags": [
+    "multi_instance_learning",
+    "pooling",
+    "sampling"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Aggregation",
+    "path": "CV/Classification/Large_Scale/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Fixed-count instance sampling + mean pooling for bag-level prediction",
+    "problem_type": "Bag-level classification where each example contains many sub-instances (e.g., video frames, tiles, slices) and full evaluation is too slow",
+    "applicability": "Works when the target label is stable across sub-instances and a small, representative subset captures most signal; especially useful under strict inference time limits",
+    "risk_warning": "May miss rare/brief cues if sampling is too sparse; mean pooling can dilute strong evidence—consider max/attention pooling when positives are localized; sampling strategy impacts stability",
+    "expected_improvement": "Often 10-50% inference time reduction at similar accuracy; in some settings 1-5% AUC/F1 gain from reduced noise vs using all instances",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.4,
+      "compatible_models": [
+        "cnn",
+        "vit",
+        "resnet",
+        "efficientnet",
+        "3d_cnn"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a fixed number of sub-instances per example to control runtime/memory, then aggregate per-example predictions with a simple reducer (mean/median/max)."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "recall"
+      ],
+      "trade_off_description": "Aggressive sampling can reduce recall on short-lived signals if key instances are skipped.",
+      "expected_improvement": "0-3% AUC/F1 if sampling removes noisy instances; large runtime gains are typical"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "time_budget",
+      "robust"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\n\ndef budgeted_bag_predict(sample_id, instance_iter_fn, model, preprocess_fn,\n                         K=16, batch_size=16, agg='mean', fallback=0.5,\n                         device='cuda'):\n    instances = []\n    for inst in instance_iter_fn(sample_id):\n        instances.append(preprocess_fn(inst))\n        if len(instances) >= K:\n            break\n    if len(instances) == 0:\n        return float(fallback)\n\n    model.eval()\n    preds = []\n    with torch.no_grad():\n        for i in range(0, len(instances), batch_size):\n            x = torch.stack(instances[i:i+batch_size]).to(device)\n            logits = model(x).reshape(-1)\n            probs = torch.sigmoid(logits)\n            preds.append(probs.cpu())\n    p = torch.cat(preds)\n\n    if agg == 'mean':\n        return float(p.mean())\n    if agg == 'max':\n        return float(p.max())\n    if agg == 'median':\n        return float(p.median())\n    return float(p.mean())\n",
+    "usage_example": "y_hat = budgeted_bag_predict(sample_id, instance_iter_fn, model, preprocess_fn, K=16, batch_size=16)",
+    "integration_notes": "Fits in inference and post-processing: after instance extraction/selection and preprocessing, but before writing final predictions. Upstream components provide instance generation (frame/patch extraction) and any filtering; downstream consumes the aggregated bag-level score for ensembling, calibration, or thresholding.",
+    "strategy_description": "Budgeted multi-instance aggregation treats each sample as a bag of many possible instances (e.g., frames, patches, tiles) but only evaluates a fixed number of them per bag to control compute. The model predicts a score per instance and aggregates these scores (commonly by mean) into a single bag-level prediction. This works because many bag-level tasks have redundant evidence across instances, so a small, representative subset can approximate full-bag inference while staying within runtime/memory budgets.",
+    "pseudocode": "1. Define a bag generator that, given a sample_id, can produce candidate instances (e.g., frames/patches).\n2. Choose an instance sampling policy and a compute budget K (fixed number of instances per bag).\n3. For each bag (sample):\n   a. Generate candidate instances or an indexable stream of instances.\n   b. Select up to K instances using the sampling policy:\n      - uniform over time/space, or\n      - stratified (e.g., evenly spaced), or\n      - score-guided (optional: cheap heuristic to pick most informative).\n   c. Preprocess each selected instance (resize/crop, normalize, etc.).\n   d. Run the instance model on the K instances in batches.\n   e. Convert logits to probabilities if needed.\n   f. Aggregate instance predictions into a bag prediction:\n      bag_pred = mean(instance_preds)  (or another reducer).\n   g. If fewer than K valid instances exist, aggregate over available instances; if none, return a safe fallback prior.\n4. Repeat for all bags; write outputs in required format.\n5. (Optional) For throughput: parallelize over bags and/or batch instances; keep K fixed to stabilize memory usage.",
+    "key_parameters": {
+      "K_instances_per_bag": "Compute budget: number of instances sampled per bag. Typical 8–32; increase for higher accuracy, decrease for speed. Keep fixed during inference to avoid variable memory spikes.",
+      "sampling_policy": "How instances are chosen: 'uniform_random', 'evenly_spaced', 'stratified', or 'heuristic_topK'. Evenly spaced is a strong default for temporal data; uniform random can add stochastic robustness.",
+      "aggregation_fn": "Reducer from instance scores to bag score: 'mean' (default), 'median' (robust to outliers), 'max' (when a single positive instance implies bag positive), or 'logit_mean' (average logits then sigmoid).",
+      "instance_batch_size": "How many instances to process per forward pass. Choose the largest that fits memory; common 8–64 depending on model and resolution.",
+      "fallback_prior": "Returned score when no valid instances are available (e.g., 0.5 for binary). Use class prior if known.",
+      "tta": "Test-time augmentation per instance (e.g., flip/crop) and how to combine (mean). Improves stability but multiplies compute.",
+      "num_workers": "Parallelism over bags for I/O-bound pipelines (threads/processes). Tune to saturate CPU/GPU without causing contention.",
+      "preprocessing_resolution": "Instance input size for the model. Larger increases accuracy and compute; keep consistent with training."
+    },
+    "when_to_use": "Use when each label corresponds to a collection of instances (video frames, image tiles, multiple views, audio chunks) and full evaluation of all instances is too slow. Especially effective when evidence is redundant across instances, when runtime is constrained, or when the instance model is strong but the bag length varies widely.",
+    "when_not_to_use": "Avoid when the signal is extremely sparse and may appear in only a few rare instances unless your sampling policy is designed to find them (e.g., max/attention or guided sampling). Also avoid when K is so small that sampling variance dominates, or when bag-level labels depend on temporal order/structure that simple averaging cannot capture.",
+    "example_impact": "Notebook uses an average prediction over 17 instances per bag to balance speed and performance; increasing beyond this was stated to make inference slower without noticeable score improvement (no numeric metric reported)."
+  },
+  "source": {
+    "notebook_id": "7690202",
+    "notebook_title": "Inference Demo",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/humananalog_inference-demo/inference-demo.ipynb",
+    "competition": "Deepfake Detection Challenge",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:58:57.512443",
+  "version": "3.0"
+}

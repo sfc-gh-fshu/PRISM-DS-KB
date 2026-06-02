@@ -1,0 +1,110 @@
+{
+  "id": "53f55450fc768a05",
+  "meta_tags": [
+    "warmup",
+    "cosine_annealing",
+    "early_stopping"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Hyperparameter_Tuning",
+    "solution_family": "Neural_Network",
+    "path": "CV/Image_Classification/Hyperparameter_Tuning/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Warmup-to-cosine LR schedule + AMP + metric checkpointing",
+    "problem_type": "Unstable fine-tuning (especially with pretrained models), sensitivity to learning rate, and limited compute budget requiring efficient training",
+    "applicability": "Works well for fine-tuning deep networks where early epochs are sensitive; cosine annealing improves late-epoch convergence; AMP enables larger images/models within memory constraints; checkpointing on the target metric reduces overfitting risk.",
+    "risk_warning": "Warmup length and peak LR are task-dependent; AMP can hide numerical issues (watch for loss spikes/NaNs); early stopping can under-train if validation is noisy or folds are small.",
+    "expected_improvement": "0-3% AUC improvement plus faster convergence (often 20-50% throughput gain with AMP)",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.0,
+      "compatible_models": [
+        "pytorch_models",
+        "cnn",
+        "vit"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use LR warmup for the first ~1-3 epochs to reach the base LR, then cosine anneal to a small eta_min; train with AMP for speed/memory; save best checkpoints by primary metric and stop if no improvement for N epochs."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc"
+      ],
+      "secondary_metrics": [
+        "logloss"
+      ],
+      "trade_off_metrics": [
+        "compute_cost"
+      ],
+      "trade_off_description": "Adds scheduler/AMP complexity; improper tuning can reduce performance versus a fixed LR baseline.",
+      "expected_improvement": "More stable training and modest AUC gains (0.002-0.02 absolute), plus faster iteration cycles"
+    },
+    "code_stages": [
+      "training_loop",
+      "validation"
+    ],
+    "quick_tags": [
+      "amp",
+      "lr_schedule",
+      "efficient_training"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "timm (or torchvision for models)",
+      "numpy",
+      "scikit-learn (for metrics, optional)",
+      "warmup_scheduler (or a custom warmup implementation)"
+    ],
+    "code_snippet": "import torch\nfrom torch.cuda.amp import autocast, GradScaler\n\ndef fit(model, train_loader, valid_loader, criterion, optimizer, scheduler, metric_fn,\n        max_epochs=20, use_amp=True, early_stop_patience=5, device='cuda'):\n    scaler = GradScaler(enabled=use_amp)\n    best_metric, best_loss, bad = float('-inf'), float('inf'), 0\n\n    for epoch in range(1, max_epochs + 1):\n        scheduler.step(epoch - 1)\n        model.train()\n        for X, y in train_loader:\n            X, y = X.to(device), y.to(device)\n            optimizer.zero_grad(set_to_none=True)\n            with autocast(enabled=use_amp):\n                logits = model(X)\n                loss = criterion(logits, y)\n            scaler.scale(loss).backward()\n            scaler.step(optimizer)\n            scaler.update()\n\n        model.eval(); val_loss = 0.0; preds = []; targets = []\n        with torch.no_grad():\n            for X, y in valid_loader:\n                X, y = X.to(device), y.to(device)\n                logits = model(X)\n                val_loss += criterion(logits, y).item()\n                preds.append(logits); targets.append(y)\n        val_loss /= max(1, len(valid_loader))\n        metric = metric_fn(torch.cat(targets), torch.cat(preds))\n\n        if metric > best_metric:\n            best_metric, bad = metric, 0\n            torch.save(model.state_dict(), 'best_metric.pth')\n        else:\n            bad += 1\n        if val_loss < best_loss:\n            best_loss = val_loss\n            torch.save(model.state_dict(), 'best_loss.pth')\n        if bad >= early_stop_patience:\n            break\n\n    torch.save(model.state_dict(), 'final.pth')\n    return best_metric",
+    "usage_example": "best = fit(model, train_loader, valid_loader, loss_fn, optimizer, lr_scheduler, metric_fn, max_epochs=E, use_amp=True, early_stop_patience=P)",
+    "integration_notes": "Apply after defining the model, loss, and dataloaders. Warmup+cosine belongs in the training_loop via a scheduler stepped each epoch (or per step if implemented that way). Metric-based checkpointing and early stopping belong in validation stage after computing predictions on the validation split; save checkpoints before moving to the next epoch.",
+    "strategy_description": "Stabilize and speed up deep neural network training by combining (1) a short learning-rate warmup phase to avoid early-step divergence, followed by (2) cosine annealing to smoothly decay the learning rate for better convergence. Use mixed-precision (AMP) to reduce memory usage and often increase throughput while keeping numerical stability via gradient scaling. Track a validation metric each epoch to save the best checkpoint and apply early stopping when the metric stops improving to prevent overfitting and wasted compute.",
+    "pseudocode": "1. Set seeds and deterministic/benchmark flags as needed\n2. Build model, loss, optimizer with a small starting LR (base_lr / warmup_factor)\n3. Create LR schedulers:\n   a. warmup_scheduler for warmup_epochs that increases LR to base_lr\n   b. cosine_scheduler for the remaining epochs that decays LR to min_lr\n   c. combine warmup -> cosine (warmup hands off to cosine)\n4. Initialize AMP scaler if use_amp\n5. Initialize tracking variables:\n   best_metric = -inf, best_loss = +inf, patience_counter = 0\n6. For epoch in 1..max_epochs:\n   a. scheduler.step(epoch)\n   b. TRAIN LOOP:\n      - model.train()\n      - for (X_batch, y_batch) in train_loader:\n          * optimizer.zero_grad()\n          * if use_amp: autocast forward -> loss; scaler.scale(loss).backward(); scaler.step(optimizer); scaler.update()\n          * else: forward -> loss; loss.backward(); optimizer.step()\n   c. VALIDATION LOOP:\n      - model.eval(); disable grad\n      - collect predictions and compute val_loss\n      - compute metric from (y_val, y_pred) (e.g., AUC/accuracy/F1 depending on task)\n   d. Checkpointing:\n      - if metric improved: save 'best_metric' checkpoint; best_metric = metric; patience_counter = 0\n      - if val_loss improved: save 'best_loss' checkpoint; best_loss = val_loss\n   e. Early stopping:\n      - if metric not improved: patience_counter += 1\n      - if patience_counter >= early_stop_patience: break\n7. Optionally save final checkpoint at end of training",
+    "key_parameters": {
+      "base_lr": "Target learning rate after warmup; tune on log scale (e.g., 1e-5 to 1e-3 for Adam/AdamW; 1e-3 to 1e-1 for SGD depending on batch size).",
+      "warmup_epochs": "Number of warmup epochs before main schedule; typical 0.5–5 epochs (often 1–2).",
+      "warmup_factor (multiplier)": "How much LR increases during warmup relative to initial LR; common 5–20. Initial LR is often base_lr / warmup_factor.",
+      "min_lr (eta_min)": "Minimum LR at the end of cosine annealing; typical 1e-7 to 1e-5 for Adam/AdamW, or ~1e-6 to 1e-4 depending on scale.",
+      "max_epochs": "Total training epochs; choose based on dataset size/overfitting risk; ensure cosine schedule spans this duration.",
+      "optimizer": "AdamW/Adam/SGD; AdamW is common for vision transformers/CNNs; SGD+momentum can work well for CNNs with higher LR.",
+      "use_amp": "Enable automatic mixed precision; usually true on modern GPUs to save memory and increase speed.",
+      "grad_scaler_settings": "AMP gradient scaling controls numerical stability; default scaler settings usually sufficient.",
+      "early_stop_patience": "Epochs to wait for metric improvement before stopping; common 3–10 depending on noise in validation metric.",
+      "monitor_metric": "Primary validation metric to optimize (e.g., AUC for ranking problems, F1 for imbalance); choose one aligned with objective."
+    },
+    "when_to_use": "Use for deep learning training (especially CNN/ViT image classification) when you see unstable early training, want faster convergence, or need to fit larger batches/models into GPU memory. Particularly helpful with large models, high input resolution, noisy gradients, or when validation performance peaks early and then degrades (overfitting).",
+    "when_not_to_use": "Avoid cosine schedules if you require step-based LR drops for specific regimes or are doing very short training where warmup+cosine provides little benefit. Avoid AMP if your model contains numerically sensitive operations that are not AMP-safe (rare in standard classification) or if you are constrained to CPU-only training.",
+    "example_impact": "Reported leaderboard performance around LB 0.965 with multi-fold training; single-fold CV reported around ~0.955 (metric: macro AUC)."
+  },
+  "source": {
+    "notebook_id": "14022433",
+    "notebook_title": "Single Fold Training of Resnet200d [LB0.965]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/underwearfitting_single-fold-training-of-resnet200d-lb0-965/single-fold-training-of-resnet200d-lb0-965.ipynb",
+    "competition": "RANZCR CLiP - Catheter and Line Position Challenge",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Hyperparameter_Tuning",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:10:32.416216",
+  "version": "3.0"
+}

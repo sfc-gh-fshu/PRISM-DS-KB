@@ -1,0 +1,107 @@
+{
+  "id": "68ee67b08a18b84d",
+  "meta_tags": [
+    "token_budgeting",
+    "fallback_prompting",
+    "timeout_avoidance"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "NLP/Question_Answering/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Deadline-driven inference scheduling (dynamic budgets + fallbacks)",
+    "problem_type": "Maximizing accuracy under strict per-request timeouts and overall runtime caps",
+    "applicability": "Works well in online evaluation/streaming test settings where each query has a maximum response time and you can trade off: number of samples, max tokens, and whether to trigger secondary prompts only when needed",
+    "risk_warning": "Overly conservative budgets can reduce accuracy; overly aggressive budgets risk timeouts; fallbacks can create inconsistent output formats if not standardized",
+    "expected_improvement": "Large reduction in timeout failures (often the difference between valid vs invalid submissions) and 1-5% accuracy gain from better allocation of compute to hard cases",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.0,
+      "compatible_models": [
+        "vllm",
+        "transformers"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when evaluation enforces time limits and you can adapt generation length/sampling per query based on remaining budget and observed failure modes."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "May reduce per-question reasoning depth on late-stage queries to ensure deadlines are met.",
+      "expected_improvement": "Fewer timeouts and better use of compute budget across queries"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "deadline_aware",
+      "reliable",
+      "production_ready"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "time",
+      "numpy",
+      "torch",
+      "a text generation framework (e.g., vLLM / Transformers)"
+    ],
+    "code_snippet": "def time_aware_infer(query, llm, tokenizer, *, deadline_ts, max_ctx, n=8):\n    now = time.time()\n    if now > deadline_ts:\n        return None\n\n    remaining = deadline_ts - now\n    token_reserve = int(max_ctx * (0.5 if remaining < 60 else 0.25))\n\n    prompts = [build_prompt(query, variant=i) for i in range(n)]\n    budgets = [max(1, max_ctx - len(tokenizer.encode(p)) - token_reserve) for p in prompts]\n\n    outs = llm.generate(prompts, max_new_tokens=budgets, stop=STOP_SEQS, temperature=0.6)\n    cands = [extract_answer(o.text) for o in outs]\n\n    ans, conf = vote_and_confidence(cands)\n    if conf >= 0.7 or time.time() > deadline_ts - 10:\n        return ans\n\n    # Fallback: force short finalization\n    fallback_prompts = [p + \"\\nFinal answer: \" for p in prompts]\n    outs2 = llm.generate(fallback_prompts, max_new_tokens=64, stop=STOP_SEQS, temperature=0.3)\n    cands2 = [extract_answer(o.text) for o in outs2]\n\n    ans2, _ = vote_and_confidence(cands2)\n    return ans2",
+    "usage_example": "answer = time_aware_infer(user_query, llm, tokenizer, deadline_ts=time.time()+30, max_ctx=8192, n=8)",
+    "integration_notes": "Integrates in the inference stage (generation) with a small post-processing step for parsing/validation and voting. Place after prompt construction and before final output formatting; optionally log token/time stats to tune budgets and fallback thresholds.",
+    "strategy_description": "Time-aware inference control enforces strict latency deadlines by dynamically allocating generation budget per request, stopping early when confidence is sufficient, and escalating to progressively stronger fallback prompts only if needed. It works by trading off compute vs. answer quality: most inputs are solved within a modest token/time budget, while hard cases get additional attempts only when remaining time allows. The approach also stabilizes throughput by reserving tokens for downstream stages and preventing long generations from exhausting the context window or wall-clock budget.",
+    "pseudocode": "1. Initialize global_start_time and global_deadline (wall-clock).\n2. Precompute a schedule of intermediate_deadlines (e.g., descending list) to gradually tighten budgets as time elapses.\n3. For each incoming query:\n   a. If current_time > global_deadline: return a safe default / abstain.\n   b. Determine remaining_time and set token_reserve based on remaining_time (larger reserve when closer to deadline).\n   c. Create N diverse prompts (different seeds/system prefixes/decoding params) for parallel generation.\n   d. Stage 1 (main solve):\n      - For each prompt i:\n        max_new_tokens_i = max_context - tokens(prompt_i) - token_reserve\n      - Generate in batch with stop conditions.\n      - Extract candidate answers from outputs.\n      - If consensus/confidence passes threshold OR remaining_time is low: return best answer.\n   e. Stage 2 (fallback / forced finalization), only if time remains and confidence is low:\n      - Convert partial outputs into a shorter \"final answer now\" prompt.\n      - Allocate a small max_new_tokens (tight budget) and generate in batch.\n      - Re-extract answers; select by majority/weighted vote.\n   f. Post-process:\n      - If still no valid answer: return safe default / abstain.\n   g. Update/consume one intermediate_deadline (optional) to tighten budgets for subsequent requests.\n4. Log timing, token usage, and stage outcomes for debugging and future tuning.",
+    "key_parameters": {
+      "global_deadline_seconds": "Hard wall-clock budget for the whole run/session. Set to platform limit minus safety margin (e.g., 5–15 minutes).",
+      "per_request_deadline_seconds": "If applicable, maximum time allowed per request. Use to cap per-item compute and decide early exits (e.g., 30–120 seconds).",
+      "intermediate_deadline_schedule": "A list of time checkpoints used to tighten budgets over time (e.g., 20–200 steps). More steps = smoother adaptation; fewer = simpler.",
+      "max_context_tokens": "Model context length. Must be enforced to avoid runtime errors; typical 4k–32k depending on model.",
+      "token_reserve": "Tokens reserved for fallback/formatting/forced completion. Increase as remaining_time decreases (e.g., 10–60% of context).",
+      "num_parallel_attempts (N)": "Number of diverse generations to run in parallel for voting. Common: 4–32 depending on GPU/throughput.",
+      "decoding_temperature": "Controls diversity; moderate values often help voting (e.g., 0.3–0.8).",
+      "stop_sequences": "Sequences to stop generation early (e.g., end-of-thought markers, answer delimiters). Reduces wasted tokens and tail latency.",
+      "early_exit_confidence_rule": "Heuristic to stop after Stage 1 (e.g., majority agreement, valid parse rate, or score threshold).",
+      "fallback_prompt_style": "Short, direct instruction to finalize output from partial reasoning (e.g., 'Final answer: ...').",
+      "vote_aggregation": "How to select final answer (majority vote, weighted vote by validity/format, tie-break by shortest/most frequent).",
+      "safe_default_or_abstain_policy": "What to do when no valid answer is produced (return sentinel, abstain, or minimal-risk default)."
+    },
+    "when_to_use": "Use when inference must meet strict wall-clock limits (online serving, competition gateways, batch scoring with deadlines) and model outputs can be validated/parsed to enable early exits. Especially effective for long-form generation tasks (QA, math/logic, code) where some queries are easy and others require deeper reasoning, and where parallel sampling plus voting improves reliability under bounded compute.",
+    "when_not_to_use": "Avoid when you have no hard latency constraints, or when outputs cannot be reliably validated/parsed (making early exits and voting unreliable). Also less helpful for deterministic short-generation tasks where nearly all inputs already complete quickly, or when compute is so constrained that parallel attempts reduce throughput more than they help quality.",
+    "example_impact": "Not reported in the source notebook (no quantitative metric deltas provided)."
+  },
+  "source": {
+    "notebook_id": "76282423",
+    "notebook_title": "thought-engineering-r1-distill-qwen-7b-awq",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/huikang_thought-engineering-r1-distill-qwen-7b-awq/thought-engineering-r1-distill-qwen-7b-awq.ipynb",
+    "competition": "AI Mathematical Olympiad - Progress Prize 2",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:00:21.406658",
+  "version": "3.0"
+}

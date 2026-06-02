@@ -1,0 +1,103 @@
+{
+  "id": "e5120e72478bd885",
+  "meta_tags": [
+    "slice_metrics",
+    "worst_case_optimization",
+    "bias_evaluation"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Other",
+    "path": "NLP/Text_Classification/Noisy_Labels/Other"
+  },
+  "preview_card": {
+    "method_name": "Slice-based evaluation + worst-case aggregation (power mean)",
+    "problem_type": "Models that perform well overall but fail on important subpopulations (fairness/robustness gaps)",
+    "applicability": "Use when you have (or can derive) subgroup indicators (demographics, domains, sources, languages, customer segments) and you need robust performance across slices, not just a single global metric",
+    "risk_warning": "Small subgroups lead to high-variance AUC estimates; optimizing for worst-slice can reduce overall accuracy; requires careful definition of slices to avoid leakage or spurious groupings",
+    "expected_improvement": "Can reduce worst-slice metric failures by 10-30% relative (often with small overall-metric changes, e.g., 0-2% AUC)",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm",
+        "keras",
+        "pytorch"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Compute per-slice metrics (e.g., subgroup AUC and cross-slice AUC variants) and aggregate using a power mean with negative power to emphasize the worst-performing slices."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "overall_auc"
+      ],
+      "trade_off_description": "May slightly reduce overall AUC if the model is tuned to prioritize minority slices.",
+      "expected_improvement": "5-20% improvement in worst-slice AUC/robustness metrics"
+    },
+    "code_stages": [
+      "validation",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "robustness",
+      "fairness",
+      "diagnostics"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.metrics import roc_auc_score\n\n\ndef safe_auc(y_true, y_score):\n    y_true = np.asarray(y_true)\n    if len(np.unique(y_true)) < 2:\n        return np.nan\n    return roc_auc_score(y_true, y_score)\n\n\ndef power_mean(values, p):\n    v = np.asarray([x for x in values if not np.isnan(x)])\n    return np.nan if len(v) == 0 else (np.mean(v ** p) ** (1.0 / p))\n\n\ndef slice_auc_metrics(df, y_col, pred_col, slice_cols, p=-5, w_overall=0.25):\n    overall = safe_auc(df[y_col], df[pred_col])\n    sub, bpsn, bnsp = [], [], []\n    for s in slice_cols:\n        m = df[s].astype(bool).values\n        y = df[y_col].values\n        pr = df[pred_col].values\n        sub.append(safe_auc(y[m], pr[m]))\n        bpsn_mask = (m & (y == 0)) | ((~m) & (y == 1))\n        bnsp_mask = (m & (y == 1)) | ((~m) & (y == 0))\n        bpsn.append(safe_auc(y[bpsn_mask], pr[bpsn_mask]))\n        bnsp.append(safe_auc(y[bnsp_mask], pr[bnsp_mask]))\n    bias = np.nanmean([power_mean(sub, p), power_mean(bpsn, p), power_mean(bnsp, p)])\n    final = w_overall * overall + (1 - w_overall) * bias\n    return {\"overall_auc\": overall, \"bias_score\": bias, \"final_score\": final}\n",
+    "usage_example": "scores = slice_auc_metrics(df_valid, y_col='y', pred_col='p', slice_cols=slice_cols, p=-5, w_overall=0.25)",
+    "integration_notes": "Fits in the validation and post-processing stages: after you generate out-of-fold or validation predictions, compute slice metrics and the power-mean final score for model selection and robustness auditing. Use the final score to compare models, tune thresholds/calibration, choose ensembling weights, or drive mitigation steps (reweighting, data augmentation, or loss modifications) before re-training.",
+    "strategy_description": "Evaluate a classifier’s robustness across important population slices (e.g., demographics, segments, cohorts) by computing slice-based AUC metrics that capture both within-slice performance and slice-vs-background ranking errors. Summarize these slice metrics with a worst-case–oriented aggregator (power mean with negative exponent) so that poorly performing slices strongly reduce the final score. This works because it turns fairness/robustness into an explicit optimization target, preventing high overall AUC from hiding severe failures on minority or sensitive subgroups.",
+    "pseudocode": "1. Choose slice indicators S = {s1, s2, ..., sk} where each si flags membership in a subgroup/segment.\n2. Train your model as usual on training data.\n3. On a held-out validation set, produce prediction scores p for each example.\n4. For each slice si in S:\n   a. Subgroup AUC: compute AUC using only examples where si == True.\n   b. BPSN AUC (background positive, subgroup negative):\n      - Take examples where (si==True AND y==0) UNION (si==False AND y==1)\n      - Compute AUC on this combined set.\n   c. BNSP AUC (background negative, subgroup positive):\n      - Take examples where (si==True AND y==1) UNION (si==False AND y==0)\n      - Compute AUC on this combined set.\n   d. Store all three metrics; if AUC is undefined (all same label), store NaN.\n5. Compute overall AUC on the full validation set.\n6. Aggregate slice robustness using a power mean with exponent p < 0 (worst-case emphasis):\n   a. For each metric type (Subgroup, BPSN, BNSP):\n      - Compute power_mean(metric_values_over_slices, p), ignoring NaNs.\n   b. Bias_score = average( power_mean_subgroup, power_mean_bpsn, power_mean_bnsp ).\n7. Final_score = w_overall * overall_auc + (1 - w_overall) * bias_score.\n8. Use Final_score for model selection, threshold tuning, calibration, ensembling, or training-time objectives (if feasible).\n9. Inspect lowest-scoring slices and iterate: collect more data, reweight, augment, adjust loss, or change model architecture.",
+    "key_parameters": {
+      "slice_definitions": "Which segments to evaluate (binary indicators or rules). Should reflect real deployment risk; 5–50 slices is common. Ensure each slice has enough positives/negatives to compute AUC reliably.",
+      "metrics": "Use at least: subgroup AUC (within-slice ranking), BPSN AUC (false positives harming slice), BNSP AUC (false negatives harming slice). You can add more slice metrics if aligned with the risk.",
+      "power_mean_exponent_p": "Negative values emphasize worst slices; typical range [-10, -1]. More negative = harsher penalty (closer to min). Start around -5.",
+      "overall_weight_w_overall": "Trade-off between global performance and robustness; typical range [0.1, 0.5]. Higher values prioritize overall AUC more.",
+      "nan_handling": "How to handle undefined AUC per slice (e.g., drop NaNs, or impute 0.5). Dropping is common but can hide rare-slice failures; consider minimum sample constraints.",
+      "min_slice_size": "Optional guardrail to report/aggregate only slices with at least N samples and at least one positive and one negative; choose based on dataset size (e.g., N=100+ for stable AUC)."
+    },
+    "when_to_use": "When classification must be robust across identifiable subpopulations or segments (fairness, safety, compliance, or reliability). Particularly useful with imbalanced data, heterogeneous error costs, or when you suspect that high overall AUC may mask severe subgroup failures. Works well when you can define meaningful slice indicators and have enough validation data per slice.",
+    "when_not_to_use": "Avoid when slices cannot be defined or measured, when validation slices are too small to yield stable AUC, or when ranking metrics (AUC) are misaligned with the business objective (e.g., you need calibrated probabilities, precision@k, or cost-sensitive thresholds). Also avoid using sensitive attributes improperly if policy/legal constraints forbid their use in evaluation.",
+    "example_impact": "Not reported in the notebook (no baseline vs improved metric comparison; only a single model’s overall and bias-aware score is computed)."
+  },
+  "source": {
+    "notebook_id": "3413278",
+    "notebook_title": "Benchmark Kernel",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/dborkan_benchmark-kernel/benchmark-kernel.ipynb",
+    "competition": "Jigsaw Unintended Bias in Toxicity Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Imbalanced_Data",
+    "Noisy_Labels"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:01:40.441581",
+  "version": "3.0"
+}

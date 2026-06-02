@@ -1,0 +1,110 @@
+{
+  "id": "cb8573c122549d6e",
+  "meta_tags": [
+    "caching",
+    "lazy_loading",
+    "experiment_velocity"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Object_Detection",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Object_Detection/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Metadata caching + lazy image loading",
+    "problem_type": "Slow data preparation and repeated parsing of annotations hinder experimentation and hyperparameter search",
+    "applicability": "Any CV pipeline where building dataset indices/records is expensive (parsing large CSV/JSON, resizing metadata, per-image annotation joins) but images can be loaded on demand in the dataloader",
+    "risk_warning": "Cache invalidation is easy to get wrong (changes in transforms/labels may not reflect); caching must be versioned by key config knobs; caches can be non-portable across machines/paths",
+    "expected_improvement": "2-10x faster experiment iteration for repeated runs (wall-clock, not metric score)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.7,
+      "compatible_models": [
+        "detectron2",
+        "mmdetection",
+        "torchvision"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when dataset indexing is a bottleneck and you run many experiments; store only lightweight dicts/indices and keep image arrays out of RAM."
+    },
+    "metric_impact": {
+      "primary_metrics": [],
+      "secondary_metrics": [
+        "iteration_speed"
+      ],
+      "trade_off_metrics": [
+        "reproducibility"
+      ],
+      "trade_off_description": "If not versioned well, stale caches can create hard-to-debug data leakage or label mismatch.",
+      "expected_improvement": "Enables more hyperparameter/augmentation trials within the same compute budget, indirectly improving final score"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "hyperparameter_tuning"
+    ],
+    "quick_tags": [
+      "fast_iteration",
+      "reproducible_if_versioned",
+      "memory_efficient"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "python>=3.8",
+      "numpy",
+      "pandas",
+      "tqdm",
+      "pickle (stdlib) or pyarrow/parquet (optional)",
+      "a decoding library appropriate to the modality (e.g., opencv-python or Pillow)",
+      "torch (if using PyTorch-style datasets)",
+      "framework-specific dataset API (optional, e.g., detectron2/torchvision/mmengine)"
+    ],
+    "code_snippet": "from pathlib import Path\nimport pickle\n\n\ndef load_or_build_metadata(build_fn, cache_path: Path, use_cache: bool = True):\n    cache_path.parent.mkdir(parents=True, exist_ok=True)\n    if use_cache and cache_path.exists():\n        with cache_path.open('rb') as f:\n            return pickle.load(f)\n    records = build_fn()  # returns list[dict] with file_path, size, annotations\n    with cache_path.open('wb') as f:\n        pickle.dump(records, f, protocol=pickle.HIGHEST_PROTOCOL)\n    return records\n\n\ndef lazy_map(record, decode_fn, transform_fn=None, target_fn=None):\n    x = decode_fn(record['file_path'])\n    if transform_fn:\n        x, record = transform_fn(x, record)\n    y = target_fn(record) if target_fn else record.get('annotations')\n    return x, y\n",
+    "usage_example": "records = load_or_build_metadata(build_fn, Path('./cache/metadata.pkl'), use_cache=True)",
+    "integration_notes": "Fits at data_loading/data_preprocessing: build and cache metadata right after reading raw annotation sources and before constructing Dataset/DataLoader objects. During hyperparameter_tuning, reuse the same cached metadata and cached split indices while varying model, augmentations, and optimizer settings; keep heavy decoding and tensor creation inside the per-sample mapping function executed by DataLoader workers.",
+    "strategy_description": "Precompute and cache only lightweight dataset metadata (e.g., file paths, image sizes, labels/boxes, split indices) to a local artifact so repeated experiments avoid expensive parsing and bookkeeping. Keep heavy data (images, tensors, decoded audio, etc.) lazy-loaded inside the data pipeline (e.g., Dataset/Mapper/DataLoader) so memory stays low and iterations are fast. This works because most experimentation cycles repeatedly rebuild dataset indices and annotations, while the heavy bytes are only needed per-batch.",
+    "pseudocode": "1. Define a function build_metadata_records(raw_annotations, data_root):\n   a. For each sample_id in raw index:\n      - record.file_path = resolve path from sample_id\n      - record.sample_id = sample_id\n      - record.height,width = read from metadata file or a single probe decode (optional)\n      - record.annotations = list of lightweight label objects (boxes/classes/segments as arrays/lists)\n   b. Return records (list of dicts)\n\n2. Define cache_key = hash(config that affects records: data_root, split_mode, debug_size, label_schema, resize_policy)\n3. If use_cache and cache_file(cache_key) exists:\n     records = load(cache_file)\n   Else:\n     records = build_metadata_records(...)\n     save(records, cache_file)\n\n4. If split indices are needed:\n   a. Compute indices once (seeded) and cache them too\n   b. Subset records = [records[i] for i in indices]\n\n5. Define lazy loader/mapper:\n   a. Input: one record\n   b. Load heavy bytes on demand (e.g., decode image from record.file_path)\n   c. Apply transforms/augmentations\n   d. Convert to tensors and attach targets derived from record.annotations\n   e. Return training sample\n\n6. Train/tune:\n   - Reuse cached records across runs; vary model/augmentation/hyperparameters without rebuilding metadata\n   - Only heavy decoding happens per batch via DataLoader workers",
+    "key_parameters": {
+      "use_cache": "Enable/disable reading/writing cached metadata. Use True for iteration speed; False when changing raw data sources. Values: {True, False}.",
+      "cache_dir": "Where to store metadata artifacts. Use a fast local disk if possible. Typical: './cache' or an experiment output directory.",
+      "cache_format": "Serialization choice for metadata (pickle/json/parquet/msgpack). Pickle is simplest; parquet/json are more portable. Recommended: pickle/parquet.",
+      "cache_key_fields": "Which config elements determine cache validity (e.g., data_root, annotation_version, label_map, resize policy, debug subset size). Must include anything that changes metadata.",
+      "debug_subset_size": "Optional cap for fast debugging; include in cache key to avoid mixing debug/full caches. Typical: 100–1000.",
+      "lazy_decode_backend": "How heavy data is loaded (opencv/PIL/torchaudio/nibabel/etc.). Choose the fastest stable backend for your modality.",
+      "num_workers": "DataLoader parallelism; interacts with lazy loading. Typical range: 2–16 depending on CPU/IO.",
+      "prefetch_factor/persistent_workers": "DataLoader knobs to amortize decode cost; set persistent_workers=True for long training loops."
+    },
+    "when_to_use": "Effective when (1) dataset construction involves expensive parsing/joining/format conversion, (2) the heavy payloads are large (images, volumetric scans, long audio, large tensors), (3) you run many experiments/hyperparameter sweeps, or (4) you need frequent restarts (e.g., notebook sessions) and want reproducible splits. Particularly helpful in computer vision detection/segmentation where annotation processing is nontrivial and images are large.",
+    "when_not_to_use": "Avoid or deprioritize when the dataset is tiny, metadata creation is trivial, or the underlying raw data/annotations change frequently (making caches stale). Also be cautious in distributed environments where each worker/node has different local storage; you may need a shared cache or per-rank cache management. Do not cache heavy decoded tensors unless you have abundant RAM/disk and strong evidence it helps.",
+    "example_impact": "Not quantified in the notebook; the cache is used to avoid rebuilding dataset dictionaries and to keep images lazy-loaded, improving iteration speed and enabling faster experimentation."
+  },
+  "source": {
+    "notebook_id": "14153829",
+    "notebook_title": "📸VinBigData detectron2 train",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/corochann_vinbigdata-detectron2-train/vinbigdata-detectron2-train.ipynb",
+    "competition": "VinBigData Chest X-ray Abnormalities Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Hyperparameter_Tuning"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:00:50.382504",
+  "version": "3.0"
+}

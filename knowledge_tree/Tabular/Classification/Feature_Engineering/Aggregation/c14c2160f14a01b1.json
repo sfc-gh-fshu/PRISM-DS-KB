@@ -1,0 +1,103 @@
+{
+  "id": "c14c2160f14a01b1",
+  "meta_tags": [
+    "groupby_aggregations",
+    "uid_construction",
+    "behavioral_features"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Aggregation",
+    "path": "Tabular/Classification/Feature_Engineering/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Entity (UID) aggregation features",
+    "problem_type": "Tabular classification where multiple rows belong to the same underlying entity (customer/device/account) and row-level features are noisy",
+    "applicability": "Works well when you can construct an entity key (even imperfect) from available columns, and the label/behavior is partially consistent within entity across events; especially useful in transactional/event logs",
+    "risk_warning": "Leakage risk if the aggregation uses information unavailable at prediction time (e.g., aggregating over future events or mixing train labels into features); can also overfit if entity IDs are too unique or if entities differ between train/test",
+    "expected_improvement": "0.5-2.0% AUC improvement",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 50000,
+      "max_features": null,
+      "min_features": 20,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Create group statistics (mean/std/nunique/frequency) of core features within an entity key built from stable identifiers; use the aggregated features and exclude the raw entity key to reduce overfitting."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May reduce precision if the entity key merges multiple real entities or if aggregates blur rare-but-important signals.",
+      "expected_improvement": "Often improves ranking/AUC by 0.005-0.02 and stabilizes predictions for repeated entities"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "scalable",
+      "entity_level"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef add_entity_aggregates(X_train, X_test, entity_components, num_cols, cat_cols=None,\n                          aggs=(\"mean\",\"std\"), fill_value=-1, use_combined=True):\n    X_train = X_train.copy(); X_test = X_test.copy()\n    def make_id(df):\n        parts = [df[c].astype(str) for c in entity_components]\n        return pd.util.hash_pandas_object(pd.concat(parts, axis=1), index=False).astype(\"uint64\")\n\n    X_train[\"_entity_id\"] = make_id(X_train)\n    X_test[\"_entity_id\"]  = make_id(X_test)\n\n    base = pd.concat([X_train[[\"_entity_id\"] + num_cols], X_test[[\"_entity_id\"] + num_cols]]) if use_combined else X_train[[\"_entity_id\"] + num_cols]\n\n    for col in num_cols:\n        stats = base.groupby(\"_entity_id\")[col].agg(list(aggs))\n        for a in aggs:\n            new_col = f\"{col}__ent_{a}\"\n            mp = stats[a].to_dict()\n            X_train[new_col] = X_train[\"_entity_id\"].map(mp).fillna(fill_value).astype(\"float32\")\n            X_test[new_col]  = X_test[\"_entity_id\"].map(mp).fillna(fill_value).astype(\"float32\")\n\n    if cat_cols:\n        base2 = pd.concat([X_train[[\"_entity_id\"] + cat_cols], X_test[[\"_entity_id\"] + cat_cols]]) if use_combined else X_train[[\"_entity_id\"] + cat_cols]\n        for col in cat_cols:\n            nunq = base2.groupby(\"_entity_id\")[col].nunique().to_dict()\n            new_col = f\"{col}__ent_nunique\"\n            X_train[new_col] = X_train[\"_entity_id\"].map(nunq).fillna(fill_value).astype(\"float32\")\n            X_test[new_col]  = X_test[\"_entity_id\"].map(nunq).fillna(fill_value).astype(\"float32\")\n\n    X_train.drop(columns=[\"_entity_id\"], inplace=True)\n    X_test.drop(columns=[\"_entity_id\"], inplace=True)\n    return X_train, X_test\n",
+    "usage_example": "X_train_fe, X_test_fe = add_entity_aggregates(X_train, X_test, entity_components=[\"id_a\",\"id_b\"], num_cols=feature_cols_num, cat_cols=feature_cols_cat)",
+    "integration_notes": "Use during feature_engineering after basic cleaning/encoding (e.g., missing-value handling, frequency/label encoding) and before model training. If you use cross-validation for evaluation, prefer computing aggregates in a fold-aware way (fit aggregates on the training fold and apply to validation fold) to reduce leakage; optionally compute final aggregates on full train+test for training the final model if your setting allows transductive features.",
+    "strategy_description": "Create an approximate entity identifier (an imperfect proxy for a real-world entity like a user, device, account, etc.), then derive entity-centric aggregation features (e.g., mean/std/count/nunique of existing features within each entity) using the combined train+test distribution. These aggregated statistics inject cross-row context (behavioral history) that tree/GBDT models can exploit, often yielding large gains even when the ID itself is too leaky or noisy to use directly. Finally, drop the approximate ID so the model learns from stable aggregate signals rather than memorizing identifiers.",
+    "pseudocode": "1. Construct an approximate entity_id:\n   - Choose 2+ columns that together proxy an entity (high-cardinality identifiers and/or stable attributes).\n   - Optionally add a coarse time bucket to reduce collisions (e.g., week index) or align repeated activity.\n   - entity_id = hash_or_concat(selected_columns [+ time_bucket])\n\n2. Select base features to aggregate:\n   - Numeric features: continuous amounts, counts, time deltas, model scores, etc.\n   - Encoded categorical features: frequency-encoded or label-encoded versions.\n\n3. For each (entity_id, feature) pair, compute aggregations using concatenated data:\n   - combined = concat(X_train[[entity_id] + feature_cols], X_test[[entity_id] + feature_cols])\n   - For each feature in feature_cols:\n       a. stats = combined.groupby(entity_id)[feature].agg([mean, std, min, max, median, count])\n       b. Map stats back to X_train and X_test by entity_id\n       c. Fill missing stats for unseen entities with sentinel or global defaults\n\n4. Optionally compute cross-feature entity stats:\n   - For categorical features c: nunique counts within entity: combined.groupby(entity_id)[c].nunique()\n   - For temporal features: entity-level recency/frequency if a time column exists\n\n5. Drop entity_id from modeling features (keep only the derived aggregate columns).\n\n6. Train your downstream model with time-aware or group-aware validation if leakage risk exists.",
+    "key_parameters": {
+      "entity_id_components": "Which columns/time buckets define the approximate entity. Use 2-5 components; prefer stable, high-cardinality identifiers. Add a coarse time bucket if entities can change over long time ranges or if collisions are high.",
+      "time_bucket_granularity": "Optional. Controls how activity is segmented (e.g., day/week/month index). Coarser buckets reduce leakage and overfitting; finer buckets reduce entity collisions. Typical: none, day, week, month depending on cadence.",
+      "aggregation_functions": "Which statistics to compute per entity per feature. Common: mean, std, min, max, median, count. Start with [mean, std] for numeric and add count/nunique for robustness.",
+      "features_to_aggregate": "Subset of columns used to compute entity stats. Usually numeric + encoded categoricals; avoid raw strings and extremely sparse columns unless useful.",
+      "fill_strategy": "How to handle entities not present in mapping or missing stats. Options: sentinel (-1), global mean, or per-feature defaults. Sentinel is common for tree models.",
+      "use_combined_train_test_for_stats": "Whether to compute stats on concatenated train+test (transductive). Often boosts performance when distribution shift is small; set false if strict separation is required.",
+      "min_entity_count_threshold": "Optional smoothing/control: if an entity has <k rows, replace aggregates with global defaults or smoothed estimates. Typical k: 2-10.",
+      "hashing_vs_concat": "How to build entity_id. Hashing prevents huge strings/memory; concatenation is simpler but can be heavy. Prefer stable hashing for large data."
+    },
+    "when_to_use": "Effective when tabular rows represent repeated events/transactions and multiple rows correspond (approximately) to the same underlying entity, but there is no perfect entity key. Works especially well with GBDT models on medium-to-large datasets, high-cardinality identifiers, and problems where entity behavior patterns are predictive (fraud, churn, risk, anomaly-like classification).",
+    "when_not_to_use": "Avoid when each row is truly independent (no repeated entities), when constructing the approximate ID would heavily leak target through time (e.g., using future information), or when entities have extremely few repeated observations (aggregates become mostly noise). Also avoid train+test transductive aggregation if your evaluation setting forbids using test distribution to compute features.",
+    "example_impact": "Improved local validation AUC by ~0.01 (e.g., ~0.9363 to ~0.9472) and leaderboard AUC by ~0.01 (e.g., ~0.95 to ~0.96) after adding entity-centric aggregation features and dropping the approximate ID."
+  },
+  "source": {
+    "notebook_id": "6087563",
+    "notebook_title": "XGB Fraud with Magic - [0.9600]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/cdeotte_xgb-fraud-with-magic-0-9600/xgb-fraud-with-magic-0-9600.ipynb",
+    "competition": "IEEE-CIS Fraud Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "High_Cardinality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:01:32.350658",
+  "version": "3.0"
+}

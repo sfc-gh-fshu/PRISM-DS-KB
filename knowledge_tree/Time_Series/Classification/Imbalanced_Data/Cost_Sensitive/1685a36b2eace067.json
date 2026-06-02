@@ -1,0 +1,111 @@
+{
+  "id": "1685a36b2eace067",
+  "meta_tags": [
+    "mixup",
+    "label_smoothing",
+    "class_weights",
+    "cosine_decay"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Imbalanced_Data",
+    "solution_family": "Cost_Sensitive",
+    "path": "Time_Series/Classification/Imbalanced_Data/Cost_Sensitive"
+  },
+  "preview_card": {
+    "method_name": "Stacked regularization: MixUp + label smoothing + class weights + cosine LR schedule",
+    "problem_type": "Multiclass classification with imbalance and overfitting risk, especially when sequences are noisy and classes are hard to separate",
+    "applicability": "Works well for neural networks on tabular/time-series where interpolation in input space is meaningful enough to improve robustness; label smoothing helps when labels are noisy/ambiguous; class weights help recall on minority classes; cosine schedules often stabilize training and improve final generalization",
+    "risk_warning": "MixUp can harm performance if linear interpolation breaks semantics (e.g., discrete events) or if padding dominates; class weights + MixUp can destabilize early training; requires tuning of mixup alpha, smoothing, and schedule length",
+    "expected_improvement": "1-6% relative macro-F1 improvement and 3-15% minority-class recall improvement in many imbalanced multiclass settings",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": 5,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "tensorflow",
+        "pytorch"
+      ],
+      "incompatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "min_imbalance_ratio": 2,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Most useful when a neural model overfits quickly or minority classes underperform; especially helpful when decision boundaries are complex and training is unstable."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [
+        "accuracy"
+      ],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Precision may drop 2-5% due to stronger regularization and smoother targets.",
+      "expected_improvement": "5-15% improvement in minority class recall"
+    },
+    "code_stages": [
+      "training_loop",
+      "validation"
+    ],
+    "quick_tags": [
+      "regularization",
+      "imbalance",
+      "training_stability"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scikit-learn",
+      "tensorflow (keras)"
+    ],
+    "code_snippet": "import numpy as np\nimport tensorflow as tf\n\nclass MixupSequence(tf.keras.utils.Sequence):\n    def __init__(self, X, y, batch_size, alpha=0.4, shuffle=True):\n        self.X, self.y = X, y\n        self.bs, self.alpha, self.shuffle = batch_size, alpha, shuffle\n        self.idx = np.arange(len(X))\n        self.on_epoch_end()\n    def __len__(self):\n        return int(np.ceil(len(self.X) / self.bs))\n    def __getitem__(self, i):\n        b = self.idx[i*self.bs:(i+1)*self.bs]\n        Xb, yb = self.X[b], self.y[b]\n        lam = np.random.beta(self.alpha, self.alpha)\n        p = np.random.permutation(len(Xb))\n        return lam*Xb + (1-lam)*Xb[p], lam*yb + (1-lam)*yb[p]\n    def on_epoch_end(self):\n        if self.shuffle:\n            np.random.shuffle(self.idx)\n\ndef train_with_regularization(model, X_tr, y_tr, X_val, y_val, class_weight):\n    steps = max(1, len(X_tr) // 64)\n    lr = tf.keras.optimizers.schedules.CosineDecayRestarts(5e-4, first_decay_steps=15*steps)\n    model.compile(tf.keras.optimizers.Adam(lr),\n                  loss=tf.keras.losses.CategoricalCrossentropy(label_smoothing=0.1),\n                  metrics=['accuracy'])\n    gen = MixupSequence(X_tr, y_tr, batch_size=64, alpha=0.4)\n    es = tf.keras.callbacks.EarlyStopping(monitor='val_accuracy', mode='max', patience=20, restore_best_weights=True)\n    model.fit(gen, validation_data=(X_val, y_val), epochs=200, class_weight=class_weight, callbacks=[es])\n    return model",
+    "usage_example": "model = train_with_regularization(model, X_train, y_train_onehot, X_valid, y_valid_onehot, class_weight)",
+    "integration_notes": "Apply after preprocessing/normalization and padding/truncation, once labels are encoded to one-hot for multiclass softmax. Mixup occurs inside the training data loader/generator; label smoothing and LR scheduling are configured at compile/optimizer setup; class weights are provided to the fit/training loop. Validate on un-mixed validation data to measure true generalization.",
+    "strategy_description": "This strategy regularizes multiclass sequence classifiers by combining three complementary techniques during training: mixup (interpolating pairs of sequences and their targets), label smoothing (softening hard one-hot targets), and class-weighted loss (up-weighting minority classes). Mixup and label smoothing reduce overconfidence and improve calibration/generalization, while class-weighting addresses imbalanced class frequencies. A non-trivial learning-rate schedule (e.g., cosine decay restarts) helps stabilize optimization for deep sequence models and can escape sharp minima, often improving validation robustness.",
+    "pseudocode": "1. Prepare data\n   a. Build/collect variable-length sequences X_list and integer labels y_int\n   b. Fit scaler/normalizer on training steps only; transform each sequence\n   c. Pad/truncate sequences to a fixed length (e.g., percentile of lengths)\n   d. One-hot encode labels -> y_onehot\n2. Split into train/validation with stratification (and grouping if leakage risk)\n3. Compute class weights on training labels:\n   class_weight[c] = balanced_weight(y_train_int)\n4. Define model for multiclass sequence classification (any architecture)\n5. Define LR schedule (e.g., cosine decay restarts) and optimizer\n6. Compile with label-smoothed categorical cross-entropy\n7. Create Mixup batch generator:\n   For each batch:\n     - sample batch indices\n     - draw lambda ~ Beta(alpha, alpha)\n     - permute batch indices\n     - X_mix = lambda*X + (1-lambda)*X[perm]\n     - y_mix = lambda*y + (1-lambda)*y[perm]\n8. Train loop\n   a. Fit using mixup generator as training data\n   b. Provide (X_val, y_val) as validation\n   c. Apply class_weight during training\n   d. Use early stopping on a validation metric\n9. Validation\n   a. Predict probabilities on validation set\n   b. Evaluate task metric (accuracy/F1/etc.)\n10. Save model and preprocessing artifacts (scaler, label mapping, pad length)",
+    "key_parameters": {
+      "mixup_alpha": "Strength of mixup via Beta(alpha, alpha); typical 0.1–0.6 (higher => heavier mixing, more regularization).",
+      "label_smoothing": "Amount of smoothing in cross-entropy; typical 0.05–0.2 (too high can underfit).",
+      "class_weighting_scheme": "How to weight classes (e.g., 'balanced' inverse frequency); consider clipping weights to avoid instability (e.g., max 5–20).",
+      "lr_schedule_type": "Non-trivial schedule like cosine decay, cosine restarts, or one-cycle; choose based on training length and stability.",
+      "initial_lr": "Base learning rate before scheduling; common 1e-4 to 3e-3 depending on batch size/model depth.",
+      "restart_first_decay_steps": "For cosine restarts: steps before first restart; often 5–30 epochs worth of steps.",
+      "batch_size": "Affects optimization noise and mixup effectiveness; typical 16–256 for sequences depending on memory.",
+      "early_stopping_patience": "Epochs to wait for improvement; typical 10–50 depending on noise and schedule length.",
+      "padding_length": "Fixed sequence length after padding/truncation; often a high percentile (90–99%) to preserve most signal while controlling compute."
+    },
+    "when_to_use": "Use for multiclass classification with (a) limited-to-moderate data relative to model capacity, (b) class imbalance, and/or (c) noisy labels or overlapping classes where overconfidence hurts generalization. Particularly effective for deep sequence models (CNN/RNN/Transformer) trained on padded sequences where regularization and stable optimization are important.",
+    "when_not_to_use": "Avoid or reduce mixup/label smoothing when exact boundary fidelity is critical (e.g., tasks requiring very sharp decision boundaries) or when labels are already probabilistic/soft. Be cautious if sequences must preserve strict physical constraints (linear mixing may create unrealistic samples) or when minority classes are extremely scarce (mixup can dilute already-rare signals unless combined with careful sampling).",
+    "example_impact": "Reported leaderboard score: 0.77 (notebook title indicates LB 0.77)."
+  },
+  "source": {
+    "notebook_id": "85158997",
+    "notebook_title": "LB 0.77 | Linear Accel | TF BiLSTM+GRU+Attention",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/rktqwe_lb-0-77-linear-accel-tf-bilstm-gru-attention/lb-0-77-linear-accel-tf-bilstm-gru-attention.ipynb",
+    "competition": "CMI - Detect Behavior with Sensor Data",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Imbalanced_Data",
+    "Overfitting",
+    "Hyperparameter_Tuning"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:56:22.132950",
+  "version": "3.0"
+}

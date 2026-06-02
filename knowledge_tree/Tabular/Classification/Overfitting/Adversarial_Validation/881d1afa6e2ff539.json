@@ -1,0 +1,105 @@
+{
+  "id": "881d1afa6e2ff539",
+  "meta_tags": [
+    "dataset_shift",
+    "robust_features",
+    "train_test_mismatch"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Overfitting",
+    "solution_family": "Adversarial_Validation",
+    "path": "Tabular/Classification/Overfitting/Adversarial_Validation"
+  },
+  "preview_card": {
+    "method_name": "Univariate shift detection with scaling or dropping",
+    "problem_type": "Train/test covariate shift causing features to behave differently at inference, leading to overfitting to training artifacts and degraded generalization",
+    "applicability": "Useful when you suspect feature engineering produces different ranges/means in test (e.g., aggregation leakage, truncated histories, different sampling). Works best as a lightweight screening step before model training.",
+    "risk_warning": "Univariate tests can miss multivariate shift; scaling test features to match train can be invalid if shift is real (not an artifact). Dropping too many features may reduce signal.",
+    "expected_improvement": "0.5-3% relative improvement on public LB metrics; larger if strong leakage/shift features exist.",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": 20,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Compare per-feature train vs test histograms/summary stats; if a feature shows extreme mean ratio or large histogram divergence, either rescale (when shift is known artifact) or exclude it."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May reduce precision if informative but shifted features are dropped.",
+      "expected_improvement": "Stabilizes generalization; often improves LB consistency vs CV"
+    },
+    "code_stages": [
+      "eda",
+      "data_preprocessing",
+      "feature_selection"
+    ],
+    "quick_tags": [
+      "robustness",
+      "diagnostics",
+      "scalable"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef shift_adjust_and_filter(X_train, X_test, feature_cols, n_bins=10, clip_q=0.95,\n                            min_scale=0.1, max_scale=10.0, max_mse=1e-2):\n    X_test_adj = X_test.copy()\n    excluded = []\n    for f in feature_cols:\n        if not np.issubdtype(X_train[f].dtype, np.number):\n            continue\n        a = X_train[f].to_numpy(dtype=float)\n        b = X_test_adj[f].to_numpy(dtype=float)\n        a = a[np.isfinite(a)]; b_finite = b[np.isfinite(b)]\n        if len(a) < 50 or len(b_finite) < 50:\n            excluded.append(f); continue\n        q = np.nanpercentile(a, clip_q * 100)\n        a_c = np.clip(a, np.nanmin(a), q)\n        b_c = np.clip(b, np.nanmin(a), q)\n        ha, edges = np.histogram(a_c, bins=n_bins, range=(np.nanmin(a_c), np.nanmax(a_c)))\n        hb, _ = np.histogram(b_c[np.isfinite(b_c)], bins=n_bins, range=(edges[0], edges[-1]))\n        ha = ha / max(1, ha.sum()); hb = hb / max(1, hb.sum())\n        mse = np.mean((ha - hb) ** 2)\n        scale = np.nanmean(a_c) / max(1e-12, np.nanmean(b_c[np.isfinite(b_c)]))\n        if (not np.isfinite(scale)) or (scale < min_scale) or (scale > max_scale) or (mse > max_mse):\n            excluded.append(f)\n        else:\n            X_test_adj[f] = X_test_adj[f] * scale\n    kept = [f for f in feature_cols if f not in excluded]\n    return X_test_adj, kept, excluded\n",
+    "usage_example": "X_test_adj, kept_features, excluded_features = shift_adjust_and_filter(X_train, X_test, feature_cols)",
+    "integration_notes": "Fits after basic preprocessing/feature engineering (missing values, encoding) and before model training. Ideally, compute shift diagnostics on raw numeric features or stable engineered features, then adjust the test set and/or drop problematic features, and finally run cross-validation + training. For strict evaluation, perform calibration inside each CV fold (compute scaling on the training fold, apply to the validation fold and test) to minimize leakage.",
+    "strategy_description": "This strategy detects train–test feature distribution shift by comparing per-feature histograms (or other univariate statistics) between the training and test sets. For features with mild shift, it mitigates the mismatch by applying a simple calibration (e.g., mean-ratio scaling / histogram matching) to align test distributions closer to train. For features with severe or unstable shift (or transformation failures), it excludes them to reduce overfitting and improve generalization, similar in spirit to adversarial validation but implemented with lightweight distribution diagnostics.",
+    "pseudocode": "Inputs: X_train (DataFrame), X_test (DataFrame), feature_cols (list)\nOutputs: X_test_adj, kept_features, excluded_features\n\n1. Initialize X_test_adj = X_test.copy(); excluded_features = []\n2. For each feature f in feature_cols:\n   a. Extract a = X_train[f], b = X_test_adj[f]\n   b. If f is non-numeric or has too few non-null values: continue or handle separately\n   c. Compute a robust cap value q = percentile(a, clip_quantile)  (e.g., 95th)\n   d. Create clipped versions: a_clip = clip(a, lower=clip_lower, upper=q); b_clip = clip(b, lower=clip_lower, upper=q)\n   e. Compute distribution shift score:\n      - Build histograms ha, hb with n_bins bins over a shared range\n      - Normalize ha, hb to sum to 1\n      - shift = distance(ha, hb)  (e.g., MSE, JS divergence, Wasserstein)\n   f. Compute calibration factor (one option): scale = mean(a_clip)/mean(b_clip)\n   g. If scale is outside [min_scale, max_scale] OR shift > max_shift OR not finite:\n        excluded_features.append(f)\n      Else:\n        Apply mitigation: X_test_adj[f] = X_test_adj[f] * scale  (or apply histogram matching / quantile mapping)\n3. kept_features = [f for f in feature_cols if f not in excluded_features]\n4. Train downstream model using X_train[kept_features] and X_test_adj[kept_features]\n5. (Recommended) Validate: run CV; optionally repeat steps 2–3 within each CV fold to avoid leakage when calibrating using full training data.",
+    "key_parameters": {
+      "n_bins": "Number of histogram bins for shift scoring. Typical: 10–50. Fewer bins = more stable with small data; more bins = more sensitive.",
+      "clip_quantile": "Upper quantile for clipping outliers before scoring (robustness). Typical: 0.90–0.99 (often 0.95).",
+      "clip_lower": "Lower bound for clipping if needed (e.g., 0 for non-negative features) or use feature-wise lower quantile. Typical: 0 or 0.01-quantile.",
+      "shift_metric": "Distance between normalized histograms: MSE (simple), JS divergence (bounded), Wasserstein (shape-aware). Choose based on interpretability and stability.",
+      "max_shift": "Threshold above which a feature is considered too shifted to trust. Start by tuning on CV; rough starting points: MSE 1e-3–1e-2, JS 0.05–0.2.",
+      "scaling_method": "How to align distributions when shift is mild: mean-ratio scaling, median-ratio scaling (more robust), or quantile mapping (stronger but riskier).",
+      "min_scale / max_scale": "Reject extreme calibration factors to avoid amplifying noise (e.g., [0.1, 10] or tighter like [0.5, 2] depending on domain).",
+      "min_non_null": "Minimum non-null samples required in both train and test to compute stable statistics. Typical: >= 100 or >= 1% of rows.",
+      "fold_aware_calibration": "Whether to compute calibration factors inside each CV fold to reduce leakage. Recommended: true for rigorous validation; false for quick iteration."
+    },
+    "when_to_use": "Use when you suspect covariate shift between train and test (different acquisition times, sources, or logging versions) and you observe that some features generalize poorly despite strong CV scores. Most effective for tabular models sensitive to distribution mismatch (tree ensembles, linear models) and when many numeric engineered/count-like features exist. Works well as a lightweight alternative to adversarial validation when you want per-feature diagnostics and simple fixes.",
+    "when_not_to_use": "Avoid when the test set is unavailable (true production inference without access to future covariates), or when shift is expected and label-conditional (concept drift) such that aligning marginals could hurt. Also avoid aggressive histogram/quantile matching on features whose absolute scale is meaningful (e.g., calibrated sensor readings) unless you have domain justification. For heavily categorical/text features, univariate numeric histogram alignment is not appropriate without proper encoding.",
+    "example_impact": "The notebook reports a baseline public leaderboard score of ~0.456 and a local CV score of ~0.529; the approach emphasizes not removing features blindly but adjusting test distributions and excluding severely shifted features to better align CV with leaderboard performance. (No explicit before/after score for the shift-mitigation step is provided.)"
+  },
+  "source": {
+    "notebook_id": "7356795",
+    "notebook_title": "convert to regression feature test",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/fatsaltyfish_convert-to-regression-feature-test/convert-to-regression-feature-test.ipynb",
+    "competition": "2019 Data Science Bowl",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:10:25.975076",
+  "version": "3.0"
+}

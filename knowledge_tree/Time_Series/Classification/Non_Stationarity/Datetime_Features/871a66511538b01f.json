@@ -1,0 +1,104 @@
+{
+  "id": "871a66511538b01f",
+  "meta_tags": [
+    "lag_features",
+    "time_since_event",
+    "short_term_memory"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Non_Stationarity",
+    "solution_family": "Datetime_Features",
+    "path": "Time_Series/Classification/Non_Stationarity/Datetime_Features"
+  },
+  "preview_card": {
+    "method_name": "Multi-lag recency (time-since-last-k-events) features",
+    "problem_type": "Non-stationary behavior where recent events matter more than older history",
+    "applicability": "Useful when entities have bursts of activity, fatigue/learning effects, seasonality, or concept drift; works even when only event timestamps are available (no rich content features needed)",
+    "risk_warning": "Timestamps can be irregular and contain outliers; recency can be undefined for new entities (needs missing handling); too many lags increases compute and may add noise",
+    "expected_improvement": "1-5% AUC improvement",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 100000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.3,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Track last k timestamps per entity in a small deque/list; create time-since-last-1/2/3-event features (and optionally since last negative/positive outcome)."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "stability"
+      ],
+      "trade_off_description": "May reduce stability if recency is noisy or highly skewed",
+      "expected_improvement": "Improves calibration/ranking by capturing short-term effects"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "validation",
+      "inference"
+    ],
+    "quick_tags": [
+      "recency",
+      "lags",
+      "drift_aware"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "collections"
+    ],
+    "code_snippet": "from collections import defaultdict, deque\nimport numpy as np\n\ndef add_recency_features(df, entity_col, time_col, y=None, K=3, E=1, state=None, update_labels=True):\n    if state is None:\n        state = {\n            'tbuf': defaultdict(lambda: deque(maxlen=K)),\n            'ebuf': defaultdict(lambda: deque(maxlen=E))\n        }\n    tbuf, ebuf = state['tbuf'], state['ebuf']\n    rec = np.full((len(df), K), np.nan, dtype=np.float32)\n    rec_err = np.full((len(df), 1), np.nan, dtype=np.float32) if E > 0 else None\n\n    for i, (ent, t) in enumerate(zip(df[entity_col].values, df[time_col].values)):\n        buf = tbuf[ent]\n        for j in range(1, K + 1):\n            if len(buf) >= j:\n                rec[i, j - 1] = t - buf[-j]\n        if E > 0 and len(ebuf[ent]) > 0:\n            rec_err[i, 0] = t - ebuf[ent][-1]\n        buf.append(t)\n        if update_labels and (y is not None) and E > 0 and (y[i] == 0):\n            ebuf[ent].append(t)\n\n    out = df.copy()\n    for j in range(K):\n        out[f\"recency_{j+1}\"] = rec[:, j]\n    if E > 0:\n        out[\"recency_error_1\"] = rec_err[:, 0]\n    return out, state\n",
+    "usage_example": "X_feat, state = add_recency_features(X_train, entity_col='entity_id', time_col='timestamp', y=y_train, K=3, E=1, update_labels=True)",
+    "integration_notes": "Use during feature_engineering after sorting by time (and grouping by entity implicitly via state), before model training. For validation, compute features in a forward-chaining manner to avoid leakage (train scan then validation scan). For inference, integrate with a streaming loop: update state with revealed labels from the previous step/batch, compute current features without using current labels, then predict.",
+    "strategy_description": "Maintain a per-entity fixed-length buffer of the most recent event times (and optionally the most recent error times) and convert them into multiple recency (time-since) features at each new event. These lagged recency features capture short-term dynamics, concept drift, and temporal spacing effects that simple cumulative aggregates miss. The buffers are updated online in timestamp order, making the approach suitable for streaming inference where future information must not leak into current features.",
+    "pseudocode": "1. Choose an entity key (e.g., user_id/session_id/device_id) and ensure data is processed in non-decreasing time order per entity.\n2. Initialize per-entity state:\n   a. time_buffer[entity] = empty deque(maxlen = K)\n   b. error_time_buffer[entity] = empty deque(maxlen = E)   # optional\n   c. (Optional) additional running aggregates/counters.\n3. For each row i in df (sequentially):\n   a. entity = df.entity_id[i]; t = df.timestamp[i]\n   b. Compute K recency features from time_buffer[entity]:\n      - For lag j in 1..K:\n          if len(buffer) >= j: recency_j = t - buffer[-j]\n          else: recency_j = NaN (or sentinel)\n   c. Compute incorrect recency feature(s) from error_time_buffer[entity] (optional):\n      - if buffer not empty: recency_error_1 = t - error_buffer[-1] else NaN\n   d. Write these recency values into new feature columns for row i.\n   e. Update buffers with current timestamp:\n      - time_buffer[entity].append(t)\n      - if update_label_state is True and y[i] indicates an error: error_time_buffer[entity].append(t)\n   f. (Optional) update other state (counts/sums) AFTER features are computed.\n4. Validation: build features by scanning training rows first (updating state), then scan validation rows continuing from the end-of-train state (no leakage).\n5. Inference/streaming: for each incoming batch:\n   a. First, apply delayed label updates for the previous batch (if labels arrive later).\n   b. Compute features for current batch with update_label_state=False.\n   c. Predict.\n   d. Store current batch to update later when its labels are revealed.",
+    "key_parameters": {
+      "K_num_lags": "Number of recent timestamps to keep per entity (typical 1–10). Larger K captures longer short-term history but increases memory and diminishing returns.",
+      "E_num_error_lags": "Number of recent error timestamps to keep (0–3 common). Useful when time-since-last-failure is predictive.",
+      "time_unit_and_scaling": "Whether to use raw time deltas or scaled/log-transformed (e.g., seconds, minutes, log1p). Use scaling if deltas are heavy-tailed.",
+      "missing_recency_handling": "How to represent insufficient history: NaN (works well with tree models), large sentinel, or additional 'has_history' flags.",
+      "entity_granularity": "Key used for buffers (user/session/device). Finer granularity increases specificity; coarser reduces sparsity.",
+      "update_policy": "When to update label-dependent buffers: during training immediately; during inference only when labels become available (delayed feedback).",
+      "max_entities_memory_budget": "If entity cardinality is huge, consider LRU eviction, hashing, or limiting to frequent entities."
+    },
+    "when_to_use": "When observations are event-based with timestamps and repeated entities, and the label depends on short-term behavior or temporal spacing (non-stationarity, fatigue/learning, burstiness). Especially effective with large data where online/streaming feature computation is required and tree/GBDT models can exploit NaN and non-linear interactions.",
+    "when_not_to_use": "Avoid when there is no reliable event time ordering, entities rarely repeat (buffers mostly empty), timestamps are extremely noisy/constant, or the task is essentially i.i.d. without temporal dependence. Also be cautious if storing per-entity state is infeasible due to very high entity cardinality and tight memory constraints.",
+    "example_impact": "Not reported in the source notebook (no before/after metric provided)."
+  },
+  "source": {
+    "notebook_id": "13468542",
+    "notebook_title": "Riiid model LGBM",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/ragnar123_riiid-model-lgbm/riiid-model-lgbm.ipynb",
+    "competition": "Riiid Answer Correctness Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Non_Stationarity",
+    "Feature_Engineering",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:16:02.151428",
+  "version": "3.0"
+}

@@ -1,0 +1,112 @@
+{
+  "id": "a00fd3296dcc6a53",
+  "meta_tags": [
+    "fold_ensemble",
+    "recency_weighting",
+    "streaming_inference"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "Ensemble",
+    "solution_family": "Ensemble_Tricks",
+    "path": "Time_Series/Forecasting/Ensemble/Ensemble_Tricks"
+  },
+  "preview_card": {
+    "method_name": "Fold ensemble with recency-weighted blending + streaming feature cache",
+    "problem_type": "Generalization instability in non-stationary time series and mismatch between batch training and streaming inference requirements",
+    "applicability": "Works when test-time arrives sequentially (or can be simulated), features depend on recent history, and the data distribution drifts over time; useful with tree boosting or any model where you can average predictions",
+    "risk_warning": "Maintaining a cache must avoid using future information; ensemble size increases inference latency; recency weighting can hurt if drift assumption is wrong; needs careful feature parity between train and inference",
+    "expected_improvement": "Often 0.2-2% relative metric improvement; larger gains in LB stability and reduced overfit to a single fold",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 50000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.3,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost",
+        "catboost",
+        "neural_network"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Train multiple models across time folds; blend predictions (optionally weighting more recent folds). At inference, recompute the same history-based features by keeping a limited rolling cache of past observations per entity."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "mae",
+        "rmse",
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency",
+        "memory"
+      ],
+      "trade_off_description": "More models and caching increase runtime and complexity; must be engineered within serving constraints.",
+      "expected_improvement": "Typically small metric lift but meaningful robustness gains under drift/non-stationarity"
+    },
+    "code_stages": [
+      "training_loop",
+      "ensemble",
+      "inference"
+    ],
+    "quick_tags": [
+      "robust",
+      "serving_aware",
+      "drift_resistant"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "lightgbm"
+    ],
+    "code_snippet": "import numpy as np\n\nclass RollingCache:\n    def __init__(self, lookback):\n        self.lookback = lookback\n        self.data = None\n    def update(self, new_rows):\n        self.data = new_rows if self.data is None else self.data.append(new_rows, ignore_index=True)\n        self.data = self.data.tail(self.lookback)\n        return self.data\n\ndef exp_recency_weights(n_models, decay=2.0):\n    w = np.array([decay**i for i in range(n_models)])\n    w = w / w.sum()\n    return w\n\ndef fit_time_folds(raw_df, target, splitter, feature_fn, model_fn):\n    models, scores = [], []\n    for tr_idx, va_idx in splitter:\n        X_tr = feature_fn(raw_df.iloc[tr_idx], fit=True)\n        X_va = feature_fn(raw_df.iloc[va_idx], fit=False)\n        m = model_fn()\n        m.fit(X_tr, target.iloc[tr_idx])\n        models.append(m)\n    return models\n\ndef predict_stream(models, weights, cache, feature_fn, batch_df):\n    cache_df = cache.update(batch_df)\n    X_all = feature_fn(cache_df, fit=False)\n    X_new = X_all.tail(len(batch_df))\n    pred = sum(w * m.predict(X_new) for m, w in zip(models, weights))\n    return pred\n",
+    "usage_example": "pred_t = predict_stream(models, exp_recency_weights(len(models), decay=2.0), cache, feature_fn, batch_df)",
+    "integration_notes": "Training: after basic cleaning, use a time-aware splitter with a purge gap; fit models per fold and store them. Ensembling: compute weights (recency or inverse-error) and combine fold predictions. Inference: place a rolling cache/state before feature engineering; recompute features from cached past-only data, then run all fold models and weighted-average predictions; optionally apply lightweight post-processing.",
+    "strategy_description": "Train multiple models on sequential (time-ordered) folds to capture non-stationarity and reduce variance, then ensemble their predictions with higher weight on more recent folds (or better-performing folds). At inference, recompute features exactly as in training using only past information by maintaining a rolling cache/state, preventing leakage and ensuring train–serve consistency. This combination tends to improve robustness on streaming/temporal data where distributions drift over time and lag/rolling features are critical.",
+    "pseudocode": "1. Define a time-aware CV splitter with optional purge gap:\n   - Each fold uses earlier time blocks for training and a later contiguous block for validation\n   - Optionally drop a small time gap between train and validation to avoid leakage from lag/rolling features\n\n2. Training loop (time-ordered folds):\n   a. For each fold k in {1..K}:\n      i. Split indices into train_idx, valid_idx using time ordering + purge gap\n     ii. Fit feature pipeline on raw data restricted to train_idx (compute any global stats using train only)\n    iii. Transform raw train/valid into X_tr, X_va using the SAME feature logic\n     iv. Train model_k with early stopping on (X_va, y_va)\n      v. Store model_k and optionally store fold score\n\n3. Compute ensemble weights:\n   a. Choose weighting scheme:\n      - Recency-decay weights: w_k ∝ decay^(K-k)\n      - Or performance weights: w_k ∝ 1/(score_k + eps)\n   b. Normalize weights so sum(w)=1\n\n4. Inference with rolling cache/state:\n   a. Initialize an empty cache/state object\n   b. For each incoming batch at time t:\n      i. Append batch to cache\n     ii. Trim cache to a fixed lookback window needed for lag/rolling features\n    iii. Recompute features for the cache using the SAME feature pipeline logic\n     iv. Extract features corresponding only to the newest batch: X_t\n      v. Predict each model: p_k = model_k.predict(X_t)\n     vi. Ensemble: p = sum_k w_k * p_k\n    vii. Apply any post-processing that does not use future info (optional): clipping, centering, calibration\n   c. Output p for the batch\n",
+    "key_parameters": {
+      "n_folds": "Number of sequential folds; typical 3-10. More folds increases diversity but costs time.",
+      "fold_definition": "How folds are formed (fixed-size time blocks vs expanding window). Use contiguous validation blocks to respect chronology.",
+      "purge_gap": "Number of time steps/groups to exclude between train and validation to prevent leakage via lag/rolling features; typical 1-50 depending on feature lookback horizon.",
+      "max_train_window": "Optional cap for training history (rolling window training). Helps under drift; common: last N days/weeks or last N groups.",
+      "weighting_scheme": "How ensemble weights are computed: recency-decay (default), inverse-error, or uniform. Recency-decay often helps under drift.",
+      "decay_factor": "For recency-decay weights; typical 1.2-4.0 per fold step (or equivalently exponential half-life). Higher => more weight on recent folds.",
+      "cache_lookback": "How many past rows/time steps per entity to keep for feature recomputation; should be >= maximum lag/rolling window used in features (often 1.2x that window).",
+      "feature_recompute_policy": "Recompute all features from cache each batch (simple) vs incremental updates (faster but more complex).",
+      "early_stopping_rounds": "Prevents overfitting per fold; typical 50-500 for GBDT depending on learning rate and dataset size.",
+      "postprocess_clip_range": "Optional prediction clipping bounds for stability; choose from training target distribution percentiles (e.g., 0.1%–99.9%)."
+    },
+    "when_to_use": "Use when (1) data is time-ordered/streaming and evaluation is chronological, (2) features include lags/rolling/windowed aggregates that can leak across splits, (3) distribution drift/non-stationarity is expected so recent behavior matters, and (4) you can afford training multiple fold models and inference-time feature recomputation.",
+    "when_not_to_use": "Avoid when (1) observations are i.i.d. with no time dependence (random CV is appropriate), (2) you cannot reliably reconstruct features online from past-only information (train–serve skew), (3) strict latency constraints prohibit cache-based recomputation and you cannot implement incremental features, or (4) the dataset is too small such that multiple folds cause severe undertraining.",
+    "example_impact": "Slight improvement in leaderboard score reported in the source notebook: 5.3365 -> 5.3359 (lower is better MAE-style metric)."
+  },
+  "source": {
+    "notebook_id": "47586304",
+    "notebook_title": "[tuned LightGBM] Best Public Score🚀",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/kononenko_tuned-lgbm-best-public-score/tuned-lgbm-best-public-score.ipynb",
+    "competition": "Optiver - Trading at the Close",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Non_Stationarity"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:09:28.297221",
+  "version": "3.0"
+}

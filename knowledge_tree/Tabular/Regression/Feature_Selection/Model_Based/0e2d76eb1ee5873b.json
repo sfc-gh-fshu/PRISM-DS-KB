@@ -1,0 +1,111 @@
+{
+  "id": "0e2d76eb1ee5873b",
+  "meta_tags": [
+    "brute-force-features",
+    "importance-pruning",
+    "memory-constraints"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Feature_Selection",
+    "solution_family": "Model_Based",
+    "path": "Tabular/Regression/Feature_Selection/Model_Based"
+  },
+  "preview_card": {
+    "method_name": "Generate-many-then-select using feature importance",
+    "problem_type": "High-dimensional feature engineering where it’s unclear which transformations matter, but compute/memory limits prevent using everything",
+    "applicability": "Effective when you can generate a large candidate set of plausible features (aggregates/interactions/transforms) and use a strong baseline model (GBDT) to rank/prune; best when many features are redundant and signal is sparse",
+    "risk_warning": "Feature importance can be biased (especially with correlated features); selection must be done inside CV to avoid optimistic bias; brute force can hit RAM/time limits without downcasting and incremental generation.",
+    "expected_improvement": "0.5-5% error reduction vs. using a small hand-picked set; larger when initial feature set is weak",
+    "conditions": {
+      "max_samples": 20000000,
+      "min_samples": 5000,
+      "max_features": 50000,
+      "min_features": 20,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.5,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Create many candidate engineered features, train a GBDT with CV, keep top-N features by averaged importance or by drop-column/permutation validation, then retrain with the reduced set for stability and speed."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "mae",
+        "rmse",
+        "auc",
+        "logloss"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "runtime"
+      ],
+      "trade_off_description": "Initial search is compute-heavy; improper selection can remove complementary correlated features and hurt generalization.",
+      "expected_improvement": "Often 0.5-5% improvement depending on redundancy/signal sparsity"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "feature_selection",
+      "validation"
+    ],
+    "quick_tags": [
+      "pruning",
+      "importance-based",
+      "resource-aware"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "lightgbm"
+    ],
+    "code_snippet": "def brute_force_fe_select(X_train, y_train, X_test, num_cols, cat_cols, group_cols, top_k=100, folds=5, model_params=None):\n    # 1) generate features (resource-aware in practice)\n    Xtr, Xte = X_train.copy(), X_test.copy()\n    for g in group_cols:\n        for n in num_cols:\n            grp = Xtr.groupby(g)[n]\n            for agg in (\"mean\",\"std\",\"min\",\"max\"):\n                fname = f\"{g}_{n}_{agg}\"\n                stats = getattr(grp, agg)()\n                Xtr[fname] = Xtr[g].map(stats)\n                Xte[fname] = Xte[g].map(stats)\n                Xtr[f\"{fname}_diff\"] = Xtr[fname] - Xtr[n]\n                Xte[f\"{fname}_diff\"] = Xte[fname] - Xte[n]\n    # 2) label-encode categoricals for tree models\n    for c in cat_cols:\n        vals = pd.concat([Xtr[c], Xte[c]], axis=0).astype(str)\n        codes, _ = pd.factorize(vals)\n        Xtr[c] = codes[:len(Xtr)]\n        Xte[c] = codes[len(Xtr):]\n    # 3) CV train + aggregate importances\n    import lightgbm as lgb\n    from sklearn.model_selection import KFold\n    imp = pd.Series(0.0, index=Xtr.columns)\n    kf = KFold(n_splits=folds, shuffle=True, random_state=42)\n    for tr_idx, va_idx in kf.split(Xtr):\n        m = lgb.LGBMRegressor(**(model_params or {}), n_estimators=5000)\n        m.fit(Xtr.iloc[tr_idx], y_train.iloc[tr_idx],\n              eval_set=[(Xtr.iloc[va_idx], y_train.iloc[va_idx])],\n              eval_metric=\"mae\", callbacks=[lgb.early_stopping(200, verbose=False)])\n        imp += pd.Series(m.feature_importances_, index=Xtr.columns)\n    selected = imp.sort_values(ascending=False).head(top_k).index.tolist()\n    return Xtr[selected], Xte[selected], selected",
+    "usage_example": "Xtr_sel, Xte_sel, selected_cols = brute_force_fe_select(X_train, y_train, X_test, num_cols, cat_cols, group_cols, top_k=100)",
+    "integration_notes": "Use after basic cleaning/merging and initial feature creation, and before final model training. The feature selection step should be done with cross-validation to avoid overfitting; any group-based statistics must be computed using train-fold data only if they depend on target or could leak. After selecting features, retrain the final model (possibly with tuned hyperparameters) on the reduced feature set and validate.",
+    "strategy_description": "Generate a large pool of candidate features by applying many lightweight transformations (e.g., group statistics, interactions, ratios, differences) under strict compute/memory constraints. Then fit a strong model (typically gradient-boosted trees) and use its feature importance to keep only the most predictive features, reducing noise and overfitting. This works because brute-force generation increases the chance of capturing useful non-linear structure, while model-based selection acts as an efficient filter for high-dimensional feature spaces.",
+    "pseudocode": "1. Split columns into numeric_cols and categorical_cols (or key/grouping cols).\n2. Define candidate_operations (e.g., groupby aggregates, diffs to aggregate, ratios to aggregate, pairwise interactions).\n3. Initialize candidate_feature_list = base_feature_list.\n4. Resource-aware feature generation:\n   a. For each op in candidate_operations:\n      i. Estimate cost(op) (new columns count, memory, time).\n      ii. If budget allows, apply op to produce new features.\n      iii. Add feature names to candidate_feature_list.\n      iv. Optionally downcast dtypes / delete intermediates / run garbage collection.\n5. Encode categorical features as needed (e.g., label encoding for tree models).\n6. Model-based feature selection (cross-validated):\n   a. For each fold in KFold CV:\n      i. Fit a strong model on train_fold using candidate_feature_list.\n      ii. Record validation metric and feature importances.\n   b. Aggregate importances across folds (mean or median).\n   c. Select top_k features (or those above an importance threshold).\n7. Retrain final model using only selected_features with CV; generate out-of-fold predictions and test predictions.\n8. (Optional) If target distribution differs strongly across a categorical segment, train separate models per segment and combine predictions.\n9. Validate stability: check that selected_features remain similar across folds; adjust budgets/top_k if unstable.",
+    "key_parameters": {
+      "feature_generation_budget_mb": "Maximum memory to allow for newly generated features; set based on environment (e.g., 10–70% of available RAM).",
+      "feature_generation_budget_time_s": "Wall-clock time limit for feature generation; use to cap brute-force loops (e.g., 5–60 minutes depending on iteration cadence).",
+      "operations_set": "Which transformations to try (groupby aggregates, interactions, ratios, diffs, counts). Start small; expand if CV improves.",
+      "aggregations": "Aggregate functions for numeric columns within groups (common: mean, std, min, max). More aggs increase features and risk of overfitting.",
+      "safe_div_epsilon": "Small constant to avoid division by zero in ratio features (e.g., 1e-9 to 1e-6).",
+      "top_k_features": "Number of features to keep after importance ranking (typical: 20–300; start with 50–100).",
+      "importance_type": "Importance measure (e.g., split/gain for GBDT). Gain often better reflects predictive contribution.",
+      "cv_folds": "Number of folds for selection/training (typical: 3–10; fewer folds is cheaper but noisier).",
+      "early_stopping_rounds": "Stops boosting when validation metric plateaus; reduces overfitting (e.g., 50–300).",
+      "n_estimators_max": "Upper bound on boosting iterations (e.g., 2k–50k); rely on early stopping.",
+      "segment_modeling": "Whether to train separate models per segment/category when the target distributions differ materially; use only if each segment has sufficient samples."
+    },
+    "when_to_use": "When you have tabular regression data with meaningful group structure (e.g., entity IDs, sessions, customers) or categorical keys where group statistics may be predictive; when domain knowledge is limited; when you can afford training a tree-based model and have enough rows to support many candidate features; when you need a pragmatic, iteration-friendly way to discover non-linear feature patterns.",
+    "when_not_to_use": "When the dataset is very small (feature generation will overfit and importance becomes unstable); when there is no sensible grouping/key structure and numeric transformations add mostly noise; when strict latency constraints prevent training a model for selection; when leakage risk is high (e.g., group aggregates that inadvertently use information from validation/test due to improper CV computation).",
+    "example_impact": "Not quantified in the source notebook (no before/after metric values were reported)."
+  },
+  "source": {
+    "notebook_id": "4134198",
+    "notebook_title": "Brute force feature engineering",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/artgor_brute-force-feature-engineering/brute-force-feature-engineering.ipynb",
+    "competition": "Predicting Molecular Properties",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "High_Dimensionality",
+    "Feature_Selection"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:56:20.487717",
+  "version": "3.0"
+}

@@ -1,0 +1,110 @@
+{
+  "id": "ac5c9ac4ebf573be",
+  "meta_tags": [
+    "tf.data",
+    "prefetch",
+    "parallel_map",
+    "batch_augment"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Image_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Accelerator-friendly data pipeline (batched augmentation, parallel map, prefetch)",
+    "problem_type": "Training bottlenecks where GPU/TPU compute is underutilized due to slow CPU preprocessing or Python-side augmentation",
+    "applicability": "Most helpful when using accelerators and non-trivial augmentations; when TFRecords/WebDataset-style sharded inputs exist; when throughput limits model iteration speed and experimentation velocity",
+    "risk_warning": "Graph-based augmentation can be harder to debug; some ops can increase memory pressure (especially with large images + big batches). Ensure deterministic settings are appropriate for validation and reproducibility needs.",
+    "expected_improvement": "1.2-3x faster training throughput (time-to-score improvement)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.5,
+      "compatible_models": [
+        "tf_keras_cnn",
+        "tf_keras_vit"
+      ],
+      "incompatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": false,
+      "description": "Use parallel reads, non-deterministic interleave when order doesn't matter, batch-then-augment for CutMix/MixUp, unbatch/shuffle/rebatch as needed, and always prefetch."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "compute_cost"
+      ],
+      "trade_off_description": "May increase instantaneous memory usage; some augmentations add minor compute overhead.",
+      "expected_improvement": "Indirect: enables more epochs/sweeps within a time budget, often translating to better final score"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "scalable",
+      "throughput",
+      "accelerator"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "tensorflow"
+    ],
+    "code_snippet": "import tensorflow as tf\n\nAUTO = tf.data.AUTOTUNE\n\ndef build_train_ds(file_list, decode_fn, base_aug_fn, heavy_aug_batched_fn,\n                   train_batch_size, aug_batch_size, shuffle_buffer):\n    ds = tf.data.TFRecordDataset(file_list, num_parallel_reads=AUTO)\n    opts = tf.data.Options(); opts.experimental_deterministic = False\n    ds = ds.with_options(opts)\n\n    ds = ds.map(decode_fn, num_parallel_calls=AUTO)          # (img, label)\n    ds = ds.map(base_aug_fn, num_parallel_calls=AUTO)        # cheap per-example aug\n    ds = ds.repeat()\n\n    ds = ds.batch(aug_batch_size, drop_remainder=True)\n    ds = ds.map(heavy_aug_batched_fn, num_parallel_calls=AUTO)  # heavy on-batch aug\n\n    ds = ds.unbatch()\n    ds = ds.shuffle(shuffle_buffer)\n    ds = ds.batch(train_batch_size, drop_remainder=True)\n    ds = ds.prefetch(AUTO)\n    return ds\n",
+    "usage_example": "train_ds = build_train_ds(train_files, decode_fn, base_aug_fn, heavy_aug_batched_fn, batch_size, batch_size, shuffle_buffer=2048)",
+    "integration_notes": "Applies in data_loading + data_preprocessing stages: after decoding/normalization and before the training loop. Heavy augmentations should be mapped after an initial batch (batched tensors) and before final batching/prefetch. If mixing labels (CutMix/MixUp), switch the model training configuration to accept one-hot/soft labels (e.g., categorical crossentropy) and ensure validation pipeline produces matching label format.",
+    "strategy_description": "Move expensive data preprocessing/augmentation (e.g., CutMix/MixUp or other geometric/color transforms) into the tf.data pipeline so it executes as part of the TensorFlow graph and runs in parallel with model training. Perform augmentations on batched tensors (not per-sample) to reduce Python overhead, improve vectorization, and keep GPU/TPU compute saturated. This typically increases throughput (images/sec) and can improve model quality by enabling stronger on-the-fly augmentation without slowing training.",
+    "pseudocode": "1. Build a tf.data dataset that reads and decodes examples (image, label)\n2. Add lightweight per-example ops early (decode/resize/normalize, simple flips)\n3. Repeat dataset for multiple epochs\n4. Batch to an \"augmentation batch size\" (aug_batch)\n5. Apply heavy augmentations inside the graph on the *batched* tensors (e.g., CutMix/MixUp)\n   - Ensure labels become one-hot or soft labels if mixing targets\n6. (Optional) Unbatch if you want to shuffle at example-level; otherwise shuffle batches\n7. Shuffle with a sufficiently large buffer\n8. Batch to the final training batch size\n9. Prefetch with AUTOTUNE\n10. For validation: avoid random augmentation; batch + cache + prefetch\n11. Train model using dataset pipelines; ensure loss/metrics match label format (soft labels => categorical crossentropy)",
+    "key_parameters": {
+      "aug_batch": "Batch size used for heavy augmentations applied on-batch (often == train batch). Larger improves mixing diversity and amortizes overhead; constrained by device memory (typical: same as training batch).",
+      "train_batch_size": "Final batch size fed to the model. On accelerators, choose the largest stable value to maximize utilization (bounded by memory/throughput).",
+      "num_parallel_reads": "TFRecord/interleaving parallelism for IO. Use AUTOTUNE or a small multiple of CPU cores; too high can cause contention.",
+      "num_parallel_calls": "Parallelism for dataset.map. Prefer AUTOTUNE; cap if CPU becomes bottleneck.",
+      "shuffle_buffer": "Number of elements buffered for shuffling. Larger improves randomness but uses more host memory (typical: 1k–20k+ depending on dataset).",
+      "prefetch_buffer": "Prefetch depth; use AUTOTUNE in most cases.",
+      "cache_validation": "Whether to cache validation set in memory/disk for speed. Recommended when validation fits memory and is reused each epoch.",
+      "augment_probability": "Probability of applying a heavy augmentation (e.g., CutMix/MixUp). Typical 0.2–0.8 depending on task and dataset size.",
+      "mixing_strength": "Controls how much content/labels are mixed (e.g., Beta(alpha, alpha) for MixUp/CutMix). Typical alpha 0.2–1.0; higher => stronger mixing.",
+      "label_format": "Sparse int labels vs one-hot/soft labels. Mixed-label augmentations require one-hot/soft targets and compatible loss (categorical CE or KL).",
+      "determinism": "Disable deterministic ordering for speed during training; enable determinism/ordering for validation/test when reproducibility or stable pairing is required."
+    },
+    "when_to_use": "Use when training on GPU/TPU (or other accelerators) where step time is dominated by input/augmentation, and you have non-trivial augmentations that otherwise run in Python. Especially effective for large images, heavy transforms (CutMix/MixUp, geometric/color ops), large-scale classification, or when you observe low accelerator utilization due to input stalls.",
+    "when_not_to_use": "Avoid when augmentations require non-TensorFlow/Python-only libraries that cannot be expressed in tf ops, when exact per-sample determinism is required, or when the pipeline becomes memory-bound (very large shuffle buffers/caching) and causes OOM. Also less helpful if training is already compute-bound (accelerator at ~100% utilization) or dataset is tiny and overhead is negligible.",
+    "example_impact": "Not quantified in the source notebook; it claims augmentation in the tf.data pipeline happens \"essentially for free\" on TPU due to prefetching/overlap, enabling heavier augmentation without slowing training."
+  },
+  "source": {
+    "notebook_id": "8168142",
+    "notebook_title": "CutMix and MixUp on GPU/TPU",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/cdeotte_cutmix-and-mixup-on-gpu-tpu/cutmix-and-mixup-on-gpu-tpu.ipynb",
+    "competition": "Petals to the Metal - Flower Classification on TPU",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:59:38.834502",
+  "version": "3.0"
+}

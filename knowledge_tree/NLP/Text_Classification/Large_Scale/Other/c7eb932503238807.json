@@ -1,0 +1,109 @@
+{
+  "id": "c7eb932503238807",
+  "meta_tags": [
+    "llm_inference",
+    "logits_processor",
+    "closed_set_decoding"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "NLP/Text_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Logits-constrained LLM classification (forced-label decoding)",
+    "problem_type": "LLM-based classification/ranking where labels are a small closed set but naive generation is slow and can produce invalid outputs",
+    "applicability": "Works well when you can map each class to one or a few tokens and you only need the first-token distribution to form class probabilities (e.g., A/B/tie, yes/no, 1-5 ratings). Especially useful at large inference scale where output length dominates latency.",
+    "risk_warning": "Tokenization can break assumptions (a label may be multi-token or share prefixes); forcing tokens via logits bias can distort probabilities; you must verify label token IDs and handle missing/absent logprob entries robustly.",
+    "expected_improvement": "Often 5-30x inference speedup vs free-form generation; 0.5-5% relative logloss improvement from eliminating invalid generations and using probabilistic outputs",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.1,
+      "compatible_models": [
+        "vllm",
+        "transformers_causal_lm"
+      ],
+      "incompatible_models": [
+        "pure_sklearn_models"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use an LLM as a classifier by restricting decoding to label tokens and reading first-token probabilities as class scores."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "log_loss",
+        "auc"
+      ],
+      "secondary_metrics": [
+        "accuracy"
+      ],
+      "trade_off_metrics": [],
+      "trade_off_description": "If labels are not cleanly token-aligned, constraints can harm accuracy; may require careful prompt/label design.",
+      "expected_improvement": "More stable probability estimates and fewer invalid outputs; biggest gain is runtime reduction enabling larger models or more ensembling within a fixed budget"
+    },
+    "code_stages": [
+      "model_definition",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "fast",
+      "scalable",
+      "probabilistic_outputs"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "transformers",
+      "torch",
+      "numpy",
+      "a text-generation engine supporting logits processors and token logprobs (e.g., vllm)"
+    ],
+    "code_snippet": "def constrained_label_probs(llm, tokenizer, texts, label_strings, bias=100.0, top_k=50):\n    # 1) map labels -> token ids (single-token)\n    label_token_ids = []\n    for s in label_strings:\n        ids = tokenizer.encode(s, add_special_tokens=False)\n        if len(ids) != 1:\n            raise ValueError(f\"Label must be single-token: {s} -> {ids}\")\n        label_token_ids.append(ids[0])\n\n    # 2) logits processor: force allowed ids\n    class AllowListProcessor:\n        def __init__(self, allowed): self.allowed = allowed\n        def __call__(self, input_ids, scores):\n            scores[:] = float('-inf')\n            scores[self.allowed] = 0.0\n            return scores\n\n    sampling_params = {\n        \"max_new_tokens\": 1,\n        \"temperature\": 0.0,\n        \"logprobs\": top_k,\n        \"logits_processors\": [AllowListProcessor(label_token_ids)],\n    }\n\n    outputs = llm.generate(texts, sampling_params)\n\n    import numpy as np\n    probs = np.zeros((len(texts), len(label_strings)), dtype=float)\n    for i, out in enumerate(outputs):\n        lp_dict = out.outputs[0].logprobs[0]  # first generated token\n        lps = np.array([lp_dict[t].logprob if t in lp_dict else -1e9 for t in label_token_ids])\n        exps = np.exp(lps - lps.max())\n        probs[i] = exps / exps.sum()\n    return probs\n",
+    "usage_example": "proba = constrained_label_probs(llm, tokenizer, X_texts, label_strings=[\"A\",\"B\",\"tie\"])",
+    "integration_notes": "Model_definition: choose an inference engine and tokenizer that can return per-token logprobs and supports logits processors/masking. Inference: construct prompts, run generation with max_new_tokens=1 and constrained decoding. Post_processing: extract allowed-token logprobs, softmax/renormalize over labels, and output as class probabilities for evaluation, calibration, or ensembling.",
+    "strategy_description": "Constrain a generative LLM to behave like a classifier by forcing its next-token distribution to only consider a small, predefined label set (e.g., {\"A\",\"B\",\"tie\"}) using logits processing. Then treat the resulting token probabilities (or normalized exp(logprobs)) as calibrated class scores for multi-class prediction. This works because it converts open-ended generation into a closed-set decision while still leveraging the LLM’s contextual reasoning and producing probabilistic outputs suitable for log-loss.",
+    "pseudocode": "1. Define label_strings = [\"label1\", \"label2\", ..., \"labelK\"]\n2. For each label in label_strings:\n   a. Encode label with tokenizer without special tokens\n   b. Validate it maps to exactly one token; store token_id in allowed_token_ids\n3. Implement logits_processor(scores):\n   a. Set scores for all tokens to -inf (or add a large negative bias)\n   b. Keep only allowed_token_ids by setting their scores unchanged (or add a large positive bias to them)\n4. Build prompts for each example:\n   a. instruction = \"Choose the best label from {label_strings} and output ONLY the label\"\n   b. prompt_i = instruction + formatted_input_i\n5. Run batched LLM generation with:\n   a. max_new_tokens = 1\n   b. logits_processor enabled\n   c. request logprobs for the first generated token\n6. For each example output:\n   a. Extract per-token logprobs for allowed_token_ids\n   b. Convert to probabilities: p = softmax(logprobs_over_allowed)\n   c. Store p as class probability vector\n7. (Optional) If any allowed token is missing from returned top-k logprobs:\n   a. Re-run with larger top_k, or treat missing as very low probability and renormalize\n8. Return predictions as probabilities for downstream evaluation or submission",
+    "key_parameters": {
+      "label_strings": "The allowed output labels/classes. Keep small (2–10 typical). Must be unambiguous and ideally single-token each.",
+      "single_token_labels": "Whether each label must tokenize to exactly one token. Recommended: true; if false, use multi-token constraints (more complex) or redesign labels.",
+      "logits_bias_strength": "How strongly to force allowed tokens (e.g., +50 to +200) or equivalently mask all others to -inf. Large enough to dominate but avoid overflow if your framework is sensitive.",
+      "max_new_tokens": "Set to 1 for single-token labels; increase only if labels require multiple tokens.",
+      "logprobs_top_k": "Number of top token logprobs returned by the engine. Should be >= number of labels (and ideally higher, e.g., 20–100) to avoid missing allowed tokens.",
+      "prompt_instruction_strictness": "How explicitly the prompt demands ONLY the label. Strongly recommended to reduce formatting noise and accidental extra tokens.",
+      "temperature": "Use 0.0–0.2 for stable classification-like behavior; higher temperatures increase variance and can degrade calibration.",
+      "batch_size / parallelism": "Controls throughput. Tune to hardware/VRAM and sequence lengths; larger batches improve speed until memory limits.",
+      "max_context_length": "Truncation length for inputs. Smaller improves speed; must still preserve key evidence for correct label choice."
+    },
+    "when_to_use": "Use when you have a small discrete label set but want to leverage a generative LLM’s reasoning without training a separate classifier head. Particularly effective for pairwise/ordinal preference labeling, instruction-following classification, and scenarios where probabilistic outputs (for log-loss, calibration, or ensembling) matter. Also useful when you need fast inference by limiting generation to a single token.",
+    "when_not_to_use": "Avoid when labels cannot be represented reliably as single tokens (unless you implement multi-token constrained decoding), when the task requires free-form outputs, or when label semantics are subtle and easily confused by tokenization artifacts. Also less suitable if you need guaranteed well-calibrated probabilities without additional calibration (temperature scaling/Platt) and you have enough data to train a discriminative classifier directly.",
+    "example_impact": "Not reported in the source notebook (no before/after metric delta provided). The notebook notes speed optimization (34B inference feasible within hours) but does not quantify metric improvement attributable to constrained logits + token-prob scoring."
+  },
+  "source": {
+    "notebook_id": "62328774",
+    "notebook_title": "Infer 34B with vLLM",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/cdeotte_infer-34b-with-vllm/infer-34b-with-vllm.ipynb",
+    "competition": "LMSYS - Chatbot Arena Human Preference Predictions",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:03:27.196441",
+  "version": "3.0"
+}

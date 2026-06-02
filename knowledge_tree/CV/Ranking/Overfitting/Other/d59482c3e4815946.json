@@ -1,0 +1,114 @@
+{
+  "id": "d59482c3e4815946",
+  "meta_tags": [
+    "hard_negative_mining",
+    "embedding_compactness",
+    "retrieval_validation"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Ranking",
+    "challenge": "Overfitting",
+    "solution_family": "Other",
+    "path": "CV/Ranking/Overfitting/Other"
+  },
+  "preview_card": {
+    "method_name": "Hard-negative curriculum + embedding compactness regularization",
+    "problem_type": "Metric learning overfits or fails to generalize because negatives become too easy and embeddings spread unpredictably",
+    "applicability": "Works when initial training separates easy negatives quickly; then performance plateaus because remaining errors are near-duplicates or visually similar items; also helpful when open-set thresholds depend on consistent embedding density",
+    "risk_warning": "Hard-negative mining can introduce label noise amplification and training instability; compactness terms can cause embedding collapse if overweighted; must tune mining strength and regularization weight",
+    "expected_improvement": "1-8% relative improvement in top-k retrieval metrics after plateau",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 2.5,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow",
+        "jax"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Periodically compute embeddings, mine nearest negatives (or semi-hard negatives), retrain with these harder negatives, and add a term that discourages excessive distance growth to keep embeddings well-behaved for retrieval/thresholding."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map@k",
+        "recall@k"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "robustness_to_label_noise"
+      ],
+      "trade_off_description": "If mined negatives include mislabeled near-duplicates, may reduce robustness unless filtering/semi-hard constraints are used.",
+      "expected_improvement": "Boosts performance on the hardest confusions that dominate ranking metrics"
+    },
+    "code_stages": [
+      "training_loop",
+      "validation",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "curriculum_learning",
+      "hard_negative_mining",
+      "regularization"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "torch",
+      "torchvision",
+      "scikit-learn",
+      "faiss-cpu (or faiss-gpu) or an ANN library such as hnswlib"
+    ],
+    "code_snippet": "import torch\nimport torch.nn.functional as F\n\nclass ContrastiveWithCompactness(torch.nn.Module):\n    def __init__(self, margin=1.0, compact_w=1e-4):\n        super().__init__()\n        self.margin, self.compact_w = margin, compact_w\n\n    def forward(self, z1, z2, same):\n        # z1,z2: [B,D], same: [B] bool/0-1\n        d = (z1 - z2).pow(2).sum(dim=1)  # squared L2\n        pos = d[same == 1]\n        neg = F.relu(self.margin - d[same == 0].sqrt()).pow(2)\n        loss = torch.cat([pos, neg], dim=0)\n        loss = loss.mean() if loss.numel() else d.sum() * 0.0\n        # compactness: discourage over-dispersion (simple, stable default)\n        loss = loss + self.compact_w * (z1.pow(2).sum(1).mean() + z2.pow(2).sum(1).mean())\n        return loss\n\ndef mine_hard_negatives(embeddings, labels, top_h=32):\n    # embeddings: [N,D] tensor on CPU, labels: [N] tensor\n    sims = embeddings @ embeddings.t()  # cosine if normalized; else dot-product\n    hard = []\n    for i in range(len(labels)):\n        mask = labels != labels[i]\n        idx = torch.topk(sims[i][mask], k=top_h, largest=True).indices\n        hard.append(torch.arange(len(labels))[mask][idx])\n    return hard",
+    "usage_example": "hard_pool = mine_hard_negatives(Z_train_cpu, y_train_cpu, top_h=64)  # then sample negatives from hard_pool during training",
+    "integration_notes": "Training loop: start with standard pair/triplet sampling, then add periodic hard-negative mining once embeddings are meaningful; always include the compactness regularizer in the loss to stabilize generalization. Validation: replace batch metrics with full-dataset retrieval evaluation using the same nearest-neighbor ranking logic as inference. Post-processing: optionally add open-set thresholding on nearest-neighbor distance and de-duplicate labels in the top-K list.",
+    "strategy_description": "Train an embedding model for retrieval by combining (1) hard-negative mining to focus learning on the most confusable non-matching examples and (2) an embedding-compactness regularizer that prevents representations from spreading excessively in feature space (which often causes overfitting and poor open-set behavior). After an initial phase with random/semihard negatives, periodically recompute embeddings and mine hard negatives globally, then continue training on these harder triplets/pairs. Validate the model with an end-to-end retrieval evaluation (nearest-neighbor ranking on the full validation set) rather than relying on batch loss/accuracy, ensuring the metric aligns with the final deployment objective.",
+    "pseudocode": "1. Split data into train/validation ensuring identities/classes do not leak between splits if required.\n2. Define an embedding network f(·) producing d-dimensional vectors; optionally define a learnable distance g(Δ) (metric head).\n3. Create a sampler that yields (anchor, positive, negative) tuples:\n   a. Positive: same class/identity as anchor.\n   b. Negative (warmup): random or semihard from different class.\n4. Train (warmup phase):\n   for each epoch:\n     for each batch of triplets:\n       z_a, z_p, z_n = f(anchor), f(positive), f(negative)\n       Compute pairwise distances using g(z_a - z_*) or plain L2.\n       Compute ranking loss using all pairs/triplets within the batch (batch-all):\n         - positives should be close, negatives should be far with margin.\n       Add compactness regularizer to discourage over-dispersion:\n         - e.g., λ * mean(distance^2) or λ * mean(||z||^2) or variance penalty.\n       Backprop, apply gradient clipping, optimizer step.\n5. Hard-negative mining loop (repeat K times or every M epochs):\n   a. Embed all training samples (or a large cache): Z_train = f(X_train)\n   b. Build ANN index over Z_train.\n   c. For each anchor, retrieve nearest neighbors excluding its own class.\n   d. Store top-H hardest negatives per anchor (closest different-class items).\n   e. Update sampler to draw negatives from this mined pool (optionally mix with random negatives).\n   f. Continue training for several epochs using mined negatives.\n6. End-to-end retrieval validation (each evaluation):\n   a. Embed train-gallery: Z_g = f(X_train_gallery)\n   b. Embed validation queries: Z_q = f(X_val)\n   c. For each query, retrieve top-K nearest neighbors from gallery.\n   d. Convert neighbor labels to ranked predictions; compute retrieval metric (e.g., Recall@K, mAP@K).\n   e. If open-set/unknown detection is needed: insert an 'unknown' prediction when nearest distance > threshold τ.\n7. Select τ (and any mining/regularization strengths) based on retrieval metric on validation.\n8. At inference, embed queries once and perform nearest-neighbor search over the gallery/index; apply thresholding and label de-duplication as needed.",
+    "key_parameters": {
+      "embedding_dim": "Size of embedding vector. Typical: 64–1024 (common 128/256/512). Larger can help capacity but may overfit without regularization.",
+      "loss_type": "Contrastive, triplet, or proxy-based. For this strategy, contrastive/triplet with batch-all aggregation works well for stable gradients.",
+      "margin": "Separation margin for negatives in contrastive/triplet loss. Typical: 0.1–2.0 (scale depends on distance definition).",
+      "compactness_weight (lambda)": "Strength of compactness regularizer preventing over-dispersion. Typical: 1e-6–1e-2; tune so it stabilizes without collapsing embeddings.",
+      "compactness_form": "What to penalize: mean(pairwise_distance^2), mean(||embedding||^2), or batch covariance/variance. Start with mean(||z||^2) or mean(distance^2).",
+      "mining_start_epoch": "When to begin hard-negative mining after model has learned basic structure. Typical: after 20–40% of total epochs or when validation retrieval plateaus.",
+      "hard_negatives_per_anchor (H)": "How many mined negatives to store per anchor. Typical: 16–128; larger improves diversity but costs memory.",
+      "mining_refresh_interval": "How often to recompute embeddings and refresh mined pools. Typical: every 1–5 epochs (or every N steps) depending on dataset size.",
+      "negative_mixture_ratio": "Fraction of negatives drawn from mined pool vs random. Typical: 0.5–0.9 mined to avoid overfitting to a tiny set of hard cases.",
+      "batch_size": "Larger batches improve batch-all comparisons (O(B^2) pairs). Typical: 32–256 depending on memory.",
+      "distance_head (metric_learning)": "Optional learnable function mapping (z_i - z_j) to a distance score; can be linear/MLP over [Δ, Δ^2] for richer geometry.",
+      "unknown_threshold (tau)": "Distance threshold for predicting 'unknown'/novel class in open-set retrieval. Tune on validation; typical chosen by maximizing retrieval metric.",
+      "topK_retrieval": "Number of neighbors used for evaluation/prediction. Typical: 5–50 depending on metric and label de-duplication."
+    },
+    "when_to_use": "Use for image/text/audio retrieval, re-identification, face/product matching, metric learning, or any task where inference is nearest-neighbor ranking rather than closed-set classification—especially with many classes, heavy class imbalance, few-shot classes, or an 'unknown/new' category. Particularly effective when random negatives become too easy and training stalls, and when validation should reflect ranking performance (Recall@K/mAP) rather than classification accuracy.",
+    "when_not_to_use": "Avoid when the task is strictly closed-set classification with a fixed label set and you do not need retrieval, or when you cannot reliably form positive pairs/triplets (e.g., noisy labels without identity structure). Hard-negative mining can hurt when labels are very noisy (mined negatives may be false negatives) or when compute constraints prevent periodic full-embedding/index refresh.",
+    "example_impact": "Reported improvements include a learned metric boosting score from ~0.606 to ~0.655, a compactness term improving from ~0.74 to ~0.771, and a backbone change yielding ~0.771 to ~0.81 on the public leaderboard."
+  },
+  "source": {
+    "notebook_id": "2572072",
+    "notebook_title": "Similarity DenseNet",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/iafoss_similarity-densenet121-0-805lb-kernel-time-limit/similarity-densenet121-0-805lb-kernel-time-limit.ipynb",
+    "competition": "Humpback Whale Identification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Overfitting",
+    "Imbalanced_Data"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:14:19.624392",
+  "version": "3.0"
+}

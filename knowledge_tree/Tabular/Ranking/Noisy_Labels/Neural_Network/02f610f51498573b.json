@@ -1,0 +1,102 @@
+{
+  "id": "02f610f51498573b",
+  "meta_tags": [
+    "pairwise_loss",
+    "valid_pair_mask",
+    "margin_hinge"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Ranking",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Neural_Network",
+    "path": "Tabular/Ranking/Noisy_Labels/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Censoring-aware pairwise hinge ranking",
+    "problem_type": "Learning an ordering when ground truth comparisons are partially missing/ambiguous (e.g., censored or only partially observed outcomes)",
+    "applicability": "Works well when the evaluation metric rewards correct ranking (e.g., c-index, AUC-like ordering metrics) and some labels cannot be safely compared (censoring, delayed feedback, truncated observation windows).",
+    "risk_warning": "Naively generating all pairs is O(N^2) per batch and can be memory/time heavy; masking mistakes can silently leak invalid comparisons; margin/scale sensitivity can destabilize training.",
+    "expected_improvement": "2-10% improvement in rank-based metrics (e.g., c-index) versus pointwise regression on time targets",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "pytorch",
+        "pytorch_lightning"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a pairwise margin (hinge) loss on prediction differences, but compute the loss only for pairs where the ordering is valid given observation/censoring rules."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "c-index"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "rmse"
+      ],
+      "trade_off_description": "May worsen pointwise error metrics because the objective optimizes ordering rather than absolute calibration.",
+      "expected_improvement": "0.01-0.05 absolute gain in c-index in many survival/ranking setups"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop",
+      "validation"
+    ],
+    "quick_tags": [
+      "ranking",
+      "censoring_aware",
+      "high_impact"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch"
+    ],
+    "code_snippet": "import torch\nimport torch.nn.functional as F\n\ndef pairwise_ranking_loss(scores, times, events, margin=0.5, eps=1e-8):\n    # scores, times: (B,), events: (B,) with {0,1}\n    B = times.shape[0]\n    idx = torch.combinations(torch.arange(B, device=times.device), r=2)\n\n    i, j = idx[:, 0], idx[:, 1]\n    keep = (events[i] == 1) | (events[j] == 1)\n    i, j = i[keep], j[keep]\n\n    si, sj = scores[i], scores[j]\n    ti, tj = times[i], times[j]\n    ei, ej = events[i], events[j]\n\n    y = (ti > tj).to(scores.dtype) * 2 - 1  # +1 if i later than j else -1\n    loss_ij = F.relu(margin - y * (si - sj))\n\n    invalid = ((ti >= tj) & (ei == 1) & (ej == 0)) | ((tj >= ti) & (ej == 1) & (ei == 0))\n    valid = (~invalid).to(scores.dtype)\n\n    return (loss_ij * valid).sum() / (valid.sum() + eps)\n",
+    "usage_example": "loss = pairwise_ranking_loss(model(X_batch).squeeze(-1), T_batch, E_batch, margin=0.5)",
+    "integration_notes": "Apply after standard preprocessing and batching. The loss replaces pointwise regression/classification losses in the training loop; validation typically uses concordance index computed from (time, event, score). Ensure the model’s score direction matches the loss label convention and any metric sign conventions.",
+    "strategy_description": "Train a neural scorer for time-to-event targets by optimizing a pairwise ranking (hinge/margin) loss instead of a pointwise regression/classification loss. The model forms pairs of samples within a batch and penalizes misordered predictions according to observed event times. To handle censoring, it masks out invalid pairs where the ordering is not identifiable (e.g., comparing an observed event against a censored sample that could have failed earlier/later), ensuring gradients come only from comparable pairs and improving concordance-oriented performance.",
+    "pseudocode": "1. Inputs: features X, observed time T, event indicator E (1=event observed, 0=censored)\n2. Build a neural network f(X)->score (higher score = higher risk or earlier event; pick a convention and keep it consistent)\n3. Training loop over mini-batches:\n   a. Get batch (X_b, T_b, E_b)\n   b. Compute scores s = f(X_b)\n   c. Enumerate all index pairs P = {(i,j): i<j} within the batch (or sample a subset for efficiency)\n   d. Keep only pairs with at least one observed event: P <- {(i,j) in P: E_i==1 OR E_j==1}\n   e. For each pair (i,j):\n       - Determine desired order label y_ij = +1 if T_i > T_j else -1  (or reverse depending on score convention)\n       - Compute raw pair loss: L_ij = max(0, margin - y_ij*(s_i - s_j))\n   f. Build censoring-aware valid-pair mask M_ij:\n       - Mark pair invalid if the only observed event is on the longer-time subject (because the censored shorter-time subject might actually have failed earlier)\n       - Concretely, invalidate when:\n           (T_i >= T_j AND E_i==1 AND E_j==0) OR (T_j >= T_i AND E_j==1 AND E_i==0)\n       - Set M_ij = 1 for valid pairs, 0 otherwise\n   g. Final loss = sum(L_ij * M_ij) / (sum(M_ij) + eps)\n   h. Backpropagate and update parameters\n4. Validation:\n   a. Compute scores on validation set\n   b. Evaluate concordance index (c-index) using (T, E, scores)\n5. Optional: add auxiliary/regularization losses (e.g., event-only regression head) without changing the pairwise core",
+    "key_parameters": {
+      "margin": "Hinge margin controlling how strongly to separate ordered pairs. Typical range 0.1–1.0; tune for stability vs. aggressiveness.",
+      "batch_size": "Determines number of within-batch pairs O(B^2). Use as large as memory allows for richer pair supervision, but consider subsampling pairs for very large batches.",
+      "pair_sampling": "If full combinations are too expensive, sample K pairs per anchor or uniform random pairs. Common: 1e3–1e5 pairs per step depending on hardware.",
+      "valid_pair_rule": "Definition of which censored/event comparisons are identifiable. Start with masking invalid comparisons where the censored item’s true time could break the observed ordering; adjust if your label convention differs.",
+      "score_direction": "Whether higher score means earlier event (risk) or longer survival; must match y_ij construction and evaluation sign.",
+      "eps": "Small constant (e.g., 1e-8) to avoid division by zero when a batch has no valid pairs.",
+      "optimizer_lr": "Learning rate for neural scorer; tune normally (e.g., 1e-4–1e-2 depending on architecture).",
+      "weight_decay": "L2 regularization (e.g., 1e-6–1e-2) to stabilize training with noisy pair gradients."
+    },
+    "when_to_use": "Use when your objective is ranking/ordering of time-to-event outcomes (c-index style metrics), especially with right-censored data and noisy survival times. Works well when you can form many informative comparisons (moderate-to-large N, mixed censoring), and when a neural model can exploit nonlinear feature interactions. Particularly helpful when absolute time calibration is less important than correct ordering.",
+    "when_not_to_use": "Avoid when you need well-calibrated survival curves/hazard estimates (prefer Cox/parametric survival or discrete-time likelihoods), when censoring is extreme and yields very few valid pairs (training signal collapses), or when batch sizes must be very small (pair count too low/unstable). Also avoid if the deployment metric is pointwise error on time rather than ranking.",
+    "example_impact": "Not reported in the provided notebook text/code (no before/after metric deltas included)."
+  },
+  "source": {
+    "notebook_id": "75502875",
+    "notebook_title": "Refactoring NN Pairwise Ranking Loss",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/albansteff_refactoring-nn-pairwise-ranking-loss/refactoring-nn-pairwise-ranking-loss.ipynb",
+    "competition": "CIBMTR - Equity in post-HCT Survival Predictions",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:57:00.416451",
+  "version": "3.0"
+}

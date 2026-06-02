@@ -1,0 +1,103 @@
+{
+  "id": "f9942a62d3e84c83",
+  "meta_tags": [
+    "variable_length",
+    "masking",
+    "resampling",
+    "group_normalization"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Missing_Values",
+    "solution_family": "Imputation",
+    "path": "Time_Series/Classification/Missing_Values/Imputation"
+  },
+  "preview_card": {
+    "method_name": "Mask-then-resample sequence standardization",
+    "problem_type": "Variable-length multivariate sequences with missing/invalid timesteps and heterogeneous feature groups",
+    "applicability": "Works well when sequences have different lengths and partial sensor/landmark dropout; especially when different feature subgroups (e.g., body parts/sensors/channels) have different distributions and missingness patterns",
+    "risk_warning": "Resizing/interpolation can distort timing and dynamics; masking based on a single subgroup can discard useful information from others; precomputed normalization stats must match training distribution to avoid shift",
+    "expected_improvement": "3-10% relative improvement in sequence accuracy / edit-distance-style metrics",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 1000,
+      "max_features": 50000,
+      "min_features": 10,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Standardize sequences by removing invalid timesteps via a validity mask, then resample/pad to a fixed length and normalize per feature-group/channel before modeling."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Interpolation/padding can introduce artifacts that slightly reduce precision on clean short sequences",
+      "expected_improvement": "Often increases recall/robustness on noisy or partially-missing sequences"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "feature_engineering"
+    ],
+    "quick_tags": [
+      "robust_to_missing",
+      "sequence",
+      "production_friendly"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "tensorflow (or pytorch equivalent)"
+    ],
+    "code_snippet": "import numpy as np\n\ndef preprocess_sequence(X, groups, stats, L=128, eps=1e-6):\n    # X: (T, F)\n    X0 = np.nan_to_num(X, nan=0.0)\n    valid = (np.abs(X0).sum(axis=1) > 0)\n    X = X[valid]\n    if X.shape[0] == 0:\n        X = np.zeros((1, X0.shape[1]), dtype=np.float32)\n\n    parts = []\n    for name, idx in groups.items():\n        P = X[:, idx]  # (T, Fi)\n        T = P.shape[0]\n        if T < L:\n            pad = np.full((L - T, P.shape[1]), np.nan, dtype=np.float32)\n            P = np.vstack([P, pad])\n        elif T > L:\n            src = np.linspace(0, 1, T)\n            dst = np.linspace(0, 1, L)\n            P = np.vstack([np.interp(dst, src, P[:, j]) for j in range(P.shape[1])]).T\n        mu, sd = stats[name]\n        P = (P - mu) / (sd + eps)\n        parts.append(P)\n\n    Xf = np.concatenate(parts, axis=1)          # (L, D)\n    Xf = np.nan_to_num(Xf, nan=0.0).astype(np.float32)\n    return Xf",
+    "usage_example": "X_fixed = preprocess_sequence(X_raw, groups=feature_groups, stats=train_stats, L=desired_len)",
+    "integration_notes": "Apply after basic data loading/parsing and before feature concatenation/model input. Compute per-part normalization statistics on the training split only, then reuse for validation/test. If the downstream model supports masking, consider keeping an explicit padding mask (valid timesteps) in addition to zero-filling.",
+    "strategy_description": "This strategy preprocesses variable-length multivariate sequences with missing/invalid frames in two stages: (1) build a validity mask to drop unusable timesteps (e.g., all-NaN or all-zero after NaN handling), and (2) convert each remaining sequence to a fixed length via resampling (for long sequences) or padding (for short sequences). Finally, it normalizes each anatomical/feature-part (or sensor group) with part-specific mean/std so heterogeneous subspaces are comparably scaled. It works by removing frames that carry no signal, enforcing a consistent input shape for batching/models, and preventing one feature group from dominating due to scale differences.",
+    "pseudocode": "1. Inputs: raw sequence S with shape (T, F_total), and a partition of features into groups G = {g1, g2, ...}.\n2. Stage A — validity masking (per sequence):\n   a. Replace NaNs in the subset used for validity checks with 0 (or another neutral value).\n   b. For each timestep t:\n      - compute validity_score[t] = sum(|S_validity[t, :]|)\n      - mask[t] = validity_score[t] > 0\n   c. Filter sequence: S = S[mask]\n   d. If S is empty, create a minimal dummy sequence of length 1 (all zeros).\n3. Stage B — fixed-length conversion (per feature group):\n   a. For each group gi in G:\n      - extract S_i = S[:, features_in_gi] and reshape to (T, J_i, C) if structured\n      - if T < L: pad to length L with NaNs (or zeros)\n      - else: resample/interpolate to length L\n4. Stage C — per-part normalization:\n   a. For each group gi:\n      - normalize: S_i = (S_i - mean_i) / (std_i + eps)\n5. Merge groups:\n   a. Concatenate all S_i along the feature/joint axis\n   b. Flatten per timestep to get X with shape (L, D)\n6. Final missing handling:\n   a. Replace remaining NaNs with 0\n7. Return X (fixed-length, normalized) and (optionally) a padding mask for downstream models.",
+    "key_parameters": {
+      "fixed_length_L": "Target number of timesteps after preprocessing. Typical 64–256 depending on motion speed and model capacity; larger captures detail but increases compute.",
+      "validity_feature_subset": "Which features determine whether a timestep is valid (e.g., hands only, all sensors). Use the subset most indicative of true signal; avoid noisy/optional sensors.",
+      "validity_threshold": "Threshold on validity_score to keep a frame. Common: >0 after NaN->0; for noisy data use small epsilon (1e-6 to 1e-3) or require a minimum count of present keypoints.",
+      "resampling_method": "How to downsample/upsample long sequences: linear interpolation, spline, or image-style resize. Linear is robust and fast; higher-order may overshoot.",
+      "padding_value": "Value used to pad short sequences (NaN or 0). Using NaN then later converting to 0 allows explicit missing handling + masking.",
+      "per_part_stats_source": "How means/stds are computed: training-set global stats per group (recommended), per-subject, or per-batch. Use training-only stats to avoid leakage.",
+      "eps": "Stability constant for normalization, e.g., 1e-6 to 1e-3.",
+      "empty_sequence_policy": "What to do if all frames are invalid: return length-1 zeros then pad/resample, or return all-zeros length L."
+    },
+    "when_to_use": "Use when inputs are variable-length sequences that must be batched into fixed shapes (common in deep learning), and when missingness occurs at the frame level (entire timesteps partially/fully absent) or sensors drop out. Especially effective when the sequence contains long runs of invalid frames and when feature groups have different physical scales (e.g., different sensors/body parts).",
+    "when_not_to_use": "Avoid if sequence length itself is a critical signal and you cannot afford to distort timing via resampling (unless you also feed original length as a feature). Also avoid if missingness is informative and should be explicitly modeled rather than zero-filled; in that case, keep a separate missingness channel/mask and let the model attend to it. Not ideal for tasks requiring precise temporal alignment to real time without interpolation artifacts.",
+    "example_impact": "Not reported in the source notebook (no before/after metric comparison provided)."
+  },
+  "source": {
+    "notebook_id": "40404310",
+    "notebook_title": "ASLFR CTC based on prev comp 1st place",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/irohith_aslfr-ctc-based-on-prev-comp-1st-place/aslfr-ctc-based-on-prev-comp-1st-place.ipynb",
+    "competition": "Google - American Sign Language Fingerspelling Recognition",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Missing_Values",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:09:29.796556",
+  "version": "3.0"
+}

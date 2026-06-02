@@ -1,0 +1,112 @@
+{
+  "id": "327f63dc80455766",
+  "meta_tags": [
+    "tta",
+    "flip",
+    "ensemble_weighting",
+    "ema"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Ensemble",
+    "solution_family": "Ensemble_Tricks",
+    "path": "CV/Segmentation/Ensemble/Ensemble_Tricks"
+  },
+  "preview_card": {
+    "method_name": "Ensembling + flip-based TTA for dense prediction",
+    "problem_type": "High variance predictions and sensitivity to spatial orientation/augmentation in dense prediction models",
+    "applicability": "Works when you can afford extra inference cost and when different checkpoints/backbones/seeds capture complementary errors; flip/rotate TTA helps when the task is approximately invariant/equivariant to those transforms",
+    "risk_warning": "Adds inference latency and operational complexity; if the task is not transform-invariant (e.g., text direction, gravity-dependent phenomena), TTA can hurt; naive weighting can underuse better models—validate weights on a holdout set",
+    "expected_improvement": "Often 1-5% relative metric improvement; larger when single-model variance is high",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "cnn_segmentation",
+        "transformer_segmentation",
+        "encoder_decoder_models"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use when leaderboard gains are needed and inference budget allows multiple forward passes and/or multiple models."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "dice",
+        "iou",
+        "mae",
+        "rmse"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "inference_time",
+        "deployment_complexity"
+      ],
+      "trade_off_description": "Inference cost scales roughly linearly with number of models * number of TTAs.",
+      "expected_improvement": "Typically 1-5% relative improvement; sometimes more if models are diverse"
+    },
+    "code_stages": [
+      "ensemble",
+      "inference",
+      "post_processing",
+      "validation"
+    ],
+    "quick_tags": [
+      "leaderboard_gain",
+      "robustness",
+      "variance_reduction"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "numpy"
+    ],
+    "code_snippet": "import torch\n\nclass EnsembleTTAModel(torch.nn.Module):\n    def __init__(self, models, weights=None, tta_transforms=None):\n        super().__init__()\n        self.models = torch.nn.ModuleList(models)\n        self.weights = weights or [1.0 / len(models)] * len(models)\n        self.tta = tta_transforms or [(lambda x: x, lambda y: y)]  # (apply, invert)\n\n    @torch.inference_mode()\n    def forward(self, x):\n        out_ens = 0.0\n        for w, m in zip(self.weights, self.models):\n            preds = []\n            for apply_t, invert_t in self.tta:\n                p = m(apply_t(x))\n                preds.append(invert_t(p))\n            out_ens = out_ens + w * torch.stack(preds, 0).mean(0)\n        return out_ens\n\ndef flip_h():\n    return (lambda x: torch.flip(x, (-1,)), lambda y: torch.flip(y, (-1,)))\n",
+    "usage_example": "model = EnsembleTTAModel(models, weights=None, tta_transforms=[(lambda x:x, lambda y:y), flip_h()])",
+    "integration_notes": "Use after training (or after selecting checkpoints) and before final prediction export. Validation should be run with the exact same inference path (ensemble + TTA + optional EMA) you plan to use on test data; then tune ensemble weights/TTA set based on validation metrics. Post-processing (thresholding, argmax, resizing, alignment) should be applied after averaging across TTA and models to avoid inconsistent transforms.",
+    "strategy_description": "Combine multiple independently trained models (e.g., different backbones, seeds, folds, or checkpoints) by averaging or weighted-averaging their prediction logits/probabilities to reduce variance and improve robustness. At inference time, apply simple test-time augmentations (TTA) such as flips/rotations, invert the transforms on predictions, and average them to further stabilize outputs. Optionally, use Exponential Moving Average (EMA) weights (tracked during training) as a lower-variance version of each model at inference.",
+    "pseudocode": "1. Train N models with diversity (different seeds/folds/architectures/checkpoints)\n2. (Optional) Maintain EMA weights during training for each model; save both raw and EMA checkpoints\n3. Build an inference wrapper:\n   a. For each model i in 1..N:\n      i. For each TTA transform t in TTA_SET:\n         - x_t = apply_transform(x, t)\n         - p_t = model_i(x_t)  # logits or probabilities\n         - p_t = invert_transform_on_prediction(p_t, t)\n      ii. p_i = average_over_tta({p_t})\n   b. p_ens = weighted_average_over_models({p_i}, weights=w)\n4. Post-process predictions if needed:\n   - For segmentation: optional resizing/cropping alignment, optional smoothing, argmax/thresholding\n5. Validate:\n   - Evaluate metric on validation set for: single best model, ensemble w/ no TTA, ensemble + TTA\n   - Tune model weights and TTA set based on validation metric\n6. Test inference:\n   - Run p_ens on test batches with autocast/mixed precision\n   - Serialize predictions in the required format",
+    "key_parameters": {
+      "n_models": "Number of models in the ensemble; common values: 2–10. More models usually help but increase latency/memory.",
+      "model_diversity_source": "How models differ (seeds, CV folds, architectures, checkpoints, input resolutions, losses). Greater diversity typically yields larger gains than adding similar models.",
+      "ensemble_weights": "Weights per model in weighted averaging. Start uniform; then tune on validation (e.g., normalize weights to sum to 1). Consider higher weight for strongest/most reliable model.",
+      "combine_space": "Whether to average logits (preferred for classification/segmentation) or probabilities. Logit averaging is often more stable when models are calibrated differently.",
+      "tta_set": "List of augmentations used at inference (e.g., horizontal flip, vertical flip, rotations). Keep small and label-preserving; typical: 1–4 transforms.",
+      "tta_inversion": "Exact inverse mapping applied to predictions (flip back/rotate back). Must match the input transform to avoid spatial misalignment in dense prediction tasks.",
+      "ema_decay": "EMA smoothing factor during training; typical: 0.99–0.9999 depending on steps. Higher = smoother but slower to adapt.",
+      "use_ema_at_inference": "If true, load EMA weights instead of raw weights; often improves validation and reduces prediction noise.",
+      "batch_size_inference": "Tune for GPU memory; ensembling+TTA multiplies effective compute by n_models * n_tta.",
+      "precision": "Use mixed precision (fp16/bf16) for speed; ensure numerically sensitive post-processing runs in fp32 if needed."
+    },
+    "when_to_use": "Effective when you have (1) multiple strong but imperfect models, (2) noticeable prediction variance across checkpoints/seeds, (3) a validation set representative enough to tune weights/TTA, and (4) inference budget that can accommodate extra compute. Particularly helpful for segmentation/dense prediction where flip TTA is label-preserving and reduces boundary noise.",
+    "when_not_to_use": "Avoid if inference latency/compute is tightly constrained, if augmentation invariances do not hold (e.g., flipping changes semantics), if models are highly correlated (same architecture/seed/data pipeline) so ensemble adds little, or if validation is too small/unreliable to tune weights—risking overfitting to validation.",
+    "example_impact": "A pretrained strong model reported validation MAE of ~24 in the source notebook; the notebook also uses an ensemble with flip TTA to strengthen inference (no explicit single-vs-ensemble delta provided)."
+  },
+  "source": {
+    "notebook_id": "84293164",
+    "notebook_title": "CAFormer - Full Resolution Improved",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/overvalueawareness_caformer-full-resolution-improved/caformer-full-resolution-improved.ipynb",
+    "competition": "Yale/UNC-CH - Geophysical Waveform Inversion",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:00:30.773989",
+  "version": "3.0"
+}

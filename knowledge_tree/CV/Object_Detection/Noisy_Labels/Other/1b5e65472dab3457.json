@@ -1,0 +1,107 @@
+{
+  "id": "1b5e65472dab3457",
+  "meta_tags": [
+    "tracking",
+    "temporal_smoothing",
+    "majority_vote"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Object_Detection",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Other",
+    "path": "CV/Object_Detection/Noisy_Labels/Other"
+  },
+  "preview_card": {
+    "method_name": "Tracking-based temporal label smoothing (MOT + majority vote per track)",
+    "problem_type": "Frame-wise detections/assignments are jittery or inconsistent across time, causing identity switches and noisy per-frame predictions",
+    "applicability": "Video or sequential image settings where the same object appears across multiple frames and predictions should be temporally coherent (e.g., sports, surveillance, autonomous driving), especially when per-frame association is ambiguous",
+    "risk_warning": "Tracking errors (ID switches, fragmented tracks) can propagate wrong labels; majority vote can over-smooth and hide true changes; runtime can be high if frames are decoded repeatedly or if the tracker uses deep embeddings",
+    "expected_improvement": "1-5% absolute improvement on ID-consistency-sensitive metrics (often larger on sequences with many identity switches)",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 3.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when you can form reliable tracks (reasonable motion continuity + sufficient detections) and the evaluation rewards consistent identities across frames."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May reduce precision when an incorrect track label is propagated across many frames.",
+      "expected_improvement": "Often improves sequence-level consistency metrics; can yield 1-5% absolute F1 in ID-assignment style scoring"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "post_processing",
+      "video",
+      "robustness"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "opencv-python",
+      "tqdm",
+      "a multi-object tracking library (e.g., DeepSORT/ByteTrack/SORT)"
+    ],
+    "code_snippet": "def stabilize_ids_with_tracking(detections, tracker, frame_loader,\n                               conf_thr=0.3, min_len=5, min_vote=0.6):\n    # detections columns assumed: video_id, frame_id, x, y, w, h, det_conf, pred_id\n    detections = detections.copy()\n    detections[\"track_id\"] = -1\n\n    for vid, df_vid in detections.groupby(\"video_id\"):\n        tracker.reset()\n        for t, df_f in df_vid.groupby(\"frame_id\"):\n            df_f = df_f[df_f[\"det_conf\"] >= conf_thr]\n            if len(df_f) == 0:\n                continue\n            frame = frame_loader(vid, t)\n            xywh = df_f[[\"x\",\"y\",\"w\",\"h\"]].to_numpy()\n            scores = df_f[\"det_conf\"].to_numpy()\n            tracks = tracker.update(xywh, scores, frame)  # returns list of (bbox, track_id)\n            # associate tracks -> rows (implementation-specific; assume same order here)\n            detections.loc[df_f.index, \"track_id\"] = [tr[1] for tr in tracks]\n\n    # majority vote per track\n    stable = {}\n    for tid, g in detections[detections.track_id >= 0].groupby(\"track_id\"):\n        if len(g) < min_len:\n            continue\n        counts = g[\"pred_id\"].value_counts(dropna=True)\n        if len(counts) == 0:\n            continue\n        top_id = counts.index[0]\n        vote_frac = counts.iloc[0] / len(g)\n        if vote_frac >= min_vote:\n            stable[tid] = top_id\n\n    detections[\"stabilized_id\"] = detections.apply(\n        lambda r: stable.get(r[\"track_id\"], r[\"pred_id\"]), axis=1\n    )\n    return detections",
+    "usage_example": "detections_out = stabilize_ids_with_tracking(detections_df, mot_tracker, load_frame)",
+    "integration_notes": "Fits after per-frame detection (and optional per-frame identity/class prediction) during inference, as a post-processing step. Output stabilized identities can then be used for scoring, downstream analytics, or to enforce additional constraints (e.g., per-frame uniqueness or temporal smoothing).",
+    "strategy_description": "Run a multi-object tracker over per-frame detections to form tracklets that represent the same physical object across time. Then, for each tracklet, assign a single stable identity by majority voting (or other robust aggregation) over the per-frame identity predictions, and propagate that identity back to all detections in the tracklet. This reduces frame-level identity noise, fixes ID flips, and leverages temporal consistency when the underlying object identity should not change across adjacent frames.",
+    "pseudocode": "1. Inputs:\n   - detections_df: rows of (video_id, frame_id, bbox, det_conf, predicted_id [optional])\n   - video_reader: function to load frames (or preloaded frames)\n2. For each video_id:\n   a. Sort detections by frame_id\n   b. Initialize a multi_object_tracker with chosen parameters\n   c. For each frame_id in ascending order:\n      i. Get detections for this frame: bboxes_xywh, det_conf\n      ii. Read the frame image (optional but common for appearance features)\n      iii. tracker_outputs = tracker.update(bboxes_xywh, det_conf, frame_image)\n           # tracker_outputs includes (bbox_xyxy, track_id) for matched detections\n      iv. Associate tracker_outputs back to the original detections in this frame\n          (e.g., by IoU matching or nearest-center matching)\n      v. Store track_id for each detection row\n3. Track-level identity propagation:\n   a. For each track_id:\n      i. Collect all detections assigned to this track\n      ii. If per-frame predicted_id exists:\n          - stable_id = argmax_count(predicted_id)\n          - vote_strength = count(stable_id) / track_length\n      iii. Else (no predicted_id): optionally keep track_id as identity or run separate re-ID/classifier per track\n      iv. Assign stable_id to every detection in the track\n4. Post-processing:\n   a. Optionally require minimum vote_strength or minimum track_length; otherwise fall back to original per-frame predicted_id\n   b. Optionally enforce per-frame uniqueness constraints (if the task requires a 1-to-1 assignment)\n5. Output: detections_df with stable identity column (e.g., stabilized_id) replacing or augmenting per-frame predictions",
+    "key_parameters": {
+      "tracker_type": "Choice of MOT algorithm (e.g., DeepSORT/ByteTrack/SORT). DeepSORT is strong when appearance cues matter; SORT/ByteTrack can be faster and good when motion/IoU is sufficient.",
+      "min_detection_confidence": "Filter weak detections before tracking to reduce false tracklets. Typical range 0.1–0.5 depending on detector calibration.",
+      "max_age": "How long to keep a track alive without matches (frames). Higher bridges occlusions but risks drift. Typical 10–60.",
+      "n_init": "Number of consecutive matches before confirming a track. Typical 1–5; higher reduces false tracks but delays IDs.",
+      "max_iou_distance": "IoU threshold for association; lower is stricter. Typical 0.5–0.9 depending on object size/motion.",
+      "appearance_model_weighting": "For trackers with re-ID features, controls reliance on appearance vs motion. Increase when objects cross/overlap frequently.",
+      "association_method": "How to map tracker outputs back to detection rows (IoU match, nearest-center, Hungarian). Use IoU/Hungarian for crowded scenes.",
+      "voting_rule": "Majority vote (mode) is default; alternatives: confidence-weighted vote, time-decayed vote, or median of per-frame class probabilities.",
+      "min_track_length_for_voting": "Only stabilize identities for tracks with enough frames (e.g., >=3–10). Short tracks are noisy.",
+      "min_vote_fraction": "Require consensus (e.g., >=0.5–0.8). If lower, keep original per-frame IDs or mark uncertain."
+    },
+    "when_to_use": "Use when you have video or time-ordered frames with multiple objects, and per-frame detections and/or identity predictions suffer from jitter, ID switches, or noisy label assignment. Especially effective when true object identity is temporally stable and motion continuity holds (moderate frame rate, not extreme teleporting), and when occlusions/crowding cause frame-level ambiguity.",
+    "when_not_to_use": "Avoid when frames are independent (no temporal relation), when objects legitimately change identity/class over time (e.g., state transitions you need to detect), or when tracking quality is poor due to very low frame rate, heavy camera cuts, extreme motion blur, or highly unreliable detections (tracking will propagate errors). Also be cautious if the task’s ground truth allows multiple identities per track segment or requires rapid identity changes.",
+    "example_impact": "Improved validation score from roughly ~0.30 (before tracking-based stabilization) to a higher score after applying DeepSORT + track-wise majority voting (exact post-score varies by video; notebook reports consistent gains but does not provide a single aggregate number)."
+  },
+  "source": {
+    "notebook_id": "20186852",
+    "notebook_title": "\bTuning DeepSort + Helmet Mapping",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/firefliesqn_tuning-deepsort-helmet-mapping/tuning-deepsort-helmet-mapping.ipynb",
+    "competition": "NFL Health & Safety - Helmet Assignment",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:10:50.502801",
+  "version": "3.0"
+}

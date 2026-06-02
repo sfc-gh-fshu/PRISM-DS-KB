@@ -1,0 +1,113 @@
+{
+  "id": "88b7d15761bcbb5b",
+  "meta_tags": [
+    "target_encoding",
+    "anova_screening",
+    "leakage_control"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "High_Cardinality",
+    "solution_family": "Target_Encoding",
+    "path": "Tabular/Regression/High_Cardinality/Target_Encoding"
+  },
+  "preview_card": {
+    "method_name": "Target-mean ordinal encoding with leakage-safe validation + categorical importance screening",
+    "problem_type": "Many categorical variables (some high-cardinality) where one-hot encoding explodes dimensionality and weakens linear models",
+    "applicability": "Useful when categoricals have meaningful ordering in relation to the target (even if not inherently ordinal), and when you want a compact representation for linear/regularized models; screening (ANOVA/F-test) helps focus effort on high-signal categoricals",
+    "risk_warning": "High leakage risk if encoding uses full-data target means; must use out-of-fold encoding or strong smoothing/regularization; rare categories can get unstable estimates",
+    "expected_improvement": "1-6% RMSE/RMSLE improvement vs naive label encoding; can also reduce variance vs high-dimensional one-hot in small data",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "ridge",
+        "lasso",
+        "elasticnet",
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [
+        "naive_bayes_text"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Replace categories with smoothed target means (or ordered ranks of those means) computed out-of-fold; optionally screen categoricals via ANOVA/F-test to rank by between-group target separation."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "rmsle"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "robustness"
+      ],
+      "trade_off_description": "Without leakage controls, CV score can look great while leaderboard/generalization degrades.",
+      "expected_improvement": "Typically modest but consistent on small-to-medium tabular regression with many categoricals"
+    },
+    "code_stages": [
+      "eda",
+      "feature_selection",
+      "feature_engineering",
+      "validation"
+    ],
+    "quick_tags": [
+      "compact_features",
+      "high_impact_if_leakage_safe",
+      "linear_model_friendly"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scipy",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.model_selection import KFold\nfrom scipy import stats\n\ndef anova_rank_categoricals(X, y, cat_cols):\n    scores = []\n    for col in cat_cols:\n        groups = [y[X[col] == v] for v in X[col].dropna().unique()]\n        if len(groups) < 2:\n            continue\n        p = stats.f_oneway(*groups).pvalue\n        scores.append((col, -np.log(max(p, 1e-300))))\n    return [c for c,_ in sorted(scores, key=lambda t: t[1], reverse=True)]\n\ndef oof_target_encode(X, y, cat_cols, n_splits=5, m=20.0, seed=0):\n    X = X.copy()\n    kf = KFold(n_splits=n_splits, shuffle=True, random_state=seed)\n    global_mean = float(np.mean(y))\n    for col in cat_cols:\n        enc = np.zeros(len(X))\n        for tr, va in kf.split(X):\n            s = pd.DataFrame({\"c\": X.iloc[tr][col].astype(str), \"y\": y[tr]})\n            agg = s.groupby(\"c\")[\"y\"].agg([\"mean\", \"count\"])\n            smooth = (agg[\"count\"] * agg[\"mean\"] + m * global_mean) / (agg[\"count\"] + m)\n            enc[va] = X.iloc[va][col].astype(str).map(smooth).fillna(global_mean).to_numpy()\n        X[col + \"__te\"] = enc\n    return X\n",
+    "usage_example": "X_enc = oof_target_encode(X_train, y_train, cat_cols=anova_rank_categoricals(X_train, y_train, cat_cols)[:20])",
+    "integration_notes": "EDA/feature_selection: compute ANOVA-style scores to prioritize which categoricals to encode first. Feature_engineering: perform leakage-safe (out-of-fold) target encoding and create encoded numeric columns. Validation: evaluate models using CV with the same encoding procedure inside the training folds; for final training, fit mappings on full training and apply to held-out/test data.",
+    "strategy_description": "This strategy ranks categorical features by how strongly their groups differ in the target (ANOVA-style tests), then encodes selected categoricals into ordered numeric values derived from target statistics (e.g., per-category target mean). It works by converting high-cardinality categories into a single informative continuous signal and by prioritizing categories that show statistically meaningful target separation, which often benefits linear and distance-based models. To avoid target leakage, all target-based statistics must be computed out-of-fold (or on training only) and applied to validation/test splits.",
+    "pseudocode": "1. Split columns into categorical_cols and numeric_cols.\n2. Preprocess categoricals:\n   a. Cast to categorical/string\n   b. Replace missing with a dedicated token (e.g., 'MISSING')\n3. ANOVA-style screening (feature_selection stage):\n   For each col in categorical_cols:\n     - Partition y_train into groups by category values in col\n     - Run one-way ANOVA F-test (or Kruskal-Wallis for non-normal/robust)\n     - Store p_value; define score = -log(p_value)\n   Rank categorical_cols by score; keep top_k or those with p_value < alpha\n4. Target-order / target-stat encoding (feature_engineering stage):\n   Initialize encoded_matrix for selected categorical columns\n   For each fold (train_idx, valid_idx) in KFold/StratifiedKFold:\n     a. Compute global_mean = mean(y_train[train_idx])\n     b. For each selected col:\n         i. Compute per-category stats on train fold: count, mean_target\n         ii. Optional smoothing: smooth_mean = (count*mean_target + m*global_mean) / (count + m)\n         iii. Convert smooth_mean to an ordering rank (1..n_categories) OR keep smooth_mean directly\n         iv. Map valid fold categories -> encoded values using train-fold mapping\n         v. Handle unseen categories in valid: use global_mean (or median rank)\n   Fit final mapping on full training data for test-time transform\n5. Replace original categorical columns with their encoded versions (optionally keep originals for tree models).\n6. Validation:\n   - Evaluate model with CV using leakage-safe encoded features\n   - Optionally re-check importance/correlation of encoded features to prune redundant ones",
+    "key_parameters": {
+      "anova_test": "Choice of group-difference test for categoricals: 'f_oneway' (ANOVA, assumes mean differences), or 'kruskal' (robust/nonparametric). Use kruskal when target is heavy-tailed or groups are small.",
+      "alpha": "Significance threshold for selecting categorical features (e.g., 0.01–0.10). Lower is stricter; use with multiple-testing awareness if many categoricals.",
+      "top_k": "Alternative to alpha: keep the top K ranked categoricals by -log(p_value). Typical 10–50 depending on feature count and sample size.",
+      "encoding_type": "What numeric value to emit: 'mean' (target mean), 'ordered_rank' (rank of target mean), or 'smoothed_mean' (recommended). Ordered rank is monotonic and can be more robust for linear models.",
+      "smoothing_m": "Strength of smoothing toward the global mean (e.g., 5–100). Higher values reduce variance for rare categories; tune via CV.",
+      "cv_folds": "Number of folds for out-of-fold encoding (typically 5–10). More folds reduce bias but increase variance and compute.",
+      "min_category_count": "Optional: categories with count below this are grouped into 'RARE' (e.g., 1–20) to stabilize encoding.",
+      "handle_unknown": "Value for unseen categories at transform time: global_mean, overall_median, or a dedicated constant; global_mean is common."
+    },
+    "when_to_use": "Use when you have tabular regression problems with categorical features (especially high-cardinality) and models that benefit from continuous inputs (linear models, GLMs, kNN, SVMs, neural nets). Particularly effective when categories have ordered or monotonic relationships with the target or when one-hot encoding would create too many sparse dimensions relative to sample size.",
+    "when_not_to_use": "Avoid naive (non-CV) target encoding when doing cross-validation or when you have a separate validation set—this causes leakage and overly optimistic scores. Also consider avoiding for extremely small datasets with many rare categories (unless you apply strong smoothing/rare grouping), or when using tree ensembles that already handle one-hot well and you have sufficient data (one-hot may be competitive). Do not rely on ANOVA p-values alone if assumptions are badly violated and group sizes are tiny; prefer robust tests or permutation importance.",
+    "example_impact": "Not quantified in the source notebook (no explicit before/after metric for the encoding + ANOVA prioritization steps)."
+  },
+  "source": {
+    "notebook_id": "170249",
+    "notebook_title": "House Prices EDA",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/dgawlik_house-prices-eda/house-prices-eda.ipynb",
+    "competition": "House Prices - Advanced Regression Techniques",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "High_Cardinality",
+    "Overfitting",
+    "Small_Dataset"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:02:09.652404",
+  "version": "3.0"
+}

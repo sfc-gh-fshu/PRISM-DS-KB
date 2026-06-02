@@ -1,0 +1,103 @@
+{
+  "id": "020fdac9900f534d",
+  "meta_tags": [
+    "groupby_metric",
+    "metric_alignment",
+    "leakage_prevention"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Cross_Validation",
+    "solution_family": "Aggregation",
+    "path": "Tabular/Regression/Cross_Validation/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Entity-level validation with metric-faithful aggregation",
+    "problem_type": "Row-level labels/predictions but leaderboard metric is computed after aggregating to an entity (user/account/product/session-group)",
+    "applicability": "Use when training data is at a finer granularity than the evaluation unit (e.g., multiple rows per entity) and the metric applies a post-aggregation transform (sum/mean then log, clipping, etc.)",
+    "risk_warning": "If you validate at the wrong granularity you can select the wrong model; aggregation can hide per-row errors; ensure no entity leakage across folds/splits when the metric is entity-based",
+    "expected_improvement": "Typically reduces CV–LB gap substantially; often 0.05-0.30 absolute improvement in log-based RMSE/RMSLE-style settings (problem-dependent)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when the metric is computed after grouping rows by an entity and applying transforms like sum+log1p and non-negativity constraints."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "interpretability"
+      ],
+      "trade_off_description": "Entity-level aggregation can make error diagnosis harder; requires careful fold design to avoid leakage.",
+      "expected_improvement": "0.05-0.30 absolute RMSE improvement in validation fidelity / reduced leaderboard gap"
+    },
+    "code_stages": [
+      "validation",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "robust_cv",
+      "leaderboard_alignment",
+      "low_effort"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.model_selection import GroupKFold\nfrom sklearn.metrics import mean_squared_error\n\ndef entity_level_cv_score(df, features, target, entity_id, model,\n                          target_transform=np.log1p,\n                          inverse_transform=np.expm1,\n                          final_transform=np.log1p,\n                          clip_min=0.0,\n                          n_splits=5):\n    gkf = GroupKFold(n_splits=n_splits)\n    scores = []\n    X = df[features]\n    y = df[target].to_numpy()\n    groups = df[entity_id].to_numpy()\n\n    for tr_idx, va_idx in gkf.split(X, y, groups=groups):\n        X_tr, X_va = X.iloc[tr_idx], X.iloc[va_idx]\n        y_tr, y_va = y[tr_idx], y[va_idx]\n\n        model.fit(X_tr, target_transform(y_tr))\n        pred_t = model.predict(X_va)\n        pred = inverse_transform(pred_t)\n        pred = np.clip(pred, clip_min, None)\n\n        tmp = pd.DataFrame({\n            \"entity\": groups[va_idx],\n            \"y_true\": y_va,\n            \"y_pred\": pred\n        }).groupby(\"entity\", as_index=False).sum()\n\n        yt = final_transform(tmp[\"y_true\"].to_numpy())\n        yp = final_transform(tmp[\"y_pred\"].to_numpy())\n        scores.append(np.sqrt(mean_squared_error(yt, yp)))\n\n    return float(np.mean(scores)), scores",
+    "usage_example": "mean_rmse, fold_rmses = entity_level_cv_score(df, feature_cols, 'y', 'entity_id', model)",
+    "integration_notes": "Use during validation and post-processing. Train the model as usual (often at row level), but compute validation metrics only after applying the full scoring-aligned post-processing: inverse any training-time target transforms, clip to valid domain, aggregate to the scoring entity, then apply the scoring-time transform and metric. At inference/submission time, apply the same post-processing pipeline to predictions before generating outputs.",
+    "strategy_description": "When the true evaluation is computed at an aggregated entity level (e.g., customer/account/user) but the model is trained and predicts at a lower-granularity row level (e.g., session/event), validation must mimic the scoring procedure. This strategy computes out-of-fold predictions at the row level, then applies the same post-processing as the leaderboard metric: clip invalid values, invert/redo any target transforms, aggregate predictions and targets to the scoring entity, and finally compute the metric on the transformed aggregated values. Matching the scoring level prevents overly-optimistic or misleading CV estimates caused by evaluating at the wrong granularity or with inconsistent transforms.",
+    "pseudocode": "1. Define entity_id (group key) and the official scoring recipe:\n   - any target transform used in training (e.g., log1p)\n   - any inverse transform for predictions (e.g., expm1)\n   - clipping rules (e.g., predictions must be >= 0)\n   - aggregation operator over rows per entity (usually sum)\n   - final transform before metric (often log1p on aggregated sums)\n\n2. Split data into folds (time-based split if there is temporal drift; otherwise GroupKFold to avoid leakage across entity).\n\n3. For each fold:\n   a. Fit model on training fold using transformed target y_train_t = transform(y_train)\n   b. Predict on validation fold to get y_pred_t (in transformed space)\n   c. Post-process row-level predictions:\n      i. If model predicts in transformed space, invert: y_pred = inverse_transform(y_pred_t)\n      ii. Apply clipping/constraints: y_pred = clip(y_pred)\n   d. Build a validation table with columns: entity_id, y_true_raw, y_pred_raw\n   e. Aggregate to entity level:\n      y_true_entity = aggregate(y_true_raw by entity_id)\n      y_pred_entity = aggregate(y_pred_raw by entity_id)\n   f. Apply final scoring transform if needed:\n      y_true_score = final_transform(y_true_entity)\n      y_pred_score = final_transform(y_pred_entity)\n   g. Compute metric(y_true_score, y_pred_score) and store\n\n4. Report mean/median fold score and optionally confidence intervals.\n\n5. For test/inference:\n   a. Predict row-level\n   b. Invert transform (if needed) + clip\n   c. Aggregate by entity_id\n   d. Apply final transform required for submission/scoring",
+    "key_parameters": {
+      "entity_id": "Grouping key that defines the unit of evaluation (e.g., user/account). Must match the competition/business scoring unit.",
+      "aggregation_fn": "How to combine multiple rows per entity (commonly sum; sometimes mean/max). Choose to exactly match scoring.",
+      "target_transform": "Transform applied during training (e.g., none, log1p, Box-Cox). Must be consistently inverted for predictions before aggregation if the metric expects raw units.",
+      "inverse_transform": "Inverse of target_transform (e.g., expm1 for log1p). Required if model outputs transformed values but aggregation/metric uses original scale.",
+      "prediction_clipping": "Constraints to enforce domain validity (e.g., non-negative regression => clip at 0). Apply before aggregation.",
+      "final_scoring_transform": "Transform applied at scoring time after aggregation (common when scoring uses log of aggregated sums). Must match the official metric definition.",
+      "cv_splitter": "Fold strategy: time-based split for temporal problems; GroupKFold when leakage across entity is possible; KFold when iid and no grouping concerns.",
+      "metric": "Evaluation metric computed on entity-level values (e.g., RMSE on transformed aggregated targets)."
+    },
+    "when_to_use": "Use when (1) labels/predictions exist at a finer granularity than the unit used for scoring, (2) the official metric applies aggregation across multiple rows per entity, and/or (3) the scoring pipeline includes transforms (log, clipping) that differ from the model’s native output space. Especially important in tabular regression with repeated observations per entity and heavy-tailed targets where log transforms are common.",
+    "when_not_to_use": "Avoid if the evaluation is truly row-level (no aggregation in the metric) or there is exactly one row per entity (aggregation is a no-op). Also be careful if you cannot reproduce the scoring recipe (unknown transforms/clipping), or if aggregating introduces leakage due to using information not available at prediction time (e.g., aggregating across future rows in a time-ordered setting).",
+    "example_impact": "Notebook reports entity-level, transform-matched validation RMSE ≈ 1.70, while a public leaderboard score reported was ≈ 1.44 (highlighting that mismatched or non-representative validation can misestimate real performance)."
+  },
+  "source": {
+    "notebook_id": "1638462",
+    "notebook_title": "Simple Exploration+Baseline - GA Customer Revenue",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/sudalairajkumar_simple-exploration-baseline-ga-customer-revenue/simple-exploration-baseline-ga-customer-revenue.ipynb",
+    "competition": "Google Analytics Customer Revenue Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:06:04.885090",
+  "version": "3.0"
+}

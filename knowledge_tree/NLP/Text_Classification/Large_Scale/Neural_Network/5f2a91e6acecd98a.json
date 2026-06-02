@@ -1,0 +1,112 @@
+{
+  "id": "5f2a91e6acecd98a",
+  "meta_tags": [
+    "qlora",
+    "unmerged_lora",
+    "quantization_error"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Neural_Network",
+    "path": "NLP/Text_Classification/Large_Scale/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Quantized base model + unmerged LoRA for inference",
+    "problem_type": "Deploying/fitting large transformer models under strict GPU memory limits without sacrificing fine-tuning benefits",
+    "applicability": "Works well when running LLM-sized models for classification/ranking on limited VRAM; especially useful when you have a fine-tuned LoRA adapter and want to avoid quality regressions from merging into a heavily quantized base",
+    "risk_warning": "Unmerged adapters add some runtime overhead; compatibility depends on quantization backend; merging can be faster but may degrade accuracy due to quantization interactions—must be empirically validated",
+    "expected_improvement": "Enables 2-4x larger models at same VRAM; typically 0-2% metric preservation/improvement vs merged-quantized setups when merging would add error",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "transformers_with_peft_lora",
+        "bnb_4bit_quantized_llms"
+      ],
+      "incompatible_models": [
+        "non-neural_models"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Quantize the base model (e.g., 4-bit) and load LoRA adapters without merging when accuracy sensitivity to quantization is high."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy",
+        "logloss"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Slightly slower inference than merged weights, but usually worth it when quality is the priority.",
+      "expected_improvement": "Often prevents 0.5-2% degradation that can occur when merging LoRA into a quantized base; makes larger backbones feasible within VRAM"
+    },
+    "code_stages": [
+      "model_definition",
+      "inference"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "llm",
+      "quantization"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "transformers",
+      "bitsandbytes",
+      "peft",
+      "numpy",
+      "pandas"
+    ],
+    "code_snippet": "import torch\nfrom transformers import AutoTokenizer, AutoModelForSequenceClassification, BitsAndBytesConfig\nfrom peft import PeftModel\n\ndef load_quantized_with_unmerged_lora(base_model_id, lora_id, num_labels=3):\n    qconf = BitsAndBytesConfig(\n        load_in_4bit=True,\n        bnb_4bit_quant_type=\"nf4\",\n        bnb_4bit_use_double_quant=True,\n        bnb_4bit_compute_dtype=torch.float16,\n    )\n    tokenizer = AutoTokenizer.from_pretrained(base_model_id, use_fast=True)\n    base = AutoModelForSequenceClassification.from_pretrained(\n        base_model_id,\n        quantization_config=qconf,\n        device_map=\"auto\",\n        num_labels=num_labels,\n    )\n    model = PeftModel.from_pretrained(base, lora_id)  # keep unmerged\n    model.eval()\n    return tokenizer, model\n\n@torch.no_grad()\ndef predict_texts(tokenizer, model, texts, max_length=512, batch_size=4):\n    out = []\n    for i in range(0, len(texts), batch_size):\n        batch = texts[i:i+batch_size]\n        enc = tokenizer(batch, truncation=True, max_length=max_length, padding=True, return_tensors=\"pt\")\n        enc = {k: v.to(model.device) for k, v in enc.items()}\n        with torch.cuda.amp.autocast():\n            logits = model(**enc).logits\n        out.append(logits.softmax(-1).detach().cpu())\n    return torch.cat(out, dim=0)\n",
+    "usage_example": "tokenizer, model = load_quantized_with_unmerged_lora(base_model_id, lora_adapter_id)",
+    "integration_notes": "Fits in the model_definition and inference stages: after selecting a pretrained transformer and defining input construction/tokenization, load the base model with 4-bit quantization, attach the LoRA adapter without merging, then run standard batched inference with dynamic padding and optional multi-GPU data parallelism.",
+    "strategy_description": "Load a large language model in 4-bit quantized form for memory- and throughput-efficient inference, then apply a LoRA/QLoRA adapter at runtime without merging it into the quantized base weights. Keeping the adapter unmerged avoids additional quantization/rounding error that can occur when folding low-rank deltas into already-quantized weights, preserving most adaptation gains while retaining the footprint advantages of 4-bit quantization. This is especially useful when deploying fine-tuned adapters on top of a shared quantized base model across tasks or environments with limited GPU RAM.",
+    "pseudocode": "1. Choose a pretrained transformer model suitable for classification/regression generation-scoring.\n2. Configure 4-bit quantization (e.g., NF4) and compute dtype (fp16/bf16) for runtime.\n3. Load the base model with 4-bit quantization enabled.\n4. Load the tokenizer and define a generic text-to-model-input function:\n   a. Build the final input string(s) from the task fields.\n   b. Tokenize with truncation and dynamic padding.\n5. Attach the LoRA adapter checkpoint to the base model using a PEFT wrapper.\n   - IMPORTANT: do NOT merge adapter weights into the base quantized weights.\n6. Run inference:\n   a. Iterate batches, pad to longest in batch.\n   b. Forward pass under no_grad + autocast.\n   c. Convert logits to probabilities (softmax) if classification.\n7. (Optional) Multi-GPU throughput:\n   a. Replicate the quantized base + unmerged adapter on multiple GPUs.\n   b. Shard input batches across devices and concatenate predictions.\n8. Post-process predictions into the task’s required output format (labels, scores, etc.).",
+    "key_parameters": {
+      "load_in_4bit": "Enable 4-bit quantized loading. Values: true/false (typically true for large LMs).",
+      "bnb_4bit_quant_type": "4-bit quantization scheme (commonly 'nf4' for better accuracy than 'fp4').",
+      "bnb_4bit_compute_dtype": "Compute dtype during matmuls (torch.float16 or torch.bfloat16). bf16 can be more stable on supported GPUs.",
+      "bnb_4bit_use_double_quant": "Second-stage quantization for further memory savings; often true for large models, may slightly affect accuracy.",
+      "lora_checkpoint_path": "Path/identifier of the LoRA adapter weights to apply at runtime.",
+      "merge_lora": "Whether to merge LoRA into base weights. Recommended: false when base is quantized to avoid extra quantization error; true only if base is full precision and you need minimal latency.",
+      "max_seq_length": "Truncation length. Pick based on task context needs and GPU memory; common range 256–4096+ depending on model and budget.",
+      "batch_size": "Inference batch size tuned to VRAM and sequence length. Often 1–16 for large models.",
+      "autocast": "Enable AMP for speed/memory. true/false depending on stability requirements.",
+      "padding_strategy": "Dynamic padding to longest per batch for speed; optionally sort by length to reduce padding waste.",
+      "num_gpus": "Replicate model across GPUs for data-parallel inference; set based on available devices."
+    },
+    "when_to_use": "When you need to run inference (or light fine-tuned variants) of large transformer models under tight GPU memory constraints, especially with adapters trained via (Q)LoRA. Effective when the base model is quantized (4-bit) and you want to preserve adapter improvements without the accuracy drop that can come from merging deltas into quantized weights. Also useful when you want to swap multiple adapters onto the same quantized base for different tasks.",
+    "when_not_to_use": "Avoid if you require the absolute lowest single-request latency and your base model is not quantized (merging can reduce overhead), or if your serving stack cannot efficiently handle PEFT modules. Also avoid if your environment lacks stable 4-bit kernels/support (older GPUs/drivers), or if you are already bottlenecked by adapter overhead rather than model compute (e.g., very short sequences, extremely small batch sizes).",
+    "example_impact": "Leaderboard score reported in the source notebook: 0.63 (the notebook does not provide a before/after comparison for merging vs unmerged)."
+  },
+  "source": {
+    "notebook_id": "71087873",
+    "notebook_title": "Gemma-2 9b 4-bit QLoRA - LB 0.63",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/mbmmurad_gemma-2-9b-4-bit-qlora-lb-0-63/gemma-2-9b-4-bit-qlora-lb-0-63.ipynb",
+    "competition": "WSDM Cup - Multilingual Chatbot Arena",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Low_Resource"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:57:35.697313",
+  "version": "3.0"
+}

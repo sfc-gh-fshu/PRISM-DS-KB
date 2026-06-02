@@ -1,0 +1,104 @@
+{
+  "id": "647a6adbcbd91967",
+  "meta_tags": [
+    "warmup",
+    "lr_decay",
+    "batch_size_scaling"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Hyperparameter_Tuning",
+    "solution_family": "Neural_Network",
+    "path": "CV/Image_Classification/Hyperparameter_Tuning/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Warmup then decay LR schedule for fine-tuning",
+    "problem_type": "Unstable optimization or suboptimal convergence when fine-tuning pretrained models, especially with larger effective batch sizes on multi-replica accelerators",
+    "applicability": "Fine-tuning pretrained CNN/ViT models; especially when using distributed training, larger batches, or strong augmentations that change gradient statistics",
+    "risk_warning": "Wrong LR scaling can cause divergence or slow learning; schedules may need retuning when changing batch size, optimizer, or augmentation strength.",
+    "expected_improvement": "0.5-3% accuracy improvement and/or more stable training",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.0,
+      "compatible_models": [
+        "tf_keras_cnn",
+        "tf_keras_vit",
+        "pytorch_cnn",
+        "pytorch_vit"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": false,
+      "description": "Start with a small LR, ramp to a peak over a few epochs, then decay (exponential/cosine). Optionally scale peak LR with number of replicas / effective batch size."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy",
+        "f1"
+      ],
+      "secondary_metrics": [
+        "log_loss"
+      ],
+      "trade_off_metrics": [],
+      "trade_off_description": "Adds one more tuning dimension (ramp length / max LR / decay).",
+      "expected_improvement": "More reliable convergence; small but consistent gains vs constant LR"
+    },
+    "code_stages": [
+      "training_loop",
+      "hyperparameter_tuning"
+    ],
+    "quick_tags": [
+      "stability",
+      "fine_tuning",
+      "distributed_training"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "tensorflow"
+    ],
+    "code_snippet": "import tensorflow as tf\n\nclass WarmupExpDecay(tf.keras.optimizers.schedules.LearningRateSchedule):\n    def __init__(self, start_lr, peak_lr, min_lr, warmup_epochs, decay_rate, steps_per_epoch, sustain_epochs=0):\n        self.start_lr, self.peak_lr, self.min_lr = start_lr, peak_lr, min_lr\n        self.warmup_steps = warmup_epochs * steps_per_epoch\n        self.sustain_steps = sustain_epochs * steps_per_epoch\n        self.decay_rate = decay_rate\n\n    def __call__(self, step):\n        step = tf.cast(step, tf.float32)\n        warm = tf.minimum(1.0, step / tf.maximum(1.0, tf.cast(self.warmup_steps, tf.float32)))\n        lr_warm = self.start_lr + warm * (self.peak_lr - self.start_lr)\n\n        after_warm = tf.maximum(0.0, step - self.warmup_steps - self.sustain_steps)\n        lr_decay = (self.peak_lr - self.min_lr) * (self.decay_rate ** (after_warm / tf.cast(self.warmup_steps + 1, tf.float32))) + self.min_lr\n\n        return tf.where(step < self.warmup_steps + self.sustain_steps, lr_warm, lr_decay)\n\n# usage: optimizer = tf.keras.optimizers.Adam(learning_rate=schedule)\n",
+    "usage_example": "optimizer = tf.keras.optimizers.Adam(learning_rate=WarmupExpDecay(start_lr, peak_lr, min_lr, warmup_epochs, decay_rate, steps_per_epoch))",
+    "integration_notes": "Define the schedule after you know effective batch size and steps_per_epoch (post-dataloader setup) and before compiling the model/training loop. In hyperparameter tuning, treat warmup length, peak LR (and scaling rule), and decay rate/type as primary search dimensions; keep the rest (min_lr, sustain) secondary unless training is long.",
+    "strategy_description": "Use a learning-rate (LR) schedule with a short warmup phase followed by a decay phase when fine-tuning pretrained vision backbones. Warmup prevents destabilizing large updates that can destroy pretrained features early in training, while decay improves convergence and final generalization. When training with data-parallel hardware (multi-GPU/TPU), scale the peak LR roughly linearly with the effective batch size to keep the optimizer’s update magnitude comparable.",
+    "pseudocode": "1. Compute effective_batch_size = per_replica_batch_size * num_replicas\n2. Choose base_peak_lr for a reference batch size (e.g., peak_lr_ref at batch_ref)\n3. Scale peak LR: peak_lr = peak_lr_ref * (effective_batch_size / batch_ref)\n4. Set start_lr (small), min_lr (floor), warmup_epochs, (optional) sustain_epochs\n5. Define lr_schedule(epoch):\n   a. if epoch < warmup_epochs:\n        lr = start_lr + (peak_lr - start_lr) * (epoch / warmup_epochs)\n   b. else if epoch < warmup_epochs + sustain_epochs:\n        lr = peak_lr\n   c. else:\n        t = epoch - warmup_epochs - sustain_epochs\n        lr = min_lr + (peak_lr - min_lr) * decay_rate^t   # exponential decay (or cosine/step)\n6. Attach schedule to the training loop (callback or custom loop)\n7. Train model; monitor validation metrics; optionally early stop while keeping schedule intact",
+    "key_parameters": {
+      "start_lr": "Initial LR during warmup; should be small to protect pretrained weights (typical 1e-6 to 1e-4 depending on backbone/optimizer).",
+      "peak_lr": "Maximum LR after warmup; often scales ~linearly with effective batch size. Tune around 1e-5 to 1e-3 for Adam/AdamW fine-tuning, depending on batch size and how much of the backbone is unfrozen.",
+      "min_lr": "LR floor after decay; prevents LR from going to ~0 too early (typical 1e-7 to 1e-5).",
+      "warmup_epochs": "Number of epochs to ramp LR from start_lr to peak_lr (common 1–10; larger if unfreezing many layers or using large peak_lr).",
+      "sustain_epochs": "Optional plateau at peak_lr before decay (common 0–5).",
+      "decay_type": "Decay shape: 'exponential', 'cosine', or 'step'. Exponential is simple and stable; cosine is popular for longer fine-tunes.",
+      "decay_rate": "For exponential decay: multiplier per epoch after warmup (typical 0.7–0.99; smaller means faster decay).",
+      "lr_scale_rule": "How to scale peak_lr with batch size: linear scaling (peak_lr ∝ batch) is standard; sometimes sqrt scaling is safer for very large batches."
+    },
+    "when_to_use": "Fine-tuning pretrained CNN/ViT backbones on image classification tasks, especially when unfreezing many layers, using large effective batch sizes (multi-GPU/TPU), or seeing early-epoch instability/metric collapse. Particularly helpful when training time is limited and you want fast but stable convergence.",
+    "when_not_to_use": "If you are training from scratch (warmup may still help but is less critical), if your optimizer already uses an adaptive schedule tightly coupled to steps (and you cannot reconcile the two), or if training is extremely short (e.g., 1–2 epochs) where warmup consumes most of training. Also avoid aggressive linear LR scaling at extremely large batch sizes without additional tuning (e.g., gradient clipping, optimizer changes).",
+    "example_impact": "Not quantified in the source notebook; the schedule is presented as a stability best-practice for fine-tuning pretrained weights rather than an ablation with before/after metrics."
+  },
+  "source": {
+    "notebook_id": "8168142",
+    "notebook_title": "CutMix and MixUp on GPU/TPU",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/cdeotte_cutmix-and-mixup-on-gpu-tpu/cutmix-and-mixup-on-gpu-tpu.ipynb",
+    "competition": "Petals to the Metal - Flower Classification on TPU",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Hyperparameter_Tuning",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:00:05.965282",
+  "version": "3.0"
+}

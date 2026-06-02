@@ -1,0 +1,112 @@
+{
+  "id": "e6dbb78ff798a457",
+  "meta_tags": [
+    "2.5d",
+    "slice_stacking",
+    "context"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Large_Scale",
+    "solution_family": "Neural_Network",
+    "path": "CV/Segmentation/Large_Scale/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "2.5D context via channel-stacked neighbors",
+    "problem_type": "Segmentation where each 2D image has strong inter-slice/inter-frame context, but full 3D models are too expensive or complex",
+    "applicability": "Works when data is an ordered stack (CT/MRI slices, video frames, z-stacks, multi-temporal imagery) and labels are defined per slice/frame; you can supply K neighboring slices/frames as extra channels while predicting the center slice/frame",
+    "risk_warning": "Edge handling (first/last slices) needs care; if slice spacing/temporal cadence varies a lot, fixed strides may hurt; pretrained RGB backbones may need input adaptation (channel count) or K=3 to match RGB.",
+    "expected_improvement": "1-6% Dice/IoU vs pure 2D baselines, often with much lower cost than 3D CNNs",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 200,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "unet",
+        "fpn",
+        "deeplabv3+",
+        "transunet",
+        "segformer"
+      ],
+      "incompatible_models": [
+        "strictly_single_channel_fixed_input_models"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use when context is along a third axis but compute/memory constrain true 3D; choose small K (3–7) and optionally a stride to control redundancy."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "dice",
+        "iou"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency",
+        "memory"
+      ],
+      "trade_off_description": "Slightly higher memory/IO; may reduce throughput compared to single-slice 2D.",
+      "expected_improvement": "Improves boundary consistency and reduces false positives/negatives that depend on depth context"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "model_definition",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "context_aware",
+      "strong_baseline"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "tensorflow",
+      "opencv-python (optional, for preprocessing/visualization)",
+      "tensorflow-addons (optional, for geometric transforms)"
+    ],
+    "code_snippet": "import numpy as np\nimport tensorflow as tf\n\nclass StackSlices(tf.keras.utils.Sequence):\n    def __init__(self, volumes, masks, indices, k=3, stride=1, batch_size=8):\n        self.volumes, self.masks = volumes, masks  # list/array of [D,H,W] and [D,H,W]\n        self.indices = indices  # list of (vol_id, t)\n        self.k, self.s, self.bs = k, stride, batch_size\n        self.half = k // 2\n\n    def __len__(self):\n        return int(np.ceil(len(self.indices) / self.bs))\n\n    def __getitem__(self, i):\n        batch = self.indices[i*self.bs:(i+1)*self.bs]\n        X, y = [], []\n        for vid, t in batch:\n            vol, msk = self.volumes[vid], self.masks[vid]\n            D = vol.shape[0]\n            chans = []\n            for off in range(-self.half, self.half + 1):\n                tt = np.clip(t + off * self.s, 0, D - 1)\n                chans.append(vol[tt])\n            x = np.stack(chans, axis=-1).astype('float32')  # [H,W,K]\n            X.append(x)\n            y.append(msk[t][..., None].astype('float32'))     # center mask [H,W,1]\n        return np.stack(X), np.stack(y)\n",
+    "usage_example": "train_loader = StackSlices(volumes, masks, train_indices, k=5, stride=2, batch_size=16)",
+    "integration_notes": "Fits in data_preprocessing (construct stack-as-channels samples), model_definition (set input channels to K and keep 2D output), and training_loop (standard 2D training on stacked inputs). Ensure augmentations are applied consistently across all stacked slices and the target mask; implement stacking before batching for efficiency.",
+    "strategy_description": "2.5D training injects limited 3D context into a 2D segmentation model by stacking adjacent slices/frames from a volumetric or temporal sequence into the channel dimension (e.g., [H,W,K] instead of [H,W,1]). This lets standard 2D CNN/Transformer segmentation architectures exploit through-plane continuity and context while keeping compute/memory and augmentation complexity closer to 2D training than full 3D models. It works because many targets are spatially correlated across neighboring slices, and the model can learn features that combine information across the stacked channels.",
+    "pseudocode": "1. Define stacking settings:\n   - num_slices K (odd number like 3/5/7)\n   - stride S (distance between adjacent selected slices)\n   - boundary policy (replicate / reflect / zero-pad)\n2. Build an index of samples:\n   - Each sample corresponds to a center slice t in a sequence (volume or video)\n   - Ensure you can retrieve slices at offsets: t + i*S for i in [-K//2, ..., +K//2]\n3. For each training sample (center t):\n   a. Load K slices using the offsets around t\n   b. Apply identical geometric transforms to all K slices (and the mask of center t)\n   c. Normalize slices (per-slice or per-volume); optionally apply intensity augmentations consistently\n   d. Stack slices along channel axis -> X_25d shape [H, W, K] (or [H,W,K*C] if original is multi-channel)\n   e. Use y = mask for the center slice (or optionally multi-slice targets)\n4. Create a data pipeline:\n   - shuffle -> map(load+stack+augment) -> batch -> prefetch\n5. Define a 2D segmentation model with input channels = K (or K*C):\n   - Any 2D UNet-like model, transformer-hybrid, etc.\n   - Output is 2D mask for center slice\n6. Train with standard 2D segmentation losses/metrics (Dice, BCE+Dice, etc.)\n7. Inference:\n   - For each center slice t, build its K-slice stack and predict mask for t\n   - Apply postprocessing if needed (thresholding, connected components, etc.)",
+    "key_parameters": {
+      "num_slices_K": "Number of neighboring slices/frames to stack as channels. Use odd values (3,5,7). Larger K increases context but also memory and risk of misalignment artifacts.",
+      "stride_S": "Gap between stacked slices (in slice index or time). Typical 1–3. Larger stride captures broader context but may skip fine continuity.",
+      "center_target": "Whether the label corresponds to the center slice only (most common) or multiple slices. Center-only keeps the model purely 2D-output.",
+      "boundary_policy": "How to handle edges of a volume/sequence when neighbors are missing: replicate nearest, reflect, or zero-pad. Replicate/reflect usually best.",
+      "normalization": "Per-slice, per-stack, or per-volume normalization. Per-volume/per-stack often stabilizes intensity scale across channels.",
+      "augmentation_consistency": "Geometric transforms must be applied identically across all stacked slices and the mask; intensity transforms can be shared or per-slice depending on modality.",
+      "input_resize_strategy": "Resize/crop with care; maintain aspect ratio if distortion harms anatomy. Use padding-based resize when geometry matters.",
+      "model_input_channels": "Must match K (or K*C). Ensure first layer accepts the channel count; if using pretrained RGB backbones, adapt first conv (e.g., average/replicate weights) or train from scratch."
+    },
+    "when_to_use": "Use when your data is naturally ordered (3D volumes or time sequences) and the target structure exhibits continuity across neighboring slices/frames. Especially effective when full 3D training is too expensive, when you want to reuse strong 2D architectures/pretrained encoders, or when dataset size is moderate and 3D models would overfit or be slow.",
+    "when_not_to_use": "Avoid when slices/frames are not spatially aligned (variable spacing, motion, inconsistent acquisition) unless you can register them, because stacking can inject misleading signals. It may not help when the target has little correlation across adjacent slices or when you already can afford and benefit from true 3D models. Also be cautious with pretrained RGB backbones if you cannot sensibly adapt first-layer weights to non-RGB stacked inputs.",
+    "example_impact": "Not reported in the provided notebook (no before/after metric comparison for 2.5D vs 2D/3D was included)."
+  },
+  "source": {
+    "notebook_id": "27165485",
+    "notebook_title": "UWMGI: TransUNet 2.5D [Train] [TF]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/awsaf49_uwmgi-transunet-2-5d-train-tf/uwmgi-transunet-2-5d-train-tf.ipynb",
+    "competition": "UW-Madison GI Tract Image Segmentation",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:15:44.568983",
+  "version": "3.0"
+}

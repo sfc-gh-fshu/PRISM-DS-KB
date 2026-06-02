@@ -1,0 +1,104 @@
+{
+  "id": "a425eb9a68449493",
+  "meta_tags": [
+    "groupby",
+    "conditional_aggregates",
+    "sequence_to_tabular"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Aggregation",
+    "path": "Time_Series/Classification/Feature_Engineering/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Session-level (or entity-level) aggregation feature factory",
+    "problem_type": "Variable-length event streams per entity that must be converted into fixed-length features for supervised learning",
+    "applicability": "Works well when you have interaction logs/clickstreams/transactions with repeated events per entity and need robust summary statistics (counts, uniques, time deltas, per-category conditioned stats)",
+    "risk_warning": "Feature explosion and heavy compute if you aggregate across all categories; leakage risk if you aggregate using future events relative to prediction cutoff; must ensure consistent feature definitions between train and inference",
+    "expected_improvement": "1-5% AUC/accuracy uplift over naive baselines; can be larger when event logs are the primary signal",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Convert per-entity sequences into a wide table via groupby aggregations (counts, uniques, distribution stats, and conditional aggregates on important categorical values)."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May overfit if too many sparse conditional aggregates are created; can slightly hurt precision if noise is introduced.",
+      "expected_improvement": "Typically improves rank-based metrics and recall via richer behavioral summaries"
+    },
+    "code_stages": [
+      "feature_engineering"
+    ],
+    "quick_tags": [
+      "scalable",
+      "feature_factory",
+      "event_logs"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "polars (or equivalent fast groupby engine)"
+    ],
+    "code_snippet": "def build_agg_features(log_df, entity_col, time_col, num_cols, cat_cols, token_col=None,\n                       token_list=None, selected_values=None):\n    import polars as pl\n    df = pl.from_pandas(log_df).sort([entity_col, time_col])\n\n    df = df.with_columns([\n        (pl.col(time_col) - pl.col(time_col).shift(1))\n          .fill_null(0).clip(0, 1e12).over(entity_col).alias(\"delta_t\")\n    ])\n\n    aggs = [pl.count().alias(\"n_events\")]\n    aggs += [pl.col(c).n_unique().alias(f\"{c}_nunique\") for c in cat_cols]\n    aggs += [pl.col(c).mean().alias(f\"{c}_mean\") for c in num_cols + [\"delta_t\"]]\n    aggs += [pl.col(c).std().alias(f\"{c}_std\") for c in num_cols + [\"delta_t\"]]\n\n    if selected_values:\n        for c, values in selected_values.items():\n            for v in values:\n                aggs.append(pl.col(c).filter(pl.col(c) == v).count().alias(f\"{c}__{v}__count\"))\n\n    if token_col and token_list:\n        for t in token_list:\n            m = pl.col(token_col).cast(pl.Utf8).str.contains(t)\n            aggs.append(pl.col(token_col).filter(m).count().alias(f\"token_{t}_count\"))\n            aggs.append(pl.col(\"delta_t\").filter(m).mean().alias(f\"token_{t}_delta_t_mean\"))\n\n    feat = df.group_by(entity_col).agg(aggs)\n    return feat.to_pandas()",
+    "usage_example": "X_feat = build_agg_features(logs, entity_col='entity_id', time_col='timestamp', num_cols=num_cols, cat_cols=cat_cols)",
+    "integration_notes": "Use during feature_engineering to transform raw logs into one-row-per-entity tabular inputs. Compute these features after basic cleaning/sorting and before model training/inference; ensure the exact same aggregation spec, missing handling, and value lists are used in both training and inference.",
+    "strategy_description": "Convert variable-length event/session logs into fixed-length tabular features by computing many aggregations per entity (e.g., per user/session) using vectorized, group-based operations. This works because most tabular classifiers require a single row per entity; aggregation summarizes temporal behavior (frequency, diversity, intensity, timing) in a compact representation. Using a fast columnar engine and predefining only the aggregations relevant to each segment/window keeps inference efficient while preserving predictive signal.",
+    "pseudocode": "1. Inputs: logs table with columns: entity_id, timestamp, categorical_fields[], numeric_fields[], text_field (optional)\n2. Sort logs by (entity_id, timestamp)\n3. Create derived per-event features (vectorized):\n   a. delta_t = clip(timestamp - lag(timestamp within entity_id), lower=0)\n   b. optional: abs_diff of coordinates, ratios, flags\n4. Define feature spec (list of aggregations):\n   a. Global per-entity: count(events)\n   b. For each categorical_field: n_unique, top-k counts (optional)\n   c. For each numeric_field and derived numeric (e.g., delta_t): mean/std/min/max/median/sum\n   d. For each token/pattern in token_list (optional):\n      - count(events where text contains token)\n      - stats of delta_t over those events\n   e. For each value in selected_category_values (optional):\n      - count(events where cat == value)\n      - stats of delta_t over those events\n5. (Optional) Segment-aware optimization:\n   a. If entities are partitioned into groups/windows, build a mapping group -> feature spec\n   b. At runtime, choose only the feature spec for the entity’s group\n6. Compute aggregations with a single groupby(entity_id).agg(feature_spec)\n7. Join any extra computed blocks (rare, expensive, or group-specific aggregations) by entity_id\n8. Return a dense feature matrix (one row per entity_id), fill missing with 0 or NaN as appropriate\n9. Feed features into downstream model (tabular classifier/regressor)",
+    "key_parameters": {
+      "group_key": "Column(s) defining the entity to aggregate to (e.g., session/user). Use the model’s prediction granularity.",
+      "time_col": "Timestamp/ordering column used to compute per-event deltas. Must be sortable; handle missing/out-of-order with clipping.",
+      "numeric_aggs": "Which statistics to compute for numeric/derived fields (e.g., mean/std/min/max/median/sum). Start with 4-6 stats; add more if needed.",
+      "categorical_aggs": "Which categorical summaries to compute (e.g., n_unique, value counts for selected values, top-k). Prefer n_unique + selected value counts for efficiency.",
+      "selected_category_values_per_group": "Curated lists of categorical values to count per segment/group to reduce feature explosion. Typical size: 20–200 values per field per group.",
+      "text_token_list": "Optional list of tokens/patterns to match for text-derived counts and timing stats. Keep small (e.g., 10–100) to control runtime.",
+      "delta_clip_range": "Bounds for time deltas to avoid negative/huge spikes (e.g., [0, 1e6] in time units).",
+      "missing_fill_strategy": "How to treat missing categories/numerics (e.g., fill null categories with 'None', keep numeric NaN or fill 0). Must match training.",
+      "engine_choice": "Use a columnar/vectorized engine (e.g., Polars/Spark/DuckDB) for large logs; pandas may be fine for small data."
+    },
+    "when_to_use": "When you have event/click/transaction logs with multiple rows per entity and need fixed-length features for tabular ML; especially effective with large datasets where vectorized groupby aggregations outperform Python loops. Works well when behavioral frequency/timing patterns are predictive and when inference speed matters (online/iterative evaluation).",
+    "when_not_to_use": "Avoid as the primary approach when the prediction truly depends on fine-grained order/long-range dependencies better captured by sequence models (RNN/Transformer) and you have enough data/compute. Also avoid creating massive one-hot/count features for all categorical values (feature explosion) when cardinality is extreme and you cannot curate/regularize; prefer top-k or hashing instead.",
+    "example_impact": "End-to-end test-time runtime reduced from ~5.282644s to ~1.145301s (via using vectorized value-based prediction calls and computing only group-relevant aggregations)."
+  },
+  "source": {
+    "notebook_id": "37217013",
+    "notebook_title": "Speed Improve CatBoost Baseline Inference",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/danielphalen_speed-improve-catboost-baseline-inference/speed-improve-catboost-baseline-inference.ipynb",
+    "competition": "Predict Student Performance from Game Play",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "High_Dimensionality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:10:31.381912",
+  "version": "3.0"
+}

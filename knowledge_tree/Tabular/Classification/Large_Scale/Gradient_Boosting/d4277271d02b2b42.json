@@ -1,0 +1,111 @@
+{
+  "id": "d4277271d02b2b42",
+  "meta_tags": [
+    "gpu_acceleration",
+    "xgboost_hist",
+    "throughput"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Gradient_Boosting",
+    "path": "Tabular/Classification/Large_Scale/Gradient_Boosting"
+  },
+  "preview_card": {
+    "method_name": "Compute-aware training for many models (GPU/efficient tree method)",
+    "problem_type": "Multi-label or repeated-model training where wall-clock time is dominated by fitting many gradient-boosted trees",
+    "applicability": "Useful when you must train dozens/hundreds of models (multi-output, per-segment models, extensive CV) and feature matrices are large; GPU acceleration or faster tree builders can turn an infeasible approach into a practical baseline.",
+    "risk_warning": "GPU availability/compatibility constraints; GPU methods can have different numeric behavior; need to watch for overfitting when increasing training speed (more iterations tried).",
+    "expected_improvement": "Primarily a speed improvement (2-10x); indirect score gains by enabling more CV folds or more tuning iterations.",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": 50,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.3,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use accelerated tree construction (GPU hist / efficient histogram algorithms) to reduce training time when fitting many estimators."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Faster iteration can lead to more aggressive models; without proper validation, precision can drop due to overfitting.",
+      "expected_improvement": "No guaranteed direct metric gain; enables more robust validation/tuning that often yields 0.2-2% relative improvements."
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop",
+      "hyperparameter_tuning"
+    ],
+    "quick_tags": [
+      "scalable",
+      "speed",
+      "compute_aware"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scikit-learn",
+      "xgboost",
+      "pandas (optional for tabular I/O)",
+      "category_encoders (optional for categorical encoding)"
+    ],
+    "code_snippet": "from sklearn.model_selection import KFold\nfrom sklearn.multioutput import MultiOutputClassifier\nfrom sklearn.pipeline import Pipeline\nfrom xgboost import XGBClassifier\nimport numpy as np\n\ndef fit_oof_gpu_boosting(X, Y, X_test, cat_encoder=None, n_splits=5, seed=42):\n    base = XGBClassifier(\n        tree_method=\"gpu_hist\",\n        learning_rate=0.05,\n        n_estimators=500,\n        max_depth=6,\n        subsample=0.8,\n        colsample_bytree=0.8,\n        n_jobs=-1,\n        eval_metric=\"logloss\",\n    )\n    model = MultiOutputClassifier(base, n_jobs=-1)\n    steps = [] if cat_encoder is None else [(\"enc\", cat_encoder)]\n    pipe = Pipeline(steps + [(\"clf\", model)])\n\n    kf = KFold(n_splits=n_splits, shuffle=True, random_state=seed)\n    oof = np.zeros_like(Y, dtype=float)\n    test_pred = np.zeros((X_test.shape[0], Y.shape[1]), dtype=float)\n\n    for tr, va in kf.split(X):\n        pipe.fit(X[tr], Y[tr])\n        proba = pipe.predict_proba(X[va])\n        oof[va] = np.stack([p[:, 1] for p in proba], axis=1)\n        proba_t = pipe.predict_proba(X_test)\n        test_pred += np.stack([p[:, 1] for p in proba_t], axis=1) / n_splits\n\n    return oof, test_pred",
+    "usage_example": "oof_pred, test_pred = fit_oof_gpu_boosting(X_train, y_train, X_infer, cat_encoder=encoder)",
+    "integration_notes": "Use in the model_definition stage to select a GPU-accelerated boosting backend and compute-efficient hyperparameters; in training_loop to run cross-validation and aggregate per-label probability outputs; and in hyperparameter_tuning to jointly tune n_estimators/learning_rate plus subsampling and tree complexity under a time budget. Place after basic preprocessing (imputation/encoding) and before thresholding/calibration; evaluate with multilabel-appropriate probability metrics.",
+    "strategy_description": "When a multilabel problem is solved as many independent binary tasks (one model per label), training cost scales linearly with the number of labels. This strategy reduces total wall-clock time by using hardware-accelerated gradient boosting (e.g., GPU histogram algorithms) and cost-aware model settings (subsampling, column sampling, bounded trees, and early stopping) while keeping the per-label modeling approach unchanged. It works because histogram-based GPU training drastically speeds up split finding and dense matrix operations, and regularized/efficient hyperparameters reduce the number of expensive boosting iterations needed per label.",
+    "pseudocode": "1. Choose a per-label modeling wrapper for multilabel classification (e.g., One-vs-Rest or MultiOutput wrapper).\n2. Select a gradient-boosting library that supports acceleration (GPU hist / native GPU) and enable it.\n3. Build a preprocessing + model pipeline (handle categorical encoding, missing values, numeric casting).\n4. Define compute-efficient hyperparameters:\n   - moderate n_estimators with early stopping\n   - subsample and colsample < 1.0\n   - limit max_depth / max_leaves\n   - regularization (min_child_weight, gamma/lambda)\n5. Cross-validation loop:\n   a. Split indices for fold.\n   b. Fit pipeline on training split.\n      - If supported, pass eval_set and early_stopping_rounds per label/model.\n   c. Predict probabilities for validation split and store out-of-fold predictions.\n   d. Predict probabilities for test/unlabeled data and average across folds.\n6. Compute overall multilabel metric by flattening (or macro-average) as required.\n7. If training is still slow: reduce label set per run (batch labels), increase parallelism (n_jobs), or simplify trees further.",
+    "key_parameters": {
+      "tree_method": "Training algorithm; use GPU histogram when GPU is available (e.g., 'gpu_hist' or equivalent). Falls back to CPU 'hist' if no GPU.",
+      "predictor": "Inference device; set to GPU predictor if supported for faster predict_proba (e.g., 'gpu_predictor').",
+      "n_estimators": "Max boosting rounds; typically 100–2000 depending on data size; pair with early_stopping_rounds to avoid overtraining and wasted compute.",
+      "learning_rate": "Step size; common range 0.01–0.2. Lower values usually need more estimators; tune jointly with n_estimators.",
+      "max_depth / max_leaves": "Tree complexity; shallower trees (max_depth 3–10) or limited leaves (16–256) reduce compute and overfitting.",
+      "subsample": "Row subsampling per tree; 0.5–1.0 reduces compute and can improve generalization.",
+      "colsample_bytree / colsample_bynode": "Feature subsampling; 0.5–1.0 speeds training, especially with many features.",
+      "min_child_weight (or min_data_in_leaf)": "Minimum child weight/leaf samples; larger values (e.g., 1–100+) regularize and reduce splits/compute.",
+      "gamma (or min_split_loss)": "Minimum loss reduction to split; 0–10+ increases sparsity of splits and can speed training.",
+      "max_bin": "Histogram bins; 128–1024. Fewer bins can speed training at possible accuracy cost.",
+      "n_jobs": "CPU threading (for CPU hist or host-side tasks). For GPU training, still helpful for preprocessing/encoding.",
+      "early_stopping_rounds": "Stop when validation metric stops improving; typically 20–200 depending on noise/size."
+    },
+    "when_to_use": "Use when you have multilabel targets with many labels and you are training independent models per label (e.g., wrappers that fit one estimator per output). Especially effective for wide tabular data, medium-to-large sample sizes, and when gradient boosting is a strong baseline but CPU training is too slow. Best when GPU is available and the feature matrix can fit in GPU memory.",
+    "when_not_to_use": "Avoid if you do not have GPU access and the dataset is small (CPU training already fast), or when labels are strongly correlated and you need models that explicitly exploit label dependencies (e.g., classifier chains or joint models). Also avoid GPU hist if your environment has very limited GPU memory or heavy sparse/high-cardinality encoding that explodes feature dimensionality beyond GPU capacity.",
+    "example_impact": "Not reported in the source notebook (no before/after timing or metric comparison for GPU vs CPU)."
+  },
+  "source": {
+    "notebook_id": "11545101",
+    "notebook_title": "XGBoost baseline - multilabel classification",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/fchmiel_xgboost-baseline-multilabel-classification/xgboost-baseline-multilabel-classification.ipynb",
+    "competition": "Mechanisms of Action (MoA) Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "High_Dimensionality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:15:21.758632",
+  "version": "3.0"
+}

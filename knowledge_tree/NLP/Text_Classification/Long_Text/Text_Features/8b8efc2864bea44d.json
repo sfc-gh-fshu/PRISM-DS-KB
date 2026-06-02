@@ -1,0 +1,108 @@
+{
+  "id": "8b8efc2864bea44d",
+  "meta_tags": [
+    "selective_truncation",
+    "sentence_filtering",
+    "input_budgeting"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Long_Text",
+    "solution_family": "Text_Features",
+    "path": "NLP/Text_Classification/Long_Text/Text_Features"
+  },
+  "preview_card": {
+    "method_name": "Pre-truncation content filtering for long documents",
+    "problem_type": "Transformer input-length constraints causing loss of key information in long text classification",
+    "applicability": "When many samples exceed the model’s max tokens and naive truncation drops important tail/middle content. Works well if text contains redundancy (repeated boilerplate, long lists, verbose sections) and you can keep representative sentences/spans",
+    "risk_warning": "Heuristic filtering can remove crucial evidence; must be validated carefully; language-dependent sentence splitting can fail on noisy text",
+    "expected_improvement": "~0.5-2% relative improvement on length-heavy datasets (larger when truncation is a major failure mode)",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.3,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Before tokenization, split text into sentence/spans, score spans by simple proxies (length, position), replace low-value spans with a placeholder, and only then tokenize/truncate."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "If filtering is too aggressive, may drop discriminative details and reduce precision",
+      "expected_improvement": "Often improves recall on cases where key evidence would otherwise be truncated"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "feature_engineering",
+      "training_loop",
+      "inference"
+    ],
+    "quick_tags": [
+      "long_text",
+      "memory_saving",
+      "truncation_robustness"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "transformers",
+      "nltk (or any sentence splitter)"
+    ],
+    "code_snippet": "import numpy as np\n\ndef split_spans(text, sent_split):\n    sents = sent_split(text)\n    spans = []\n    for s in sents:\n        parts = s.split(\"\\n\")\n        spans += [p + (\"\\n\" if i < len(parts)-1 else \"\") for i, p in enumerate(parts)]\n    return spans\n\ndef downsample_low_salience(text, ratio, sent_split, skip_token=\"<SKIP>\", len_pow=0.3, c0=5,\n                            qmin=0.2, qmax=0.9, min_spans=2):\n    spans = split_spans(text, sent_split)\n    if len(spans) < min_spans:\n        return text\n    lens = np.power([len(s) + c0 for s in spans], len_pow)\n    idx = np.arange(len(spans))\n    boundary = np.minimum(idx, 2 * (len(spans)-1-idx) + 0.5) / 2\n    pos = np.log1p(boundary)\n    score = lens * pos\n    cutoff = np.quantile(score, np.clip(ratio, qmin, qmax))\n    kept = [s if sc < cutoff else skip_token for s, sc in zip(spans, score)]\n    cand = \" \".join(kept)\n    if len(cand.split()) >= max(0.05, ratio/2) * max(1, len(text.split())):\n        return cand\n    return text\n\ndef robust_tokenize(long_text, tokenizer, max_length, sent_split, w2t=1.35):\n    words = max(1, len(long_text.split()))\n    ratio = max_length / (words * w2t)\n    if ratio < 1:\n        long_text = downsample_low_salience(long_text, ratio, sent_split)\n    return tokenizer(long_text, truncation=True, max_length=max_length, padding=\"max_length\")\n",
+    "usage_example": "batch_tokens = [robust_tokenize(t, tokenizer, max_length=512, sent_split=sent_splitter) for t in X_text]",
+    "integration_notes": "Fit into data_preprocessing/feature_engineering: apply span downsampling before tokenizer truncation so the kept content is more informative. Use the same procedure at training and inference to avoid train-test mismatch. Ensure special skip/section tokens are added to the tokenizer before training, and (optionally) derive auxiliary segment/type features after tokenization.",
+    "strategy_description": "When inputs can exceed a model’s context window, this strategy reduces length before truncation by selectively downsampling low-salience spans (e.g., boilerplate or redundant middle sections) while preserving more informative parts such as boundaries and longer/rarer segments. It operates at a span level (sentences/lines), scores spans with cheap heuristics, replaces the least useful spans with a placeholder token, and then performs standard tokenization with truncation/padding. This increases the fraction of high-signal content that survives truncation, improving robustness on very long texts without needing a longer-context model.",
+    "pseudocode": "1. Define SPAN_SPLIT(text): split text into spans (sentences, then further by newlines), preserving order.\n2. Define SPAN_SCORE(spans):\n   a. len_wt[i] = (char_len(span_i) + c0)^len_pow\n   b. pos_wt[i] = log1p( boundary_distance(i, n_spans) / pos_div )   # encourages keeping early/late spans\n   c. score[i] = len_wt[i] * pos_wt[i]\n3. Define DOWNSAMPLE(text, ratio):\n   a. spans = SPAN_SPLIT(text)\n   b. if n_spans < min_spans: return text\n   c. scores = SPAN_SCORE(spans)\n   d. cutoff = quantile(scores, q = clip(ratio, q_min, q_max))\n   e. new_spans = [ span_i if score_i < cutoff else SKIP_TOKEN for each i ]\n   f. candidate = join(new_spans)\n   g. if word_count(candidate) > keep_frac(ratio) * word_count(text): return candidate else return text\n4. For each example:\n   a. Parse multi-turn fields into lists if needed; otherwise treat as single strings.\n   b. Estimate total_words = word_count(all_parts)\n   c. ratio = max_length / (total_words * words_to_tokens_factor)\n   d. For each part (prompt/response/segment): if very long and ratio indicates overflow, apply DOWNSAMPLE(part, ratio) (optionally use a fixed ratio for some parts).\n   e. Build final text with explicit role/section markers between parts (e.g., <SECTION_A>, <SECTION_B>), and replace whitespace controls with special tokens.\n   f. Tokenize with truncation=True, max_length=max_length, padding='max_length'.\n   g. (Optional) Derive auxiliary features such as token_type_ids from marker positions.\n5. Feed tokenized output to the model as usual for training/inference.",
+    "key_parameters": {
+      "max_length": "Tokenizer/model context length. Typical: 256–4096 depending on backbone; tune to GPU memory.",
+      "span_unit": "How to split spans: 'sentence', 'line', or 'sentence_then_line'. Sentence_then_line is robust for chat logs and code blocks.",
+      "words_to_tokens_factor": "Approx conversion from words to tokens used for overflow estimation. Typical 1.2–1.6 for English; tune per language/domain.",
+      "len_pow": "Exponent for length weighting to avoid over-favoring very long spans. Typical 0.2–0.6; lower = gentler preference for long spans.",
+      "c0": "Length offset to prevent tiny spans from going to zero weight. Typical 3–10 characters.",
+      "position_weighting": "Boundary preference strength via the pos_wt function. Use log1p scaling to avoid extreme bias; tune by adjusting divisor/shape.",
+      "q_min_q_max": "Clamp for quantile threshold to avoid removing too much/too little. Typical q_min=0.2, q_max=0.9.",
+      "min_spans": "Do not downsample very short texts. Typical 2–5 spans.",
+      "SKIP_TOKEN": "Placeholder for removed spans; must be added to tokenizer vocab. Keep it unique and rare.",
+      "min_retained_fraction_rule": "Safety check preventing excessive deletion; e.g., require candidate_words >= max(0.05, ratio/2)*original_words."
+    },
+    "when_to_use": "Use when (1) many samples exceed the model’s max token length, (2) the text contains redundant or low-signal sections (boilerplate, repeated turns, long middle tangents), and (3) upgrading to a longer-context backbone is too expensive. Especially effective for chat transcripts, multi-section documents, or concatenated fields where early/late spans are often most salient.",
+    "when_not_to_use": "Avoid when critical information is uniformly distributed across the document (e.g., legal contracts where any clause may flip the label), when span splitting is unreliable (no sentence boundaries, heavily noisy OCR), or when you already use a long-context model and truncation rarely happens. Also avoid aggressive downsampling if labels depend on fine-grained details that may be removed by heuristics.",
+    "example_impact": "Not reported quantitatively in the source notebook."
+  },
+  "source": {
+    "notebook_id": "56368889",
+    "notebook_title": "LMSYS Baseline",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/stochoshi_lmsys-baseline/lmsys-baseline.ipynb",
+    "competition": "LMSYS - Chatbot Arena Human Preference Predictions",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Long_Text",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:02:29.347005",
+  "version": "3.0"
+}

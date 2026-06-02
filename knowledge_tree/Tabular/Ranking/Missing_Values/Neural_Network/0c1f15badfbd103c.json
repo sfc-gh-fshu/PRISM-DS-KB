@@ -1,0 +1,111 @@
+{
+  "id": "0c1f15badfbd103c",
+  "meta_tags": [
+    "survival",
+    "pairwise_ranking",
+    "censoring_mask"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Ranking",
+    "challenge": "Missing_Values",
+    "solution_family": "Neural_Network",
+    "path": "Tabular/Ranking/Missing_Values/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Censoring-aware pairwise ranking neural network",
+    "problem_type": "Learning risk scores from time-to-event data with censoring where naive regression/classification targets are biased",
+    "applicability": "Works well when you have (time, event) labels and the evaluation metric is ranking-based (e.g., concordance index or any ordering of risk), especially with mixed numerical + categorical features",
+    "risk_warning": "Naively generating all pairs is O(N^2) per batch; you must subsample pairs or use efficient batching/caching. Incorrect pair validity rules can leak censoring bias. Training can be unstable if margin/learning rate are not tuned.",
+    "expected_improvement": "1-5% relative improvement in concordance-style metrics versus pointwise regression on raw time",
+    "conditions": {
+      "max_samples": 500000,
+      "min_samples": 2000,
+      "max_features": 5000,
+      "min_features": 5,
+      "requires_gpu": false,
+      "estimated_time_factor": 3.0,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use when the objective is to rank risk and censoring makes direct supervision on time unreliable; incorporate a mask so only comparable pairs contribute to the loss."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "cindex"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "Often increases compute and tuning complexity compared to gradient boosting baselines",
+      "expected_improvement": "0.005-0.03 absolute c-index improvement in many tabular survival settings"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "model_definition",
+      "training_loop",
+      "validation"
+    ],
+    "quick_tags": [
+      "metric_aligned",
+      "censoring_aware",
+      "needs_tuning"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "torch",
+      "pytorch-lightning",
+      "scikit-learn",
+      "lifelines"
+    ],
+    "code_snippet": "import torch\nimport torch.nn.functional as F\n\ndef pairwise_ranking_loss(time, event, score, margin=0.3, eps=1e-8):\n    # time, event, score: (N,)\n    N = time.shape[0]\n    idx = torch.combinations(torch.arange(N, device=time.device), r=2)\n    i, j = idx[:, 0], idx[:, 1]\n\n    # keep pairs with at least one observed event\n    keep = (event[i] == 1) | (event[j] == 1)\n    i, j = i[keep], j[keep]\n\n    # desired ordering (+1 if time[i] > time[j], else -1)\n    y = (time[i] > time[j]).to(torch.int32)\n    y = 2 * y - 1\n\n    # hinge loss on score differences\n    lij = F.relu(-y * (score[i] - score[j]) + margin)\n\n    # invalidate ambiguous comparisons due to censoring\n    invalid = ((time[i] >= time[j]) & (event[i] == 1) & (event[j] == 0)) |\n              ((time[j] >= time[i]) & (event[j] == 1) & (event[i] == 0))\n    valid = ~invalid\n\n    return (lij * valid.float()).sum() / (valid.float().sum() + eps)\n",
+    "usage_example": "loss = pairwise_ranking_loss(batch_time, batch_event, model(batch_X), margin=0.3)",
+    "integration_notes": "Apply after standard tabular preprocessing (imputation, categorical encoding/embeddings, scaling). Use inside the training loop as the primary loss for a model that outputs a single scalar risk score per sample. During validation, compute concordance index on predicted risk scores (negate if required by your metric convention). If O(N^2) pairs are too expensive, replace full combinations with random pair sampling per batch.",
+    "strategy_description": "Train a tabular neural network to predict risk scores for time-to-event outcomes by optimizing a pairwise ranking (hinge) loss instead of directly regressing survival time. For each minibatch, the model forms subject pairs and penalizes incorrect ordering of predicted risks relative to observed times, while applying a validity mask that removes pair comparisons made ambiguous by censoring. This converts censored survival supervision into robust ranking constraints aligned with concordance-based metrics, and the valid-pair mask prevents the model from learning from logically unresolvable comparisons.",
+    "pseudocode": "1. Split data into K folds (optionally stratify by event indicator and/or key groups).\n2. For each fold:\n   a. Fit preprocessing on training fold:\n      - Impute missing numeric values (e.g., mean) and optionally add missingness indicators.\n      - Encode categorical features (e.g., ordinal/label encoding) and/or embeddings.\n      - Scale numeric features.\n   b. Create DataLoaders for train/valid with tuples (X_cat, X_num, log_time, event).\n   c. Initialize a tabular NN producing a scalar risk score s = f(X).\n   d. For each training step with a minibatch of size N:\n      i. Compute scores s[i] for all samples.\n      ii. Construct all index pairs (i,j) with i<j (or a sampled subset for efficiency).\n      iii. Keep only pairs where at least one sample has event==1.\n      iv. Define desired ordering label y_ij = +1 if time[i] > time[j] else -1.\n      v. Compute margin ranking loss: L_ij = max(0, -y_ij*(s[i]-s[j]) + margin).\n      vi. Build censoring validity mask valid_ij:\n          - Invalidate comparisons where the apparent “winner” is censored and could have failed earlier.\n          - Equivalent rules:\n            * If time[i] >= time[j] and event[i]==1 and event[j]==0 => invalid\n            * If time[j] >= time[i] and event[j]==1 and event[i]==0 => invalid\n          - valid_ij = NOT(invalid).\n      vii. Aggregate: L = sum(L_ij * valid_ij) / (sum(valid_ij) + eps).\n      viii. Backprop and optimizer step.\n   e. Validate using concordance index (c-index) on the fold.\n3. Train final model(s) and predict risk scores on test; negate scores if metric expects higher risk = lower survival.\n4. (Optional) Add auxiliary losses (e.g., time regression on events only) and/or group-robust penalties computed per subgroup.",
+    "key_parameters": {
+      "margin": "Hinge margin in pairwise loss; larger enforces stronger separation but may slow convergence. Typical 0.1–1.0 (start ~0.2–0.5).",
+      "pair_generation": "How pairs are formed: 'all_pairs_in_batch' (O(N^2)) or 'sampled_pairs' (O(N)). Use sampled for large batch sizes.",
+      "batch_size": "Controls number of pairs and stability. Larger batches yield richer pair sets but can be OOM due to O(N^2) pairs; typical 256–4096 depending on pair strategy.",
+      "valid_pair_mask_rules": "Defines which censored/event comparisons are excluded. Must reflect your censoring mechanism (right-censoring assumed here).",
+      "time_transform": "Transform applied to time (e.g., log1p/log) to stabilize auxiliary regression if used; does not affect pairwise ordering.",
+      "risk_score_direction": "Whether higher model output means higher risk (earlier event) or lower risk; keep consistent for c-index evaluation.",
+      "optimizer": "Adam/AdamW commonly; lr typically 1e-4–1e-2 for tabular NNs; tune with scheduler.",
+      "weight_decay": "Regularization for tabular NNs; typical 1e-6–1e-2.",
+      "categorical_encoding": "Label encoding + embeddings is common; embedding_dim 4–32 depending on cardinality and model size.",
+      "auxiliary_loss_weight (optional)": "Weight for auxiliary head (e.g., MSE on log-time for events only); typical 0.05–0.5.",
+      "group_robust_penalty (optional)": "Penalty encouraging similar loss across subgroups (e.g., std of subgroup losses); typical 0.01–0.2."
+    },
+    "when_to_use": "Use when you have right-censored time-to-event data and the evaluation or objective is rank-based (e.g., concordance index), especially with mixed feature types (numeric + categorical) in tabular form. Works well when exact calibration of survival curves is less important than ordering individuals by risk, and when censoring makes direct regression biased but still permits many valid pairwise constraints.",
+    "when_not_to_use": "Avoid when you need well-calibrated survival probabilities/hazards over time (e.g., decision-making requiring absolute risk), when censoring is extremely heavy such that few valid pairs remain, or when batch sizes must be tiny (pairwise signal becomes sparse). Also be cautious if censoring is informative (not independent of outcome) unless you model it explicitly; the simple masking rules assume non-informative right-censoring.",
+    "example_impact": "Not reported in the provided notebook excerpt (no before/after numeric comparison for this specific technique was included)."
+  },
+  "source": {
+    "notebook_id": "77162150",
+    "notebook_title": "CIBMTR Ensemble",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/gogo4974_cibmtr-ensemble/cibmtr-ensemble.ipynb",
+    "competition": "CIBMTR - Equity in post-HCT Survival Predictions",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Missing_Values",
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:55:29.116293",
+  "version": "3.0"
+}

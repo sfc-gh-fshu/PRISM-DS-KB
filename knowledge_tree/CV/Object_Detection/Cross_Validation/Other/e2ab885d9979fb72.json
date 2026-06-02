@@ -1,0 +1,111 @@
+{
+  "id": "e2ab885d9979fb72",
+  "meta_tags": [
+    "oof",
+    "model_selection",
+    "metric_alignment"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Object_Detection",
+    "challenge": "Cross_Validation",
+    "solution_family": "Other",
+    "path": "CV/Object_Detection/Cross_Validation/Other"
+  },
+  "preview_card": {
+    "method_name": "Holdout-calibrated post-processing and ensembling",
+    "problem_type": "Model selection and post-processing that overfits when tuned on the same data used for training or informal validation",
+    "applicability": "Works well for detection/segmentation pipelines where downstream steps (score thresholds, NMS/WBF params, ensembling weights) materially affect the final metric; especially when you have multiple folds/models and can reserve one fold as a pseudo-test for tuning",
+    "risk_warning": "Using a single holdout can still overfit if repeatedly tuned; best practice is to tune on out-of-fold predictions across all folds or use nested CV when feasible. Extra compute/storage to cache OOF predictions.",
+    "expected_improvement": "0.5-3% mAP/IoU-metric improvement",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 200,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "efficientdet",
+        "yolov5",
+        "fasterrcnn",
+        "retinanet",
+        "detr"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Reserve data never seen in training to tune inference-time knobs and ensemble logic using the exact competition metric."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map",
+        "iou"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision",
+        "recall"
+      ],
+      "trade_off_description": "Aggressive suppression can raise precision but hurt recall; merging can improve recall but increase false positives if thresholds are too low.",
+      "expected_improvement": "Typically improves overall mAP by reducing duplicate boxes and calibrating confidence/merging behavior"
+    },
+    "code_stages": [
+      "validation",
+      "post_processing",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "robust",
+      "reduces_overfitting",
+      "metric_aligned"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scikit-learn",
+      "scikit-optimize (skopt)"
+    ],
+    "code_snippet": "def tune_postprocess(preds_by_model, y_holdout, post_fn, metric_fn, space, n_calls=100):\n    # preds_by_model: list of length K, each contains per-sample raw predictions on holdout\n    from skopt import gp_minimize\n    from skopt.utils import use_named_args\n\n    @use_named_args(space)\n    def objective(**params):\n        y_pred = []\n        for i in range(len(y_holdout)):\n            per_model_preds = [m[i] for m in preds_by_model]\n            y_pred.append(post_fn(per_model_preds, params))\n        score = metric_fn(y_holdout, y_pred)\n        return -score\n\n    res = gp_minimize(objective, space, n_calls=n_calls, random_state=42)\n    best_params = {dim.name: val for dim, val in zip(space, res.x)}\n    return best_params, -res.fun\n",
+    "usage_example": "best_params, best_score = tune_postprocess(oof_preds, y_holdout, post_fn, metric_fn, space, n_calls=200)",
+    "integration_notes": "Fits after model training and holdout/OOF prediction generation, but before final inference on test/unlabeled data. The tuning uses frozen model checkpoints and only adjusts post-processing/ensemble logic. Once best parameters are chosen, they should be fixed and applied consistently during final inference and any subsequent training runs.",
+    "strategy_description": "Tune post-processing and/or ensembling hyperparameters (e.g., confidence thresholds, NMS/WBF settings, model weights) using predictions from models that never trained on a dedicated holdout split. This mimics a hidden test set and reduces leaderboard overfitting because parameter search is driven by a stable, unbiased estimate of generalization. Using OOF-style or holdout-only optimization also makes post-processing choices reproducible and less sensitive to public LB noise.",
+    "pseudocode": "1. Split labeled data into: (a) model-training folds, and (b) an untouched holdout set H used only for post-process/ensemble tuning.\n2. Train K models on the training folds (do not use H for training).\n3. Generate predictions on H for each model:\n   a. For each sample in H: store ground-truth labels and per-model raw predictions (boxes/scores or class probabilities).\n4. Define a post-processing/ensemble function postprocess(preds_per_model, params) -> final_preds.\n   - Examples: NMS/Soft-NMS/WBF for detection, thresholding for classification, rank averaging/stacking weights for ensembles.\n5. Define an evaluation function metric_fn(y_true, y_pred) using the task metric.\n6. Define a search space for params (continuous/discrete).\n7. Optimize params on H (Bayesian optimization / random search):\n   a. For each candidate params:\n      i. For each sample in H: final_pred = postprocess(per_model_preds, params)\n      ii. score = metric_fn(all_gt, all_final_preds)\n      iii. return -score to the optimizer\n   b. Track best params.\n8. Freeze best params.\n9. Retrain final models as desired (e.g., on full training data or CV folds) WITHOUT using H to re-tune params.\n10. At inference time: produce per-model predictions on test data, apply postprocess(..., best_params), and output final predictions.",
+    "key_parameters": {
+      "holdout_size_or_split_strategy": "How much data to reserve for tuning post-processing/ensembling only. Typical: 5–20% holdout, or 1 fold reserved as holdout. Larger holdout reduces tuning variance but reduces training data.",
+      "num_base_models_K": "Number of independently trained models used in the ensemble. Typical: 3–10; more can help but increases inference cost.",
+      "postprocess_method": "Type of post-processing/merging. For detection: {\"nms\", \"soft_nms\", \"weighted_boxes_fusion\", \"non_maximum_weighted\"}. For other tasks: thresholding/calibration/weighting schemes.",
+      "score_threshold_or_skip_threshold": "Minimum confidence kept before merging. Typical: 0.0–0.5 depending on model calibration; tune on holdout.",
+      "iou_threshold": "IoU used for suppression/merging in detection. Typical: 0.3–0.7; lower merges more aggressively, higher keeps more boxes.",
+      "soft_nms_sigma": "Soft-NMS decay strength (if applicable). Typical: 0.1–1.0.",
+      "ensemble_weights": "Per-model weights for averaging/merging. Often start uniform; tune only if models differ meaningfully.",
+      "optimization_method": "Bayesian optimization (Gaussian process), TPE, random search. BO is efficient for low-dimensional continuous spaces (2–10 params).",
+      "n_calls_or_budget": "Number of evaluations of the objective. Typical: 50–300 for 2–3 parameters; increase with noise/complexity.",
+      "metric_definition_details": "Any metric-specific thresholds/averaging rules must exactly match the target evaluation to avoid mis-optimization."
+    },
+    "when_to_use": "When your pipeline includes non-trivial post-processing or ensembling hyperparameters (e.g., NMS/WBF thresholds, confidence cutoffs, per-model weights) and you observe public leaderboard sensitivity or instability. Especially effective in small/medium datasets, noisy labels, or competitions/products where the evaluation metric is non-smooth and manual tuning is unreliable. Also useful when you cannot afford repeated submissions and want robust offline selection.",
+    "when_not_to_use": "Avoid if you cannot create an unbiased tuning split (e.g., severe distribution shift where any holdout is unrepresentative) or if data is extremely scarce such that reserving a holdout harms training more than it helps tuning. Also avoid repeatedly reusing the same holdout for many rounds of iterative experimentation without resetting it—this can still lead to holdout overfitting (\"validation set leakage\").",
+    "example_impact": "Best mean holdout score reported for the tuned WBF post-processing was approximately 0.6953 (with optimized IoU/skip thresholds), compared to using non-optimized/default parameters (not numerically reported)."
+  },
+  "source": {
+    "notebook_id": "9738834",
+    "notebook_title": "[Bayesian optimization WBF] EfficientDet",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/shonenkov_bayesian-optimization-wbf-efficientdet/bayesian-optimization-wbf-efficientdet.ipynb",
+    "competition": "Global Wheat Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:10:09.590511",
+  "version": "3.0"
+}

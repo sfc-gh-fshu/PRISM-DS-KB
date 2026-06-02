@@ -1,0 +1,110 @@
+{
+  "id": "3e61d79ba0957d7f",
+  "meta_tags": [
+    "mixed_precision",
+    "dynamic_batching",
+    "throughput_optimization"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Object_Detection",
+    "challenge": "Large_Scale",
+    "solution_family": "Neural_Network",
+    "path": "CV/Object_Detection/Large_Scale/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "GPU-optimized inference (FP16 + layer fusion + dynamic batch sizing)",
+    "problem_type": "Slow or memory-constrained inference for deep learning models on large test sets",
+    "applicability": "When running CNN/Transformer inference over many images/tiles/slices where throughput matters and GPU memory varies across environments",
+    "risk_warning": "FP16 can slightly change scores due to numeric differences; dynamic batch sizing heuristics can still OOM; aggressive CUDA benchmarking may reduce determinism",
+    "expected_improvement": "1.5-4x inference speedup at similar accuracy",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.4,
+      "compatible_models": [
+        "pytorch",
+        "yolov8",
+        "detectron2",
+        "mmdetection"
+      ],
+      "incompatible_models": [
+        "cpu_only_models"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use GPU capabilities (FP16, TF32 where appropriate, conv-bn fusion) and choose batch size based on available VRAM to maximize throughput while avoiding OOM."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Big reduction in latency/compute cost; may slightly affect reproducibility or very fine-grained thresholds.",
+      "expected_improvement": "Typically neutral accuracy; sometimes ±0.1-0.5% mAP due to precision changes"
+    },
+    "code_stages": [
+      "inference"
+    ],
+    "quick_tags": [
+      "scalable",
+      "fast",
+      "gpu"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "numpy",
+      "opencv-python (or Pillow) for image I/O",
+      "tqdm (optional)",
+      "model-specific inference library (e.g., ultralytics, torchvision, onnxruntime, tensorrt)"
+    ],
+    "code_snippet": "import torch\n\nclass DynamicBatchInfer:\n    def __init__(self, model, device=None, min_bs=8, max_bs=32, imgs_per_gb=4, precision='fp16'):\n        self.device = device or ('cuda' if torch.cuda.is_available() else 'cpu')\n        self.model = model.to(self.device).eval()\n        self.min_bs, self.max_bs, self.imgs_per_gb = min_bs, max_bs, imgs_per_gb\n        self.precision = precision\n        if self.device.startswith('cuda'):\n            torch.backends.cudnn.benchmark = True\n            torch.backends.cuda.matmul.allow_tf32 = True\n            torch.backends.cudnn.allow_tf32 = True\n\n    def _batch_size(self):\n        if not self.device.startswith('cuda'):\n            return max(1, min(self.min_bs, 4))\n        free_gb = torch.cuda.get_device_properties(0).total_memory / 1e9 - torch.cuda.memory_allocated(0) / 1e9\n        bs = int(free_gb * self.imgs_per_gb)\n        return max(self.min_bs, min(self.max_bs, bs))\n\n    @torch.inference_mode()\n    def __call__(self, inputs):\n        bs = self._batch_size()\n        autocast_dtype = torch.float16 if self.precision == 'fp16' else (torch.bfloat16 if self.precision == 'bf16' else None)\n        ctx = torch.autocast('cuda', dtype=autocast_dtype) if (autocast_dtype and self.device.startswith('cuda')) else torch.no_grad()\n        outputs = []\n        for i in range(0, len(inputs), bs):\n            batch = inputs[i:i+bs]\n            with ctx:\n                outputs.extend(self.model(batch))\n        return outputs\n",
+    "usage_example": "preds = DynamicBatchInfer(model)(input_batch_list)",
+    "integration_notes": "Fits in the inference stage after model training/export and before postprocessing/formatting. Enable GPU flags and mixed precision immediately after loading the model; determine batch size at runtime before iterating over the inference dataset; optionally add CPU-side prefetching between preprocessing and model forward to hide I/O latency.",
+    "strategy_description": "Optimize deep learning inference on GPUs by (1) enabling mixed precision to use faster tensor cores and reduce memory bandwidth, and (2) using dynamic batching to maximize throughput while staying within available VRAM. Augment this with lightweight input prefetching and optional layer fusion to keep the GPU fed and reduce per-sample overhead. This improves end-to-end latency and throughput, especially when inference is dominated by GPU compute and input I/O.",
+    "pseudocode": "1. Detect compute device:\n   a. If CUDA available: enable cuDNN benchmark, allow TF32 (where supported)\n   b. Else: set conservative CPU batch size\n2. Load trained detector model onto device\n3. If GPU:\n   a. Fuse eligible layers (e.g., Conv+BN)\n   b. Enable mixed precision (FP16/BF16) for inference\n4. Estimate safe batch size from free VRAM:\n   a. batch_size = clamp(min_bs, max_bs, floor(free_vram_gb * images_per_gb))\n5. Build an inference iterator over inputs:\n   a. Group inputs into batches of batch_size\n   b. Start asynchronous prefetch of next batch on CPU (thread/process)\n6. For each batch:\n   a. Optionally split into sub-batches per CUDA stream (if framework supports)\n   b. Run inference under autocast/no_grad/inference_mode\n   c. Collect predictions; postprocess on CPU where possible\n   d. Synchronize only when needed (avoid global sync per image)\n7. (Optional) If OOM occurs:\n   a. Reduce batch_size and retry (binary/backoff)\n8. Return predictions in required format",
+    "key_parameters": {
+      "precision_mode": "Mixed precision mode for inference: 'fp16' (fastest on many GPUs), 'bf16' (safer numerically on newer GPUs), or 'fp32' (baseline). Recommended: fp16 on Tensor Core GPUs; bf16 if supported and stability needed.",
+      "dynamic_batching": "Whether to adapt batch size to available VRAM. Recommended: true for heterogeneous/unknown GPU environments.",
+      "min_batch_size": "Lower bound for batch size to avoid tiny batches. Typical: 4–16 depending on model size and input resolution.",
+      "max_batch_size": "Upper bound to prevent excessive latency/OOM risk. Typical: 16–64 depending on GPU and model.",
+      "images_per_gb_heuristic": "Heuristic mapping from free VRAM to batch size (images/GB). Typical starting point: 2–8 images/GB; calibrate once per model/input shape.",
+      "prefetch_workers": "Number of CPU threads/processes for loading/decoding. Typical: 1–4; increase if I/O bound.",
+      "num_cuda_streams": "Number of CUDA streams to overlap work (advanced; framework-dependent). Typical: 1–4; too many can hurt due to contention.",
+      "cudnn_benchmark": "Enable cuDNN autotuning for fixed input sizes; improves speed but can reduce determinism. Recommended: true for inference with fixed shapes.",
+      "tf32": "Allow TF32 on Ampere+ GPUs for faster matmul/conv with small accuracy impact. Recommended: true unless strict numerical fidelity required.",
+      "sync_policy": "When to call device synchronization. Recommended: avoid per-sample sync; sync per batch only if timing/profiling or required by pipeline."
+    },
+    "when_to_use": "Use when running CNN/Transformer inference on a GPU, especially for object detection/segmentation on many images/frames, when throughput matters and inputs have mostly consistent shapes. Particularly effective when VRAM is a limiting factor and when per-image overhead (I/O, preprocessing, framework dispatch) becomes significant at small batch sizes.",
+    "when_not_to_use": "Avoid or limit when strict numerical reproducibility is required (mixed precision/TF32 may change results), when the model is already memory-bound with very large inputs (batching won’t help), when inputs are highly variable in size (may reduce cuDNN benefits), or when running on CPU-only environments (mixed precision/streams provide little benefit).",
+    "example_impact": "Not quantified in the source notebook (no before/after throughput, latency, or metric deltas reported)."
+  },
+  "source": {
+    "notebook_id": "77624190",
+    "notebook_title": "Submission Notebook",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/andrewjdarley_submission-notebook/submission-notebook.ipynb",
+    "competition": "BYU - Locating Bacterial Flagellar Motors 2025",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:10:01.282637",
+  "version": "3.0"
+}

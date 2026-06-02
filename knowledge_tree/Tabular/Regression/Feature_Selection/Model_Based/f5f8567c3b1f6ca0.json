@@ -1,0 +1,114 @@
+{
+  "id": "f5f8567c3b1f6ca0",
+  "meta_tags": [
+    "two_stage_selection",
+    "permutation_importance",
+    "dimensionality_reduction"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Feature_Selection",
+    "solution_family": "Model_Based",
+    "path": "Tabular/Regression/Feature_Selection/Model_Based"
+  },
+  "preview_card": {
+    "method_name": "Two-stage feature selection (filter -> model-based importance)",
+    "problem_type": "High-dimensional tabular regression where many features are redundant/noisy and full importance computation is expensive",
+    "applicability": "Works well when you have hundreds/thousands of engineered features, limited training rows, and need to quickly identify a compact, high-signal subset for stronger generalization and faster iteration",
+    "risk_warning": "Univariate filters can miss interacting features; permutation importance can be slow and unstable with correlated features; always re-validate after selection to avoid overfitting to a single split",
+    "expected_improvement": "0.5-3% MAE/RMSE improvement and 20-80% faster training/iteration (high variance by dataset)",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": 200,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.6,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost",
+        "random_forest",
+        "extra_trees",
+        "linear_regression"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Start with a fast filter (e.g., SelectKBest/percentile or simple MI/F-test) to shrink the feature space, then run model-based/permutation importance on the smaller set to finalize the top features."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "mae",
+        "rmse"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "May slightly underperform full-feature models when important signals are purely interaction-based and missed by the initial filter",
+      "expected_improvement": "Often modest but reliable gains in generalization with substantial iteration speedups"
+    },
+    "code_stages": [
+      "feature_selection",
+      "validation",
+      "model_definition"
+    ],
+    "quick_tags": [
+      "practical",
+      "scalable",
+      "iteration_speed"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "lightgbm (optional, for tree-based models)",
+      "eli5 (optional, for permutation importance wrappers)",
+      "shap (optional, for SHAP-based importance)"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.model_selection import KFold\nfrom sklearn.feature_selection import SelectKBest\nfrom sklearn.inspection import permutation_importance\n\ndef iterative_feature_select(X, y, model, k_best=500, corr_threshold=0.98,\n                             top_n=100, cv_splits=5, random_state=42):\n    # 1) drop highly correlated\n    corr = X.corr().abs()\n    upper = corr.where(np.triu(np.ones(corr.shape), k=1).astype(bool))\n    drop_cols = [c for c in upper.columns if (upper[c] > corr_threshold).any()]\n    Xr = X.drop(columns=drop_cols)\n\n    # 2) cheap univariate cap (placeholder score func can be swapped)\n    selector = SelectKBest(k=min(k_best, Xr.shape[1]))\n    Xk = selector.fit_transform(Xr, y)\n    feat_k = Xr.columns[selector.get_support()]\n\n    # 3) model-based permutation importance on reduced set (CV-aggregated)\n    kf = KFold(n_splits=cv_splits, shuffle=True, random_state=random_state)\n    imp = np.zeros(len(feat_k))\n    for tr, va in kf.split(Xk):\n        model.fit(Xk[tr], y.iloc[tr] if hasattr(y, 'iloc') else y[tr])\n        r = permutation_importance(model, Xk[va], y.iloc[va] if hasattr(y, 'iloc') else y[va],\n                                   n_repeats=5, random_state=random_state)\n        imp += r.importances_mean\n    imp /= cv_splits\n\n    top_idx = np.argsort(imp)[::-1][:min(top_n, len(feat_k))]\n    return list(feat_k[top_idx])\n",
+    "usage_example": "selected_features = iterative_feature_select(X_train, y_train, base_model)",
+    "integration_notes": "Place after basic preprocessing (imputation/encoding) and before final model training. Use a validation protocol (K-fold CV) during both the importance estimation and the final evaluation to avoid selection bias. Once selected_features are determined, freeze them and retrain the final model (and any downstream ensembles/stackers) using only those columns.",
+    "strategy_description": "This strategy selects a compact, high-signal feature subset by applying fast, model-agnostic filters first (e.g., removing highly correlated or low-scoring features), then running slower model-based importance methods only on the reduced candidate set. It works because cheap filters quickly eliminate redundant/noisy features, which reduces variance, training time, and the risk of overfitting when computing model-based importances. The final subset is validated with cross-validation to ensure that feature pruning improves (or at least preserves) generalization.",
+    "pseudocode": "Input: X (train features), y (target), X_test (optional), base_model, cv_splitter\nOutput: selected_features\n\n1) Initialize candidate_features = all feature columns\n\n2) Cheap filter #1: Drop near-constant / high-missingness features\n   - Remove features with variance < var_threshold\n   - Remove features with missing_rate > missing_threshold\n\n3) Cheap filter #2: Drop highly correlated features\n   - Compute abs correlation matrix on X[candidate_features]\n   - Greedily drop one feature from any pair with corr > corr_threshold\n\n4) Cheap filter #3 (optional): Univariate ranking to cap candidate set size\n   - For each feature: compute a univariate score (e.g., mutual information or F-statistic)\n   - Keep top K features or top P percentile\n\n5) Validate filtered set\n   - CV score = cross_val_score(base_model, X[filtered_features], y, cv=cv_splitter, metric)\n   - If score worsens materially, relax thresholds (e.g., keep more features)\n\n6) Model-based importance on reduced set\n   For each fold in CV:\n     a) Fit base_model on train fold using filtered_features\n     b) Compute feature importance (choose one):\n        - permutation importance on validation fold, or\n        - tree gain/split importance, or\n        - SHAP on validation fold\n     c) Store fold importances\n   Aggregate importances across folds (e.g., mean rank or mean importance)\n\n7) Select final subset\n   - Keep top N features, or\n   - Keep features above an importance threshold, or\n   - Use \"elbow\" on importance curve\n\n8) Final validation\n   - CV score with selected_features\n   - Optionally compare vs: all features, filtered_features, selected_features\n\n9) Train final model on full training data using selected_features; predict on X_test if provided",
+    "key_parameters": {
+      "corr_threshold": "Correlation cutoff for redundancy pruning. Typical: 0.90–0.99 (higher if you want to keep more features).",
+      "var_threshold": "Minimum variance to keep a feature (after basic preprocessing). Typical: 0 to 1e-5 depending on scaling; use 0 for integer/binary features carefully.",
+      "missing_threshold": "Maximum allowed missing fraction. Typical: 0.3–0.95 depending on whether missingness is informative and imputation strategy.",
+      "univariate_score": "Cheap ranking metric (e.g., mutual_info_regression / f_regression for regression; mutual_info_classif / f_classif for classification). Pick one aligned with the task.",
+      "top_k_or_percentile": "How many features to keep after univariate ranking. Typical: 5%–50% of features, or a fixed K sized for compute (e.g., 100–2000).",
+      "importance_method": "Model-based importance type: 'permutation' (robust but slower), 'gain' (fast for tree models but can be biased), 'shap' (rich but slower).",
+      "n_repeats_permutation": "Permutation importance stability vs time. Typical: 3–20 repeats.",
+      "final_top_n": "Number of features retained after model-based importance. Typical: 20–500 depending on sample size, noise, and model capacity.",
+      "cv_folds": "Number of folds for stable selection. Typical: 5–10; increase with noisy targets or small data if compute allows.",
+      "early_stopping": "For boosting models, use early stopping during importance estimation to reduce overfitting and runtime. Typical patience: 50–500 rounds depending on learning rate."
+    },
+    "when_to_use": "Use when you have many engineered tabular features (hundreds to tens of thousands), limited compute budget, and you suspect redundancy (correlated features) and noise. Especially effective when model-based interpretation/importance is expensive (permutation/SHAP) and you need a practical way to narrow candidates before deeper analysis. Works well with tree ensembles and linear models, and is helpful when you want a smaller, more stable feature set for deployment or stacking.",
+    "when_not_to_use": "Avoid if feature count is already small (e.g., <50–100) or if feature interactions dominate and univariate filters could remove individually-weak but jointly-strong features (common in some sparse/high-dimensional domains). Also be cautious when correlations are caused by leakage proxies—dropping correlated features doesn’t fix leakage. If your pipeline includes strong regularization (e.g., L1) and compute is cheap, embedded selection alone may suffice.",
+    "example_impact": "Cross-validated MAE for different filter sizes was reported around ~2.05–2.08 depending on selection method and number of retained features (e.g., SelectPercentile/SelectKBest sweeps showed best MAE approximately in the ~2.05 range)."
+  },
+  "source": {
+    "notebook_id": "3665996",
+    "notebook_title": "Feature selection, model interpretation and more",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/artgor_feature-selection-model-interpretation-and-more/feature-selection-model-interpretation-and-more.ipynb",
+    "competition": "LANL Earthquake Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "High_Dimensionality",
+    "Feature_Selection",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:04:28.289687",
+  "version": "3.0"
+}

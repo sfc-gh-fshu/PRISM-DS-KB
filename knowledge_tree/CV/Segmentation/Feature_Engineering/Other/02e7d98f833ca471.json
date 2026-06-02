@@ -1,0 +1,103 @@
+{
+  "id": "02e7d98f833ca471",
+  "meta_tags": [
+    "spatial-prior",
+    "heatmap",
+    "crop-policy"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Other",
+    "path": "CV/Segmentation/Feature_Engineering/Other"
+  },
+  "preview_card": {
+    "method_name": "Compute class-wise spatial frequency heatmaps to guide cropping and sampling",
+    "problem_type": "Segmentation where foreground occupies a small fraction of pixels and appears in predictable regions, causing inefficient training on mostly-background patches",
+    "applicability": "Works well when images are roughly aligned (common framing) so object locations have a stable distribution; useful to design crop policies, patch sampling, or curriculum (more FG-heavy batches)",
+    "risk_warning": "If test images shift spatially (different framing/protocol), location priors can hurt; use as a weak guide (sampling bias), not as a hard constraint.",
+    "expected_improvement": "1-4% Dice/IoU via higher effective foreground exposure and better crop strategy",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": 5,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Downsample masks to a common grid, sum across samples per class, normalize to get a spatial prior; use it to choose crop windows or oversample FG-rich regions."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "May reduce robustness to large spatial shifts if overused.",
+      "expected_improvement": "1-4% Dice/IoU especially when foreground is sparse"
+    },
+    "code_stages": [
+      "eda",
+      "data_preprocessing",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "imbalance-aware",
+      "sampling",
+      "practical"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "opencv-python (or skimage)",
+      "scipy (optional for gaussian filtering)",
+      "tensorflow/torch (only for model integration)"
+    ],
+    "code_snippet": "import numpy as np\nimport cv2\n\ndef build_mask_priors(mask_list, num_classes, prior_hw=(256, 256), alpha=1.0, smooth=False):\n    H0, W0 = prior_hw\n    sums = np.zeros((H0, W0, num_classes), dtype=np.float32)\n    n = 0\n    for m in mask_list:  # m: (H,W) int labels or (H,W,C) one-hot\n        if m.ndim == 2:\n            m_rs = cv2.resize(m.astype(np.uint8), (W0, H0), interpolation=cv2.INTER_NEAREST)\n            for c in range(num_classes):\n                sums[..., c] += (m_rs == c).astype(np.float32)\n        else:\n            m_rs = cv2.resize(m.astype(np.uint8), (W0, H0), interpolation=cv2.INTER_NEAREST)\n            sums += m_rs.astype(np.float32)\n        n += 1\n    priors = (sums + alpha) / (n + 2 * alpha)\n    priors = np.clip(priors, 1e-4, 1 - 1e-4)\n    return priors\n\ndef concat_priors_to_image(image, priors):\n    H, W = image.shape[:2]\n    p = cv2.resize(priors, (W, H), interpolation=cv2.INTER_LINEAR)\n    return np.concatenate([image, p], axis=-1)\n",
+    "usage_example": "X_with_priors = [concat_priors_to_image(x, priors) for x in X_train]",
+    "integration_notes": "EDA: compute and visualize per-class heatmaps to confirm non-uniform spatial distributions. Data preprocessing: precompute and save fold-specific priors and define how they will be resized/aligned to training samples. Training loop: inject priors either by concatenating as additional channels before the model, by adding a prior-derived bias to logits, or by using priors to modulate the loss; tune prior_strength and ensure augmentations keep priors consistent with image geometry.",
+    "strategy_description": "Compute aggregated per-class mask heatmaps (spatial priors) by resizing and summing ground-truth masks across the training set, then normalizing to obtain pixel-wise probabilities of where each class tends to appear. These priors capture consistent anatomy/object placement and can be used as extra input channels, as a bias term, or as a regularizer to guide a segmentation model toward plausible locations. This works because many segmentation tasks have non-uniform, repeatable spatial distributions (e.g., organs, parts, fixed camera setups), and a learned model benefits from an explicit prior under noise, ambiguity, or limited data.",
+    "pseudocode": "1. Choose a canonical resolution (H0, W0) used for prior computation.\n2. Initialize prior_sum[c] = zeros(H0, W0) for each class c.\n3. For each training sample i:\n   a. Load/construct multi-class mask M_i at original resolution.\n   b. Resize M_i to (H0, W0) with nearest-neighbor (to preserve labels).\n   c. For each class c:\n       prior_sum[c] += (M_i_resized == c) or M_i_resized[..., c] if one-hot.\n4. Convert sums to priors:\n   a. prior[c] = prior_sum[c] / max(prior_sum[c])  (visual heatmap) OR\n   b. prior[c] = prior_sum[c] / N_samples_with_any_mask (probability-like) OR\n   c. prior[c] = (prior_sum[c] + alpha) / (N + 2*alpha) (smoothed probability).\n5. (Optional) Spatial smoothing: apply gaussian blur to each prior[c].\n6. Save priors to disk.\n7. Training-time integration (pick one):\n   A) Input augmentation: for each image, resize priors to model input size and concatenate as extra channels.\n   B) Logit bias: add logit(prior) (clipped) to the model logits before softmax/sigmoid.\n   C) Loss weighting: weight pixel-wise loss by w = f(prior) to emphasize plausible regions or penalize implausible ones.\n8. Validate carefully using fold-specific priors: recompute priors using only the training fold to avoid leakage if priors are derived from labels.",
+    "key_parameters": {
+      "prior_resolution_(H0,W0)": "Canonical size for accumulating heatmaps; smaller is faster/smoother but loses detail. Typical: 128–512 square or match model input aspect ratio.",
+      "resize_interpolation": "Use nearest-neighbor for masks to avoid label mixing. (Mandatory for hard labels.)",
+      "normalization_method": "How to scale heatmaps: max-normalization (good for visualization), divide by N (probability prior), or Bayesian smoothing with alpha (recommended for stability).",
+      "smoothing_sigma": "Gaussian blur strength for priors (0 = none). Typical: 0–5 pixels at prior_resolution.",
+      "alpha_smoothing": "Laplace/Beta smoothing to avoid zeros/ones; typical: 0.5–5.",
+      "integration_mode": "How priors influence model: 'concat_channels', 'logit_bias', or 'loss_weighting'. Choose based on architecture flexibility and desired strength.",
+      "prior_strength": "Scalar multiplier when adding logit bias or weighting loss; typical: 0.1–2.0. Tune to avoid over-constraining.",
+      "clip_eps": "Clipping for probabilities before logit; typical: 1e-4–1e-2."
+    },
+    "when_to_use": "Use when target objects have consistent spatial location/shape relative to the image frame (fixed viewpoint, standardized acquisition, roughly aligned subjects) and when labels are sparse/imbalanced or images are noisy/low-contrast. Especially helpful in medical imaging, industrial inspection, or any setting where global positioning is informative and training data is limited.",
+    "when_not_to_use": "Avoid when objects can appear anywhere with near-uniform spatial distribution (e.g., random crops, heavy translation augmentation, unconstrained scenes), when images are not aligned to a common coordinate system, or when using strong geometric augmentations (large shifts/rotations) without applying the same transforms to priors. Also be cautious if priors are computed using all labels across CV folds (label leakage).",
+    "example_impact": "Not reported in the source notebook (EDA heatmaps were visualized; no metric delta provided)."
+  },
+  "source": {
+    "notebook_id": "26287092",
+    "notebook_title": "UWM -  GI Tract Image Segmentation - EDA",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/dschettler8845_uwm-gi-tract-image-segmentation-eda/uwm-gi-tract-image-segmentation-eda.ipynb",
+    "competition": "UW-Madison GI Tract Image Segmentation",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Imbalanced_Data",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:08:35.624753",
+  "version": "3.0"
+}

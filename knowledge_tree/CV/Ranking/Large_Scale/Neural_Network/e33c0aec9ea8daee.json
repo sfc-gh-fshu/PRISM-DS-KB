@@ -1,0 +1,106 @@
+{
+  "id": "e33c0aec9ea8daee",
+  "meta_tags": [
+    "batch_all",
+    "pairwise_matrix",
+    "contrastive_loss"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Ranking",
+    "challenge": "Large_Scale",
+    "solution_family": "Neural_Network",
+    "path": "CV/Ranking/Large_Scale/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Batch-all contrastive learning (all-vs-all within batch)",
+    "problem_type": "Metric learning where sampling informative pairs/triplets is hard and gradients are unstable",
+    "applicability": "Useful when you can fit moderate batch sizes on GPU and want stronger training signal than a small number of sampled triplets/pairs; especially helpful in long-tailed datasets where random negatives are often too easy",
+    "risk_warning": "Quadratic compute/memory in batch size; requires careful batching and mixed precision; if batches lack positive pairs (no repeated labels), signal degrades—use sampling to ensure repeats",
+    "expected_improvement": "2-10% relative gain in retrieval metrics vs naive pair/triplet sampling, plus faster convergence",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow",
+        "jax"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Compute embeddings for all samples in a batch, form the full pairwise distance matrix, and compute contrastive/triplet-style objectives over all valid positives/negatives in the batch."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map@k",
+        "recall@k"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time",
+        "gpu_memory"
+      ],
+      "trade_off_description": "Higher GPU memory and compute; may require smaller batches or gradient accumulation.",
+      "expected_improvement": "Improves retrieval by increasing hard-negative exposure and stabilizing gradients"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "hard_negatives",
+      "stable_training",
+      "mixed_precision"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "torchvision (optional, for backbones)"
+    ],
+    "code_snippet": "import torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\nclass BatchAllContrastive(nn.Module):\n    def __init__(self, margin=1.0, reg=0.0, eps=1e-12, filter_zeros=True):\n        super().__init__()\n        self.margin, self.reg, self.eps, self.filter_zeros = margin, reg, eps, filter_zeros\n\n    def forward(self, z, y):\n        z = z.float()\n        B = z.size(0)\n        dist2 = torch.cdist(z, z, p=2).pow(2)  # [B,B]\n        same = y[:, None].eq(y[None, :])\n        eye = torch.eye(B, device=z.device, dtype=torch.bool)\n        pos = same & ~eye\n        neg = ~same\n\n        pos_loss = dist2[pos]\n        neg_loss = F.relu(self.margin - torch.sqrt(dist2[neg] + self.eps)).pow(2)\n        loss_terms = torch.cat([pos_loss, neg_loss], dim=0)\n        if self.filter_zeros:\n            loss_terms = loss_terms[loss_terms > 0]\n        loss = loss_terms.mean() if loss_terms.numel() else loss_terms.sum()\n        if self.reg > 0:\n            loss = loss + self.reg * dist2.mean()\n        return loss\n",
+    "usage_example": "loss = BatchAllContrastive(margin=1.0, reg=1e-4)(embeddings, labels)",
+    "integration_notes": "Use after model_definition where the network produces embeddings (optionally normalized). In the training_loop, replace sampled pair/triplet losses with a batch-all loss computed from the full batch embedding matrix; ensure batching strategy yields multiple examples per class when possible. For evaluation, compute embeddings for the validation set and run a nearest-neighbor/ranking metric; do not rely on raw loss curves if you filter nonzero terms.",
+    "strategy_description": "Use a batch-all pairwise metric-learning loss by computing embeddings for a batch and forming all O(B^2) pairwise distances/similarities within that batch, then optimizing a contrastive-style objective over positives (same label) and negatives (different label). This increases the number of training comparisons per step without increasing the number of forward passes, which stabilizes gradients, improves hard-negative exposure naturally, and typically speeds up convergence compared to sampling a small set of pairs/triplets.",
+    "pseudocode": "1. Initialize an embedding network f(·) that maps an input x to an embedding vector z (optionally L2-normalized).\n2. For each training step:\n   a. Sample a mini-batch (X_batch, y_batch) of size B.\n   b. Compute embeddings: Z = f(X_batch)  # shape [B, D]\n   c. Compute pairwise distance matrix (or similarity):\n      - dist[i,j] = ||Z[i] - Z[j]||^2  (or cosine distance)\n   d. Build pair labels matrix:\n      - pos_mask[i,j] = (y_batch[i] == y_batch[j]) AND (i != j)\n      - neg_mask[i,j] = (y_batch[i] != y_batch[j])\n   e. Compute loss over ALL pairs (batch-all):\n      - positive term: L_pos = mean(dist[pos_mask])\n      - negative term with margin m: L_neg = mean(relu(m - sqrt(dist[neg_mask]))^2)\n      - optional: ignore zero-contributing terms when averaging to keep gradients from vanishing as training improves\n      - optional compactness/regularization: add lambda * mean(dist^2) or weight decay\n      - L = L_pos + L_neg + regularization\n   f. Backpropagate and update model parameters.\n3. (Optional) After a few epochs, add hard-negative mining:\n   a. Use current embeddings to pick, for each anchor, negatives with smallest distance.\n   b. Continue training with the same batch-all objective (still using all pairs within each batch).\n4. Evaluate using retrieval metrics (e.g., Recall@K / mAP) computed on full validation embeddings rather than relying on raw loss values (loss scale changes with number of active pairs).",
+    "key_parameters": {
+      "batch_size_B": "Controls number of pairwise comparisons (O(B^2)). Typical 16–128 depending on memory; larger improves stability but increases pairwise compute/memory.",
+      "embedding_dim_D": "Capacity of representation. Common 64–1024; higher may help fine-grained ID tasks but can overfit without regularization.",
+      "distance_type": "Squared Euclidean (fast, common) or cosine distance (often with L2-normalized embeddings). Choose based on invariances desired.",
+      "margin_m": "Separation margin for negatives in contrastive losses. Typical 0.2–2.0 for cosine distance; 1–20 for squared-Euclidean depending on embedding scale.",
+      "zero_term_filtering": "Whether to average only non-zero loss pairs (e.g., only violating negatives). Helps keep gradients strong late in training; makes loss values less comparable across steps.",
+      "regularization_lambda": "Strength of compactness/embedding norm regularization to prevent embeddings from spreading too far. Typical 1e-6–1e-2; tune on validation retrieval.",
+      "pair_mask_diagonal_handling": "Exclude i==j from positives; optionally include diagonal as positives with zero distance for numerical stability (usually exclude).",
+      "mixed_precision": "FP16/bfloat16 can enable larger B, increasing pair count; watch for numerical issues in distance computation (use float32 accumulation if needed).",
+      "hard_negative_mining_topk": "If mining, choose K nearest negatives per anchor (e.g., 16–128). Too small can overfit to noise; too large approximates random negatives."
+    },
+    "when_to_use": "When training embedding/retrieval models (re-identification, instance matching, face/product/landmark retrieval) where labels indicate identity/class and evaluation is based on nearest neighbors or ranking. Especially effective with class imbalance, many classes with few examples, or when triplet/pair sampling is unstable; also useful when you can afford moderate batch sizes and want more stable gradients per step.",
+    "when_not_to_use": "Avoid when batch sizes must be extremely small (e.g., B<=4) so O(B^2) yields too few informative pairs, or when labels are too noisy (many false positives/negatives) causing pairwise supervision to be harmful. Also avoid if memory/compute constraints make pairwise matrix operations prohibitive, or if the downstream task is pure classification with fixed classes where softmax training is simpler and sufficient.",
+    "example_impact": "Reported improvements include: metric-learning distance boosting score from 0.606 to 0.655; adding an embedding compactification term boosted score from ~0.74 to ~0.771; switching backbone improved ~0.771 to ~0.81 (public leaderboard)."
+  },
+  "source": {
+    "notebook_id": "2572072",
+    "notebook_title": "Similarity DenseNet",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/iafoss_similarity-densenet121-0-805lb-kernel-time-limit/similarity-densenet121-0-805lb-kernel-time-limit.ipynb",
+    "competition": "Humpback Whale Identification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Imbalanced_Data"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:13:26.509139",
+  "version": "3.0"
+}

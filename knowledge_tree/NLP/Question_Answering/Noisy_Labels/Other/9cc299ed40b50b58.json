@@ -1,0 +1,107 @@
+{
+  "id": "9cc299ed40b50b58",
+  "meta_tags": [
+    "canonicalization",
+    "regex_parsing",
+    "normalization"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Other",
+    "path": "NLP/Question_Answering/Noisy_Labels/Other"
+  },
+  "preview_card": {
+    "method_name": "Answer Parsing + Normalization Pipeline (Regex + Fallback Heuristics)",
+    "problem_type": "Free-form generative outputs that must be converted into a strict evaluation format (numbers/options/short strings)",
+    "applicability": "Works whenever the target output can be canonicalized (e.g., numeric answer, multiple-choice letter, JSON field) and the model output may contain extra text, LaTeX, or partial formatting",
+    "risk_warning": "Heuristic parsers can mis-extract when outputs contain multiple candidates; aggressive normalization (e.g., eval/round) can introduce silent errors; must log failures and consider multiple extraction strategies",
+    "expected_improvement": "0.5-3% absolute accuracy improvement by reducing format/parse errors",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 10,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "transformer_llm",
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when evaluation expects a strict schema and model outputs may vary in formatting; improves downstream aggregation and scoring reliability."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Minimal metric trade-off; main risk is incorrect extraction if heuristics are too brittle",
+      "expected_improvement": "Fewer invalid submissions/parse failures; more stable ensemble aggregation"
+    },
+    "code_stages": [
+      "post_processing",
+      "inference"
+    ],
+    "quick_tags": [
+      "reliability",
+      "low_cost",
+      "production_ready"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "re",
+      "collections",
+      "ast",
+      "math",
+      "subprocess (optional, for sandboxed code execution)"
+    ],
+    "code_snippet": "import re, ast\nfrom collections import Counter\n\ndef safe_eval(expr: str):\n    node = ast.parse(expr, mode='eval')\n    for n in ast.walk(node):\n        if not isinstance(n, (ast.Expression, ast.BinOp, ast.UnaryOp, ast.Num,\n                              ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow,\n                              ast.Mod, ast.USub, ast.UAdd, ast.FloorDiv, ast.Load,\n                              ast.Constant, ast.Call, ast.Name)):\n            raise ValueError('unsafe')\n        if isinstance(n, (ast.Call, ast.Name)):\n            raise ValueError('no calls/names')\n    return eval(compile(node, '<expr>', 'eval'), {'__builtins__': {}})\n\ndef canonicalize(text: str, expect_numeric=True, modulo=None, invalid=None):\n    m = re.findall(r\"\\\\\\\\boxed\\{([^}]*)\\}\", text)\n    s = m[-1] if m else None\n    if s is None:\n        m2 = re.findall(r\"(-?\\d+(?:\\.\\d+)?)\", text)\n        s = m2[-1] if m2 else None\n    if s is None:\n        return invalid\n    s = s.strip().replace(',', '')\n    if not expect_numeric:\n        return s\n    try:\n        val = float(safe_eval(s))\n        val = int(round(val))\n        if modulo is not None:\n            val %= int(modulo)\n        return val\n    except Exception:\n        return invalid\n\ndef vote(outputs, **canon_kwargs):\n    vals = [canonicalize(t, **canon_kwargs) for t in outputs]\n    vals = [v for v in vals if v is not canon_kwargs.get('invalid', None)]\n    return Counter(vals).most_common(1)[0][0] if vals else canon_kwargs.get('invalid', None)\n",
+    "usage_example": "final_answer = vote(generated_texts, expect_numeric=True, modulo=1000, invalid=None)",
+    "integration_notes": "Integrate after inference generation and before any ensembling/self-consistency aggregation. If using multiple decoding samples or multiple models, canonicalize each candidate answer first, then apply the aggregation rule on canonical values. If optionally executing model-generated code, run it in a restricted sandbox during post-processing and treat its output as another candidate to canonicalize and vote with (or use as a higher-priority fallback).",
+    "strategy_description": "Robust answer canonicalization is a post-processing strategy for generative QA where the model’s free-form outputs are converted into a single, comparable canonical form before aggregation (e.g., voting). It extracts the most reliable structured answer spans (such as LaTeX \\boxed{...}, JSON fields, or explicit final-answer markers), falls back to heuristic parsing when structure is missing, then normalizes the result (e.g., evaluate simple expressions, round, clamp, apply modulo) to reduce formatting variance and arithmetic noise. This improves stability of self-consistency/ensembling by ensuring semantically identical answers map to the same token/value and invalid outputs map to a sentinel for filtering.",
+    "pseudocode": "1. Define CANONICALIZE(text):\n   a. Attempt structured extraction in priority order:\n      - If pattern like \"\\\\boxed{...}\" exists, take the last boxed payload\n      - Else if JSON/YAML final_answer field exists, extract it\n      - Else if \"Final answer:\" marker exists, extract trailing segment\n      - Else fallback to heuristic parse (e.g., last integer/float token, last math-like span)\n   b. If extraction failed, return INVALID\n   c. Normalize extracted string:\n      - Strip whitespace, remove commas/units if appropriate\n      - If expecting numeric: safely parse/evaluate simple arithmetic (restricted)\n      - Apply rounding policy (nearest/int/fixed decimals)\n      - Apply domain transforms (e.g., modulo M, clamp to range, non-negative)\n   d. If normalization fails, return INVALID\n   e. Return canonical_value\n\n2. For each input question:\n   a. Generate K sampled model outputs (diverse decoding)\n   b. For each output:\n      - value_1 = CANONICALIZE(output_text)\n      - (optional) If output contains executable code, run in sandbox and canonicalize runtime result as value_2\n      - Choose best available value (prefer runtime-derived if valid; else text-derived)\n   c. Aggregate values across samples:\n      - Filter INVALID\n      - Majority vote (mode) for categorical/numeric-exact tasks\n      - If ties, break by secondary count or confidence proxy\n   d. Return aggregated canonical answer",
+    "key_parameters": {
+      "extraction_priority": "Ordered list of patterns to trust first (e.g., boxed > JSON > final-marker > heuristic). Use highest-precision formats first; 3-6 extractors is typical.",
+      "boxed_regex_greediness": "Controls how LaTeX boxed content is captured (non-greedy vs greedy). Prefer non-greedy or balanced-brace parsing to avoid swallowing extra text.",
+      "fallback_heuristic": "Method when structure is missing (e.g., last integer token, last number in text, last math expression). Choose based on expected answer type.",
+      "safe_eval_enabled": "Whether to evaluate simple expressions (e.g., '2+3*4'). Use a restricted evaluator/AST; default true for math tasks, false for open-ended text.",
+      "rounding_policy": "How to coerce floats/expressions (e.g., 'nearest_int', 'floor', 'ceil', 'keep_decimals(n)'). Common: nearest_int for integer-answer tasks.",
+      "modulo_M": "Optional modulus for tasks requiring equivalence classes; set to null if not needed. If used, apply after rounding and non-negativity.",
+      "invalid_sentinel": "Value representing parse failure (e.g., None or -1). Should be filtered out before voting.",
+      "code_block_extraction": "How to detect/parse code segments (e.g., fenced blocks). If enabled, define language tag handling and maximum size.",
+      "sandbox_timeout_sec": "Max runtime per code execution (e.g., 1-10s). Keep small to prevent hangs.",
+      "sandbox_allowlist": "Allowed imports/functions for executed code; strongly restrict for security.",
+      "num_samples_K": "Number of generations for self-consistency (e.g., 3-10). More improves robustness but increases cost.",
+      "aggregation_rule": "Mode/majority vote for discrete answers; median/trimmed-mean for numeric with noise; tie-breaking rule included."
+    },
+    "when_to_use": "Use when model outputs are noisy in formatting (multiple answer styles), when answers are short and can be canonicalized (numbers, options, symbolic expressions), and especially when using self-consistency, multi-sample decoding, or multi-model ensembling. Effective when minor arithmetic/format differences (spaces, '\\\\boxed{}' presence, equivalent expressions) otherwise cause different strings and reduce vote concentration.",
+    "when_not_to_use": "Avoid for tasks requiring long-form free-text evaluation where canonicalization would discard meaning (summarization, open-ended generation). Also avoid unsafe expression evaluation or code execution in untrusted environments without strong sandboxing; if secure execution cannot be guaranteed, disable eval/code paths and rely on pure parsing.",
+    "example_impact": "Not reported in the source notebook (no before/after metric provided)."
+  },
+  "source": {
+    "notebook_id": "54020651",
+    "notebook_title": "AIMO Zero-Shot SC MMOS-DeepSeekMath",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/quan0095_more-diversity-in-output-improve-score/more-diversity-in-output-improve-score.ipynb",
+    "competition": "AI Mathematical Olympiad - Progress Prize 1",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:12:44.200275",
+  "version": "3.0"
+}

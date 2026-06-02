@@ -1,0 +1,108 @@
+{
+  "id": "e62d97c698831642",
+  "meta_tags": [
+    "execution_guided",
+    "sympy",
+    "tool_feedback_loop"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Low_Resource",
+    "solution_family": "Other",
+    "path": "NLP/Question_Answering/Low_Resource/Other"
+  },
+  "preview_card": {
+    "method_name": "Execution-guided generation (code interpreter loop)",
+    "problem_type": "Reasoning QA requiring precise computation where LLMs hallucinate arithmetic/algebra steps",
+    "applicability": "Works when the task allows (or benefits from) generating executable code (e.g., Python/SymPy) and feeding back computed results/errors to steer the next generation step",
+    "risk_warning": "Sandboxing and timeouts are required for safety and latency control; code may fail frequently without careful prompt/stop tokens; execution environment differences can affect results",
+    "expected_improvement": "2-10% absolute accuracy gain on computation-heavy questions",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when a reliable external executor can validate intermediate computations, and the model can condition on tool outputs to correct its reasoning."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Adds runtime and operational complexity; failures/timeouts can negate gains if not handled gracefully",
+      "expected_improvement": "Reduces calculation errors and improves exact-match style scoring by grounding steps in tool outputs"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "tool_use",
+      "grounding",
+      "safety_timeouts"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "transformers",
+      "torch",
+      "numpy",
+      "sympy",
+      "subprocess (stdlib)",
+      "re (stdlib)"
+    ],
+    "code_snippet": "def solve_with_tools(model, tokenizer, problem_text, *, R=10, max_new_tokens=2048,\n                     stop_markers=(\"```python\", \"```output\"),\n                     timeout_sec=5, temp=0.7, temp_code=0.3, top_p=0.95):\n    from collections import Counter\n    answers = []\n    for _ in range(R):\n        prompt = build_prompt(problem_text)  # instruct: use ```python``` and \\boxed{}\n        text, cumulative_code = generate_until_stop(model, tokenizer, prompt, max_new_tokens, temp, top_p, stop_markers)\n        while ends_with_any(text, stop_markers):\n            if text.rstrip().endswith(\"```python\"):\n                text = continue_generation(model, tokenizer, text, max_new_tokens, temp_code, top_p, stop_markers)\n                continue\n            code_chunk = extract_latest_code_block(text)\n            cumulative_code += code_chunk\n            out, ok = run_python_sandbox(cumulative_code, timeout_sec=timeout_sec, prelude=\"from sympy import *\\n\")\n            if not ok:\n                cumulative_code = cumulative_code[:-len(code_chunk)]\n                text = text + \"\\n\" + format_error(out)\n            else:\n                text = text + \"\\n```output\\n\" + str(out) + \"\\n```\\n\"\n            text = continue_generation(model, tokenizer, text, max_new_tokens, temp, top_p, stop_markers)\n        ans = parse_boxed_int(text)\n        if ans is not None:\n            answers.append(ans)\n    return Counter(answers).most_common(1)[0][0] if answers else None\n",
+    "usage_example": "final_answer = solve_with_tools(model, tokenizer, problem_text, R=15, max_new_tokens=3072)",
+    "integration_notes": "Fits at inference time for reasoning/QA tasks. Place after input preprocessing (prompt construction) and before final post-processing (answer parsing/validation). If using self-consistency, aggregation happens after multiple tool-augmented attempts; optional guardrails (timeouts, sandboxing, output constraints) wrap the execution step.",
+    "strategy_description": "This strategy prompts an LLM to interleave natural-language reasoning with executable code blocks, then iteratively runs those blocks and feeds the runtime output (or errors) back into the model to guide subsequent reasoning. It works by replacing fragile mental arithmetic and symbolic manipulations with deterministic tool execution (e.g., SymPy), while the feedback loop lets the model self-correct incorrect assumptions, missing imports, or buggy derivations. Repeating the full solve multiple times with sampling and then aggregating answers (self-consistency) further improves reliability on ambiguous or long reasoning chains.",
+    "pseudocode": "1. Define a prompt template that instructs the model to:\n   a. Solve the problem\n   b. Use code blocks for computations (e.g., ```python ... ```)\n   c. Print intermediate/final numeric result\n   d. Present final answer in a parseable format (e.g., \\boxed{...})\n2. For each problem:\n   a. Initialize: aggregated_answers = []\n   b. Repeat R times (self-consistency runs):\n      i. Sample a model completion with stop markers that end generation right after a code fence opens/closes.\n     ii. While the model output ends at a stop marker:\n         - If a python code block was produced:\n             1) Extract the newest code segment\n             2) Append to cumulative_code\n             3) Execute cumulative_code in a sandbox with timeouts\n             4) If execution succeeds: capture last printed value as tool_output\n                - Append tool_output back into the conversation as an ```output``` block\n                - Continue generation\n             5) If execution fails: capture the error message\n                - Provide the error back to the model (or truncate the last code chunk)\n                - Optionally break after repeated identical errors\n         - Else (non-code stop): continue generation normally\n    iii. Parse the final model text for a numeric answer (prefer explicit markers like \\boxed{n}).\n     iv. If a valid integer answer exists, add to aggregated_answers.\n   c. Aggregate: final_answer = mode(aggregated_answers) (or weighted by confidence/tool success).\n   d. Return final_answer.\n3. Log tool success rates, error types, and agreement across runs to tune prompts and parameters.",
+    "key_parameters": {
+      "num_repetitions_R": "Number of independent sampled solve attempts for self-consistency. Typical: 5–30. Increase for harder problems; limited by latency/budget.",
+      "max_new_tokens": "Upper bound on total generation per attempt (including iterative continuations). Typical: 512–4096 depending on task length and budget.",
+      "temperature_reasoning": "Sampling temperature for natural-language reasoning segments. Typical: 0.2–1.0 (higher increases diversity; too high increases noise).",
+      "temperature_coding": "Sampling temperature for code segments. Typical: 0.0–0.6 to reduce syntax errors; can be higher if the model is strong at code.",
+      "top_p": "Nucleus sampling threshold. Typical: 0.8–1.0. Lower reduces variance; higher increases diversity for self-consistency.",
+      "stop_markers": "Strings/token sequences that signal where to pause generation to execute code (e.g., start/end of code fence, output fence). Must match the prompt format exactly.",
+      "execution_timeout_sec": "Hard timeout for each code execution to prevent hangs. Typical: 2–10 seconds depending on allowed compute.",
+      "sandboxing_and_import_policy": "Which libraries are pre-imported and what execution is allowed (e.g., SymPy only, no network). Restrict for safety and determinism.",
+      "error_retry_limit": "Maximum repeated failures before aborting an attempt. Typical: 1–3 identical errors.",
+      "answer_parser": "Rule set to extract final answer (e.g., prefer \\boxed{...}, else fallback to last integer). Should be robust to formatting variance."
+    },
+    "when_to_use": "Use when tasks require multi-step reasoning with calculations that are error-prone for LLMs (symbolic algebra, combinatorics, numeric evaluation, unit conversions), when correctness is more important than single-pass latency, and when you can safely execute code in a controlled environment. Especially effective when the model can write mostly-correct code but occasionally makes arithmetic or transcription mistakes that execution feedback can correct.",
+    "when_not_to_use": "Avoid when code execution is disallowed (security/compliance), when problems are purely qualitative (no computational bottleneck), when strict low-latency is required (feedback loop adds overhead), or when the model is consistently unable to produce runnable code (execution will fail frequently and waste budget). Also avoid if the tool environment cannot support required libraries or if deterministic reproducibility is mandatory but you rely heavily on high-temperature sampling.",
+    "example_impact": "Not reported in the source notebook (no quantitative metric deltas provided)."
+  },
+  "source": {
+    "notebook_id": "56060895",
+    "notebook_title": "Updated Code Interpretation",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/lewtun_updated-code-interpretation/updated-code-interpretation.ipynb",
+    "competition": "AI Mathematical Olympiad - Progress Prize 1",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Low_Resource"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:14:42.811627",
+  "version": "3.0"
+}

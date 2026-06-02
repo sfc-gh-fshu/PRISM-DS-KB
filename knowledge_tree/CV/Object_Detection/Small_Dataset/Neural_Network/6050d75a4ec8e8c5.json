@@ -1,0 +1,113 @@
+{
+  "id": "6050d75a4ec8e8c5",
+  "meta_tags": [
+    "pseudo_labeling",
+    "self_training",
+    "semi_supervised_learning"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Object_Detection",
+    "challenge": "Small_Dataset",
+    "solution_family": "Neural_Network",
+    "path": "CV/Object_Detection/Small_Dataset/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Pseudo-labeling / self-training for object detection",
+    "problem_type": "Limited labeled data with access to additional unlabeled images from the same (or very similar) distribution",
+    "applicability": "Works well when you already have a reasonably strong teacher detector and expect unlabeled data to share label space and imaging conditions with labeled data (often true in Kaggle CV tasks).",
+    "risk_warning": "Confirmation bias: low-quality pseudo-labels can degrade performance. Domain shift between labeled and unlabeled sets can make pseudo-labels harmful. Adds extra training cost and requires careful confidence/quality filtering.",
+    "expected_improvement": "1-5% mAP improvement when teacher is strong and filtering is conservative",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "yolov5",
+        "yolov8",
+        "fasterrcnn",
+        "retinanet",
+        "detr"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a trained detector to label unlabeled images, filter pseudo-labels for precision, then retrain/fine-tune on labeled+pseudo-labeled data."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Aggressive pseudo-label inclusion can increase false positives and hurt precision/mAP.",
+      "expected_improvement": "0.5-3.0 mAP gain typical; larger if unlabeled set is large and teacher is strong"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "training_loop",
+      "inference"
+    ],
+    "quick_tags": [
+      "semi_supervised",
+      "high_impact",
+      "compute_heavy"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "opencv-python",
+      "torch",
+      "tqdm",
+      "pandas",
+      "ensemble-boxes (optional for WBF)"
+    ],
+    "code_snippet": "def self_train_detector(labeled_ds, unlabeled_images, train_fn, infer_fn, save_pseudo_fn,\n                      teacher_ckpt=None, pseudo_conf=0.7, tta=None, fuse_fn=None,\n                      pseudo_weight=0.5):\n    # 1) Train/load teacher\n    teacher = train_fn(labeled_ds, init_ckpt=teacher_ckpt)\n\n    pseudo_ds = []\n    # 2) Generate high-precision pseudo labels\n    for img in unlabeled_images:\n        preds = []\n        for aug in (tta or [lambda x: (x, lambda b: b)]):\n            aug_img, invert_boxes = aug(img)\n            boxes, scores = infer_fn(teacher, aug_img)\n            preds.append((invert_boxes(boxes), scores))\n\n        boxes, scores = fuse_fn(preds) if fuse_fn else preds[0]\n        keep = scores >= pseudo_conf\n        pseudo_ann = {\"boxes\": boxes[keep], \"scores\": scores[keep]}\n        pseudo_ds.append(save_pseudo_fn(img, pseudo_ann))\n\n    # 3) Retrain student on labeled + pseudo\n    combined_ds = {\"labeled\": labeled_ds, \"pseudo\": pseudo_ds, \"pseudo_weight\": pseudo_weight}\n    student = train_fn(combined_ds, init_ckpt=teacher)\n    return student",
+    "usage_example": "student_model = self_train_detector(labeled_ds, unlabeled_images, train_fn, infer_fn, save_pseudo_fn, pseudo_conf=0.8, tta=tta_list, fuse_fn=wbf_fuse)",
+    "integration_notes": "Fits after establishing a baseline detector and a stable preprocessing/augmentation pipeline. Pseudo-label generation runs as an offline data-preprocessing step (inference over unlabeled set + filtering + saving annotations). The retraining/fine-tuning occurs in the standard training loop using a combined dataset, and final inference can reuse the same TTA/fusion used during pseudo-labeling for consistency.",
+    "strategy_description": "Self-training with high-precision pseudo-labels augments a small labeled object-detection dataset by generating labels on unlabeled images using a strong teacher detector, filtering them by confidence (and optionally ensembling via TTA/WBF) to keep precision high. The filtered pseudo-labeled images are merged with the original labeled set and the detector is fine-tuned (student) to improve generalization and reduce overfitting when labeled data is scarce. This works because modern detectors can produce sufficiently accurate predictions on in-domain unlabeled data, and training on additional diverse examples helps the model learn more robust features and object variations.",
+    "pseudocode": "1. Prepare labeled data in detector training format\n   a. Convert ground-truth boxes to the model's expected format (e.g., normalized center-x/center-y/width/height)\n   b. Split labeled set into train/validation (optional but recommended)\n\n2. Train (or load) a high-quality teacher detector\n   a. Train on labeled train split\n   b. Select best checkpoint using validation metric\n\n3. Generate pseudo-labels on unlabeled images with high precision\n   For each unlabeled image U:\n     a. Run inference with teacher using base preprocessing (resize/letterbox)\n     b. (Optional) Apply test-time augmentations (e.g., rotations/flips/scales)\n        - For each augmentation: predict boxes/scores\n        - Map augmented predictions back to original coordinates\n     c. (Optional) Ensemble predictions across augmentations/models\n        - Use fusion (e.g., Weighted Box Fusion) or NMS to merge\n     d. Filter predictions to maximize precision\n        - Keep boxes where score >= pseudo_conf_threshold\n        - Optionally cap max boxes per image and remove tiny/invalid boxes\n     e. Save pseudo labels in the same annotation format as labeled data\n     f. Add U (image + pseudo label file) to pseudo-labeled training set\n\n4. Train student detector on combined dataset\n   a. Combine: LabeledSet + PseudoLabeledSet\n   b. (Recommended) Downweight pseudo-labeled samples or use smaller loss weight for them\n   c. Fine-tune from teacher weights (or train student from scratch if desired)\n   d. Validate on held-out labeled validation only (do not validate on pseudo labels)\n\n5. (Optional iterative self-training)\n   a. Replace teacher with best student\n   b. Regenerate pseudo-labels with updated teacher\n   c. Repeat steps 3–4 for 1–3 rounds, monitoring validation performance\n\n6. Final inference\n   a. Run inference with student\n   b. (Optional) Apply TTA + ensembling/fusion\n   c. Post-process to required output format",
+    "key_parameters": {
+      "pseudo_conf_threshold": "Minimum confidence to accept a pseudo box; higher improves precision but reduces recall. Typical range 0.5–0.9 for high-precision self-training; tune by checking a labeled validation subset (or by spot-checking predictions).",
+      "nms_iou_threshold": "IoU used in NMS during inference; controls duplicate suppression. Typical 0.4–0.7 depending on object crowding.",
+      "fusion_method": "How to merge predictions across TTA/models: 'wbf' (often better localization) or 'nms'. WBF needs box normalization and an IoU threshold.",
+      "wbf_iou_threshold": "IoU threshold for grouping boxes in WBF. Typical 0.5–0.7.",
+      "wbf_skip_box_threshold": "Minimum score for a box to be considered by WBF. Typical 0.3–0.7; set near pseudo_conf_threshold if you want very clean labels.",
+      "tta_transforms": "Set of augmentations applied at inference (rotations/flips/scales). Use transforms that are label-preserving and easy to invert.",
+      "max_boxes_per_image": "Optional cap on number of pseudo boxes per image to avoid noisy label explosions. Typical 50–300 depending on expected density.",
+      "pseudo_label_loss_weight": "Relative weight of pseudo-labeled samples/boxes in training loss (or sampling rate). Typical 0.25–1.0; lower if pseudo labels are noisy.",
+      "unlabeled_sampling_ratio": "How much unlabeled/pseudo-labeled data to mix per epoch relative to labeled. Typical 0.5–3.0x labeled volume.",
+      "self_training_rounds": "Number of regenerate-and-retrain iterations. Typical 1–3; more can amplify errors if precision is not high.",
+      "image_size_and_preprocessing": "Keep train/inference preprocessing consistent (resize strategy, padding/letterbox). Mismatch can degrade pseudo label quality."
+    },
+    "when_to_use": "Use when labeled data is small or moderately sized, unlabeled data is abundant and in-domain (same sensor/style/distribution), and you have a reasonably strong baseline detector whose high-confidence predictions are accurate. Particularly effective in object detection where confident predictions are often precise, and when TTA/ensembling can further stabilize boxes.",
+    "when_not_to_use": "Avoid when the teacher is weak (low precision even at high confidence), unlabeled data is out-of-domain (domain shift), label noise is already high, or the task has severe ambiguity (e.g., many visually similar classes) where confidence is poorly calibrated. Also risky when objects are extremely dense/overlapping and post-processing cannot reliably separate instances, as pseudo labels may contain systematic duplicates/misses.",
+    "example_impact": "Not reported in the source notebook (no before/after metric values were provided)."
+  },
+  "source": {
+    "notebook_id": "10370002",
+    "notebook_title": "YoloV5 Pseudo Labeling",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/nvnnghia_yolov5-pseudo-labeling/yolov5-pseudo-labeling.ipynb",
+    "competition": "Global Wheat Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Small_Dataset",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:13:40.681417",
+  "version": "3.0"
+}

@@ -1,0 +1,106 @@
+{
+  "id": "a0e5fa0b3508dfbf",
+  "meta_tags": [
+    "chunking",
+    "streaming",
+    "rare_event_mining"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Aggregation",
+    "path": "Tabular/Classification/Large_Scale/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Streaming/chunked filtering and aggregation",
+    "problem_type": "Need to compute filters (e.g., rare positive class) or aggregations (counts/sums) on datasets larger than memory",
+    "applicability": "When targets are sparse or when features require global statistics (frequency/mean target by category). Works well with CSV readers supporting chunking and when the computation is decomposable (sum/count/mean) across chunks.",
+    "risk_warning": "Naive chunk merging can be slow if done with repeated wide merges; aggregation logic must be associative/commutative to be correct; careful with category drift across chunks and with data leakage if computing target-based stats.",
+    "expected_improvement": "Often enables inclusion of strong count/statistical features that can yield 1-5% AUC/PR-AUC lift; at minimum prevents OOM and reduces compute waste.",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 1000000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Process the dataset in chunks, keep only needed rows (e.g., positives) and/or maintain running aggregates (counts/sums) to create global features without full-data loads."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Better recall via rare-event focus can increase false positives if thresholds are not tuned.",
+      "expected_improvement": "1-5% AUC improvement when aggregate features are predictive; 5-15% improvement in minority-class recall when extracting rare events for analysis/feature design"
+    },
+    "code_stages": [
+      "data_loading",
+      "feature_engineering",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "memory_efficient",
+      "aggregation"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "gc"
+    ],
+    "code_snippet": "import pandas as pd\nimport numpy as np\nimport gc\n\ndef chunk_rare_and_aggregate(csv_path, target_col, rare_value, group_keys,\n                             usecols=None, dtypes=None, chunk_size=1_000_000):\n    agg = {}  # key -> [count, target_sum]\n    rare_parts = []\n\n    for chunk in pd.read_csv(csv_path, usecols=usecols, dtype=dtypes, chunksize=chunk_size):\n        rare = chunk[chunk[target_col] == rare_value]\n        if len(rare):\n            rare_parts.append(rare)\n\n        g = chunk.groupby(group_keys, sort=False)[target_col].agg(['size', 'sum'])\n        for key, row in g.itertuples():\n            if key not in agg:\n                agg[key] = [0, 0]\n            agg[key][0] += int(row[0])\n            agg[key][1] += int(row[1])\n\n        del chunk, rare, g\n        gc.collect()\n\n    agg_df = pd.DataFrame([(k, v[0], v[1]) for k, v in agg.items()],\n                          columns=['key', 'count', 'target_sum'])\n    agg_df['target_mean'] = agg_df['target_sum'] / agg_df['count']\n    rare_df = pd.concat(rare_parts, ignore_index=True) if rare_parts else pd.DataFrame()\n    return rare_df, agg_df\n",
+    "usage_example": "rare_df, agg_df = chunk_rare_and_aggregate(path, target_col='y', rare_value=1, group_keys=['k1','k2'])",
+    "integration_notes": "Fits in data_loading and feature_engineering: stream-read raw data, compute/persist rare-event extracts and aggregate features, then in data_preprocessing join the aggregate features onto the training/validation datasets (often via another streaming pass) before model training.",
+    "strategy_description": "Process a dataset incrementally (in chunks/partitions) to extract rare rows and to compute global aggregates (e.g., counts/sums/means) without loading the full table into memory. This works by streaming through the file once (or a small number of times), keeping only compact intermediate statistics (or filtered rare-event rows) and merging them into global results. It is effective because most large-scale feature engineering tasks can be reduced to associative/commutative reductions (sum/count) and because rare-event subsets are small enough to materialize.",
+    "pseudocode": "1. Define minimal dtypes and required columns to reduce memory footprint\n2. Choose a chunk_size based on available RAM and per-row width\n3. Initialize:\n   a. rare_buffer (optional) as empty table/list\n   b. global_stats as empty map/dict keyed by group keys (or use an on-disk key-value store)\n4. For each chunk in stream_read_csv(path, chunk_size, usecols, dtypes):\n   a. Basic preprocessing within chunk (parse datetimes, type casts, missing handling)\n   b. Rare-event extraction:\n      - rare_rows = chunk[chunk[target_col] == rare_value]\n      - append rare_rows to rare_buffer (or write to disk incrementally)\n   c. Global aggregates for feature engineering:\n      - partial = chunk.groupby(group_keys).agg({\n            'row_count': count_rows,\n            'target_sum': sum(target_col),\n            ... other additive stats ...\n        })\n      - merge partial into global_stats by key using additive combine:\n            global[key].count += partial[key].count\n            global[key].target_sum += partial[key].target_sum\n   d. Explicitly delete chunk/partials; trigger garbage collection if needed\n5. After streaming all chunks:\n   a. Finalize derived metrics from global_stats (e.g., mean = target_sum / count)\n   b. Persist outputs (rare_buffer, global_stats table) to disk\n6. (Optional) Join aggregates back to a modeling dataset via key(s) in a later pass/when training",
+    "key_parameters": {
+      "chunk_size": "Number of rows per iteration; pick the largest that fits comfortably in RAM (commonly 1e5 to 5e6 depending on row width).",
+      "usecols": "Subset of columns to read; include only columns needed for filtering/grouping/aggregation to minimize IO and memory.",
+      "dtypes": "Explicit low-memory dtypes (e.g., smaller ints, categoricals); reduces RAM and speeds parsing.",
+      "group_keys": "Columns used for aggregation keys; higher cardinality increases intermediate state size—consider hashing, top-K, or on-disk stores for extreme cardinality.",
+      "aggregations": "Use mergeable/additive stats (count, sum, sumsq, min/max). Avoid non-mergeable operations unless you implement a sketch/approximation.",
+      "rare_predicate": "Boolean condition defining rare events; ensure it is selective enough that the extracted subset is small.",
+      "flush_to_disk_every": "If rare subset or global state grows, periodically write partial outputs to disk and clear memory (e.g., every N chunks).",
+      "merge_strategy": "How to combine partial aggregates: in-memory dict, pandas outer-merge+fillna, or database/parquet-based incremental reduce; choose based on cardinality and RAM."
+    },
+    "when_to_use": "Use when the dataset is larger than available RAM, when the signal of interest is rare (highly imbalanced targets) and you need to isolate positives/rare cases, or when you need global frequency/target-rate style aggregates for feature engineering. Works best for tabular classification/regression where features can be computed via groupby reductions and where a streaming pass over the data is feasible.",
+    "when_not_to_use": "Avoid when you need operations that require global ordering/windowing across the full dataset (e.g., exact global sort, complex joins requiring full shuffle) unless using a distributed engine. Also avoid if the group key cardinality is so large that the aggregate state cannot fit in memory and you cannot spill to disk/DB, or if repeated full-file passes are prohibitively slow due to IO constraints.",
+    "example_impact": "Extracted a rare-event subset of 456,846 rows from the full dataset via chunk-wise filtering (making rare-event analysis feasible without loading the full table)."
+  },
+  "source": {
+    "notebook_id": "725305",
+    "notebook_title": "How to Work with BIG Datasets on 16G RAM (+Dask)",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/yuliagm_how-to-work-with-big-datasets-on-16g-ram-dask/how-to-work-with-big-datasets-on-16g-ram-dask.ipynb",
+    "competition": "TalkingData AdTracking Fraud Detection Challenge",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Imbalanced_Data",
+    "High_Cardinality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:08:31.855709",
+  "version": "3.0"
+}

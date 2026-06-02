@@ -1,0 +1,105 @@
+{
+  "id": "47814f701d4fb1aa",
+  "meta_tags": [
+    "channel_adaptation",
+    "pretrained_backbone",
+    "stem_initialization"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Low_Resource",
+    "solution_family": "Neural_Network",
+    "path": "CV/Image_Classification/Low_Resource/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Pretrained backbone reuse with first-layer channel remapping",
+    "problem_type": "Image classification when input channels differ from pretrained models (e.g., grayscale, extra channels) and labeled data is limited",
+    "applicability": "When you want ImageNet-pretrained CNNs/transformers but your data has 1 channel (or otherwise mismatched channels); initialize the first conv by summing/averaging pretrained weights across channels (or tiling) to preserve pretrained signal.",
+    "risk_warning": "For non-RGB semantics (e.g., multispectral), naive averaging may be suboptimal; may require re-initialization or a small learnable stem; verify normalization statistics to avoid train instability.",
+    "expected_improvement": "1-6% metric gain vs training from scratch; faster convergence and more stable training",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.8,
+      "compatible_models": [
+        "pytorch",
+        "timm",
+        "torchvision"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use when leveraging pretrained weights but the input tensor shape/channel count differs from the pretraining setup."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy",
+        "macro_recall"
+      ],
+      "secondary_metrics": [
+        "log_loss"
+      ],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "Slight extra implementation complexity; may require careful LR for early layers.",
+      "expected_improvement": "Often reduces validation loss faster and improves final score by 1-6%"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "model_definition",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "transfer_learning",
+      "pretrained",
+      "grayscale_support"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "torchvision"
+    ],
+    "code_snippet": "import torch\nimport torch.nn as nn\n\n\ndef adapt_first_conv(model: nn.Module, c_new: int, method: str = \"mean\"):\n    conv1 = model.conv1  # adjust attribute name per backbone\n    w = conv1.weight.data  # [out_c, c_pre, k, k]\n    out_c, c_pre, kh, kw = w.shape\n\n    new_conv = nn.Conv2d(c_new, out_c, conv1.kernel_size, conv1.stride,\n                         conv1.padding, bias=(conv1.bias is not None))\n\n    if c_new == 1:\n        if method == \"sum\": new_w = w.sum(dim=1, keepdim=True)\n        else:               new_w = w.mean(dim=1, keepdim=True)\n    else:\n        new_w = torch.zeros(out_c, c_new, kh, kw)\n        take = min(c_pre, c_new)\n        new_w[:, :take] = w[:, :take]\n        if c_new > c_pre:\n            fill = w.mean(dim=1, keepdim=True)\n            new_w[:, c_pre:] = fill.repeat(1, c_new - c_pre, 1, 1)\n\n    new_conv.weight = nn.Parameter(new_w)\n    model.conv1 = new_conv\n    return model\n",
+    "usage_example": "model = adapt_first_conv(pretrained_backbone, c_new=num_input_channels, method=\"mean\")",
+    "integration_notes": "Model definition stage: apply this immediately after loading the pretrained backbone and before attaching task-specific heads. Data preprocessing must ensure tensors are shaped [batch, C_new, H, W] with channel count matching the adapted first layer. Training loop proceeds as standard transfer learning (optionally freeze/unfreeze and use discriminative learning rates).",
+    "strategy_description": "Adapt a pretrained RGB image backbone (e.g., ImageNet models expecting 3-channel input) to work with grayscale or non-standard channel counts by replacing the first convolution to match the new number of channels while reusing pretrained weights. This preserves most of the transfer learning benefit (feature hierarchy) while avoiding mismatched input shapes. A common weight initialization for the new first layer is to collapse/average the pretrained RGB filters into the new channel dimension (or replicate/scale them), which provides a strong starting point compared to random init.",
+    "pseudocode": "1. Choose a pretrained CNN backbone that expects C_pre channels (commonly 3)\n2. Determine your input channels C_new (e.g., 1 for grayscale, >3 for multi-spectral)\n3. Load pretrained backbone weights\n4. Replace the backbone's first convolution conv1 with a new Conv2D(in_channels=C_new, out_channels=conv1.out_channels, kernel_size=conv1.kernel_size, stride=conv1.stride, padding=conv1.padding, bias=conv1.bias)\n5. Initialize new conv1 weights from pretrained conv1 weights:\n   a. If C_new == 1:\n      - new_weight[:, 0, :, :] = reduce(pretrained_weight over channel dim), e.g., sum or mean\n   b. If C_new == 2:\n      - map from RGB by selecting/averaging channels (e.g., [R+G]/2 and [B]) or average all and replicate\n   c. If C_new > 3:\n      - copy pretrained channels into the first 3 channels, and initialize remaining channels with:\n        i) mean of pretrained channels, or ii) zeros, or iii) small random noise\n      - optionally scale weights by (C_pre / C_new) to keep activation variance stable\n6. Keep the rest of the backbone unchanged and attach your task head(s)\n7. Train with transfer learning:\n   a. Optionally freeze backbone for a few epochs, then unfreeze\n   b. Use discriminative learning rates (lower for backbone, higher for head)\n8. Validate to ensure the model trains stably (no exploding/vanishing activations) and performance improves vs random init",
+    "key_parameters": {
+      "C_new": "Number of input channels in your data (e.g., 1 for grayscale, N for multi-spectral). Must match your dataloader output.",
+      "init_method": "How to derive new conv1 weights from pretrained weights. Common choices: 'sum', 'mean' (for grayscale), 'replicate' (copy mean into all channels), 'partial_copy+mean_fill' (for >3).",
+      "scale_factor": "Optional multiplicative scaling applied to new conv1 weights to preserve activation variance; common: 1.0, or (C_pre / C_new).",
+      "freeze_backbone_epochs": "How long to freeze the backbone at start (0-5 typical). Use 0 if domain is close to ImageNet or you have enough data.",
+      "backbone_lr": "Learning rate for pretrained layers (often 1e-5 to 1e-3 depending on optimizer/batch size).",
+      "head_lr": "Learning rate for newly initialized head (often 3x–20x backbone_lr)."
+    },
+    "when_to_use": "Use when you want transfer learning from pretrained RGB backbones but your images are grayscale (1-channel) or have a different channel count (e.g., depth, infrared, multi-spectral). Particularly effective in low/medium data regimes where training from scratch is inefficient, and when the spatial structure of the images is similar to natural images (edges, strokes, textures).",
+    "when_not_to_use": "Avoid if (a) you cannot meaningfully relate channels to RGB-like semantics and performance is dominated by spectral relationships (may require specialized architectures), (b) you already have strong pretrained weights for the exact channel configuration, or (c) the first layer is not a standard conv (e.g., patch embedding in some vision transformers) and you are not prepared to adapt that layer appropriately.",
+    "example_impact": "Not quantified in the source notebook (no before/after metrics reported)."
+  },
+  "source": {
+    "notebook_id": "7167587",
+    "notebook_title": "Grapheme fast.ai starter",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/iafoss_grapheme-fast-ai-starter-lb-0-964/grapheme-fast-ai-starter-lb-0-964.ipynb",
+    "competition": "Bengali.AI Handwritten Grapheme Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Low_Resource",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:05:53.567514",
+  "version": "3.0"
+}

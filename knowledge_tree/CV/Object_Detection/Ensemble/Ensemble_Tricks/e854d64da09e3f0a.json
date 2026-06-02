@@ -1,0 +1,103 @@
+{
+  "id": "e854d64da09e3f0a",
+  "meta_tags": [
+    "wbf",
+    "box_merging",
+    "tta_ensemble"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Object_Detection",
+    "challenge": "Ensemble",
+    "solution_family": "Ensemble_Tricks",
+    "path": "CV/Object_Detection/Ensemble/Ensemble_Tricks"
+  },
+  "preview_card": {
+    "method_name": "Weighted Boxes Fusion for ensembling detections",
+    "problem_type": "Multiple overlapping detections from TTA or multiple models need consolidation without losing localization quality",
+    "applicability": "Works well when different predictors produce slightly shifted boxes around the same objects; typically better than NMS when ensembling because it averages coordinates instead of suppressing",
+    "risk_warning": "Can inflate false positives if the skip threshold is too low; sensitive to IoU/skip thresholds; requires consistent box coordinate conventions and image scaling",
+    "expected_improvement": "0.3-2.0% absolute mAP improvement",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "yolov5",
+        "fasterrcnn",
+        "retinanet",
+        "efficientdet",
+        "detr"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Merge boxes from multiple predictors (e.g., TTA runs, folds, models) using IoU-based clustering and confidence-weighted averaging, then apply a tuned final score threshold."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "If merging is too permissive, duplicates may remain or spurious clusters form, lowering precision.",
+      "expected_improvement": "Often improves localization accuracy and reduces duplicate detections (+0.5 to +1.5 mAP in ensemble-heavy setups)"
+    },
+    "code_stages": [
+      "post_processing",
+      "ensemble",
+      "inference"
+    ],
+    "quick_tags": [
+      "ensemble",
+      "localization_gain",
+      "low_complexity"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "ensemble-boxes"
+    ],
+    "code_snippet": "import numpy as np\nfrom ensemble_boxes import weighted_boxes_fusion\n\ndef wbf_ensemble(pred_list, image_size, iou_thr=0.55, skip_box_thr=0.0, weights=None, final_score_thr=0.0):\n    # pred_list: list of dicts, each with keys: boxes_xyxy (N,4), scores (N,), labels (N,)\n    W, H = image_size\n    boxes = []\n    scores = []\n    labels = []\n    for p in pred_list:\n        b = p[\"boxes_xyxy\"].astype(np.float32)\n        b[:, [0, 2]] /= W\n        b[:, [1, 3]] /= H\n        boxes.append(b.tolist())\n        scores.append(p[\"scores\"].astype(np.float32).tolist())\n        labels.append(p[\"labels\"].astype(np.int32).tolist())\n\n    fb, fs, fl = weighted_boxes_fusion(boxes, scores, labels, weights=weights,\n                                       iou_thr=iou_thr, skip_box_thr=skip_box_thr)\n    fb = np.asarray(fb, np.float32)\n    fb[:, [0, 2]] *= W\n    fb[:, [1, 3]] *= H\n    keep = np.asarray(fs) >= final_score_thr\n    return fb[keep], np.asarray(fs)[keep], np.asarray(fl)[keep]\n",
+    "usage_example": "fused_boxes, fused_scores, fused_labels = wbf_ensemble(pred_sources, image_size=(img_w, img_h), iou_thr=0.6, skip_box_thr=0.4, final_score_thr=0.1)",
+    "integration_notes": "Fits in inference/post-processing after each model/TTA produces raw detections (typically after per-source NMS). Perform inverse-TTA coordinate mapping first, then run WBF to merge predictions, then apply final score thresholding and formatting for evaluation/submission.",
+    "strategy_description": "This strategy ensembles object detection predictions produced by multiple models and/or test-time augmentations (TTAs) by merging overlapping boxes using Weighted Boxes Fusion (WBF) before applying final score filtering. Unlike standard NMS, WBF combines box coordinates as a confidence-weighted average, which reduces localization noise and preserves evidence from multiple predictions. The result is typically fewer duplicate detections, tighter boxes, and improved precision/recall trade-offs when predictions are correlated but not identical.",
+    "pseudocode": "1. Define a set of predictors:\n   - multiple trained detectors and/or\n   - a set of TTAs (e.g., flips/rotations/scales) applied at inference.\n2. For each image:\n   a. Initialize per_source_boxes = [], per_source_scores = [], per_source_labels = []\n   b. For each source in predictors (model × TTA):\n      i. Apply TTA transform to image (if any)\n      ii. Run detector -> get boxes_xyxy, scores, labels\n      iii. Map boxes back to original image coordinates using inverse TTA\n      iv. Append to per_source_boxes/scores/labels\n   c. Normalize all boxes to [0,1] by dividing by image width/height\n   d. Run WBF(per_source_boxes, per_source_scores, per_source_labels,\n            iou_thr, skip_box_thr, weights)\n      -> fused_boxes_norm, fused_scores, fused_labels\n   e. Denormalize fused boxes back to pixel coordinates\n   f. Final filtering:\n      - keep fused detections with fused_score >= final_score_thr\n      - optionally cap max_detections per image\n   g. Output fused detections\n3. (Optional) Tune iou_thr, skip_box_thr, final_score_thr on a validation/OOV split to maximize the task metric.",
+    "key_parameters": {
+      "iou_thr": "IoU threshold used to decide whether boxes belong to the same cluster to be fused. Typical range 0.4–0.7; higher merges only very similar boxes (more conservative), lower merges more aggressively (risk over-merging close objects).",
+      "skip_box_thr": "Minimum per-source score for a box to be considered by WBF. Typical range 0.0–0.6; raise it to reduce noise/false positives entering fusion, lower it to improve recall when detectors are underconfident.",
+      "weights": "Relative contribution of each source (model/TTA). Use equal weights if sources are similarly strong; upweight better-performing models. Typical: list of positive floats of length = #sources.",
+      "final_score_thr": "Post-fusion confidence threshold for keeping detections. Tune on validation; common range 0.0–0.5 depending on calibration and metric.",
+      "label_agnostic": "Whether to fuse boxes across classes or per class. For single-class detection, label-agnostic is fine; for multi-class, fuse per class to avoid mixing categories."
+    },
+    "when_to_use": "Use when you have multiple predictions per image (from TTAs, multiple checkpoints, or multiple architectures) that are reasonably well-calibrated and produce overlapping boxes for the same objects. Especially helpful when localization varies slightly across sources or NMS tends to suppress true positives in crowded scenes.",
+    "when_not_to_use": "Avoid when inference budget is very tight (TTAs/models add latency), when detections are extremely dense with many near-identical objects (aggressive fusion may merge neighbors), or when different sources are poorly aligned (e.g., incorrect inverse-TTA mapping) or severely miscalibrated (fusion can amplify systematic false positives).",
+    "example_impact": "OOF threshold search provided about a ~1% leaderboard boost in the source notebook; WBF was part of the post-processing ensemble pipeline used for final predictions (no standalone WBF-only delta reported)."
+  },
+  "source": {
+    "notebook_id": "10591400",
+    "notebook_title": "YoloV5 Pseudo Labeling + OOF Evaluation",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/hawkey_yolov5-pseudo-labeling-oof-evaluation/yolov5-pseudo-labeling-oof-evaluation.ipynb",
+    "competition": "Global Wheat Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Hyperparameter_Tuning"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:01:05.412917",
+  "version": "3.0"
+}

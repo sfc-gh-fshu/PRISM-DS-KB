@@ -1,0 +1,102 @@
+{
+  "id": "f2fc3eb8b971a6e7",
+  "meta_tags": [
+    "resampling",
+    "interpolation",
+    "time_indexing"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "Missing_Values",
+    "solution_family": "Imputation",
+    "path": "Time_Series/Forecasting/Missing_Values/Imputation"
+  },
+  "preview_card": {
+    "method_name": "Resample to uniform grid + interpolate to enable fast alignment",
+    "problem_type": "Irregularly sampled time series with missing timestamps requiring alignment between sources/splits or between entities",
+    "applicability": "Works when a regular time grid is meaningful (seconds/minutes/hours) and downstream logic benefits from consistent indexing (feature generation, joins, nearest-time matching, lag construction)",
+    "risk_warning": "Interpolation can introduce look-ahead bias if not constrained to past-only methods; can smooth away important jumps; increases memory if grid is dense and horizon is long",
+    "expected_improvement": "Often 1-5% improvement in forecasting metrics from cleaner alignment; larger gains when misalignment/missingness is severe",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Convert timestamps to a proper datetime index, resample to a regular cadence, and impute missing points (preferably with past-only methods) to simplify joins and time-based retrieval."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse"
+      ],
+      "secondary_metrics": [
+        "mae"
+      ],
+      "trade_off_metrics": [],
+      "trade_off_description": "May worsen performance if interpolation blurs genuine discontinuities or introduces leakage.",
+      "expected_improvement": "1-5% RMSE reduction when alignment issues are material"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "data_cleaning",
+      "feature_engineering"
+    ],
+    "quick_tags": [
+      "alignment",
+      "handles_missing",
+      "scalable_with_care"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy"
+    ],
+    "code_snippet": "import pandas as pd\nimport numpy as np\n\ndef build_time_index(df, time_col, group_col=None, freq=\"1min\", fill_method=\"interpolate\", window=None):\n    df = df.copy()\n    df[time_col] = pd.to_datetime(df[time_col], unit=\"s\", errors=\"coerce\")\n    df = df.dropna(subset=[time_col]).sort_values(time_col).set_index(time_col)\n    if window is not None:\n        df = df[df.index >= (df.index.max() - window)]\n\n    def _resample_fill(g):\n        g = g.resample(freq).asfreq()\n        if fill_method == \"interpolate\":\n            return g.interpolate(method=\"time\")\n        if fill_method == \"ffill\":\n            return g.ffill()\n        if fill_method == \"bfill\":\n            return g.bfill()\n        return g\n\n    if group_col is None:\n        return {None: _resample_fill(df)}\n    return {k: _resample_fill(v.drop(columns=[group_col])) for k, v in df.groupby(group_col)}\n\n\ndef nearest_lookup(indexed_map, query_df, time_col, group_col=None, value_col=None,\n                   tolerance=None, fallback=0.0):\n    q = query_df.copy()\n    q[time_col] = pd.to_datetime(q[time_col], unit=\"s\", errors=\"coerce\")\n    out = np.full(len(q), fallback, dtype=float)\n\n    for i, row in q.iterrows():\n        key = None if group_col is None else row[group_col]\n        if key not in indexed_map or pd.isna(row[time_col]):\n            continue\n        s = indexed_map[key]\n        try:\n            loc = s.index.get_indexer([row[time_col]], method=\"nearest\")[0]\n            if loc == -1:\n                continue\n            if tolerance is not None and abs(s.index[loc] - row[time_col]) > tolerance:\n                continue\n            out[i] = float(s.iloc[loc][value_col])\n        except Exception:\n            pass\n    return out",
+    "usage_example": "pred = nearest_lookup(build_time_index(train_df, time_col=\"t\", group_col=\"id\"), test_df, time_col=\"t\", group_col=\"id\", value_col=\"y\")",
+    "integration_notes": "Use during data_preprocessing/data_cleaning to enforce a regular time grid and handle missing timestamps, then in feature_engineering/inference to align query times to the nearest available historical observation. For causal forecasting, replace nearest with backward (last observation) lookup and enforce non-future matching.",
+    "strategy_description": "This strategy standardizes irregular time series by converting timestamps to a datetime index, resampling to a uniform frequency, and filling missing points (e.g., interpolation). At inference, it performs fast nearest-timestamp lookup against the indexed, resampled history to align each query time with the closest available observation. It works because time-indexed structures enable efficient temporal alignment (including approximate/nearest matching) and resampling reduces sparsity and mismatch between training and query timestamps.",
+    "pseudocode": "1. Load historical data with timestamp, entity_id (optional), and target/feature columns\n2. Convert timestamp to datetime and set as index; sort by index\n3. (Optional) Filter to a relevant time window to reduce memory/latency\n4. If multiple entities:\n   a. Split into per-entity dataframes keyed by entity_id\n   b. For each entity dataframe:\n      i. Resample to a fixed interval (e.g., 1min)\n      ii. Fill missing values (time interpolation, forward-fill, or hybrid)\n      iii. Keep as a time-indexed structure for fast lookup\n5. For each inference batch:\n   a. Convert query timestamps to datetime\n   b. For each query row:\n      i. Select the correct entity’s time-indexed series (or global series)\n      ii. Find nearest index position for query datetime\n      iii. Retrieve target/feature values at that nearest timestamp\n      iv. If lookup fails (no history / out of bounds), use a default (e.g., 0 or global mean)\n   c. Return aligned/imputed outputs",
+    "key_parameters": {
+      "resample_frequency": "Uniform grid interval for resampling (e.g., '1min', '5min', '1H'). Choose based on native sampling rate and acceptable temporal jitter.",
+      "fill_method": "How to fill gaps after resampling: 'interpolate_time' (continuous), 'ffill' (stepwise), 'bfill', or hybrid. Interpolation works best for smooth signals; ffill for piecewise-constant series.",
+      "nearest_tolerance": "Maximum allowed time distance for nearest match (e.g., seconds/minutes). If exceeded, fall back to default to avoid matching very stale points.",
+      "group_key": "Entity identifier used to build separate time indexes (e.g., instrument_id, sensor_id). Use when multiple independent series exist.",
+      "fallback_value": "Value used when no valid nearest match is found (0, global mean, per-entity mean, etc.).",
+      "time_window": "Optional cutoff window (recent N days/weeks) to reduce memory and speed up lookup; ensure it still covers all query times.",
+      "index_type": "Time index structure choice: pandas DateTimeIndex (simple), or more scalable options (sorted arrays + binary search) for very large data."
+    },
+    "when_to_use": "When training history and inference queries must be aligned by time but timestamps are irregular, missing, or slightly misaligned (clock drift, different sampling grids). Effective for multi-entity time series where you need per-entity nearest historical context, quick baseline imputation, or feature retrieval keyed by time. Particularly useful in online/streaming inference where fast lookup is required.",
+    "when_not_to_use": "Avoid when nearest-neighbor alignment would introduce leakage (e.g., using future information relative to the prediction time) or when strict causal alignment is required (must use last-known past value instead of nearest). Also not ideal if the series is extremely sparse or discontinuous such that interpolation/nearest matching creates misleading values, or if query times frequently fall far outside the indexed window without a robust fallback.",
+    "example_impact": "Reported leaderboard score approximately LB=0.99."
+  },
+  "source": {
+    "notebook_id": "21748884",
+    "notebook_title": "🪙💲 G-Research- Using the overlap fully [LB=0.99]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/julian3833_g-research-using-the-overlap-fully-lb-0-99/g-research-using-the-overlap-fully-lb-0-99.ipynb",
+    "competition": "G-Research Crypto Forecasting",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Missing_Values",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:08:13.558733",
+  "version": "3.0"
+}

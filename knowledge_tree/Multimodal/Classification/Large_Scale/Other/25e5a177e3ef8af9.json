@@ -1,0 +1,103 @@
+{
+  "id": "25e5a177e3ef8af9",
+  "meta_tags": [
+    "data-pipeline",
+    "serialization",
+    "throughput"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Multimodal/Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Precompute + Serialize Preprocessing Pipeline",
+    "problem_type": "Training pipelines where raw data decoding/parsing is slow (video/audio/large nested formats) and iterative experimentation is bottlenecked by I/O and CPU preprocessing",
+    "applicability": "Works well when (1) raw examples require heavy parsing (e.g., parquet->numpy, frame extraction, joins across metadata files), (2) the same preprocessing is reused across many experiments, and (3) the dataset is large enough that input pipeline dominates wall-clock time",
+    "risk_warning": "Preprocessed artifacts can lock in bugs/choices; version preprocessing code and regenerate when changing feature logic. Disk usage can grow quickly; shard output files and consider compression.",
+    "expected_improvement": "1.5-5x faster end-to-end training iteration time",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.4,
+      "compatible_models": [
+        "tensorflow",
+        "pytorch",
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when raw data parsing/feature assembly is expensive and repeated; serialize the post-join/post-clean representation used for training."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Primarily improves iteration speed rather than model capacity; metric gains come from faster experimentation.",
+      "expected_improvement": "0-2% indirect metric gain via enabling more experiments and better validation/hyperparameter search"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "scalable",
+      "reproducible",
+      "io_bound"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "tensorflow",
+      "numpy"
+    ],
+    "code_snippet": "import tensorflow as tf\n\n# 1) Offline: write preprocessed examples\n\ndef write_records(raw_ds, out_path, preprocess_fn, schema_fn):\n    with tf.io.TFRecordWriter(out_path) as w:\n        for raw in raw_ds:\n            feats = preprocess_fn(raw)          # dict: name -> tensor/py value\n            ex = schema_fn(feats)               # tf.train.Example\n            w.write(ex.SerializeToString())\n\n# 2) Online: fast input pipeline\n\ndef make_dataset(tfrecord_files, parse_fn, batch_size, shuffle=8192):\n    ds = tf.data.TFRecordDataset(tfrecord_files, num_parallel_reads=tf.data.AUTOTUNE)\n    ds = ds.shuffle(shuffle)\n    ds = ds.map(parse_fn, num_parallel_calls=tf.data.AUTOTUNE)\n    ds = ds.batch(batch_size, drop_remainder=False)\n    ds = ds.prefetch(tf.data.AUTOTUNE)\n    return ds\n",
+    "usage_example": "train_ds = make_dataset(tfrecord_files, parse_fn=parse_example, batch_size=64)",
+    "integration_notes": "Fits after initial raw data ingestion/exploration and before the main training loop. Implement preprocessing+serialization as a separate, versioned build step; training reads only serialized shards and performs minimal parsing, batching, and optional lightweight augmentations. For deployment, reuse the same preprocessing specification (or embed it into the model/serving graph) to prevent train/serve skew.",
+    "strategy_description": "Materialize expensive, deterministic preprocessing into an efficient on-disk dataset format (e.g., TFRecords, WebDataset, Parquet/Arrow) so training runs only lightweight parsing and batching. This reduces iteration time by avoiding repeated CPU-heavy transforms, stabilizes experiments via a fixed data snapshot, and enables scalable input pipelines with streaming, shuffling, and parallel reads. The approach works best when raw data loading/parsing and feature construction dominate end-to-end training time.",
+    "pseudocode": "1. Profile data pipeline to find expensive steps (decode, parsing, feature extraction, resizing/normalization).\n2. Define a deterministic preprocessing function preprocess(raw_example) -> {features, label}.\n3. Choose a serialized format and schema (e.g., TFRecord Example keys + dtypes).\n4. Build an offline/one-time preprocessing job:\n   a. Iterate over raw dataset shards/files\n   b. For each example:\n      i. Load raw inputs\n      ii. Compute preprocess(raw_example)\n      iii. Validate shapes/ranges; optionally filter invalid samples\n      iv. Serialize to record according to schema\n   c. Write records into multiple shards for parallel reads\n   d. Save metadata (schema, version, preprocessing config hash, stats).\n5. Build a fast training input pipeline:\n   a. List record shards\n   b. Read with parallel interleave\n   c. Parse/deserialize\n   d. (Optional) apply only cheap/random augmentations\n   e. Shuffle, batch (padded if variable-length), prefetch\n6. Ensure reproducibility:\n   a. Version the preprocessing code/config\n   b. Store preprocessing parameters alongside dataset\n   c. Add integrity checks (counts, checksums, sample decode test).\n7. Iterate model/training quickly using the cached serialized dataset; regenerate records only when preprocessing changes.",
+    "key_parameters": {
+      "serialization_format": "On-disk format to store preprocessed samples (e.g., TFRecord, Parquet, WebDataset). Choose TFRecord for TensorFlow pipelines; Parquet for columnar analytics; WebDataset/tar for multi-file media. Keep format consistent across training/serving.",
+      "schema_definition": "Mapping of feature names to dtypes/shapes (fixed or variable length). Use fixed-length when possible for speed; use VarLen/ragged + padding/bucketing when sequences vary.",
+      "shard_count": "Number of output files for parallel reads. Typical: 16–1024 depending on dataset size and storage; aim for shard size ~100MB–1GB for balanced throughput.",
+      "compression": "Trade CPU for IO (e.g., GZIP/ZLIB/Snappy). Use none or lightweight compression if CPU-bound; use compression if IO-bound or storage-limited.",
+      "num_parallel_calls": "Parallelism for parsing/map in the runtime pipeline. Use AUTOTUNE or set to available CPU cores.",
+      "shuffle_buffer_size": "How many samples to buffer for shuffling. Larger improves randomness but uses more RAM (commonly 1k–100k).",
+      "cache_location": "Memory vs local disk cache (if also caching post-parse). Prefer on-disk preprocessed dataset as primary cache; optional .cache() in pipeline when it fits RAM.",
+      "versioning_id": "A dataset version string/hash derived from preprocessing code + parameters; regenerate artifacts when this changes to avoid silent mismatch."
+    },
+    "when_to_use": "Use when preprocessing is expensive (e.g., heavy parsing, feature extraction, resizing, normalization, tokenization) and repeated across experiments; when raw data is stored in slow-to-scan formats or many small files; when training is GPU/TPU accelerated and input becomes the bottleneck; and when deterministic preprocessing can be frozen to ensure experiment reproducibility. Particularly effective for large-scale multimodal or sequence workloads where decoding + feature building dominates step time.",
+    "when_not_to_use": "Avoid when preprocessing is cheap relative to training, the dataset is tiny, or transforms must change frequently (rapid feature-engineering exploration) making regeneration overhead too high. Also avoid caching random augmentations that should differ each epoch (unless you intentionally want fixed augmentations), or when storage constraints make serialized artifacts impractical.",
+    "example_impact": "Not quantified in the source notebook (no timing or metric deltas reported); the notebook states preprocessing takes ~10 minutes and subsequent loading/retraining becomes faster."
+  },
+  "source": {
+    "notebook_id": "40688860",
+    "notebook_title": "ASL Fingerspelling Recognition w/ TensorFlow",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/gusthema_asl-fingerspelling-recognition-w-tensorflow/asl-fingerspelling-recognition-w-tensorflow.ipynb",
+    "competition": "Google - American Sign Language Fingerspelling Recognition",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:03:19.596510",
+  "version": "3.0"
+}

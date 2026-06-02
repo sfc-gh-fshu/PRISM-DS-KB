@@ -1,0 +1,107 @@
+{
+  "id": "c00a782543bdbd6b",
+  "meta_tags": [
+    "multi_annotator",
+    "bbox_merging",
+    "iou_grouping"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Object_Detection",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Aggregation",
+    "path": "CV/Object_Detection/Noisy_Labels/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Consensus box reduction via overlap (IoU) grouping",
+    "problem_type": "Duplicate or inconsistent bounding boxes from multiple labelers leading to noisy targets and unstable training",
+    "applicability": "Datasets with multiple annotations per image (multiple labelers or repeated labeling) where same-class boxes often overlap; useful before training or for building cleaner pseudo-ground-truth",
+    "risk_warning": "Naive merging can erase true multi-instance objects or bias toward smaller/larger boxes depending on merge rule; pick merge rule deliberately (union, intersection, weighted average) and treat small objects carefully",
+    "expected_improvement": "Typically 0.5-4% mAP depending on label noise severity",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.4,
+      "compatible_models": [
+        "yolov5",
+        "yolov8",
+        "faster_rcnn",
+        "retinanet",
+        "efficientdet"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Within each image and class, group boxes with IoU>0 and merge to a consensus box (e.g., intersection for agreement, union for coverage, or coordinate averaging weighted by labeler reliability)."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map"
+      ],
+      "secondary_metrics": [
+        "precision",
+        "recall"
+      ],
+      "trade_off_metrics": [
+        "recall"
+      ],
+      "trade_off_description": "Over-aggressive merging can reduce recall on genuine multiple instances or small objects.",
+      "expected_improvement": "0.5-4% mAP via cleaner supervision"
+    },
+    "code_stages": [
+      "data_cleaning",
+      "data_preprocessing",
+      "validation"
+    ],
+    "quick_tags": [
+      "noise_robust",
+      "label_quality",
+      "preprocessing"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas"
+    ],
+    "code_snippet": "import numpy as np\n\ndef iou(a, b):\n    x1, y1 = max(a[0], b[0]), max(a[1], b[1])\n    x2, y2 = min(a[2], b[2]), min(a[3], b[3])\n    if x2 <= x1 or y2 <= y1:\n        return 0.0\n    inter = (x2 - x1) * (y2 - y1)\n    area_a = (a[2] - a[0]) * (a[3] - a[1])\n    area_b = (b[2] - b[0]) * (b[3] - b[1])\n    return inter / (area_a + area_b - inter)\n\ndef merge_boxes(boxes, policy=\"intersection\"):\n    boxes = np.asarray(boxes, float)\n    if policy == \"intersection\":\n        m = np.array([boxes[:,0].max(), boxes[:,1].max(), boxes[:,2].min(), boxes[:,3].min()])\n        if m[2] <= m[0] or m[3] <= m[1]:\n            policy = \"median\"\n        else:\n            return m\n    if policy == \"mean\":\n        return boxes.mean(axis=0)\n    return np.median(boxes, axis=0)\n\ndef consolidate_same_class(records, iou_thr=0.2, min_annotators=1, policy=\"intersection\"):\n    # records: list of {\"class_id\":c, \"bbox\":(x1,y1,x2,y2), \"annotator\":id}\n    out = []\n    by_class = {}\n    for r in records:\n        by_class.setdefault(r[\"class_id\"], []).append(r)\n    for c, rs in by_class.items():\n        boxes = [r[\"bbox\"] for r in rs]\n        ann = [r[\"annotator\"] for r in rs]\n        n = len(boxes)\n        parent = list(range(n))\n        def find(x):\n            while parent[x] != x:\n                parent[x] = parent[parent[x]]\n                x = parent[x]\n            return x\n        def union(a,b):\n            ra, rb = find(a), find(b)\n            if ra != rb: parent[rb] = ra\n        for i in range(n):\n            for j in range(i+1, n):\n                if iou(boxes[i], boxes[j]) >= iou_thr:\n                    union(i, j)\n        comps = {}\n        for i in range(n):\n            comps.setdefault(find(i), []).append(i)\n        for idxs in comps.values():\n            if len(set(ann[i] for i in idxs)) < min_annotators:\n                continue\n            mbox = merge_boxes([boxes[i] for i in idxs], policy=policy)\n            out.append({\"class_id\": c, \"bbox\": tuple(mbox.tolist()), \"support\": len(idxs)})\n    return out\n",
+    "usage_example": "merged_records = consolidate_same_class(image_records, iou_thr=0.2, min_annotators=2, policy=\"intersection\")",
+    "integration_notes": "Place in data_cleaning/data_preprocessing after loading raw annotations and before generating training targets (anchor assignments, heatmaps, etc.). Re-run dataset summary checks and small-scale visual validation after merging; optionally tune IoU/agreement thresholds using a validation split to avoid over-merging and to preserve small-object recall.",
+    "strategy_description": "This strategy reduces multi-annotator noise in object-detection labels by consolidating multiple same-class boxes that refer to the same underlying object into a single, higher-agreement box. It clusters boxes by class and spatial overlap, then merges each cluster using an agreement policy (e.g., intersection/consensus box, average box, or weighted box). This typically improves label consistency, reduces duplicate targets per object, and stabilizes training and evaluation when different annotators draw slightly different boxes.",
+    "pseudocode": "Inputs: annotations with fields (image_id, class_id, bbox=[x1,y1,x2,y2], annotator_id)\nOutput: consolidated_annotations\n\n1. Group annotations by image_id\n2. For each image group:\n   a. Remove/skip any 'background/no-object' labels (if present) from box merging\n   b. For each class_id separately:\n      i. Collect all boxes B = {b_k} for this class\n     ii. Build overlap graph G:\n         - Create node per box\n         - Add edge (i,j) if IoU(b_i,b_j) >= iou_merge_threshold\n    iii. Find connected components (clusters) in G\n     iv. For each cluster C:\n         - If |unique_annotators(C)| < min_annotators: optionally discard cluster (low agreement)\n         - Merge boxes according to merge_policy:\n            * 'intersection' (consensus box):\n                x1 = max(x1_i), y1 = max(y1_i), x2 = min(x2_i), y2 = min(y2_i)\n                if x2<=x1 or y2<=y1: fallback to alternative policy (e.g., median)\n            * 'mean'/'median': take coordinate-wise mean/median\n            * 'weighted': weight by annotator reliability or score if available\n         - Optionally clamp merged box to image bounds and filter by min_area/min_side\n         - Emit merged annotation (image_id, class_id, merged_bbox, support=|C|)\n   c. If image ends up with zero boxes, emit a single 'no-object' label if your training format requires it\n3. Return concatenated consolidated_annotations\n\nValidation (recommended):\n4. Compute stats before/after: avg boxes per image, class frequencies, distribution of box areas/aspect ratios\n5. Visual spot-check samples to ensure small objects are not systematically removed.",
+    "key_parameters": {
+      "iou_merge_threshold": "IoU needed to link two same-class boxes into the same cluster. Typical: 0.1–0.5. Lower merges more aggressively (risk over-merge), higher is conservative (risk under-merge).",
+      "min_annotators": "Minimum number of distinct annotators in a cluster to keep it (agreement filter). Typical: 1–3 depending on how many annotators label each image.",
+      "merge_policy": "How to consolidate a cluster into one box. Common: 'intersection' (high-precision consensus), 'median' (robust), 'mean' (simple), 'weighted' (uses annotator reliabilities).",
+      "fallback_policy": "What to do if the chosen merge_policy yields invalid box (e.g., empty intersection). Typical: 'median' or 'mean'.",
+      "min_box_area_or_side": "Filters tiny/degenerate merged boxes; helps remove artifacts but can delete true small objects. Typical: area>=a_min or min(w,h)>=s_min (task dependent).",
+      "annotator_weights": "Optional mapping of annotator_id -> reliability weight (e.g., from QA metrics). Use 0.5–2.0 range or normalize to sum=1 per cluster.",
+      "class_specific_thresholds": "Optional per-class IoU thresholds (e.g., small objects may need higher IoU to avoid incorrect merging). Use only if you observe class-dependent box scale differences."
+    },
+    "when_to_use": "Use when (1) each image is labeled by multiple annotators and you observe duplicate/overlapping same-class boxes for the same object, (2) annotation boxes vary in placement/size across annotators, (3) training suffers from excessive positives per object or unstable localization targets, or (4) evaluation expects a single set of boxes per image/class rather than per-annotator labels.",
+    "when_not_to_use": "Avoid when (1) multiple overlapping same-class boxes are legitimately distinct instances that commonly overlap (risk of collapsing true instances), (2) images have only one annotator (no agreement signal), (3) objects are extremely small/dense and overlap-based clustering is unreliable without stronger instance separation logic, or (4) your downstream method explicitly models annotator identity/noise (e.g., crowd-layer / Dawid-Skene variants) and you want to preserve per-annotator labels.",
+    "example_impact": "Not reported in the notebook (only qualitative visualization of merged vs. original annotations; no metric deltas provided)."
+  },
+  "source": {
+    "notebook_id": "13969715",
+    "notebook_title": "Visual In-Depth EDA – VinBigData Competition Data",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/dschettler8845_visual-in-depth-eda-vinbigdata-competition-data/visual-in-depth-eda-vinbigdata-competition-data.ipynb",
+    "competition": "VinBigData Chest X-ray Abnormalities Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:10:47.150089",
+  "version": "3.0"
+}

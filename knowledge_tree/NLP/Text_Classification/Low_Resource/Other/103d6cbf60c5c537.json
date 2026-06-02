@@ -1,0 +1,106 @@
+{
+  "id": "103d6cbf60c5c537",
+  "meta_tags": [
+    "logits",
+    "calibration",
+    "tokenization"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Low_Resource",
+    "solution_family": "Other",
+    "path": "NLP/Text_Classification/Low_Resource/Other"
+  },
+  "preview_card": {
+    "method_name": "Logit-based label scoring (next-token probability)",
+    "problem_type": "Need calibrated or ranking-friendly probabilities from a generative language model for classification",
+    "applicability": "Works when class labels can be represented as single tokens (or a small set of tokens) and you can prompt the model to answer with one of those labels. Produces a continuous score usable for ROC-AUC/log-loss-style metrics.",
+    "risk_warning": "If labels tokenize into multiple pieces, scoring becomes more complex (must aggregate token logprobs); prompt must strongly constrain the output; tokenization/vocab differences can break label mapping; probabilities may still be miscalibrated.",
+    "expected_improvement": "0.5-5% relative improvement vs. parsing free-form text outputs (task dependent)",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "transformers_causallm",
+        "vllm"
+      ],
+      "incompatible_models": [
+        "encoder_only_without_generation_head"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Useful when competition metrics reward good probability estimates and you want a stable numeric output from an LLM without brittle string parsing."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc"
+      ],
+      "secondary_metrics": [
+        "logloss"
+      ],
+      "trade_off_metrics": [
+        "accuracy"
+      ],
+      "trade_off_description": "May not maximize hard accuracy without additional threshold tuning; calibration may still be needed.",
+      "expected_improvement": "More stable scoring and typically 1-3% AUC/logloss gain vs. heuristic text-to-label mapping"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "probabilities",
+      "robust",
+      "metric-aware"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "transformers"
+    ],
+    "code_snippet": "import torch\nfrom transformers import AutoTokenizer, AutoModelForCausalLM\n\ndef llm_label_probs(text_list, model_name, prompt_fn, label_strs, device=None, max_length=512):\n    device = device or (\"cuda\" if torch.cuda.is_available() else \"cpu\")\n    tok = AutoTokenizer.from_pretrained(model_name)\n    mdl = AutoModelForCausalLM.from_pretrained(model_name).to(device).eval()\n\n    label_ids = []\n    for s in label_strs:\n        ids = tok.encode(s, add_special_tokens=False)\n        if len(ids) != 1:\n            raise ValueError(\"Use single-token labels or implement multi-token aggregation.\")\n        label_ids.append(ids[0])\n\n    prompts = [prompt_fn(t) for t in text_list]\n    enc = tok(prompts, return_tensors=\"pt\", padding=True, truncation=True, max_length=max_length).to(device)\n    with torch.no_grad():\n        out = mdl(**enc)\n    logits = out.logits[:, -1, torch.tensor(label_ids, device=device)]\n    probs = torch.softmax(logits, dim=-1)\n    return probs  # shape: (N, num_labels)\n",
+    "usage_example": "probs = llm_label_probs(X_text, model_name, prompt_fn, label_strs=['True','False'])",
+    "integration_notes": "Use during inference for text classification when using a causal LLM. Comes after prompt construction/tokenization and model forward pass, and before thresholding/argmax, ensembling, or probability calibration. Fits naturally as a post-processing step that converts logits into class probabilities.",
+    "strategy_description": "Turn a generative causal LLM into a probabilistic classifier by prompting it to answer with a small set of label words (e.g., \"True\"/\"False\") and then reading the model’s next-token logits for those label tokens. Applying a softmax over the selected logits yields calibrated-ish class probabilities without sampling any text. This works because, in a causal LM, the next-token distribution directly represents the model’s preference among candidate continuations, so restricting it to label tokens produces a fast discriminative score.",
+    "pseudocode": "1. Define class_labels = [label_0, label_1, ...] as short strings intended to be the model's next token(s)\n2. Build an instruction prompt template that ends right before the label (no label included)\n3. Load tokenizer and causal LM; move model to available device\n4. For each label in class_labels:\n   a. Tokenize label and choose a single token id to score (prefer labels that are exactly 1 token)\n   b. Validate none are <unk>; if multi-token, decide aggregation method (see key_parameters)\n5. For each batch of inputs:\n   a. Render prompts for the batch\n   b. Tokenize prompts with padding/truncation; send tensors to device\n   c. Run forward pass with no_grad to get logits (batch, seq_len, vocab)\n   d. Select last-position logits for the label token ids\n   e. Convert to probabilities with softmax over labels\n   f. Store probability for desired class (or full distribution)\n6. Return probabilities aligned to input rows; optionally apply calibration on a validation set",
+    "key_parameters": {
+      "label_strings": "Verbalizers for each class (e.g., ['Yes','No']). Keep them unambiguous and preferably single-token. If not single-token, use multi-token handling.",
+      "label_tokenization_constraint": "Prefer labels that map to exactly 1 token in the tokenizer. If multi-token is unavoidable, aggregate log-probs across tokens (sum/mean) or score first token only (less accurate).",
+      "prompt_template": "Instruction + context formatting that strongly constrains the next token to be one of the labels. End the prompt immediately before the label. Few-shot examples can improve accuracy.",
+      "max_length": "Tokenizer truncation length; ensure the decision-relevant text is preserved. Typical 256–2048 depending on model/context window.",
+      "batch_size": "Throughput vs memory. Increase until GPU/CPU memory is near limit; common 1–32 depending on model size and sequence length.",
+      "position_to_score": "Usually the final token position of the prompt (next-token). If the prompt ends with whitespace/newline, ensure the intended next token is the label token.",
+      "temperature": "Should be 1.0 when converting logits to probabilities for classification; avoid sampling settings.",
+      "normalization": "Softmax over selected label logits (recommended). Optionally apply logit biasing or prior correction if labels are imbalanced.",
+      "calibration_method": "Optional (Platt scaling, isotonic, temperature scaling) using a held-out set if probabilities are miscalibrated."
+    },
+    "when_to_use": "When you have a causal/generative LLM (not a classifier head) and need fast probabilistic classification, especially in low-resource settings with little/no labeled training data. Effective when classes can be expressed as short verbal labels and prompting can constrain the model to answer with those labels. Useful for batch inference where generating full text would be slow or noisy.",
+    "when_not_to_use": "Avoid when labels cannot be reliably expressed as a small set of tokens (many classes, long labels, or multi-token labels that are hard to aggregate), or when the prompt cannot strongly constrain the next token (model tends to produce explanations first). Also avoid if you need highly calibrated probabilities without a validation set for calibration, or if a dedicated fine-tuned classifier is available and cost-effective.",
+    "example_impact": "Not reported in the source notebook (no baseline/metric comparison provided)."
+  },
+  "source": {
+    "notebook_id": "87567898",
+    "notebook_title": "Batch Gemma3 Sample Rules Classification",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/sorenj_batch-gemma3-sample-rules-classification/batch-gemma3-sample-rules-classification.ipynb",
+    "competition": "Jigsaw - Agile Community Rules Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Low_Resource"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:57:36.901724",
+  "version": "3.0"
+}

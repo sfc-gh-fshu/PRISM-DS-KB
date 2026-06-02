@@ -1,0 +1,104 @@
+{
+  "id": "a9e7209b46f7c8f1",
+  "meta_tags": [
+    "length_sorting",
+    "balanced_sharding",
+    "parallel_inference"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "NLP/Text_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Parallel multi-GPU inference with length-balanced partitioning",
+    "problem_type": "High-volume transformer inference where padding and GPU utilization dominate runtime",
+    "applicability": "Works well when you have multiple GPUs and many variable-length sequences; especially effective with dynamic padding and when you can shard batches to keep each GPU similarly loaded",
+    "risk_warning": "Threading/parallelism can introduce overhead or nondeterminism; improper sharding can lead to one GPU being a bottleneck; requires careful device placement and avoiding unnecessary CPU-GPU transfers",
+    "expected_improvement": "1.6-2.0x wall-clock speedup on 2 GPUs; additional 10-30% speedup from length-aware sorting and balanced sharding",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.55,
+      "compatible_models": [
+        "transformers_pytorch"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Sort by sequence length, split into interleaved shards to equalize token load, and run inference concurrently per GPU."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "latency"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "engineering_complexity"
+      ],
+      "trade_off_description": "More complex orchestration and harder debugging compared to single-device inference.",
+      "expected_improvement": "35-50% reduction in end-to-end inference time vs single GPU; minimal/no metric change"
+    },
+    "code_stages": [
+      "inference"
+    ],
+    "quick_tags": [
+      "multi_gpu",
+      "throughput",
+      "productionizable"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "transformers",
+      "numpy",
+      "pandas"
+    ],
+    "code_snippet": "import torch\nimport pandas as pd\nfrom concurrent.futures import ThreadPoolExecutor\n\n@torch.no_grad()\ndef infer_shard(df_shard, model, tokenizer, device, batch_size):\n    preds = []\n    for i in range(0, len(df_shard), batch_size):\n        batch = df_shard.iloc[i:i+batch_size]\n        enc = tokenizer(batch[\"text\"].tolist(), padding=True, truncation=True, return_tensors=\"pt\")\n        out = model(**{k: v.to(device) for k, v in enc.items()})\n        preds.append(out.logits.softmax(-1).cpu())\n    df_shard = df_shard.copy()\n    df_shard[\"proba\"] = torch.cat(preds).tolist()\n    return df_shard\n\ndef multi_gpu_length_balanced_infer(df, models, tokenizer, devices, batch_size):\n    df = df.copy()\n    df[\"length\"] = df[\"text\"].map(lambda s: len(tokenizer(s).input_ids))\n    df = df.sort_values(\"length\", ascending=False)\n    shards = [df.iloc[k::len(devices)].copy() for k in range(len(devices))]\n    with ThreadPoolExecutor(max_workers=len(devices)) as ex:\n        outs = list(ex.map(infer_shard, shards, models, [tokenizer]*len(devices), devices, [batch_size]*len(devices)))\n    out_df = pd.concat(outs).sort_index()\n    return out_df",
+    "usage_example": "scored_df = multi_gpu_length_balanced_infer(df_inputs, models_per_gpu, tokenizer, devices, batch_size_per_gpu)",
+    "integration_notes": "Apply after text preprocessing and tokenization design are finalized, and after loading/initializing one model replica per GPU. This sits in the inference stage before post-processing (e.g., thresholding/argmax) and before writing predictions to disk. If doing ensembling or TTA, run this per variant and aggregate predictions afterward.",
+    "strategy_description": "This strategy maximizes multi-GPU inference throughput by replicating the model on each GPU, splitting the dataset into shards, and running inference in parallel. It further improves utilization by sorting examples by input length and sharding in a length-balanced way so each GPU processes a similar total number of tokens, reducing padding waste and preventing one device from becoming the bottleneck. The result is higher effective tokens/sec and lower wall-clock inference time without changing model outputs.",
+    "pseudocode": "1. Detect available GPUs: num_gpus = torch.cuda.device_count()\n2. Load (replicate) the same model weights onto each GPU device\n3. Precompute per-example sequence length (e.g., token count) for all samples\n4. Sort samples by length descending (or bucket by length)\n5. Create length-balanced shards:\n   a. Option A (simple interleaving): shard_k = sorted_data[k::num_gpus]\n   b. Option B (greedy bin-pack): assign each sample to shard with smallest current total_tokens\n6. Define an inference function that:\n   a. Iterates shard in batches\n   b. Dynamically pads each batch to the longest sequence in that batch\n   c. Runs model forward pass on the shard's GPU\n   d. Collects outputs in original sample order (store sample_id + prediction)\n7. Run inference concurrently across GPUs (one worker per GPU)\n8. Concatenate all shard outputs and reorder by sample_id to match original dataset order\n9. (Optional) If using test-time augmentation, repeat steps 3–8 for augmented inputs and aggregate predictions (e.g., mean)",
+    "key_parameters": {
+      "num_gpus": "Number of CUDA devices to use. Typically all available GPUs; must be <= device_count.",
+      "sharding_method": "How to split data to balance token workload. Recommended: interleaving after length-sort for simplicity; greedy token-sum bin packing for best balance.",
+      "length_metric": "What defines 'length' (e.g., tokenized input_ids length). Should correlate with compute cost; use token count for transformers.",
+      "batch_size_per_gpu": "Per-device batch size. Tune to fit memory; common range 1–32 depending on model/sequence length/precision.",
+      "max_length": "Maximum sequence length for truncation. Larger increases compute and memory; set to task-appropriate upper bound.",
+      "padding_strategy": "Dynamic padding per batch (pad to longest in batch) is recommended to reduce wasted compute.",
+      "pad_to_multiple_of": "Optional (e.g., 8/16/32) for better Tensor Core utilization; may slightly increase padding.",
+      "mixed_precision": "Use autocast (fp16/bf16) to increase throughput if numerically safe; for quantized models, still helps activations.",
+      "num_workers": "Concurrency level; usually equals num_gpus (one worker thread/process per GPU).",
+      "use_cache": "For decoder-only generation, cache can help; for classification-style forward passes, often set false to save memory."
+    },
+    "when_to_use": "Use when doing large-batch offline inference with transformer models on multiple GPUs, especially when sequence lengths vary widely and dynamic padding overhead is significant. Most effective when the model fits on each GPU (replication) and inference is compute-bound by token count. Also useful in competition/production batch scoring where wall-clock latency for a fixed dataset matters more than single-sample latency.",
+    "when_not_to_use": "Avoid when the model cannot fit on each GPU (requires tensor/pipeline parallelism instead of replication), when sequence lengths are nearly uniform (little gain from length balancing), or when workload is I/O-bound (data loading/tokenization dominates). Also not ideal for strict real-time single-request serving where sharding/sorting introduces reordering and batching complexity.",
+    "example_impact": "Not quantified in the source notebook; it reports elapsed time measurement but no before/after throughput or latency numbers."
+  },
+  "source": {
+    "notebook_id": "71087873",
+    "notebook_title": "Gemma-2 9b 4-bit QLoRA - LB 0.63",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/mbmmurad_gemma-2-9b-4-bit-qlora-lb-0-63/gemma-2-9b-4-bit-qlora-lb-0-63.ipynb",
+    "competition": "WSDM Cup - Multilingual Chatbot Arena",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:58:03.068958",
+  "version": "3.0"
+}

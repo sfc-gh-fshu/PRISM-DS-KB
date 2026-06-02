@@ -1,0 +1,108 @@
+{
+  "id": "bdd240aef61d5887",
+  "meta_tags": [
+    "svd-alignment",
+    "degeneracy-breaking",
+    "rigid-transform"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Regression",
+    "challenge": "Overfitting",
+    "solution_family": "Neural_Network",
+    "path": "Multimodal/Regression/Overfitting/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Hybrid loss: distance-consistency + rigid alignment error",
+    "problem_type": "Coordinate regression where distance-only constraints are insufficient (e.g., reflections/chirality ambiguity) or training is unstable",
+    "applicability": "Useful when you can assume a rigid transform aligns prediction to target (same structure in different pose) and you want a differentiable signal closer to coordinate error; pairs well with masking for missing points",
+    "risk_warning": "SVD alignment adds compute and can be numerically unstable if too few valid points or near-degenerate configurations; must handle reflections carefully depending on task (chirality may matter)",
+    "expected_improvement": "1-8% reduction in validation error vs using either loss alone",
+    "conditions": {
+      "max_samples": 500000,
+      "min_samples": 50,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.3,
+      "compatible_models": [
+        "pytorch_nn",
+        "tensorflow_nn"
+      ],
+      "incompatible_models": [
+        "tree_models"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best for 3D point regression where rigid alignment is valid and distance-only loss has ambiguities."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "mae"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time",
+        "numerical_stability"
+      ],
+      "trade_off_description": "Adds extra compute and requires robust masking/conditioning.",
+      "expected_improvement": "Typically improves convergence and reduces structural artifacts by 1-8%"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop",
+      "validation"
+    ],
+    "quick_tags": [
+      "hybrid-loss",
+      "procrustes",
+      "stabilizes-training"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "numpy"
+    ],
+    "code_snippet": "def pairwise_dist(x, eps=1e-6):\n    # x: [N,3]\n    diff = x[:, None, :] - x[None, :, :]\n    return (diff.square().sum(-1) + eps).sqrt()\n\ndef procrustes_align_loss(pred, gt, valid_mask, w=1.0, eps=1e-6):\n    p, t = pred[valid_mask], gt[valid_mask]\n    pc = p - p.mean(0, keepdim=True)\n    tc = t - t.mean(0, keepdim=True)\n    C = pc.t() @ tc\n    U, S, V = torch.svd(C)\n    R = V @ U.t()\n    if torch.det(R) < 0:\n        V[:, -1] *= -1\n        R = V @ U.t()\n    p_aligned = pc @ R + t.mean(0, keepdim=True)\n    return w * (p_aligned - t).abs().mean()\n\ndef combined_loss(pred_xyz, gt_xyz, w_dist=1.0, w_align=0.5, clamp=None, eps=1e-6):\n    valid = torch.isfinite(gt_xyz).all(-1)\n    Dp = pairwise_dist(pred_xyz[valid], eps)\n    Dg = pairwise_dist(gt_xyz[valid], eps)\n    mask = ~torch.eye(Dg.size(0), dtype=torch.bool, device=Dg.device)\n    err = (Dp[mask] - Dg[mask]).abs()\n    if clamp is not None:\n        err = err.clamp_max(clamp)\n    dist_loss = err.mean()\n    align_loss = procrustes_align_loss(pred_xyz, gt_xyz, valid, w=1.0, eps=eps)\n    return w_dist * dist_loss + w_align * align_loss",
+    "usage_example": "loss = combined_loss(pred_xyz, gt_xyz, w_dist=1.0, w_align=0.5, clamp=30.0)",
+    "integration_notes": "Integrate in the training_loop as the primary objective for coordinate regression. Compute the distance-based term from predicted coordinates (optionally on a subset of pairs for speed), compute the SVD alignment term on valid points, then sum with weights. In validation, prefer a pose-invariant metric (distance-based) for comparability, and track alignment loss as a stability diagnostic.",
+    "strategy_description": "When regressing 3D point coordinates, losses based only on pairwise distances are invariant to global translation/rotation and also to reflection, which can create degenerate optima (e.g., mirrored structures) and unstable coordinate frames. This strategy combines a distance-based loss (to enforce correct geometry independent of pose) with a Procrustes alignment loss computed via SVD (to encourage a consistent global orientation/handedness and stabilize coordinate learning). The distance term provides pose-invariant structural supervision, while the alignment term breaks reflection/pose degeneracies and improves convergence to a coherent coordinate frame.",
+    "pseudocode": "1. Define model that outputs coordinates: pred_xyz = model(X) with shape [N, 3]\n2. For each batch:\n   a. Get ground-truth coordinates gt_xyz with possible missing points\n   b. Build a valid-point mask: valid = is_finite(gt_xyz)\n   c. Distance loss (pose-invariant):\n      - Compute pairwise distances D_pred(i,j) from pred_xyz[valid]\n      - Compute pairwise distances D_gt(i,j) from gt_xyz[valid]\n      - Exclude diagonal pairs; optionally clamp large distances\n      - dist_loss = mean(|D_pred - D_gt|)  (or RMS over pairs)\n   d. Procrustes alignment loss (pose-fixing):\n      - Center both point clouds\n      - Compute covariance: C = (pred_centered)^T * (gt_centered)\n      - SVD: C = U S V^T\n      - Rotation R = V U^T; if det(R) < 0 then flip last column of V and recompute R\n      - Align: pred_aligned = pred_centered * R + gt_centroid\n      - align_loss = mean(|pred_aligned - gt_xyz|) over valid points\n   e. Combine: total_loss = w_dist * dist_loss + w_align * align_loss\n   f. Backprop, apply gradient clipping, optimizer step\n3. Validate:\n   - Often report distance-based loss (pose-invariant) as primary metric\n   - Optionally also track alignment-based error for debugging stability",
+    "key_parameters": {
+      "w_dist": "Weight on distance-based loss; typical 0.5–2.0. Increase if global pose is arbitrary and you care mostly about internal geometry.",
+      "w_align": "Weight on SVD alignment loss; typical 0.1–1.0. Increase to reduce mirror/pose degeneracy and improve coordinate-frame stability.",
+      "distance_loss_type": "L1 (MAE) is robust; L2/RMS emphasizes outliers. Common: MAE for stability, RMS for precision.",
+      "distance_clamp": "Clamp on squared/absolute distance error to reduce exploding gradients from far pairs; typical 10–50 (in coordinate units).",
+      "local_distance_threshold": "If using a local distance loss, only include pairs with gt distance < threshold to emphasize local geometry; typical 10–30.",
+      "epsilon": "Small constant to avoid sqrt/zero issues in distance computation; typical 1e-6–1e-3.",
+      "normalization_Z": "Optional scalar to scale losses to a convenient magnitude (e.g., divide by 10); tune so total_loss ~ O(1).",
+      "mask_missing_points": "Whether/how to exclude NaNs/invalid coordinates; should be enabled if any labels are missing.",
+      "detach_centroids_or_rotation": "Detaching centroids/rotation can stabilize training; try detaching alignment transform if gradients become noisy."
+    },
+    "when_to_use": "Use for neural coordinate regression of point clouds (molecules, keypoints, skeletons, 3D reconstructions) where the target is defined up to rigid transforms and where distance-only supervision can admit mirrored/degenerate solutions. Especially helpful with small batch sizes, noisy labels, partial/masked coordinates, or when training becomes unstable due to pose ambiguity.",
+    "when_not_to_use": "Avoid if absolute global coordinates (true pose) are meaningful and provided in a consistent reference frame (then you can use direct coordinate losses without alignment). Also avoid if the task is explicitly reflection-invariant (handedness irrelevant), or if SVD-based alignment is too costly for very large N without subsampling/pair sampling.",
+    "example_impact": "Not reported in the source notebook (no before/after metric comparison provided)."
+  },
+  "source": {
+    "notebook_id": "77492132",
+    "notebook_title": "RibonanzaNet 3D Finetune",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/shujun717_ribonanzanet-3d-finetune/ribonanzanet-3d-finetune.ipynb",
+    "competition": "Stanford RNA 3D Folding",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Overfitting",
+    "Noisy_Labels"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:00:07.311521",
+  "version": "3.0"
+}

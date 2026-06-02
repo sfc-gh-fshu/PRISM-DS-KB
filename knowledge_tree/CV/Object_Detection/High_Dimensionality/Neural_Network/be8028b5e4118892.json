@@ -1,0 +1,105 @@
+{
+  "id": "be8028b5e4118892",
+  "meta_tags": [
+    "detr",
+    "hungarian_matching",
+    "set_loss"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Object_Detection",
+    "challenge": "High_Dimensionality",
+    "solution_family": "Neural_Network",
+    "path": "CV/Object_Detection/High_Dimensionality/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "DETR-style end-to-end object detection (Hungarian matching + set loss)",
+    "problem_type": "Object detection where anchor design and NMS tuning are brittle or hard to transfer across datasets",
+    "applicability": "Works well when you want a simpler detection pipeline (no anchors, no NMS) and can afford Transformer-style training; particularly useful when objects can be occluded or global context helps",
+    "risk_warning": "Often needs longer training and careful loss weighting; small objects and dense scenes may require higher-resolution inputs, more queries, or stronger augmentation; compute/memory costs can be higher than one-stage CNN detectors",
+    "expected_improvement": "1-5% mAP over a naive detector baseline, with larger gains coming from better training schedules/augmentation",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "pytorch_detr",
+        "detectron2_detr",
+        "deformable_detr"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "End-to-end detection where the model predicts a fixed set of boxes/classes and uses Hungarian matching to uniquely assign predictions to ground truth during training."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "May increase training time and require schedule/augmentation tuning to reach strong performance",
+      "expected_improvement": "Typically improves mAP and reduces post-processing sensitivity (no NMS tuning)"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "end_to_end",
+      "no_nms",
+      "transformer"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "torchvision",
+      "numpy",
+      "scipy (for Hungarian algorithm if not using a built-in matcher)",
+      "albumentations (optional, for bbox-safe augmentation)"
+    ],
+    "code_snippet": "import torch\nimport torch.nn as nn\n\nclass SetCriterion(nn.Module):\n    def __init__(self, matcher, weight_dict, num_classes, eos_coef=0.1):\n        super().__init__()\n        self.matcher = matcher\n        self.weight_dict = weight_dict\n        self.num_classes = num_classes\n        self.eos_coef = eos_coef\n\n    def forward(self, outputs, targets):\n        # outputs: {'pred_logits': [B,Q,K+1], 'pred_boxes': [B,Q,4]}\n        # targets: list of dicts with 'labels' and 'boxes'\n        indices = self.matcher(outputs, targets)  # Hungarian assignment per image\n        loss_ce = compute_matched_classification_loss(outputs, targets, indices, self.num_classes, self.eos_coef)\n        loss_bbox = compute_matched_l1_box_loss(outputs, targets, indices)\n        loss_giou = compute_matched_giou_loss(outputs, targets, indices)\n        return {'loss_ce': loss_ce, 'loss_bbox': loss_bbox, 'loss_giou': loss_giou}\n\ndef train_one_epoch(model, criterion, loader, optimizer, device):\n    model.train(); criterion.train()\n    for images, targets in loader:\n        images = [img.to(device) for img in images]\n        targets = [{k: v.to(device) for k, v in t.items()} for t in targets]\n        outputs = model(images)\n        loss_dict = criterion(outputs, targets)\n        loss = sum(loss_dict[k] * criterion.weight_dict.get(k, 0.0) for k in loss_dict)\n        optimizer.zero_grad(); loss.backward(); optimizer.step()",
+    "usage_example": "train_one_epoch(model, criterion, train_loader, optimizer, device)",
+    "integration_notes": "Fits in the model_definition stage by replacing anchor-based heads with a fixed-query Transformer head and adding a matcher+set-based criterion. In the training_loop stage, use a variable-length collate function (lists of images/targets), compute outputs, run Hungarian matching inside the criterion, and backprop on the weighted sum of set losses. At inference, replace NMS with simple score-thresholding and box de-normalization.",
+    "strategy_description": "Use a set-based Transformer object detector (DETR-style) that predicts a fixed-size set of boxes and class labels per image. Train it with a bipartite matching loss (Hungarian assignment) so each ground-truth object is matched to at most one prediction, which removes the need for hand-designed anchors and post-processing like Non-Maximum Suppression (NMS). This works because the global assignment turns detection into a direct set prediction problem, encouraging unique, non-duplicate detections end-to-end.",
+    "pseudocode": "1. Prepare detection dataset\n   a. For each image, load image tensor\n   b. Build target dict with:\n      - target_boxes in normalized format (e.g., cxcywh or xywh normalized to [0,1])\n      - target_labels (integers in [0..K-1])\n      - optional: area, iscrowd\n   c. Use a collate_fn that returns lists (variable number of boxes per image)\n\n2. Define DETR-style model\n   a. Backbone CNN -> feature map\n   b. Transformer encoder-decoder with fixed num_queries learned object queries\n   c. Prediction heads:\n      - class_logits: [B, num_queries, K+1] (extra 'no-object' class)\n      - pred_boxes:  [B, num_queries, 4] (normalized)\n\n3. Define matching + set-based loss\n   a. For each image in batch:\n      - Compute cost between each query and each GT:\n        cost = w_cls * classification_cost + w_bbox * L1(box) + w_giou * (1 - GIoU)\n      - Run Hungarian algorithm to find minimum-cost 1-to-1 assignment\n   b. Compute losses on matched pairs:\n      - loss_ce: cross-entropy over K+1 classes (unmatched -> 'no-object')\n      - loss_bbox: L1 on matched boxes\n      - loss_giou: GIoU on matched boxes\n      - optional diagnostics: cardinality error\n   c. Weighted sum: total_loss = Σ(loss_name * weight_dict[loss_name])\n\n4. Training loop\n   For epoch in 1..E:\n     For batch in train_loader:\n       - images_list, targets_list = batch\n       - outputs = model(images_list)\n       - loss_dict = criterion(outputs, targets_list)\n       - total_loss = weighted_sum(loss_dict)\n       - backprop + optimizer step (+ scheduler)\n\n5. Inference\n   a. outputs = model(images)\n   b. Convert class_logits -> probabilities; select class and confidence per query\n   c. Filter by score_threshold and drop 'no-object'\n   d. Convert normalized boxes back to pixel coordinates\n   (No NMS required; duplicates are discouraged by matching loss.)",
+    "key_parameters": {
+      "num_queries": "Number of object slots predicted per image. Set >= expected max objects per image; common defaults 100–300. Too low caps recall; too high increases compute and may slow convergence.",
+      "num_classes": "Number of foreground classes K. Criterion typically uses K and adds an implicit 'no-object' class for unmatched queries.",
+      "matching_cost_weights (w_cls, w_bbox, w_giou)": "Relative importance of classification vs localization in the Hungarian assignment. Typical starting point: w_cls ~ 1, w_bbox ~ 5, w_giou ~ 2 (tune based on localization quality).",
+      "loss_weights (weight_dict)": "Weights for loss_ce, loss_bbox, loss_giou in the final loss. Start with roughly balanced localization/classification; increase bbox/giou if boxes are inaccurate.",
+      "eos_coef (no_object_weight)": "Down-weights the 'no-object' class in classification loss to avoid overwhelming gradients when most queries are empty. Typical 0.1–0.5.",
+      "box_format_and_normalization": "Ensure model/criterion agree on box parameterization (often cxcywh normalized). Wrong format breaks training; always normalize to image size and convert consistently.",
+      "optimizer": "AdamW is standard for Transformers; tune LR separately for backbone vs transformer if needed (e.g., smaller for backbone when fine-tuning).",
+      "augmentation_strength": "Moderate spatial + photometric augmentation helps generalization, but must correctly transform boxes; overly aggressive crops can remove objects and harm matching stability early."
+    },
+    "when_to_use": "Effective when you want an end-to-end detector without anchor engineering or NMS tuning, especially for multi-object scenes where duplicate suppression is a pain point. Works well if you can afford Transformer-style training cost and you have enough data (or strong pretraining) to learn global set prediction. Particularly attractive when you prefer a clean training objective aligned with direct detection outputs.",
+    "when_not_to_use": "Avoid when extremely low-latency or very small-memory deployment is required and a lightweight anchor-based one-stage detector is more practical. Can be less sample-efficient than highly engineered detectors on small datasets without pretraining, and may struggle if num_queries is badly mismatched to object counts. Also avoid if your pipeline depends on heavy proposal/NMS heuristics for domain-specific reasons you cannot drop.",
+    "example_impact": "Not reported numerically in the source notebook (no before/after metric comparison; only qualitative/baseline training output shown)."
+  },
+  "source": {
+    "notebook_id": "10379859",
+    "notebook_title": "End to End Object Detection with Transformers:DETR",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/tanulsingh077_end-to-end-object-detection-with-transformers-detr/end-to-end-object-detection-with-transformers-detr.ipynb",
+    "competition": "Global Wheat Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "High_Dimensionality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:09:09.664357",
+  "version": "3.0"
+}

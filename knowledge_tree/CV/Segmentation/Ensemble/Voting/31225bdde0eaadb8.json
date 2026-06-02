@@ -1,0 +1,109 @@
+{
+  "id": "31225bdde0eaadb8",
+  "meta_tags": [
+    "cv_ensemble",
+    "probability_averaging",
+    "checkpointing"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Ensemble",
+    "solution_family": "Voting",
+    "path": "CV/Segmentation/Ensemble/Voting"
+  },
+  "preview_card": {
+    "method_name": "Fold ensemble (average probabilities) for segmentation",
+    "problem_type": "Model instability/variance leading to inconsistent masks and lower generalization",
+    "applicability": "Works well with small-to-medium datasets, noisy labels, or highly variable textures where single models are brittle. Particularly effective when folds are meaningfully different (spatial splits, groups, patients, etc.).",
+    "risk_warning": "Inference cost increases linearly with number of models; if folds leak or are poorly constructed, the ensemble can give over-optimistic validation and limited test gains",
+    "expected_improvement": "1-4% Dice/IoU typical; larger if single-model variance is high",
+    "conditions": {
+      "max_samples": 300000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 3.0,
+      "compatible_models": [
+        "unet",
+        "deeplabv3",
+        "fpn",
+        "segformer",
+        "any_pytorch_segmentation_model"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Train K models on different folds; at inference, average per-pixel probabilities (optionally with TTA) before thresholding."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [
+        "auc"
+      ],
+      "trade_off_metrics": [
+        "latency",
+        "memory"
+      ],
+      "trade_off_description": "3-5× slower inference for 3-5 folds; higher RAM/VRAM pressure if models are loaded simultaneously.",
+      "expected_improvement": "More stable probability maps and improved generalization; often 1-4% Dice/IoU"
+    },
+    "code_stages": [
+      "ensemble",
+      "inference"
+    ],
+    "quick_tags": [
+      "robust",
+      "variance_reduction"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\n\nclass CVEnsembler:\n    def __init__(self, models, agg=\"mean\", weights=None):\n        self.models = models\n        self.agg = agg\n        self.weights = weights\n        for m in self.models:\n            m.eval()\n\n    @torch.no_grad()\n    def predict_proba(self, batch):\n        preds = []\n        for m in self.models:\n            p = torch.sigmoid(m(batch))  # use softmax for multiclass\n            preds.append(p)\n        stack = torch.stack(preds, dim=0)  # [K, B, ...]\n\n        if self.weights is not None:\n            w = torch.tensor(self.weights, device=stack.device).view(-1, *([1] * (stack.ndim - 1)))\n            return (stack * w).sum(0) / w.sum()\n        if self.agg == \"median\":\n            return stack.median(0).values\n        return stack.mean(0)\n\ndef load_fold_models(build_fn, checkpoint_paths, device):\n    models = []\n    for p in checkpoint_paths:\n        m = build_fn().to(device)\n        m.load_state_dict(torch.load(p, map_location=device))\n        models.append(m)\n    return models\n",
+    "usage_example": "proba = CVEnsembler(models=fold_models, agg=\"mean\").predict_proba(batch_tensor)",
+    "integration_notes": "Fits at the inference stage after model training with cross-validation and checkpoint saving. If you already do tiled/patch inference or other post-processing, ensemble should be applied at the probability/logit prediction level before thresholding/argmax and before final post-processing steps that assume a single prediction map.",
+    "strategy_description": "Train the same model architecture across multiple cross-validation folds and save the best checkpoint from each fold. At inference, load all fold checkpoints and ensemble their predicted probabilities (typically by averaging) before converting to final outputs (e.g., class labels or segmentation masks). This reduces variance and improves robustness because each fold model sees a slightly different training subset and learns complementary decision boundaries/errors.",
+    "pseudocode": "1. Choose a K-fold split strategy appropriate for the task (stratified/grouped/time-aware if needed).\n2. For fold in 1..K:\n   a. Train model on training split.\n   b. Select and save the best checkpoint using a validation metric.\n3. In inference:\n   a. Load all K checkpoints into K models in eval mode.\n   b. For each batch of inputs:\n      i. Get probability/logit predictions from each model.\n      ii. Convert logits -> probabilities if needed (e.g., sigmoid/softmax).\n      iii. Aggregate across models (mean/median or weighted mean).\n   c. Post-process aggregated predictions (thresholding, argmax, resizing, tiling merge, etc.).\n4. (Optional) If predictions are made on overlapping windows/tiles:\n   a. Accumulate summed predictions into a canvas.\n   b. Accumulate a count/weight canvas.\n   c. Divide summed predictions by counts to get the final stitched probability map.\n5. Produce final outputs (labels/masks) from the aggregated probabilities.",
+    "key_parameters": {
+      "n_folds": "Number of CV folds/checkpoints to ensemble. Common values: 3-10. More folds usually reduce variance but increase inference cost.",
+      "checkpoint_selection": "Which checkpoint per fold to use (e.g., best validation score, last, EMA). Recommended: best on a stable metric; use EMA if available.",
+      "ensemble_aggregation": "How to combine predictions: mean (default), median (robust to outliers), or weighted mean (weights from fold CV scores).",
+      "weights": "If weighted ensembling, set weights proportional to fold performance (e.g., normalized validation metric) and optionally clip to avoid dominance by one model.",
+      "probability_space": "Aggregate in probability space (after sigmoid/softmax) for interpretability; aggregate in logit space can be beneficial when calibrations are similar.",
+      "inference_batch_size": "Tradeoff between speed and memory. Must fit K models (or sequentially run models to reduce memory).",
+      "threshold": "For binary outputs, probability cutoff (often 0.3-0.7). Tune on validation or optimize for the target metric.",
+      "tta": "Optional test-time augmentation (flips/rotations) applied per model; increases compute but can improve accuracy.",
+      "tiling_overlap_and_blending": "For large images/volumes, tile size/stride and blending scheme (uniform average or windowed weights) affect seam artifacts and final quality."
+    },
+    "when_to_use": "Effective when the model has noticeable variance across training runs/splits (common in deep learning), when data is limited/moderate, when validation performance differs by fold, or when the prediction target is noisy/ambiguous. Particularly useful for segmentation/detection tasks and any setting where ensembling improves calibration and reduces overfitting.",
+    "when_not_to_use": "Avoid when inference latency or memory is highly constrained, when a single model is already extremely stable (very low variance across folds), or when CV folds are invalid for the data structure (e.g., leakage due to improper split strategy). Also less helpful if checkpoints are near-identical (e.g., heavy regularization + huge data) or if deployment requires a single lightweight model.",
+    "example_impact": "Not reported in the source notebook (no pre/post metrics shown)."
+  },
+  "source": {
+    "notebook_id": "36830185",
+    "notebook_title": "2.5d segmentaion baseline [inference]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/tanakar_2-5d-segmentaion-baseline-inference/2-5d-segmentaion-baseline-inference.ipynb",
+    "competition": "Vesuvius Challenge - Ink Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Cross_Validation",
+    "Small_Dataset"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:15:05.498511",
+  "version": "3.0"
+}

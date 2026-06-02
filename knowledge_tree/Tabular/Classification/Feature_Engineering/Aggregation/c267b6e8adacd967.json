@@ -1,0 +1,104 @@
+{
+  "id": "c267b6e8adacd967",
+  "meta_tags": [
+    "groupby-agg",
+    "categorical-rate-features",
+    "relational-tabular"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Aggregation",
+    "path": "Tabular/Classification/Feature_Engineering/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Entity-level aggregation from one-to-many tables",
+    "problem_type": "Predictive modeling where core entities have auxiliary one-to-many (or many-to-many) transactional/history tables",
+    "applicability": "Works well when you have a primary table keyed by an entity ID and additional tables with repeated records per entity (transactions, logs, events, histories). Generate numeric aggregations (count/mean/min/max/sum) and categorical counts + normalized rates per category via one-hot then groupby.",
+    "risk_warning": "Easy to create thousands of sparse/noisy features; can overfit via multiple comparisons and leakage if aggregating across time improperly. Memory can spike during one-hot + groupby; ensure consistent train/test feature generation and column alignment.",
+    "expected_improvement": "1-5% AUC (sometimes more) when auxiliary tables contain real signal",
+    "conditions": {
+      "max_samples": 3000000,
+      "min_samples": 5000,
+      "max_features": 200000,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when there is relational structure and repeated records per entity; aggregation compresses history into fixed-length features."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Can reduce generalization if many low-signal aggregates are added without regularization/validation.",
+      "expected_improvement": "0.5-3% AUC uplift from capturing historical behavior and category mix"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "high_impact",
+      "works_on_relational_data"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy"
+    ],
+    "code_snippet": "import pandas as pd\nimport numpy as np\n\ndef agg_numeric(df, group_key, prefix, stats=(\"count\",\"mean\",\"min\",\"max\",\"sum\")):\n    num = df.select_dtypes(include=[np.number]).copy()\n    num[group_key] = df[group_key].values\n    agg = num.groupby(group_key).agg(list(stats))\n    agg.columns = [f\"{prefix}_{c}_{s}\" for c, s in agg.columns]\n    return agg.reset_index()\n\ndef agg_categorical(df, group_key, prefix):\n    cat = pd.get_dummies(df.select_dtypes(include=[\"object\",\"category\"]))\n    cat[group_key] = df[group_key].values\n    g = cat.groupby(group_key)\n    count = g.sum().add_prefix(f\"{prefix}_\").add_suffix(\"_count\")\n    ratio = g.mean().add_prefix(f\"{prefix}_\").add_suffix(\"_ratio\")\n    return pd.concat([count, ratio], axis=1).reset_index()\n\ndef add_relational_features(primary, secondary, entity_key, prefix):\n    a_num = agg_numeric(secondary, entity_key, prefix)\n    a_cat = agg_categorical(secondary, entity_key, prefix)\n    out = primary.merge(a_num, on=entity_key, how=\"left\").merge(a_cat, on=entity_key, how=\"left\")\n    count_cols = [c for c in out.columns if c.endswith(\"_count\") or c.endswith(\"_ratio\")]\n    out[count_cols] = out[count_cols].fillna(0)\n    return out\n",
+    "usage_example": "X_train_fe = add_relational_features(X_train, secondary_table, entity_key=\"entity_id\", prefix=\"sec\")",
+    "integration_notes": "Apply during feature_engineering after loading raw tables and before model training. Perform the same aggregation for train and test using identical code paths, then align columns/schema. Follow with missing-value handling and (optional) feature reduction (high-missingness drop, correlation pruning) during data_preprocessing.",
+    "strategy_description": "Create relational aggregation features by summarizing secondary (one-to-many) tables into a single row per entity in the primary table. For numeric columns, compute robust statistics (e.g., count/mean/min/max/sum) per entity; for categorical columns, compute per-category counts and normalized frequencies (ratios). This works because it converts transactional/history signals into fixed-length features aligned to the supervised learning unit, capturing intensity, recency-proxy, and composition patterns that models can exploit.",
+    "pseudocode": "Inputs: primary_table (one row per entity), secondary_tables (one-to-many), entity_id, optional intermediate_id, target y (only in train)\n\n1) For each secondary table S in secondary_tables:\n   a) Separate numeric_cols = numeric columns in S excluding IDs\n   b) Separate cat_cols = categorical/object columns in S excluding IDs\n\n2) Numeric aggregation (per entity):\n   a) If S links directly to entity_id:\n        agg_num = groupby(S, entity_id).aggregate(numeric_cols, stats=[count, mean, min, max, sum])\n      Else if S links to entity_id via intermediate_id (two-hop relationship):\n        i) agg_num_mid = groupby(S, intermediate_id).aggregate(numeric_cols, stats=[count, mean, min, max, sum])\n        ii) join agg_num_mid with mapping table (intermediate_id -> entity_id)\n        iii) agg_num = groupby(joined, entity_id).aggregate(all numeric agg columns, stats=[count, mean, min, max, sum])\n   b) Rename columns with prefixes: <table_name>_<feature>_<stat>\n\n3) Categorical frequency/ratio features (per entity):\n   a) One-hot encode cat_cols in S => OHE matrix\n   b) If direct link:\n        agg_cat_count = groupby(OHE, entity_id).sum()              # counts per category\n        agg_cat_ratio = groupby(OHE, entity_id).mean()             # normalized frequency (ratio)\n      Else two-hop link:\n        i) aggregate by intermediate_id first (sum/mean)\n        ii) join to entity_id mapping\n        iii) aggregate again by entity_id (sum/mean)\n   c) Rename columns: <table_name>_<category>_{count|ratio}\n\n4) Merge engineered aggregates back into primary_table on entity_id (left join).\n\n5) Handle missing aggregates for entities with no secondary records:\n   - Fill counts/ratios with 0; leave numeric stats as NaN or impute with a consistent policy.\n\n6) Train/test consistency:\n   - Build aggregation features using the same functions for train and test.\n   - Align columns between train and test after merges (e.g., inner/outer alignment) and store the feature schema.\n\n7) Optional cleanup:\n   - Drop features with extremely high missingness.\n   - Optionally reduce multicollinearity by removing one of each highly correlated pair.\n\nOutput: primary_table_enriched with relational aggregate features.",
+    "key_parameters": {
+      "numeric_stats": "Which statistics to compute for numeric columns. Common: ['count','mean','min','max','sum']; consider adding 'std','median','nunique' for richer signals. Default: five stats above.",
+      "categorical_encoding": "How to represent categories. Typically one-hot before aggregation; for very high-cardinality, consider top-K grouping or hashing. Default: one-hot + aggregated sum/mean.",
+      "ratio_definition": "Normalized frequency computed as mean of one-hot indicators within group (counts / group_size). Default: mean.",
+      "join_type": "How to merge aggregates into primary table. Usually 'left' to keep all primary entities. Default: left join.",
+      "missing_fill_policy": "How to fill missing aggregates for entities with no secondary records. Recommended: counts/ratios -> 0; numeric stats -> leave NaN or impute with global/segment median.",
+      "two_hop_aggregation": "Whether to aggregate via an intermediate key (entity -> item -> events). Use when secondary table lacks entity_id. Default: enabled if needed.",
+      "high_missingness_threshold": "Drop columns with missing rate above threshold to reduce noise/size. Typical: 0.90–0.98 depending on model and compute.",
+      "correlation_threshold": "Threshold to flag highly collinear features for optional removal. Typical: 0.8–0.95.",
+      "dtype_selection": "Which dtypes count as numeric/categorical (e.g., include booleans as numeric). Default: pandas numeric/object."
+    },
+    "when_to_use": "Use when you have a primary entity-level supervised task (classification/regression) and one or more related tables with repeated events/records per entity (transactions, logs, historical accounts). Especially effective with tree-based models that benefit from many informative, moderately correlated features, and when the secondary tables contain both continuous measures and categorical states whose composition matters.",
+    "when_not_to_use": "Avoid when there is no meaningful one-to-many relational structure (no secondary tables or no reliable key), when the secondary tables are extremely sparse/noisy such that aggregates are mostly missing, or when leakage is likely (secondary records include post-outcome information). Also be cautious with ultra high-cardinality categoricals that would explode feature space without pruning/hashing.",
+    "example_impact": "Improved ROC AUC from 0.745 (control) to 0.759 (with relational aggregation features); removing highly collinear features scored 0.753."
+  },
+  "source": {
+    "notebook_id": "1080033",
+    "notebook_title": "Introduction to Manual Feature Engineering",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/willkoehrsen_introduction-to-manual-feature-engineering/introduction-to-manual-feature-engineering.ipynb",
+    "competition": "Home Credit Default Risk",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "High_Dimensionality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:57:33.891697",
+  "version": "3.0"
+}

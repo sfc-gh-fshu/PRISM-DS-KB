@@ -1,0 +1,98 @@
+{
+  "id": "1bdac32ce5ff813f",
+  "meta_tags": [
+    "data_leakage",
+    "overlap_audit",
+    "sanity_check_baseline"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "Overfitting",
+    "solution_family": "Adversarial_Validation",
+    "path": "Time_Series/Forecasting/Overfitting/Adversarial_Validation"
+  },
+  "preview_card": {
+    "method_name": "Train–test overlap audit with nearest-timestamp retrieval",
+    "problem_type": "Hidden data leakage or distribution contamination between training and evaluation splits (especially time-indexed data)",
+    "applicability": "Works when samples have stable identifiers (e.g., entity/asset/user) and an ordering key (timestamp/index) so you can check whether evaluation rows are identical or near-identical to training rows",
+    "risk_warning": "If overlap exists, exploiting it yields misleading validation/LB gains and poor real-world generalization; also nearest-neighbor retrieval can be expensive without indexing and may violate competition rules in some settings",
+    "expected_improvement": "If leakage exists: can appear to improve metrics dramatically (often >50% relative); if no leakage: minimal gain and primarily diagnostic",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use as a diagnostic baseline: match each eval row to the closest (time, entity) training row and compare achievable score; a suspiciously high score indicates split contamination/leakage."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Not a true modeling improvement; can reduce trustworthiness of the evaluation signal.",
+      "expected_improvement": "Diagnostic; if leakage exists, apparent metric gains can be extreme"
+    },
+    "code_stages": [
+      "validation",
+      "inference"
+    ],
+    "quick_tags": [
+      "diagnostic",
+      "leakage_check",
+      "high_impact_if_present"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef temporal_nearest_neighbor_predict(train_df, test_df, time_col, target_col,\n                                     entity_col=None, past_only=False,\n                                     max_time_distance=None, fallback=0.0):\n    train = train_df.copy()\n    test = test_df.copy()\n    train[time_col] = pd.to_datetime(train[time_col])\n    test[time_col] = pd.to_datetime(test[time_col])\n\n    if entity_col is None:\n        train = train.sort_values(time_col).set_index(time_col)\n        idx = train.index\n        def predict_one(t):\n            pos = idx.get_indexer([t], method='nearest')[0]\n            if pos == -1: return fallback\n            if past_only and idx[pos] > t:\n                pos = idx.get_indexer([t], method='pad')[0]\n            if pos == -1: return fallback\n            if max_time_distance is not None and abs((idx[pos]-t).total_seconds()) > max_time_distance:\n                return fallback\n            return float(train.iloc[pos][target_col])\n        test['pred'] = test[time_col].map(predict_one)\n    else:\n        train = train.sort_values([entity_col, time_col])\n        test['pred'] = fallback\n        for ent, grp in test.groupby(entity_col):\n            tr = train[train[entity_col] == ent].set_index(time_col).sort_index()\n            if tr.empty: continue\n            idx = tr.index\n            for i, t in grp[time_col].items():\n                pos = idx.get_indexer([t], method='nearest')[0]\n                if pos == -1: continue\n                if past_only and idx[pos] > t:\n                    pos = idx.get_indexer([t], method='pad')[0]\n                if pos == -1: continue\n                if max_time_distance is not None and abs((idx[pos]-t).total_seconds()) > max_time_distance:\n                    continue\n                test.at[i, 'pred'] = float(tr.iloc[pos][target_col])\n    return test['pred'].to_numpy()\n",
+    "usage_example": "y_pred = temporal_nearest_neighbor_predict(train_df, test_df, time_col='time', target_col='y', entity_col='entity_id', past_only=False)",
+    "integration_notes": "Fits in validation (as an adversarial/leakage baseline) and inference (as a nearest-time retrieval predictor). Run after basic time parsing/normalization and entity grouping; before any model training to quantify leakage, or as a benchmark alongside learned models. For clean evaluation, pair with time-based splits that prevent overlap and enforce past-only constraints.",
+    "strategy_description": "This strategy detects and exploits (or, for defense, reveals) leakage in time-series forecasting by checking whether evaluation timestamps overlap with the training period. It builds a temporal nearest-neighbor baseline: for each test timestamp (and optionally entity/asset id), it retrieves the closest training timestamp and copies its target (or recent observed proxy) as the prediction. It works because if the test period is contained in or very near the training period, nearest-time matches approximate the true labels, yielding artificially strong scores and signaling contamination.",
+    "pseudocode": "1. Input: train_df with columns [time, entity_id(optional), target], test_df with columns [time, entity_id(optional)]\n2. Preprocess:\n   a. Convert time to datetime and set as index (or keep as sorted column)\n   b. Sort train_df by [entity_id, time] (or by time if no entity)\n   c. Optionally resample to a regular grid per entity and interpolate missing targets\n3. Leakage/overlap checks (detection):\n   a. Compute train_time_range per entity (min_time, max_time)\n   b. Compute fraction of test rows where time is within [min_time, max_time]\n   c. Compute nearest-time distance (|t_test - t_nearest_train|) distribution\n   d. Flag likely leakage if many distances are ~0 or overlap fraction is high\n4. Nearest-neighbor baseline (inference):\n   For each test row (t, entity):\n     a. Select corresponding entity slice of train data (or global)\n     b. Find nearest train timestamp to t (optionally constrain to past-only)\n     c. Predict y_hat = target at nearest timestamp\n     d. If no match available, use fallback (e.g., 0 or global mean)\n5. Evaluate baseline on a clean split (defensive use):\n   a. Create a time-based validation split that excludes any overlap\n   b. Score the nearest-neighbor baseline; unusually high performance suggests leakage.\n",
+    "key_parameters": {
+      "match_scope": "Whether nearest neighbor search is done per-entity or globally. Use per-entity when multiple independent series exist; global only if entities share a common target scale.",
+      "direction": "Nearest in absolute time vs. past-only (causal). Use past-only for realistic forecasting; absolute-time is useful for leakage detection/exploitation.",
+      "resample_frequency": "Regularization interval for resampling (e.g., 1min/5min/1h). Choose based on native sampling rate; too fine increases noise, too coarse increases mismatch.",
+      "interpolation_method": "How to fill missing targets after resampling (linear/time interpolation, forward fill). Prefer time interpolation for smooth series; forward fill for step-like signals.",
+      "max_time_distance": "Optional cap on allowed nearest-neighbor distance; beyond this use fallback. Typical: 1–10x the base sampling interval.",
+      "fallback_value": "Prediction when no neighbor or too far (0, global mean, per-entity mean). Use stable statistic to avoid outliers."
+    },
+    "when_to_use": "Use when you suspect temporal leakage/overlap between training and evaluation windows, or as an adversarial validation baseline to test whether timestamps (and entity identifiers) can trivially recover labels. Effective for regularly sampled time series, high autocorrelation targets, and settings with repeated entities where the test period may be a subset/continuation of training.",
+    "when_not_to_use": "Avoid as a production forecasting method when strict causality is required and test timestamps are strictly after training with no overlap; nearest-in-absolute-time becomes unrealistic. Also avoid when targets change rapidly (low temporal autocorrelation), timestamps are very sparse/irregular without meaningful interpolation, or when evaluation prohibits using any future-relative information.",
+    "example_impact": "Achieved public leaderboard score ~0.99 (LB=0.99) by fully exploiting train–test time overlap with a nearest-timestamp copy baseline."
+  },
+  "source": {
+    "notebook_id": "21748884",
+    "notebook_title": "🪙💲 G-Research- Using the overlap fully [LB=0.99]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/julian3833_g-research-using-the-overlap-fully-lb-0-99/g-research-using-the-overlap-fully-lb-0-99.ipynb",
+    "competition": "G-Research Crypto Forecasting",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Overfitting",
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:07:42.617478",
+  "version": "3.0"
+}

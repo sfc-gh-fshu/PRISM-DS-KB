@@ -1,0 +1,108 @@
+{
+  "id": "8c98d3f637d7c891",
+  "meta_tags": [
+    "adamw_correct_bias",
+    "mixout",
+    "prior_weight_decay"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Regression",
+    "challenge": "Small_Dataset",
+    "solution_family": "Neural_Network",
+    "path": "NLP/Regression/Small_Dataset/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Bias-correct AdamW + pretraining-aware regularization (Mixout / Prior Weight Decay)",
+    "problem_type": "High-variance and occasionally degenerate runs when fine-tuning large pretrained transformers on small/noisy datasets",
+    "applicability": "Transformer fine-tuning with limited labeled data (often <10k), where results vary strongly across random seeds and overfitting happens quickly",
+    "risk_warning": "Mixout/PriorWD add implementation complexity and can underfit if regularization is too strong; ensure you exclude biases/LayerNorm from decay-like terms; tune p (mixout) and weight_decay carefully",
+    "expected_improvement": "0.5-3% relative error reduction or noticeably reduced seed variance (often larger practical impact than mean metric gain)",
+    "conditions": {
+      "max_samples": 100000,
+      "min_samples": 200,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "transformers"
+      ],
+      "incompatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use AdamW with bias correction enabled; replace dropout with mixout (p~0.1-0.7) or apply weight decay toward pretrained weights (PriorWD) to reduce drift from pretrained solution in low-data regimes."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "mae"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_loss"
+      ],
+      "trade_off_description": "Training loss may decrease more slowly due to stronger regularization, requiring careful early stopping/scheduling.",
+      "expected_improvement": "More stable validation curves; fewer catastrophic runs; small but consistent metric gains are common"
+    },
+    "code_stages": [
+      "training_loop",
+      "hyperparameter_tuning",
+      "validation"
+    ],
+    "quick_tags": [
+      "stability",
+      "few-shot",
+      "regularization"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "transformers"
+    ],
+    "code_snippet": "import copy\nimport torch\nfrom transformers import AutoModelForSequenceClassification, AdamW\n\nclass PriorWD(torch.optim.Optimizer):\n    def __init__(self, base_optim, use_prior_wd=True, exclude_predicate=None):\n        super().__init__(base_optim.param_groups, base_optim.defaults)\n        self.optim = base_optim\n        self.use_prior_wd = use_prior_wd\n        self.exclude_predicate = exclude_predicate or (lambda name: False)\n        self.prior = {id(p): p.detach().clone() for g in self.param_groups for p in g['params']}\n        self.wd = [g.get('weight_decay', 0.0) for g in self.param_groups]\n        for g in self.param_groups:\n            g['weight_decay'] = 0.0\n\n    def step(self, closure=None):\n        if self.use_prior_wd:\n            for gi, g in enumerate(self.param_groups):\n                lr, wd = g['lr'], self.wd[gi]\n                for p in g['params']:\n                    if wd > 0 and p.grad is not None:\n                        p.data.add_(-lr * wd, p.data - self.prior[id(p)])\n        return self.optim.step(closure)\n\nmodel = AutoModelForSequenceClassification.from_pretrained('MODEL_NAME', num_labels=NUM_LABELS)\noptimizer = AdamW(model.parameters(), lr=2e-5, eps=1e-6, weight_decay=0.01, correct_bias=True)\noptimizer = PriorWD(optimizer, use_prior_wd=True)\n",
+    "usage_example": "optimizer = PriorWD(AdamW(model.parameters(), lr=lr, eps=eps, weight_decay=wd, correct_bias=True), use_prior_wd=True)",
+    "integration_notes": "Applies at the optimizer/regularization stage inside the training loop. Use after model initialization and parameter-group setup, before starting training; validation remains unchanged. For hyperparameter tuning, search prior_weight_decay jointly with learning rate since both control how far weights move from pretraining.",
+    "strategy_description": "Stabilize few-sample transformer fine-tuning by (1) using an optimizer configuration that matches the intended AdamW update (notably bias-correction correctness) and (2) adding regularization that explicitly pulls parameters toward their pretrained values rather than toward zero. Together, these reduce degenerate runs and high variance across random seeds on small/noisy datasets by preventing large, irreversible drift from the pretrained basin while keeping optimization numerically well-behaved.",
+    "pseudocode": "1. Load a pretrained transformer for the target task (classification/regression) with an appropriate head.\n2. Build parameter groups:\n   a. Separate parameters that should not be decayed (bias, LayerNorm weights).\n   b. Assign weight decay to the rest.\n3. Create AdamW optimizer with bias correction enabled (optimizer correctness):\n   - correct_bias = True (or equivalently, do not use the legacy BERTAdam behavior).\n4. (Optional but central for few-sample stability) Wrap the optimizer to apply \"prior weight decay\":\n   a. At initialization, clone and store a copy of each parameter as prior_params (the pretrained weights).\n   b. On each step, for each parameter p:\n      - Apply decay proportional to (p - prior_p) instead of p.\n      - Skip or reduce this regularization for task-specific head if desired.\n5. Train with a standard loop:\n   for epoch in range(num_epochs):\n     for batch in train_loader:\n       loss = model(batch).loss\n       loss.backward()\n       clip_grad_norm_(model.parameters(), max_norm)\n       optimizer.step(); optimizer.zero_grad()\n     evaluate on valid_loader; early stop if needed.\n6. Hyperparameter tuning:\n   - Sweep learning_rate, prior_weight_decay, and head_exclusion; pick the most stable across seeds/folds.\n7. Validation:\n   - Report mean and variance across multiple random seeds or CV folds to confirm stability improvements.",
+    "key_parameters": {
+      "learning_rate": "Step size for fine-tuning; typical range 1e-6 to 5e-5 (often 1e-5 to 3e-5 for few-sample).",
+      "adam_epsilon": "Numerical stability term in AdamW; common values 1e-8 to 1e-6 (often 1e-6 for transformers).",
+      "weight_decay": "Standard decoupled weight decay (if also using prior-WD, keep small); typical 0.0 to 0.1 (often 0.01).",
+      "correct_bias": "Whether to apply Adam bias correction; set True for optimizer correctness (avoid legacy BERTAdam omission).",
+      "use_prior_weight_decay": "Enable regularization toward pretrained weights; boolean. Turn on for small/noisy data.",
+      "prior_weight_decay": "Strength of decay toward pretrained weights (implemented per param group); typical 0.001 to 0.1; start near 0.01.",
+      "exclude_head_from_prior_wd": "Whether to avoid constraining task-specific head to pretrained values; usually True (head needs freedom).",
+      "gradient_clipping_max_norm": "Clips exploding gradients; typical 0.5 to 2.0 (often 1.0).",
+      "num_epochs": "Few-sample can overfit quickly; typical 2 to 10 with early stopping (or longer with strong regularization)."
+    },
+    "when_to_use": "Use when fine-tuning large pretrained transformers on small labeled datasets (few thousand or less), when training is seed-sensitive/unstable, when labels are noisy, or when you observe occasional degenerate runs (e.g., validation metric collapses). Particularly helpful when the base model is strong and you want to preserve pretrained knowledge while adapting cautiously.",
+    "when_not_to_use": "Avoid or reduce prior-weight regularization when you have a large, clean dataset and need substantial domain shift adaptation (model must move far from pretrained optimum), or when training only a small head with the encoder frozen (prior-WD provides little benefit). If you intentionally want aggressive adaptation (high LR, full fine-tune), strong prior-WD can underfit.",
+    "example_impact": "Not reported quantitatively in the provided notebook (no before/after metric numbers included)."
+  },
+  "source": {
+    "notebook_id": "17565100",
+    "notebook_title": "On Stability of Few-Sample Transformer Fine-Tuning",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/rhtsingh_on-stability-of-few-sample-transformer-fine-tuning/on-stability-of-few-sample-transformer-fine-tuning.ipynb",
+    "competition": "CommonLit Readability Prize",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Small_Dataset",
+    "Overfitting",
+    "Noisy_Labels"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:59:33.451874",
+  "version": "3.0"
+}

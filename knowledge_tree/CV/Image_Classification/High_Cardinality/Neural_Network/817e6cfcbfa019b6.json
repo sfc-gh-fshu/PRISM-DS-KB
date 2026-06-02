@@ -1,0 +1,105 @@
+{
+  "id": "817e6cfcbfa019b6",
+  "meta_tags": [
+    "metric_learning",
+    "angular_margin",
+    "embedding_space"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "High_Cardinality",
+    "solution_family": "Neural_Network",
+    "path": "CV/Image_Classification/High_Cardinality/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "ArcFace-style angular margin head for embedding learning",
+    "problem_type": "Large-scale multi-class classification where test-time behavior resembles nearest-neighbor retrieval or open-set identification",
+    "applicability": "Works well when there are many classes, few samples per class, and you ultimately need a discriminative embedding space (e.g., similarity search, entity re-identification, matching)",
+    "risk_warning": "Can be sensitive to margin/scale hyperparameters and batch composition; adds an extra label input during training; may require careful mixed-precision handling and stable normalization",
+    "expected_improvement": "1-5% improvement in retrieval-style metrics (e.g., MAP@K) versus plain softmax in high-cardinality setups",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "cnn",
+        "vit",
+        "efficientnet"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best for classification tasks where the learned representation is later reused for similarity search or kNN-based prediction."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map@k",
+        "accuracy"
+      ],
+      "secondary_metrics": [
+        "recall@k"
+      ],
+      "trade_off_metrics": [
+        "training_stability"
+      ],
+      "trade_off_description": "May require more tuning (margin/scale, LR, BN freezing) and can destabilize early training if LR is too high.",
+      "expected_improvement": "Often improves top-K retrieval metrics by tightening intra-class clusters and increasing inter-class separation"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "representation_learning",
+      "retrieval_ready",
+      "high_cardinality"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "tensorflow"
+    ],
+    "code_snippet": "import tensorflow as tf\n\nclass ArcFace(tf.keras.layers.Layer):\n    def __init__(self, num_classes, s=30.0, m=0.3):\n        super().__init__(); self.C=num_classes; self.s=s; self.m=m\n        self.cos_m=tf.math.cos(m); self.sin_m=tf.math.sin(m)\n        self.th=tf.math.cos(tf.constant(3.14159265)-m)\n        self.mm=tf.math.sin(tf.constant(3.14159265)-m)*m\n    def build(self, input_shape):\n        d = int(input_shape[0][-1])\n        self.W = self.add_weight(shape=(d, self.C), initializer='glorot_uniform')\n    def call(self, inputs):\n        x, y = inputs\n        x = tf.math.l2_normalize(x, axis=1)\n        W = tf.math.l2_normalize(self.W, axis=0)\n        cosine = tf.matmul(x, W)\n        sine = tf.math.sqrt(tf.maximum(1.0 - tf.square(cosine), 1e-9))\n        phi = cosine * self.cos_m - sine * self.sin_m\n        phi = tf.where(cosine > self.th, phi, cosine - self.mm)\n        y = tf.cast(y, tf.int32)\n        oh = tf.one_hot(y, depth=self.C, dtype=cosine.dtype)\n        logits = self.s * (oh * phi + (1.0 - oh) * cosine)\n        return logits\n\ndef build_model(backbone, num_classes, emb_dim=512):\n    img = tf.keras.Input([None, None, 3])\n    y = tf.keras.Input([], dtype=tf.int32)\n    feat = backbone(img)\n    feat = tf.keras.layers.GlobalAveragePooling2D()(feat)\n    emb = tf.keras.layers.Dense(emb_dim)(tf.keras.layers.Dropout(0.3)(feat))\n    logits = ArcFace(num_classes)([emb, y])\n    out = tf.keras.layers.Softmax()(logits)\n    return tf.keras.Model([img, y], out), tf.keras.Model(img, emb)\n",
+    "usage_example": "model, embed_model = build_model(backbone=cnn_backbone, num_classes=num_classes, emb_dim=512)",
+    "integration_notes": "Fits in the model_definition stage as a replacement for the final Dense(num_classes) softmax head. Training loop remains standard cross-entropy, but the model must receive both images and integer labels as inputs to compute margin-adjusted logits. For evaluation/inference, extract embeddings using the embedding submodel and perform cosine kNN / ANN indexing; optionally add an unknown-thresholding rule on nearest similarity.",
+    "strategy_description": "Replace the standard softmax classification head with a metric-learning margin head (e.g., ArcFace) that enforces an angular margin between classes in the embedding space. The backbone produces an L2-normalized embedding, and class logits are computed as cosine similarities to learned class prototypes, with an added margin on the ground-truth class to tighten intra-class clusters and push apart inter-class classes. This yields embeddings that are simultaneously good for classification and retrieval (kNN/cosine search), which is especially helpful in high-cardinality recognition problems and open-set scenarios.",
+    "pseudocode": "1. Define backbone CNN/ViT -> embedding vector e (dimension D)\n2. Add projection head:\n   a. e = Dropout(e)\n   b. e = Dense(D_proj)(e)\n3. Define ArcFace head with learnable class weights W of shape [D_proj, num_classes]\n4. Forward pass for a batch:\n   a. e_norm = L2Normalize(e, axis=1)\n   b. W_norm = L2Normalize(W, axis=0)\n   c. cosine = e_norm @ W_norm  # [B, C]\n   d. For each sample i, compute theta = arccos(cosine[i, y_i]) implicitly\n   e. Replace target logit with cos(theta + m) (or equivalent formula) -> phi\n   f. logits = s * (cosine with target replaced by phi)\n   g. probs = Softmax(logits)\n5. Optimize with (sparse) cross-entropy on probs vs y\n6. After training, build an embedding-only model: backbone + projection head (no ArcFace/Softmax)\n7. For retrieval/inference:\n   a. Compute embeddings for gallery/train set and query set\n   b. Use cosine kNN / nearest-neighbor search to retrieve top-K candidates\n   c. Optionally apply a distance/score threshold to output an \"unknown/new\" label when nearest similarity is low",
+    "key_parameters": {
+      "embedding_dim (D_proj)": "Size of the final embedding used for metric space (common: 128–2048). Larger can help fine-grained classes but increases memory and kNN cost.",
+      "scale (s)": "Logit scaling factor applied after margin (typical: 16–64; common default: ~30). Too low weakens margin effect; too high can destabilize early training.",
+      "margin (m)": "Angular margin in radians controlling separation (typical: 0.1–0.5; common: 0.3–0.5). Higher increases discrimination but may hurt convergence on noisy labels.",
+      "easy_margin": "If true, uses a safer margin rule for angles near pi; can improve stability when classes are very close or training is unstable (boolean).",
+      "label_smoothing (ls_eps)": "Optional smoothing applied to one-hot labels inside margin head (0.0–0.1). Useful when labels are noisy or many near-duplicates exist.",
+      "feature_normalization": "L2-normalize embeddings and class weights to operate in cosine space (should be enabled; core to ArcFace).",
+      "dropout_rate": "Regularization before projection head (0.0–0.5). Helps prevent embedding collapse/overfitting, especially with high-capacity backbones.",
+      "optimizer / lr_schedule": "ArcFace often benefits from warmup + decay schedules; tune base LR by batch size (e.g., linear scaling) and use ramp-up for first few epochs."
+    },
+    "when_to_use": "Use for image classification with very many classes (high cardinality), where the end goal is retrieval/nearest-neighbor matching or you expect test identities/classes to differ from train (open-set). Works well when intra-class variation is moderate-to-high and inter-class differences are subtle, and when you can benefit from embedding reuse for kNN, clustering, deduplication, or metric-based ensembling.",
+    "when_not_to_use": "Avoid when you only need closed-set classification with few classes (standard softmax is simpler), when batch sizes are extremely small and training becomes unstable, or when class labels are highly ambiguous/noisy such that enforcing a strong margin harms learning. Also avoid if you cannot afford kNN/indexing at inference and do not need embeddings for downstream similarity tasks.",
+    "example_impact": "Not reported in the source notebook (no before/after metric comparison provided)."
+  },
+  "source": {
+    "notebook_id": "24866269",
+    "notebook_title": "Happywhale - Effnet B7 fork with Detic Training",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/aikhmelnytskyy_happywhale-effnet-b7-fork-with-detic-training/happywhale-effnet-b7-fork-with-detic-training.ipynb",
+    "competition": "Happywhale - Whale and Dolphin Identification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "High_Cardinality",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:01:27.767218",
+  "version": "3.0"
+}

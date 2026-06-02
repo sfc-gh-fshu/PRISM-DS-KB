@@ -1,0 +1,104 @@
+{
+  "id": "9b550685d173a845",
+  "meta_tags": [
+    "checkpoint_ensemble",
+    "folds",
+    "seeds"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Named_Entity_Recognition",
+    "challenge": "Ensemble",
+    "solution_family": "Ensemble_Tricks",
+    "path": "NLP/Named_Entity_Recognition/Ensemble/Ensemble_Tricks"
+  },
+  "preview_card": {
+    "method_name": "Checkpoint ensemble for sequence labeling",
+    "problem_type": "Reducing variance and improving generalization for neural sequence labeling models without changing training",
+    "applicability": "Works when you have multiple trained checkpoints (different folds/seeds/epochs) and a deterministic decoding pipeline; particularly effective on small/noisy datasets where single checkpoints are unstable",
+    "risk_warning": "Increases inference cost linearly with number of checkpoints; gains diminish if checkpoints are highly correlated; ensure identical tokenization/offset handling across models.",
+    "expected_improvement": "0.5-2.5% absolute F1 improvement",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "bert",
+        "roberta",
+        "deberta",
+        "electra"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Average (or vote) token/character probabilities across checkpoints, then apply a single consistent thresholding and span decoding pass."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Higher latency and compute; may be infeasible under strict runtime limits.",
+      "expected_improvement": "More stable recall/precision across examples; fewer catastrophic misses"
+    },
+    "code_stages": [
+      "ensemble",
+      "inference"
+    ],
+    "quick_tags": [
+      "robust",
+      "variance_reduction",
+      "compute_tradeoff"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "transformers"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\n\n@torch.no_grad()\ndef ensemble_predict(checkpoint_paths, build_model, dataloader, activation=\"sigmoid\", weights=None, device=\"cuda\"):\n    if weights is None:\n        weights = np.ones(len(checkpoint_paths), dtype=np.float32)\n    weights = weights / weights.sum()\n\n    all_probs = None\n    for w, ckpt in zip(weights, checkpoint_paths):\n        model = build_model().to(device).eval()\n        state = torch.load(ckpt, map_location=\"cpu\")\n        model.load_state_dict(state, strict=True)\n\n        probs_list = []\n        for batch in dataloader:\n            logits = model(**{k: v.to(device) for k, v in batch.items() if k != \"meta\"})\n            probs = torch.sigmoid(logits) if activation == \"sigmoid\" else torch.softmax(logits, dim=-1)\n            probs_list.append(probs.cpu().numpy())\n        probs_np = np.concatenate(probs_list, axis=0)\n\n        all_probs = probs_np * w if all_probs is None else all_probs + probs_np * w\n\n    return all_probs\n",
+    "usage_example": "probs = ensemble_predict(ckpt_paths, build_model_fn, test_loader, activation=\"sigmoid\")",
+    "integration_notes": "Fits in the inference stage after you have a fixed preprocessing/tokenization pipeline and a trained model architecture definition. Apply ensembling before any non-linear decoding steps such as argmax, thresholding, span extraction, or post-processing; decode only once using the aggregated probabilities.",
+    "strategy_description": "At inference time, run the same model architecture using multiple saved checkpoints (typically from different epochs, folds, or random seeds) while keeping preprocessing and decoding identical, then combine their probability outputs (e.g., mean) before thresholding/decoding. This reduces variance and stabilizes predictions because each checkpoint captures slightly different parameter configurations that generalize differently. For token/sequence labeling tasks, ensemble at the probability level (token-level or character-level) to preserve calibration and allow consistent post-processing.",
+    "pseudocode": "1. Collect checkpoint_paths = [ckpt_1, ckpt_2, ..., ckpt_M] for the same architecture\n2. Build a single tokenizer/preprocessor and ensure identical settings across checkpoints (max_len, special tokens, normalization)\n3. Precompute/construct model inputs for the full inference set once (to avoid drift and speed up)\n4. For each checkpoint in checkpoint_paths:\n   a. Initialize model with the same config/architecture\n   b. Load checkpoint weights\n   c. Run forward pass to obtain logits for each example and each token\n   d. Convert logits -> probabilities using the same activation (sigmoid for multilabel, softmax for multiclass)\n   e. (If needed) map token probabilities to original space (e.g., character-level) using offset mappings\n   f. Store probabilities: preds_m\n5. Aggregate across checkpoints:\n   - probs_ens = average(preds_1, preds_2, ..., preds_M)  (optionally weighted average)\n6. Decode using the same rule as single-model inference:\n   a. Apply threshold(s) to probs_ens\n   b. Apply task-specific post-processing (e.g., remove invalid spans, fix boundary artifacts)\n   c. Convert final mask/labels into required output format (spans, tags, etc.)\n7. Export predictions",
+    "key_parameters": {
+      "num_checkpoints": "How many checkpoints to ensemble. Typical: 3-10; diminishing returns beyond ~5 unless checkpoints are diverse.",
+      "checkpoint_selection": "Which checkpoints to include (best validation epochs, last-k epochs, different folds/seeds). Prefer diverse yet strong checkpoints.",
+      "ensemble_method": "How to combine outputs: mean (default), weighted mean (weights from validation score), median (robust), logit-mean (average logits then activate).",
+      "activation": "Probability transform applied to logits: sigmoid (binary/multilabel), softmax (multiclass). Must match training loss/labeling.",
+      "threshold": "Decision threshold(s) after ensembling. Default 0.5 for sigmoid, but tune on validation; can be class-specific.",
+      "decoding_consistency": "Ensure identical preprocessing, max length, truncation, and offset mapping across all checkpoints; otherwise averaging is invalid.",
+      "batch_size": "Inference batch size; larger improves throughput but limited by GPU memory. Keep constant for reproducibility."
+    },
+    "when_to_use": "When you have multiple trained checkpoints of the same model with identical input formatting and decoding, and the task benefits from probability-level stability (e.g., NER/sequence labeling, text classification). Especially effective when single-checkpoint predictions are noisy, validation metrics fluctuate across epochs, or training uses stochasticity (dropout, shuffling, mixed precision) leading to checkpoint variance.",
+    "when_not_to_use": "Avoid when checkpoints are not comparable (different tokenizers, max lengths, label spaces, or decoding rules), or when inference latency/memory constraints are strict. Also less useful if checkpoints are near-identical (e.g., saved within a few steps with minimal change) or if the model is severely miscalibrated and ensembling is done after hard thresholding rather than on probabilities.",
+    "example_impact": "Not reported in the source notebook (no before/after metric provided)."
+  },
+  "source": {
+    "notebook_id": "25089680",
+    "notebook_title": "Roberta Strikes Back !",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/theoviel_roberta-strikes-back/roberta-strikes-back.ipynb",
+    "competition": "NBME - Score Clinical Patient Notes",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:04:12.316781",
+  "version": "3.0"
+}

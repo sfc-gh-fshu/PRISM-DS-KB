@@ -1,0 +1,107 @@
+{
+  "id": "59948d18e150c4df",
+  "meta_tags": [
+    "caching",
+    "parallelism",
+    "throughput"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Image_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Precompute-and-cache preprocessing for scalable inference",
+    "problem_type": "High-throughput image inference where decoding/transform steps dominate runtime and cause variability",
+    "applicability": "Works well when (1) input files are expensive to decode (e.g., medical/RAW formats), (2) preprocessing is deterministic and reused across TTA/ensembles, and (3) inference must run under strict time limits",
+    "risk_warning": "Extra disk I/O and temporary storage; must ensure preprocessing exactly matches training; caching can become a bottleneck if file writes are slow",
+    "expected_improvement": "1.5-5x faster end-to-end inference; fewer timeouts/OOMs",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.4,
+      "compatible_models": [
+        "tensorflow",
+        "pytorch",
+        "onnxruntime"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Split inference into (A) parallel preprocessing to a cached representation and (B) a simple sequential/batched prediction loop over cached tensors/images."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "No direct metric gain unless it enables higher-res inputs, more TTA, or more folds within time limits.",
+      "expected_improvement": "Usually metric-neutral; improves leaderboard reliability by preventing degraded runs (timeouts/partial inference)"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "scalable",
+      "fast",
+      "memory_efficient"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "opencv-python (or equivalent image I/O/resize library)",
+      "joblib (or multiprocessing/ray/dask)",
+      "tqdm (optional progress)",
+      "tensorflow or pytorch (model runtime)"
+    ],
+    "code_snippet": "def build_cache(records, cache_dir, preprocess_fn, n_workers=8):\n    from joblib import Parallel, delayed\n    import os\n    os.makedirs(cache_dir, exist_ok=True)\n\n    def _one(rec):\n        sample_id, raw_path = rec\n        out_path = os.path.join(cache_dir, f\"{sample_id}.npy\")\n        if os.path.exists(out_path):\n            return out_path\n        arr = preprocess_fn(raw_path)          # deterministic HxWxC uint8/float\n        tmp = out_path + \".tmp\"\n        import numpy as np\n        np.save(tmp, arr)\n        os.replace(tmp, out_path)\n        return out_path\n\n    return Parallel(n_jobs=n_workers, backend=\"multiprocessing\")(delayed(_one)(r) for r in records)\n\n\ndef predict_from_cache(groups, cache_dir, load_fn, model, normalize_fn, agg_fn=\"mean\"):\n    import numpy as np\n    preds = {}\n    for group_id, sample_ids in groups.items():\n        p = []\n        for sid in sample_ids:\n            x = load_fn(f\"{cache_dir}/{sid}.npy\")\n            x = normalize_fn(x)[None, ...]\n            p.append(float(model.predict(x)))\n        preds[group_id] = float(np.mean(p) if agg_fn == \"mean\" else np.max(p))\n    return preds",
+    "usage_example": "cache_paths = build_cache(records, cache_dir, preprocess_fn, n_workers=8); preds = predict_from_cache(groups, cache_dir, np.load, model, normalize_fn)",
+    "integration_notes": "Place Stage A (preprocessing cache) immediately after raw data discovery/manifest creation and before loading the model for inference. Place Stage B after the cache is complete; it should only perform lightweight loading, model-specific normalization, prediction, and optional aggregation/thresholding. This pattern is especially effective for ensembles: reuse the same cache across multiple models.",
+    "strategy_description": "Split inference into two stages: (1) a parallel, deterministic preprocessing stage that converts raw inputs into model-ready tensors and caches them (on disk or in memory), and (2) a lightweight, mostly sequential prediction stage that loads cached artifacts and runs the model. This works because preprocessing is often CPU-bound and expensive (decode, normalize, crop/resize), while model inference is typically GPU/TPU-bound; decoupling lets you fully utilize CPU cores, avoid recomputing transforms, and keep the prediction loop simple and stable. Determinism ensures cached artifacts exactly match what the model expects, improving reproducibility and reducing subtle train/infer skew.",
+    "pseudocode": "1. Define deterministic preprocessing function preprocess(x):\n   a. Decode raw file/bytes to image tensor\n   b. Apply required intensity transforms (e.g., windowing/normalization)\n   c. Fix orientation/standardize layout if needed\n   d. Optional: content-aware crop, then pad to target aspect ratio\n   e. Resize to model input size\n   f. Save cached artifact (e.g., JPEG/PNG/NPY) keyed by sample_id\n\n2. Stage A — build preprocessing cache in parallel:\n   a. Create list of sample records: (sample_id, raw_path)\n   b. Parallel map preprocess over records using multi-processing\n   c. Ensure each output is written atomically (temp file -> rename)\n\n3. Stage B — prediction pass:\n   a. Load trained model once; enable inference optimizations if available\n   b. For each grouping unit (optional; e.g., multiple views per entity):\n      i. For each sample in group:\n         - Load cached artifact\n         - Convert to model input dtype/shape\n         - Apply model-specific input normalization\n         - Predict\n      ii. Aggregate predictions across group (mean/max/attention-weighted)\n      iii. Convert to final output format (probability or thresholded label)\n\n4. Cleanup:\n   a. Optionally delete cache to save space, or keep for repeated runs\n   b. Periodically trigger garbage collection if memory fragments",
+    "key_parameters": {
+      "cache_backend": "Where to store preprocessed outputs: 'disk' (most common), 'ram' (fast but limited), or 'distributed' (object store). Use disk for large datasets; RAM only for small/medium.",
+      "cache_format": "Serialization format for cached artifacts: JPEG/PNG (space-efficient), NPY/NPZ (fast, exact), TFRecord/LMDB (scalable). If preprocessing must be lossless, prefer NPY/NPZ.",
+      "num_workers": "Parallelism for preprocessing (CPU-bound). Recommended: min(available_cores, I/O_limit). Start with 4–16 locally; on servers use cores-2.",
+      "thread_limits": "Limit intra-op threads for libraries (e.g., OpenCV/TensorFlow) inside workers to avoid oversubscription. Typical: 1 thread per worker.",
+      "target_size": "Model input resolution (H, W). Must match training. Larger improves detail but increases cache size and latency.",
+      "aspect_ratio_policy": "How to preserve geometry: 'pad_to_ratio', 'center_crop', 'stretch'. For medical/industrial imaging, prefer pad_to_ratio to avoid distortion.",
+      "crop_policy": "Cropping strategy: 'none', 'content_aware' (projection-based), 'bbox/segmentation'. Content-aware reduces background and speeds inference but must be stable.",
+      "intensity_normalization": "Per-image min-max, fixed windowing, z-score, or model-specific preprocessing. Must match training; choose deterministic rules.",
+      "aggregation_fn": "How to combine multiple predictions per entity: mean (stable), max (sensitive), weighted mean (if quality scores exist).",
+      "decision_threshold": "If producing binary labels, threshold in [0.3, 0.7] typical; tune on validation. For probabilistic submissions, omit thresholding.",
+      "delete_cache_after": "Whether to remove cached files after prediction. Keep cache when iterating on models; delete when disk constrained."
+    },
+    "when_to_use": "Use when inference includes expensive CPU preprocessing (decode, windowing, crop/pad/resize) and you can benefit from parallelism; when the same raw items are used across repeated inference runs (ensembles, TTA variants, multiple models); when you need deterministic, reproducible preprocessing; and when the prediction stage is simplified by operating on already standardized tensors.",
+    "when_not_to_use": "Avoid when preprocessing is trivial or already happens efficiently inside a streaming pipeline; when disk I/O is the bottleneck (slow network storage) and caching would thrash; when the dataset is too small to amortize cache overhead; or when augmentations are stochastic at inference (heavy TTA) such that caching would not be reused.",
+    "example_impact": "Not quantified numerically in the source notebook; it reports faster inference due to parallel preprocessing with a simpler prediction loop."
+  },
+  "source": {
+    "notebook_id": "33841895",
+    "notebook_title": "RSNA ConvNextV2 Inference Tensorflow",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/markwijkhuizen_rsna-convnextv2-inference-tensorflow/rsna-convnextv2-inference-tensorflow.ipynb",
+    "competition": "RSNA Screening Mammography Breast Cancer Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:58:33.058665",
+  "version": "3.0"
+}

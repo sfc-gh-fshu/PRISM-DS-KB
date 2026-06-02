@@ -1,0 +1,118 @@
+{
+  "id": "fa5153bd3af8ad7d",
+  "meta_tags": [
+    "retrieval_context",
+    "multiple_choice_framing",
+    "prompt_format"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Long_Text",
+    "solution_family": "Text_Features",
+    "path": "NLP/Question_Answering/Long_Text/Text_Features"
+  },
+  "preview_card": {
+    "method_name": "Context-augmented multiple-choice input construction",
+    "problem_type": "Multiple-choice question answering where the model needs external knowledge and inputs may exceed context length",
+    "applicability": "Works well when you can retrieve or supply a relevant passage per question (RAG-style), and the target can be framed as choosing among fixed options; especially useful when training data is limited but unlabeled text/retrieval is available",
+    "risk_warning": "Retrieval noise can dominate training (teaches the model wrong evidence); poor truncation strategy can cut away the evidence; concatenation format must be consistent between training and inference",
+    "expected_improvement": "5-20% relative improvement on ranking-style QA metrics (e.g., MAP@K) vs. no-context baselines when retrieval is reasonably accurate",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "transformer_encoder_multiple_choice",
+        "deberta",
+        "roberta",
+        "bert"
+      ],
+      "incompatible_models": [
+        "most_tree_based_models",
+        "linear_bag_of_words_only"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Build per-choice paired sequences: shared context as the first segment and (question + option) as the second segment; label is the correct option index. Use a truncation policy that preferentially retains the question+option while trimming context if needed."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map@3"
+      ],
+      "secondary_metrics": [
+        "accuracy"
+      ],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Longer inputs increase compute/memory and can reduce throughput at inference.",
+      "expected_improvement": "0.03-0.10 absolute MAP@3 when context is relevant and formatting is stable"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing",
+      "model_definition",
+      "training_loop",
+      "inference"
+    ],
+    "quick_tags": [
+      "retrieval_augmented",
+      "format_sensitive",
+      "high_impact"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "transformers",
+      "datasets",
+      "torch",
+      "numpy"
+    ],
+    "code_snippet": "from dataclasses import dataclass\nfrom typing import Optional, Union\nimport numpy as np, torch\nfrom transformers import AutoTokenizer, AutoModelForMultipleChoice\nfrom transformers.tokenization_utils_base import PreTrainedTokenizerBase, PaddingStrategy\n\n@dataclass\nclass MCDataCollator:\n    tokenizer: PreTrainedTokenizerBase\n    padding: Union[bool, str, PaddingStrategy] = True\n    max_length: Optional[int] = None\n    def __call__(self, features):\n        labels = [f.pop('label') for f in features]\n        bsz, n = len(features), len(features[0]['input_ids'])\n        flat = [{k: v[i] for k, v in f.items()} for f in features for i in range(n)]\n        batch = self.tokenizer.pad(flat, padding=self.padding, max_length=self.max_length, return_tensors='pt')\n        batch = {k: v.view(bsz, n, -1) for k, v in batch.items()}\n        batch['labels'] = torch.tensor(labels)\n        return batch\n\ndef encode_mc(example, tokenizer, max_len):\n    ctx = [example['context']] * len(example['options'])\n    qopt = [example['question'] + \"\\n\" + opt for opt in example['options']]\n    out = tokenizer(ctx, qopt, truncation=True, max_length=max_len)\n    out['label'] = int(example['label'])\n    return out\n\ntokenizer = AutoTokenizer.from_pretrained('encoder-model-name')\nmodel = AutoModelForMultipleChoice.from_pretrained('encoder-model-name')\n",
+    "usage_example": "tokenized_ds = raw_ds.map(lambda ex: encode_mc(ex, tokenizer, max_len=256))",
+    "integration_notes": "Fits in feature_engineering/data_preprocessing (build context+question+option strings, tokenize per option), then model_definition (multiple-choice head), then training_loop (cross-entropy over choices with ranking metric), then inference (rank logits to produce top-k predictions). If using retrieval, run retrieval before concatenation; if using PEFT/freezing, apply after loading the base model and before training.",
+    "strategy_description": "Reformulate a multiple-choice question answering (MCQA) task as a supervised multiple-choice classification problem by constructing one input sequence per answer option. Each option’s sequence concatenates retrieved context (open-book evidence), the question, and the candidate answer; a multiple-choice model then scores all options jointly and is trained to rank the correct option highest. This works because transformer encoders can learn option-specific entailment/compatibility signals when the same (context, question) is paired against competing answers within the same training example.",
+    "pseudocode": "1. Collect training examples as tuples: (context_text, question_text, options_list, correct_option_index)\n2. Initialize tokenizer and a multiple-choice model (num_choices = len(options_list))\n3. Define encode_example(example):\n   a. For each option in options_list:\n      i. Build paired text: first = context_text; second = question_text + separator + option_text\n   b. Tokenize all (first, second) pairs with truncation that preserves question+option if possible\n   c. Return tokenized fields shaped as [num_choices, seq_len] plus label = correct_option_index\n4. Map encode_example over train/valid datasets\n5. Use a multiple-choice data collator:\n   a. Flatten choices across batch\n   b. Pad\n   c. Reshape back to [batch_size, num_choices, seq_len]\n6. Train with cross-entropy over choice logits\n   a. Optionally freeze embeddings / early layers or apply parameter-efficient fine-tuning\n   b. Evaluate with a ranking-aware metric (e.g., MAP@k) computed from logits\n7. Inference:\n   a. Tokenize each test example into num_choices sequences as in training\n   b. Get logits per choice\n   c. Rank choices by descending logit; output top-k if needed",
+    "key_parameters": {
+      "max_length": "Total token budget for (context, question, option). Typical 128–512; increase if contexts are long, but watch memory/latency.",
+      "truncation_strategy": "Which part to truncate when over length (e.g., truncate context first to preserve question+option). Common: truncate longest or context-only.",
+      "num_choices": "Number of answer options per question. Must be constant per batch for standard multiple-choice heads; otherwise pad/mask choices.",
+      "separator_format": "How you delimit context/question/option (special tokens or plain text markers). Keep consistent; ensure tokenizer/model supports special tokens if used.",
+      "base_model": "Encoder model suited for classification (e.g., DeBERTa, RoBERTa, BERT). Larger models often yield better ranking but cost more.",
+      "learning_rate": "Fine-tuning LR typically 1e-5 to 5e-5; lower for large models or small datasets.",
+      "batch_size_effective": "Use gradient accumulation to reach an effective batch size of ~8–64 if GPU memory is limited.",
+      "fp16_bf16": "Mixed precision to reduce memory and speed training; use fp16/bf16 when supported.",
+      "freeze_embeddings": "Boolean to freeze token embeddings to reduce trainable parameters; can help stability/speed but may reduce peak accuracy.",
+      "freeze_encoder_layers": "Freeze first N transformer layers (e.g., 0–90% of layers). Speeds training; too much freezing can hurt domain adaptation.",
+      "peft_lora": "Optional LoRA/PEFT to train a small number of parameters (r ~ 4–16, alpha ~ 8–32, dropout ~ 0–0.1). Useful when compute is tight.",
+      "metric_k": "For ranking metrics like MAP@k, choose k (often 3 in MCQA leaderboards)."
+    },
+    "when_to_use": "Use when you have multiple-choice questions and (a) retrieved or provided evidence/context that can be appended (open-book), and/or (b) you want a single discriminative model that directly compares options rather than generating free-form answers. Works well with moderate-to-large labeled data, fixed small number of options (e.g., 4–6), and when correct answers can be inferred by matching/entailment from the context.",
+    "when_not_to_use": "Avoid when answer options are extremely numerous or variable-length sets that are large per example (computationally expensive), when retrieval context is very noisy/irrelevant (can distract the model), or when the task requires multi-hop reasoning across very long documents that exceed feasible max_length without a stronger long-context approach (chunking, reranking, or long-context models). Also less suitable if you only have generative supervision (no correct option labels).",
+    "example_impact": "Reported validation performance in the source notebook: CV MAP@3 ≈ 0.915+ (and corresponding single-model public leaderboard MAP@3 ≈ 0.830+)."
+  },
+  "source": {
+    "notebook_id": "42685549",
+    "notebook_title": "How To Train Open Book Model",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/cdeotte_how-to-train-open-book-model-part-1/how-to-train-open-book-model-part-1.ipynb",
+    "competition": "Kaggle - LLM Science Exam",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Long_Text",
+    "Low_Resource"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:57:07.379334",
+  "version": "3.0"
+}

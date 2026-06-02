@@ -1,0 +1,107 @@
+{
+  "id": "1fbbec8db2d84b61",
+  "meta_tags": [
+    "kfold_ensemble",
+    "tta",
+    "probability_averaging"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Ensemble",
+    "solution_family": "Ensemble_Tricks",
+    "path": "CV/Image_Classification/Ensemble/Ensemble_Tricks"
+  },
+  "preview_card": {
+    "method_name": "K-fold ensemble + TTA probability averaging",
+    "problem_type": "High variance and sensitivity to nuisance transformations in image classification",
+    "applicability": "Works well for CNN/ViT models on vision tasks where label is invariant to flips/crops/scale changes and where single-model variance is noticeable",
+    "risk_warning": "Compute cost scales with (#folds × #TTA). Some augmentations can harm if they break label invariances. Aggregation bugs (misaligned indices, incorrect normalization) can silently ruin performance—unit test shapes and indexing.",
+    "expected_improvement": "0.5-3% AUC/accuracy improvement from fold averaging; +0.2-1.5% from modest TTA",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Train multiple models across CV folds, predict with each, optionally apply several label-preserving test augmentations, average probabilities across TTA and across folds."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "accuracy"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency",
+        "compute_cost"
+      ],
+      "trade_off_description": "Higher inference time; may be unsuitable for strict latency constraints.",
+      "expected_improvement": "0.5-4% uplift depending on baseline variance and invariances"
+    },
+    "code_stages": [
+      "validation",
+      "inference",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "robustness",
+      "variance_reduction",
+      "compute_heavy"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "torchvision",
+      "scikit-learn"
+    ],
+    "code_snippet": "def kfold_tta_ensemble(train_dataset, test_dataset, build_model_fn, splitter, tta_transform_fn, \n                       train_one_fold_fn, predict_proba_fn, K=5, T=4):\n    oof = np.zeros((len(train_dataset),), dtype=float)\n    test_sum = np.zeros((len(test_dataset),), dtype=float)\n\n    for fold_id, (tr_idx, va_idx) in enumerate(splitter.split(np.zeros(len(train_dataset)))):\n        model = build_model_fn()\n        model = train_one_fold_fn(model, train_dataset, tr_idx, va_idx)  # returns best-checkpoint model\n\n        oof[va_idx] = predict_proba_fn(model, train_dataset, va_idx)      # no TTA by default\n\n        fold_test = np.zeros((len(test_dataset),), dtype=float)\n        for _ in range(T):\n            tta_transform_fn(test_dataset)  # updates stochastic transforms or RNG state\n            fold_test += predict_proba_fn(model, test_dataset, None)\n        test_sum += fold_test / T\n\n    test_pred = test_sum / K\n    return oof, test_pred",
+    "usage_example": "oof_pred, test_pred = kfold_tta_ensemble(train_ds, test_ds, build_model_fn, splitter, tta_fn, train_fold_fn, predict_fn, K=5, T=3)",
+    "integration_notes": "Validation: train separate models per fold, select best checkpoint per fold using a validation metric, and store OOF predictions to estimate generalization. Inference: for each fold model, run TTA over the full test set, average TTA predictions per fold, then average across folds to get the final ensemble output. This sits after model training and before final prediction export; requires consistent preprocessing/normalization between train/val/test and careful, leakage-safe fold splitting.",
+    "strategy_description": "Train multiple models on different K-fold splits and ensemble them at inference by averaging their predicted probabilities. Additionally, apply test-time augmentation (TTA) by running inference on multiple stochastically augmented versions of each test image and averaging those predictions per model, then averaging across folds. This reduces variance (via K-fold ensembling) and increases robustness to nuisance transformations and viewpoint/scale changes (via TTA), typically improving calibration and ranking metrics like AUC.",
+    "pseudocode": "1. Choose K folds and a fold-splitting strategy appropriate for leakage control (e.g., GroupKFold if multiple samples per entity).\n2. Initialize oof_predictions[N] and test_predictions[M] to zeros.\n3. For each fold k in {1..K}:\n   a. Split indices into train_idx and val_idx.\n   b. Train a model on (X_train[train_idx], y_train[train_idx]) using a train-time augmentation pipeline.\n   c. Select the best checkpoint using validation metric (e.g., ROC-AUC) on val_idx (no TTA for validation by default).\n   d. Compute OOF predictions for val_idx with the best checkpoint and store them into oof_predictions[val_idx].\n   e. TTA inference on test set:\n      i. Initialize fold_test_sum[M] = 0.\n      ii. Repeat t = 1..T (TTA rounds):\n          - Apply stochastic test-time transforms (same distribution each round).\n          - Predict probabilities for all test samples.\n          - Accumulate: fold_test_sum += probs_t.\n      iii. fold_test_avg = fold_test_sum / T.\n   f. Accumulate across folds: test_predictions += fold_test_avg.\n4. Finalize ensemble: test_predictions = test_predictions / K.\n5. Evaluate OOF metric on oof_predictions vs y_train to validate ensemble quality.\n6. Use test_predictions as final submission/inference outputs (optionally apply probability calibration if needed).",
+    "key_parameters": {
+      "n_splits (K)": "Number of folds/models in the ensemble. Typical: 3-10. More folds reduces variance but increases training/inference cost.",
+      "fold_splitter": "Choice of KFold/StratifiedKFold/GroupKFold. Use StratifiedKFold for class imbalance; GroupKFold when multiple samples share an entity to prevent leakage.",
+      "tta_rounds (T)": "How many augmented inference passes per model. Typical: 2-8. Diminishing returns after ~4; cost scales linearly with T.",
+      "tta_transforms": "Stochastic transforms used during inference (e.g., flips, resized crops, mild color jitter). Must preserve label semantics; keep milder than training transforms.",
+      "aggregation_method": "How to combine predictions: usually mean of probabilities (after sigmoid/softmax). Mean is stable; median can be more robust to outlier models.",
+      "prediction_space": "Aggregate in probability space for classification (recommended). Aggregating logits can be OK if all models are similarly calibrated, but probabilities are safer.",
+      "checkpoint_selection_metric": "Metric for picking best fold checkpoint (e.g., ROC-AUC, logloss). Should match leaderboard/objective when possible.",
+      "batch_size_inference": "Controls throughput and memory use. Increase for speed until GPU memory limit; ensure deterministic aggregation across batches."
+    },
+    "when_to_use": "Effective for image classification problems where (1) training data is moderate/small relative to model capacity (variance is high), (2) there is class imbalance and ranking metrics matter (AUC/AP), (3) test distribution differs slightly from train, and (4) you can afford multiple forward passes at inference. Particularly useful when folds can capture different local optima and TTA transformations reflect plausible test-time variability (orientation, scale, lighting).",
+    "when_not_to_use": "Avoid or reduce when (1) inference budget/latency is strict (real-time constraints), (2) the label is not invariant to candidate TTA transforms (e.g., left/right matters), (3) heavy TTA introduces distribution shift (e.g., aggressive crops that remove the object), (4) your fold splitting is leaky or inconsistent, which can inflate OOF and produce overconfident ensembles, or (5) models are already very stable and data is very large—gains may be minimal compared to cost.",
+    "example_impact": "Notebook reports cross-validation/leaderboard AUC around ~0.90–0.925 across versions (e.g., ~0.919 to ~0.923); the described setup uses 5-fold averaging plus TTA (3 rounds)."
+  },
+  "source": {
+    "notebook_id": "9826042",
+    "notebook_title": "Melanoma. Pytorch starter. EfficientNet",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/nroman_melanoma-pytorch-starter-efficientnet/melanoma-pytorch-starter-efficientnet.ipynb",
+    "competition": "SIIM-ISIC Melanoma Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:57:58.623160",
+  "version": "3.0"
+}

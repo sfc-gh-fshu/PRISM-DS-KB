@@ -1,0 +1,104 @@
+{
+  "id": "5b710fbddba1e478",
+  "meta_tags": [
+    "no_leakage",
+    "oov_handling",
+    "consistent_transforms"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Missing_Values",
+    "solution_family": "Imputation",
+    "path": "Tabular/Classification/Missing_Values/Imputation"
+  },
+  "preview_card": {
+    "method_name": "Leakage-safe preprocessing: fit transforms on train, apply to val/test; OOV and missing strategies",
+    "problem_type": "Real-world inference where missing values and unseen categorical levels appear, and preprocessing leakage can inflate validation",
+    "applicability": "Any pipeline with categorical encoding and scaling/normalization where deployment/test distributions can contain unseen categories or differing missingness patterns.",
+    "risk_warning": "Mean imputation can bias distributions if missingness is informative; using a single OOV bucket can hide drift; consider adding missing indicators or more robust imputers when missingness is heavy.",
+    "expected_improvement": "Often prevents 1-10% validation-to-test drop due to leakage/encoding mismatch; improves stability more than raw metric on a single split.",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Fit category-to-index maps and scalers using only training rows; reserve an explicit OOV index for unseen categories; impute missing numerics with a consistent strategy and apply the same parameters at inference."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "More conservative preprocessing may slightly reduce in-sample/validation metrics but improves real-world/test robustness.",
+      "expected_improvement": "Primarily reduces generalization gap; can improve leaderboard metrics by 0.5-3% when leakage/mismatch was present"
+    },
+    "code_stages": [
+      "data_cleaning",
+      "data_preprocessing",
+      "validation",
+      "inference"
+    ],
+    "quick_tags": [
+      "robust",
+      "leakage_safe",
+      "deployment_ready"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.impute import SimpleImputer\nfrom sklearn.preprocessing import StandardScaler\n\nclass TrainOnlyPreprocessor:\n    def __init__(self, num_cols, cat_cols, scale_numeric=True):\n        self.num_cols, self.cat_cols = num_cols, cat_cols\n        self.num_imp = SimpleImputer(strategy='median')\n        self.cat_imp = SimpleImputer(strategy='constant', fill_value='__MISSING__')\n        self.scaler = StandardScaler() if scale_numeric else None\n        self.maps = {}\n\n    def fit(self, X_train):\n        Xn = self.num_imp.fit_transform(X_train[self.num_cols])\n        if self.scaler: self.scaler.fit(Xn)\n        Xc = self.cat_imp.fit_transform(X_train[self.cat_cols])\n        for j, c in enumerate(self.cat_cols):\n            vals = pd.Series(Xc[:, j]).astype(str).unique()\n            self.maps[c] = {v: i for i, v in enumerate(vals)}  # OOV is len(map)\n        return self\n\n    def transform(self, X):\n        X = X.copy()\n        Xn = self.num_imp.transform(X[self.num_cols])\n        if self.scaler: Xn = self.scaler.transform(Xn)\n        Xc = self.cat_imp.transform(X[self.cat_cols]).astype(str)\n        out = {\"num\": Xn}\n        for j, c in enumerate(self.cat_cols):\n            m, oov = self.maps[c], len(self.maps[c])\n            out[c] = np.array([m.get(v, oov) for v in Xc[:, j]], dtype=np.int64)\n        return out",
+    "usage_example": "pre = TrainOnlyPreprocessor(num_cols, cat_cols).fit(X_train); X_train_t = pre.transform(X_train); X_valid_t = pre.transform(X_valid)",
+    "integration_notes": "Place after basic data cleaning (type casting, removing invalid rows, replacing inf with NaN) and before model training. In cross-validation, fit the preprocessor inside each fold using only that fold’s training partition, then transform the fold’s validation partition. At inference time, load the fitted preprocessor artifacts and apply transform without refitting.",
+    "strategy_description": "Fit all preprocessing artifacts strictly on the training split (or per CV fold) and reuse them unchanged for validation/inference to prevent data leakage. Handle missing values with type-aware imputers (e.g., mean/median for numeric, constant token for categorical) and encode categoricals with an explicit out-of-vocabulary (OOV) bucket so unseen categories at inference do not crash the pipeline or produce inconsistent feature spaces. This yields stable, leakage-safe transformations and robust online/incremental inference behavior.",
+    "pseudocode": "1. Split data into train/valid (or create CV folds) without looking at test.\n2. Identify feature types:\n   a. numeric_cols = numeric features\n   b. categorical_cols = categorical/string features\n3. For each fold (or once for a single split):\n   a. Fit numeric imputer on X_train[numeric_cols] (mean/median).\n   b. Fit scaler on imputed X_train[numeric_cols] (optional but common for neural nets/linear models).\n   c. For each categorical column:\n      i. Build category_to_id mapping from X_train unique values.\n      ii. Reserve one extra id as OOV_ID = len(mapping) for unseen categories.\n      iii. Fit categorical imputer to fill missing with a constant token (e.g., '__MISSING__').\n   d. Transform X_train:\n      i. Impute numeric -> scale numeric.\n      ii. Impute categorical -> map to ids; if value not in mapping, use OOV_ID.\n   e. Transform X_valid using ONLY artifacts from (a)-(c) (no refitting).\n4. Train model on transformed X_train.\n5. Validation: evaluate using transformed X_valid.\n6. Inference:\n   a. Apply the same imputers/scaler/mappings to incoming X_new.\n   b. Unseen categories -> OOV_ID; missing -> '__MISSING__'/numeric statistic.\n   c. Predict with the trained model.",
+    "key_parameters": {
+      "numeric_imputation_strategy": "Statistic used to fill missing numeric values. Common: 'mean' (fast, ok for roughly symmetric), 'median' (more robust to outliers).",
+      "categorical_missing_token": "Placeholder string for missing categoricals (e.g., '__MISSING__'). Must be applied before mapping; keep constant across training and inference.",
+      "use_oov_bucket": "Whether to reserve an extra category id for unseen values at inference. Recommended: true for any deployment/online inference.",
+      "oov_policy": "How to handle unseen categories: 'single_bucket' (default, robust) vs 'hashing' (for extremely high cardinality).",
+      "scaler_type": "Optional numeric scaling: 'standard' (zero mean/unit var) for NN/linear; 'none' for tree models.",
+      "fit_scope": "Where artifacts are fitted: 'train_split' (simple holdout) or 'per_fold' (K-fold CV) to avoid leakage in CV.",
+      "handle_infinite": "Replace +/-inf with NaN before imputation. Recommended: true if features can contain infinities."
+    },
+    "when_to_use": "Tabular classification/regression with missing values and categorical features, especially when (a) you do validation/CV and want leakage-safe evaluation, (b) you expect unseen categories at inference (production/streaming/rolling time splits), or (c) you use embeddings/ID encodings where unseen values would otherwise break the model.",
+    "when_not_to_use": "Avoid simple label-ID encoding for categoricals if you feed them into models that treat integers as ordered magnitudes (e.g., linear regression without one-hot/embeddings), unless you explicitly use embeddings or one-hot. Also, if your inference will never see unseen categories and categories are low-cardinality, simpler one-hot with fixed vocabulary may be sufficient (still fit on train only).",
+    "example_impact": "Not reported in the source notebook (no before/after metric comparison for this preprocessing change)."
+  },
+  "source": {
+    "notebook_id": "1734464",
+    "notebook_title": "👨‍🔬 Bird Eye 👀 view of Two Sigma + NN Approach",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/ashishpatel26_bird-eye-view-of-two-sigma-nn-approach/bird-eye-view-of-two-sigma-nn-approach.ipynb",
+    "competition": "Two Sigma: Using News to Predict Stock Movements",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Missing_Values",
+    "Cross_Validation",
+    "High_Cardinality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:03:25.649567",
+  "version": "3.0"
+}

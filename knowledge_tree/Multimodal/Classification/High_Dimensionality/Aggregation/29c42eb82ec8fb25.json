@@ -1,0 +1,112 @@
+{
+  "id": "29c42eb82ec8fb25",
+  "meta_tags": [
+    "entity_aggregation",
+    "representation_learning",
+    "time_series_features"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Classification",
+    "challenge": "High_Dimensionality",
+    "solution_family": "Aggregation",
+    "path": "Multimodal/Classification/High_Dimensionality/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Time-series-to-tabular aggregation + optional autoencoder compression",
+    "problem_type": "Time series available per entity but the main model is tabular/GBDT; raw sequences are too long/high-dimensional to model directly",
+    "applicability": "Works when each entity has a variable-length or long sequence and you can compute stable summary statistics (mean/std/quantiles/min/max) or learned low-dimensional embeddings; strong for competitions where tabular boosting is a reliable baseline",
+    "risk_warning": "Unsupervised embeddings can be noisy and may require careful scaling and early stopping; computing many stats may introduce leakage if windows include target-time information—ensure aggregation uses only allowed time ranges.",
+    "expected_improvement": "2-10% relative improvement vs. tabular-only baseline when time series adds signal",
+    "conditions": {
+      "max_samples": 500000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost",
+        "catboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Convert sequences into entity-level features via statistical descriptors; if stats are very high-dimensional, reduce via PCA/autoencoder and merge embeddings back to the main table."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "Feature computation and embedding training can multiply runtime and add another component to validate.",
+      "expected_improvement": "Often increases overall discrimination; biggest gains when time series captures behavior not present in static fields"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing",
+      "model_definition"
+    ],
+    "quick_tags": [
+      "multimodal",
+      "scalable",
+      "gbdt_friendly"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "pyarrow (for parquet)",
+      "torch (if using a PyTorch autoencoder) OR tensorflow/keras (if using Keras)",
+      "tqdm (optional for progress)",
+      "joblib/concurrent.futures (optional for parallel feature extraction)"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.preprocessing import StandardScaler\nfrom sklearn.decomposition import PCA\n\ndef aggregate_ts(ts_df, id_col, value_cols):\n    # ts_df: long format with repeated rows per entity\n    grp = ts_df.groupby(id_col)[value_cols]\n    feats = pd.concat([\n        grp.mean().add_suffix('_mean'),\n        grp.std().add_suffix('_std'),\n        grp.min().add_suffix('_min'),\n        grp.max().add_suffix('_max'),\n        grp.median().add_suffix('_med'),\n        grp.quantile(0.05).add_suffix('_q05'),\n        grp.quantile(0.95).add_suffix('_q95')\n    ], axis=1).reset_index()\n    return feats\n\ndef add_ts_features(tabular_df, ts_df, id_col, value_cols, embed_dim=64):\n    agg = aggregate_ts(ts_df, id_col, value_cols)\n    X = agg.drop(columns=[id_col]).to_numpy()\n    scaler = StandardScaler()\n    Xs = scaler.fit_transform(X)\n    emb = PCA(n_components=min(embed_dim, Xs.shape[1]), random_state=0).fit_transform(Xs)\n    emb_df = pd.DataFrame(emb, columns=[f'ts_emb_{i}' for i in range(emb.shape[1])])\n    out = tabular_df.merge(pd.concat([agg[[id_col]], emb_df], axis=1), on=id_col, how='left')\n    return out\n",
+    "usage_example": "X_train_enriched = add_ts_features(X_train_tabular, ts_train_long, id_col='entity_id', value_cols=ts_feature_cols, embed_dim=64)",
+    "integration_notes": "Place this in feature_engineering/data_preprocessing before model_definition. Compute time-series aggregates (and any embedding) using only training data (or fold-train data inside CV) to prevent leakage, then merge into the entity-level table, impute missing values, and train your tabular model/ensemble as usual.",
+    "strategy_description": "Convert variable-length per-entity time series (e.g., sensor streams) into fixed-length vectors by computing summary statistics per channel, optionally compress those high-dimensional summaries using an unsupervised embedding (e.g., autoencoder/PCA), and then join the resulting per-entity features to the main tabular dataset. This works because many tabular models require fixed-size inputs; aggregation captures global distributional properties while embedding reduces noise and collinearity, improving learnability and runtime. The combined feature set enables standard tabular learners (GBDTs, linear models, neural tabular models) to leverage both static metadata and information distilled from sequences.",
+    "pseudocode": "1. Inputs:\n   - tabular_df: one row per entity_id with static features and target y (train only)\n   - ts_store: time-series data keyed by entity_id; each contains T x C values\n2. Define aggregation functions agg_fns = {mean, std, min, max, median, quantiles, skew, kurtosis, count, missing_rate}.\n3. For each entity_id in train and test:\n   a. Load time series ts (T x C).\n   b. (Optional) Clean: drop index columns, remove obvious non-signal fields, handle non-wear/invalid flags.\n   c. Compute per-channel aggregated stats using agg_fns.\n   d. Flatten to a 1D vector; store as ts_agg_features[entity_id].\n4. Stack all entities into matrices:\n   - A_train: (n_train x d_agg), A_test: (n_test x d_agg)\n5. (Optional) Unsupervised compression:\n   a. Fit scaler on A_train; transform A_train and A_test.\n   b. Fit an unsupervised model (autoencoder/PCA) on scaled A_train (or train+test if allowed by your protocol).\n   c. Transform A_train, A_test to low-d embeddings E_train, E_test.\n   d. Choose whether to keep only embeddings or concat [A, E].\n6. Join features back:\n   - tabular_train = tabular_train JOIN ts_features_train on entity_id\n   - tabular_test  = tabular_test  JOIN ts_features_test  on entity_id\n7. Handle missingness in the merged table (e.g., median/KNN imputation).\n8. Train a tabular model on the merged features using CV; evaluate.\n9. Predict on test; (Optional) if target is ordinal, post-process regression outputs with optimized thresholds.",
+    "key_parameters": {
+      "agg_fns": "Which statistics to compute per channel. Start with {mean, std, min, max, median, q05, q95, count}. Add skew/kurtosis if sample size per entity is large enough. More stats increases dimensionality and risk of overfitting.",
+      "channels_to_use": "Subset of time-series columns used for aggregation. Exclude identifiers, timestamps, and leakage-like flags unless intentionally modeled (e.g., missing_rate, non-wear proportion).",
+      "windowing": "Whether to aggregate over the whole series or by segments (e.g., day/night, fixed windows) and then aggregate again. Whole-series is simplest; windowing helps when temporal regimes matter.",
+      "scaling_method": "StandardScaler is typical before PCA/autoencoders; RobustScaler can help with heavy-tailed sensor features.",
+      "embedding_type": "PCA (fast/linear), autoencoder (nonlinear), UMAP (often nonparametric). Choose PCA for stability; autoencoder for complex distributions.",
+      "encoding_dim": "Embedding size (e.g., 16–256). Smaller reduces noise; larger preserves detail. Tune with CV; common default 32–128.",
+      "autoencoder_architecture": "Depth/width, activation, bottleneck size, and regularization (dropout, weight decay). Keep modest to avoid memorizing; use early stopping.",
+      "training_epochs_batch_size": "For autoencoder: epochs ~20–200 with early stopping; batch size 128–2048 depending on data size and hardware.",
+      "join_type": "Left join tabular to time-series features to keep all tabular rows; ensure consistent entity_id keys.",
+      "imputation_strategy": "Median/most_frequent is robust; KNN can help when features are correlated but is slower. Fit imputer on train only within CV to avoid leakage."
+    },
+    "when_to_use": "Use when you have (1) multiple rows of time-series per entity but predictions are per entity, (2) a strong tabular baseline you want to enrich with sequence information, and (3) models that require fixed-length inputs (GBDTs, linear models, MLPs). It is especially effective when sequences are long/irregular and you mainly need global activity/intensity patterns rather than precise temporal alignment.",
+    "when_not_to_use": "Avoid when the label depends on fine-grained temporal order or localized events (where RNN/TCN/Transformer with windowing likely outperforms), when per-entity time series are extremely short/noisy (stats become unstable), or when aggregation collapses critical information (e.g., phase shifts). Also be careful if your evaluation protocol forbids fitting the unsupervised embedder using test distribution; in that case fit on train only within each CV fold.",
+    "example_impact": "Leaderboard score reported as LB ≈ 0.492 after applying time-series aggregation plus an autoencoder embedding joined to tabular models (with seed fixes for reproducibility)."
+  },
+  "source": {
+    "notebook_id": "70057072",
+    "notebook_title": "CMI | Reproducible results |FixSeed,LGB-CPU|LB.492",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/hideyukizushi_cmi-reproducible-results-fixseed-lgb-cpu-lb-492/cmi-reproducible-results-fixseed-lgb-cpu-lb-492.ipynb",
+    "competition": "Child Mind Institute — Problematic Internet Use",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "High_Dimensionality",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:17:04.606786",
+  "version": "3.0"
+}

@@ -1,0 +1,109 @@
+{
+  "id": "d8e6f1ddf470863c",
+  "meta_tags": [
+    "groupkfold",
+    "oof",
+    "leakage"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Classification",
+    "challenge": "Cross_Validation",
+    "solution_family": "Group_KFold",
+    "path": "Multimodal/Classification/Cross_Validation/Group_KFold"
+  },
+  "preview_card": {
+    "method_name": "Group-based folds + OOF stacking features",
+    "problem_type": "Leakage risk when multiple rows/instances belong to the same entity (patient/user/session/product) and appear in both train and validation",
+    "applicability": "Use whenever samples are not i.i.d. and there is an entity identifier; essential if you compute per-row features/predictions that will be reused downstream (stacking, meta-models)",
+    "risk_warning": "If groups are very imbalanced in size, folds can be unstable; consider stratified-by-group variants or balancing heuristics; OOF pipelines are easy to implement incorrectly—track fold lineage carefully",
+    "expected_improvement": "Prevents catastrophic overestimation; typically yields more reliable validation and better LB transfer (often >5-20% reduction in validation-LB gap)",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost",
+        "catboost",
+        "pytorch",
+        "tensorflow",
+        "sklearn"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Split by entity so no entity appears in both train/valid; generate OOF predictions for any upstream model used as features in a downstream model."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "logloss"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "variance"
+      ],
+      "trade_off_description": "More variance if there are few groups; may require more folds or repeated CV.",
+      "expected_improvement": "Improves leaderboard generalization by reducing leakage; may lower CV score but increases trustworthiness"
+    },
+    "code_stages": [
+      "validation",
+      "feature_engineering",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "anti-leakage",
+      "robust-validation",
+      "stacking-safe"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.model_selection import GroupKFold\nfrom sklearn.base import clone\n\ndef make_group_oof_features(X, y, groups, base_model, n_splits=5, proba=True):\n    gkf = GroupKFold(n_splits=n_splits)\n    oof = np.full((len(X),), np.nan, dtype=float)\n    models = []\n    for tr, va in gkf.split(X, y, groups=groups):\n        m = clone(base_model)\n        m.fit(X[tr], y[tr])\n        p = m.predict_proba(X[va])[:, 1] if proba else m.predict(X[va])\n        oof[va] = p\n        models.append(m)\n    if np.isnan(oof).any():\n        raise ValueError(\"OOF contains NaNs; check groups/splits\")\n    return oof.reshape(-1, 1), models\n\n# X_aug = np.hstack([X, oof_feats])\n# p_test = np.mean([m.predict_proba(X_test)[:,1] for m in models], axis=0)",
+    "usage_example": "oof_feats, fold_models = make_group_oof_features(X_train, y_train, group_ids, base_model, n_splits=5)",
+    "integration_notes": "Use during validation and feature engineering: first create group-safe folds, then generate OOF predictions/embeddings from a stage1 model to append as features. Feed these features into the main training loop for a stage2 model (still using group-aware CV for evaluation). At inference, compute the same stage1-derived features for new data using models trained without leakage (refit on full data or ensemble fold models), then run stage2.",
+    "strategy_description": "Use group-aware cross-validation to ensure all samples from the same higher-level entity (e.g., patient/user/session) are kept within a single fold, preventing information leakage across train/validation splits in hierarchical data. Then generate out-of-fold (OOF) predictions from a first-stage model using these group-safe splits and add them as features for a second-stage model, so meta-features are computed only from models that never saw the target group during training. This yields more realistic validation estimates and improves generalization when multiple correlated samples exist per group.",
+    "pseudocode": "1. Define group_id for each row (e.g., entity identifier).\n2. Choose a group-aware splitter (GroupKFold or StratifiedGroupKFold if available).\n3. Initialize oof_pred matrix with shape (n_samples, n_stage1_outputs) filled with NaN.\n4. For each (train_idx, valid_idx) from splitter.split(X, y, groups=group_id):\n   a. Fit stage1_model on X[train_idx], y[train_idx].\n   b. Predict on X[valid_idx] to get p_valid.\n   c. Store p_valid into oof_pred[valid_idx].\n5. After CV, verify no NaNs remain in oof_pred.\n6. Create augmented features: X_aug = concat([X, oof_pred], axis=1).\n7. Train stage2_model using the same group-aware CV (or a final fit on all data) on X_aug and y.\n8. For test-time features:\n   a. Fit stage1_model on full training data (or average predictions from CV fold models).\n   b. Compute p_test = stage1_model.predict_proba(X_test).\n   c. X_test_aug = concat([X_test, p_test], axis=1).\n   d. stage2_model.predict_proba(X_test_aug) gives final predictions.\n9. (Optional) If each group has multiple rows but the target is group-level, aggregate stage2 outputs per group (mean/max/attention) before scoring/inference.",
+    "key_parameters": {
+      "group_id": "Identifier defining leakage boundaries; all rows with the same group_id must stay in the same fold (required).",
+      "n_splits": "Number of folds for group-aware CV; common values 5-10 (higher increases compute, lower increases variance).",
+      "splitter_type": "GroupKFold for general use; StratifiedGroupKFold (if supported) when label distribution must be balanced across folds.",
+      "stage1_model_type": "Base model used to produce OOF features (e.g., CNN, GBDT, linear); should output calibrated probabilities/logits.",
+      "oof_feature_form": "Use probabilities, logits, or embeddings; probabilities are simplest, embeddings can be stronger but higher-dimensional.",
+      "fold_model_ensembling": "For test features, either refit on all data or average predictions across fold-trained models; averaging often more robust.",
+      "aggregation_per_group": "If predicting at group level, choose aggregation (mean/max/weighted) and keep it consistent in validation and inference.",
+      "random_state": "Seed for reproducibility (relevant when using stochastic models or shuffling within folds)."
+    },
+    "when_to_use": "When samples are clustered/correlated within higher-level entities (multiple rows per user/patient/session/transaction chain), especially if there are repeated measurements, near-duplicates, or temporal slices. Particularly important when generating learned features (OOF predictions/embeddings) that could otherwise leak group-specific signal into validation. Also useful in stacked/2-stage models where stage2 consumes stage1 outputs.",
+    "when_not_to_use": "When data are i.i.d. with no meaningful grouping (each group_id appears once), or when the chosen group_id is incorrect/too coarse causing overly pessimistic validation and unstable training. Avoid if groups are extremely few (e.g., < n_splits) or if group sizes are so imbalanced that some folds become tiny; in those cases reduce n_splits or redesign grouping/aggregation.",
+    "example_impact": "Not reported in the source notebook (no before/after metrics comparing leakage vs group-aware CV were provided)."
+  },
+  "source": {
+    "notebook_id": "12359774",
+    "notebook_title": "CNN-GRU Baseline- Stage2 Train+Inference",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/khyeh0719_cnn-gru-baseline-stage2-train-inference/cnn-gru-baseline-stage2-train-inference.ipynb",
+    "competition": "RSNA STR Pulmonary Embolism Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:03:11.812622",
+  "version": "3.0"
+}

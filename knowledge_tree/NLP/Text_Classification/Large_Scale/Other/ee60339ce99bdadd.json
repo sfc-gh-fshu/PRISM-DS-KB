@@ -1,0 +1,105 @@
+{
+  "id": "ee60339ce99bdadd",
+  "meta_tags": [
+    "data_sharding",
+    "concurrency",
+    "throughput"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "NLP/Text_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Multi-GPU data parallel inference (dataset sharding)",
+    "problem_type": "Inference runtime bottleneck when generating predictions for many samples with a large model",
+    "applicability": "Works when you have multiple GPUs and inference is embarrassingly parallel per example (typical classification/regression); especially useful when leaderboard submissions are time-limited",
+    "risk_warning": "Requires duplicating model weights on each GPU (VRAM cost); careful merging is needed to preserve original ordering; throughput can be limited by CPU tokenization unless pipelined",
+    "expected_improvement": "Up to ~1.6-2.0× wall-clock speedup on 2 GPUs (less if CPU-bound)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.55,
+      "compatible_models": [
+        "transformers",
+        "pytorch"
+      ],
+      "incompatible_models": [
+        "single-device-only deployments"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Replicate the model on each GPU, split the dataset into shards with roughly equal total tokens/compute, run inference concurrently, then concatenate and reindex."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "logloss"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Metrics unaffected; improvement is operational (faster submissions / ability to run stronger inference settings).",
+      "expected_improvement": "No direct metric change; enables longer max_length, more ensembling/TTA, or simply meeting time limits"
+    },
+    "code_stages": [
+      "inference"
+    ],
+    "quick_tags": [
+      "multi_gpu",
+      "fast",
+      "scalable"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "transformers",
+      "numpy",
+      "pandas",
+      "concurrent.futures (or multiprocessing)"
+    ],
+    "code_snippet": "import torch\nfrom concurrent.futures import ThreadPoolExecutor\n\ndef shard_by_length(df, num_shards, length_col):\n    df = df.sort_values(length_col, ascending=False)\n    return [df.iloc[i::num_shards].copy() for i in range(num_shards)]\n\n@torch.no_grad()\ndef run_inference(df_shard, model, tokenizer, device, batch_size):\n    preds, ids = [], []\n    for start in range(0, len(df_shard), batch_size):\n        batch = df_shard.iloc[start:start+batch_size]\n        enc = tokenizer(list(batch[\"text\"]), padding=True, truncation=True, return_tensors=\"pt\")\n        with torch.cuda.amp.autocast(dtype=torch.float16):\n            out = model(**{k: v.to(device) for k, v in enc.items()})\n        preds.append(out.logits.softmax(-1).cpu())\n        ids.extend(list(batch[\"row_id\"]))\n    return ids, torch.cat(preds, dim=0)\n\ndef multi_gpu_infer(df, load_model_fn, tokenizer, batch_size, length_col=\"length\"):\n    num_gpus = torch.cuda.device_count()\n    shards = shard_by_length(df, num_gpus, length_col)\n    models = [load_model_fn(device=f\"cuda:{i}\") for i in range(num_gpus)]\n    with ThreadPoolExecutor(max_workers=num_gpus) as ex:\n        jobs = [ex.submit(run_inference, shards[i], models[i], tokenizer, f\"cuda:{i}\", batch_size)\n                for i in range(num_gpus)]\n    results = [j.result() for j in jobs]\n    return results",
+    "usage_example": "results = multi_gpu_infer(df_test, load_model_fn=load_replica, tokenizer=tok, batch_size=8)",
+    "integration_notes": "Applies at inference time after preprocessing/tokenization logic is defined and after the final trained weights are available. Place it after loading/configuring the model architecture; replace a single-GPU inference loop with (1) sharding, (2) per-GPU model replicas, and (3) parallel execution, then merge and reorder predictions before post-processing/export.",
+    "strategy_description": "Run inference faster by replicating the same trained model on multiple GPUs and splitting the inference dataset into shards processed in parallel. Because each GPU works independently on a subset of samples, total wall-clock time decreases roughly proportional to the number of GPUs (minus overhead). This is especially effective for large transformer models where single-GPU inference is throughput-limited and the workload is embarrassingly parallel across samples.",
+    "pseudocode": "1. Detect available GPUs: num_gpus = get_num_available_gpus()\n2. Load tokenizer (shared on CPU) and define a preprocessing/tokenization function\n3. Preprocess input data and (optionally) compute sequence lengths for each sample\n4. (Optional) Sort samples by length to reduce padding waste in each batch\n5. Shard dataset into num_gpus parts with balanced total token count:\n   a. If sorted by length, assign alternating rows (or greedy bin-pack by length) to shards\n6. For each GPU i in [0..num_gpus-1]:\n   a. Load an identical model replica on device cuda:i (same weights/config)\n   b. Set model to eval mode and enable inference optimizations (amp, no_grad)\n7. Launch parallel workers (one per GPU):\n   a. Each worker iterates over its shard in mini-batches\n   b. Dynamically pad each batch to the longest sequence in that batch\n   c. Run forward pass on its GPU and compute probabilities/predictions\n   d. Store outputs with original sample identifiers\n8. Gather outputs from all workers\n9. Reorder outputs to match original dataset order\n10. Return predictions (and optionally write submission/output file)",
+    "key_parameters": {
+      "num_gpus": "Number of GPUs to use (1..N). Typically set to torch.cuda.device_count(); speedup is ~linear until I/O/CPU tokenization becomes the bottleneck.",
+      "sharding_strategy": "How to split data across GPUs. Options: 'round_robin' on length-sorted data, 'contiguous' chunks, or 'token_balanced' greedy packing. Prefer token-balanced for variable-length text.",
+      "batch_size_per_gpu": "Mini-batch size on each GPU (integer). Increase to improve throughput until you hit OOM; may differ by GPU memory.",
+      "max_sequence_length": "Tokenizer truncation limit. Larger values increase compute/memory; choose the longest that fits with your batch_size_per_gpu.",
+      "precision": "Inference dtype/mode: fp16/bf16 autocast or 8-bit/4-bit quantized weights. Lower precision increases speed and reduces memory but may affect accuracy slightly.",
+      "num_workers": "Parallelism mechanism (threads/processes). For multi-GPU in one process, a thread per GPU often works; for heavy CPU preprocessing, consider multiprocessing.",
+      "pad_to_multiple_of": "Optional padding alignment (e.g., 8 or 16) to improve tensor core utilization; may improve throughput on some GPUs.",
+      "enable_memory_efficient_attention": "Backend toggles (e.g., SDPA memory-efficient) to reduce memory and allow larger batch/length, sometimes improving speed."
+    },
+    "when_to_use": "Use when (1) you have 2+ GPUs available, (2) inference dataset is large enough that startup overhead is amortized, and (3) per-sample inference is independent (standard classification/regression/generation without cross-sample coupling). Works best for variable-length text where token-balanced sharding and dynamic padding can significantly reduce wasted compute.",
+    "when_not_to_use": "Avoid when you only have one GPU, the inference set is very small (overhead dominates), the model cannot fit multiple replicas in aggregate GPU memory, or when inference requires global ordering/state across samples (e.g., streaming/online decoding with shared cache across requests). Also less helpful if CPU tokenization or data loading is the primary bottleneck unless you parallelize those too.",
+    "example_impact": "Reported wall-clock inference time reduced from ~65 minutes to ~40 minutes on a 10k-sample benchmark (≈38% faster) without test-time augmentation."
+  },
+  "source": {
+    "notebook_id": "61389395",
+    "notebook_title": "🦙Llama-3 8B 38% faster inference",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/emiz6413_llama-3-8b-38-faster-inference/llama-3-8b-38-faster-inference.ipynb",
+    "competition": "LMSYS - Chatbot Arena Human Preference Predictions",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:03:31.959891",
+  "version": "3.0"
+}

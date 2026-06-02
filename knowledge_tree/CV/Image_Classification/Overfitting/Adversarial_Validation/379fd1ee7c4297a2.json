@@ -1,0 +1,108 @@
+{
+  "id": "379fd1ee7c4297a2",
+  "meta_tags": [
+    "dataset_shift",
+    "domain_shift",
+    "subpopulation_detection"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Overfitting",
+    "solution_family": "Adversarial_Validation",
+    "path": "CV/Image_Classification/Overfitting/Adversarial_Validation"
+  },
+  "preview_card": {
+    "method_name": "Train–test shift audit using non-label signals",
+    "problem_type": "Hidden distribution shift between training and test sets that makes CV over-optimistic and causes leaderboard shake-ups",
+    "applicability": "Works well when you have auxiliary metadata (e.g., demographics, acquisition info) and/or can compute cheap per-sample image statistics (shape, mean/std/skew) to identify subpopulations not represented in training",
+    "risk_warning": "Shift detection does not automatically yield a fix; overreacting can harm performance if the detected differences are not causally related to labels. Computing stats from raw formats (e.g., DICOM) can be slow—prefer cached or derived assets when possible.",
+    "expected_improvement": "1-5% AUC improvement (often larger via better CV/LB alignment rather than pure model lift)",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when you suspect dataset shift and can characterize samples using metadata and cheap summary statistics; use findings to adjust validation splits, preprocessing, or robustness techniques."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Additional analysis time; if you adapt too specifically to suspected shift, precision can drop on in-distribution data.",
+      "expected_improvement": "Reduced CV–LB gap; often 0.01-0.03 AUC more reliable generalization"
+    },
+    "code_stages": [
+      "eda",
+      "validation",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "robustness",
+      "cv_alignment",
+      "diagnostic"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "Pillow or opencv-python",
+      "scipy (optional for skewness)",
+      "lightgbm or xgboost (optional for adversarial model)"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.model_selection import StratifiedKFold\nfrom sklearn.metrics import roc_auc_score\nfrom sklearn.linear_model import LogisticRegression\n\ndef adversarial_validation(X_train_feat, X_test_feat, model=None, n_splits=5, seed=0):\n    X = pd.concat([X_train_feat, X_test_feat], axis=0).reset_index(drop=True)\n    d = np.r_[np.zeros(len(X_train_feat)), np.ones(len(X_test_feat))]\n    model = model or LogisticRegression(max_iter=2000)\n    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)\n    oof = np.zeros(len(X))\n    for tr, va in skf.split(X, d):\n        model.fit(X.iloc[tr], d[tr])\n        oof[va] = model.predict_proba(X.iloc[va])[:, 1]\n    auc = roc_auc_score(d, oof)\n    p_test_hat_train = oof[:len(X_train_feat)]\n    w = np.clip(p_test_hat_train / (1 - p_test_hat_train + 1e-6), 0.2, 5.0)\n    return auc, w",
+    "usage_example": "auc_shift, sample_weights = adversarial_validation(X_train_shift_feats, X_test_shift_feats)",
+    "integration_notes": "Run after EDA and before final model training. Use it to (1) choose a validation scheme (stratify/group by shift drivers), (2) optionally compute sample weights for the training loss/sampler, and (3) decide preprocessing/augmentation policies that reduce sensitivity to acquisition artifacts. Re-run after mitigation to confirm reduced detectable shift.",
+    "strategy_description": "This strategy detects train–test distribution shift by training a lightweight classifier to distinguish whether a sample comes from the training set or the test set (“adversarial validation”), using metadata and simple image-level statistics (e.g., size, intensity moments). If the classifier achieves high separability, it indicates shift; you then mitigate it by adjusting validation splits (group/stratify by the shift drivers), creating a shift-aware holdout, and/or applying sample reweighting or group-specific preprocessing/augmentation so the model does not overfit to spurious train-only patterns.",
+    "pseudocode": "1. Build shift feature table\n   a. For each image, compute lightweight stats: width, height, aspect_ratio, mean_intensity, std_intensity, skewness, histogram_bins(optional)\n   b. Join with available metadata features (categorical + numeric)\n   c. Create label d_shift = 0 for train samples, 1 for test samples\n2. Train adversarial classifier\n   a. Split combined data into K folds (stratify by d_shift)\n   b. Train a fast model (logistic regression / gradient boosting) on shift features to predict d_shift\n   c. Compute AUC_shift per fold and overall\n3. Diagnose shift\n   a. If AUC_shift ~ 0.5: little detectable shift → proceed normally\n   b. If AUC_shift is high (e.g., >0.7): shift likely → identify top contributing features\n      - Use feature importance / coefficients / SHAP\n      - Inspect distributions of top features between train and test\n4. Mitigate shift (choose one or combine)\n   A) Shift-aware validation\n      - Define groups/bins based on the strongest shift drivers (e.g., resolution buckets, acquisition-source proxies)\n      - Create folds that preserve these group proportions across folds (stratify on group_id)\n      - Optionally create an explicit holdout composed of an underrepresented/at-risk group to simulate deployment\n   B) Sample reweighting\n      - For each train sample, get adversarial probability p_test_hat = P(d_shift=1 | x)\n      - Define weight w = clip(p_test_hat / (1 - p_test_hat), w_min, w_max)\n      - Use w in training loss / sampler so train emphasizes test-like samples\n   C) Preprocessing/augmentation normalization\n      - Standardize image size policy (resize/pad) and intensity normalization\n      - Add augmentations that reduce reliance on acquisition artifacts (color/brightness/blur/cutout)\n      - Optionally apply group-specific preprocessing if shift is driven by known acquisition modes\n5. Re-evaluate\n   a. Re-run adversarial validation after mitigation features/preprocessing\n   b. Train main model with the updated validation scheme and/or weights\n   c. Monitor that CV metrics are more stable and less sensitive to fold composition",
+    "key_parameters": {
+      "shift_feature_set": "Which features are used to detect shift. Start with [image_width, image_height, aspect_ratio, mean, std, skewness] + key metadata; add histogram features if needed.",
+      "adversarial_model": "Classifier used for adversarial validation. LogisticRegression for interpretability; GradientBoosting/LightGBM for non-linear shift. Use a fast model to iterate.",
+      "cv_folds_K": "Number of folds for adversarial AUC estimation (typically 5). More folds reduces variance.",
+      "auc_shift_threshold": "Heuristic for action. ~0.55–0.65 mild, >0.7 strong, >0.85 severe shift (task-dependent).",
+      "group_definition": "How to bucket/group by shift drivers (e.g., resolution bins, source IDs). Use coarse bins to avoid tiny groups.",
+      "reweight_clip_range": "Clamp importance weights to avoid instability, e.g., w_min=0.2 to w_max=5 (tune).",
+      "intensity_normalization": "Per-image standardization vs dataset-level mean/std; pick consistent policy across train/test.",
+      "resize_policy": "Resize-only vs resize+pad/crop; choose to minimize distortion while matching deployment constraints."
+    },
+    "when_to_use": "Use when you suspect train–test mismatch (different acquisition devices, sites, resolutions, preprocessing pipelines), when metadata exists that may encode collection differences, or when CV scores are unstable and fail to predict real-world/test performance. Especially useful in image classification with heterogeneous sources and limited labels for true deployment data.",
+    "when_not_to_use": "Avoid as a primary lever when there is no access to test/unlabeled deployment samples (no way to label d_shift), when shift features are unavailable or too expensive to compute, or when separability is high due to trivial leakage that you can directly remove (e.g., a watermark/ID encoded in filenames) rather than needing reweighting/complex folding.",
+    "example_impact": "Not quantified in the notebook (no before/after AUC improvement reported). The notebook demonstrates clear separable groups by image shape/statistics and uses this to design a shift-simulating holdout/validation approach."
+  },
+  "source": {
+    "notebook_id": "9752001",
+    "notebook_title": "Don't turn into a Smoothie after the Shake-Up",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/allunia_don-t-turn-into-a-smoothie-after-the-shake-up/don-t-turn-into-a-smoothie-after-the-shake-up.ipynb",
+    "competition": "SIIM-ISIC Melanoma Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Overfitting",
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:02:56.639839",
+  "version": "3.0"
+}

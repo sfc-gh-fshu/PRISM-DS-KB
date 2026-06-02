@@ -1,0 +1,105 @@
+{
+  "id": "3710402896268b01",
+  "meta_tags": [
+    "canonical-index",
+    "file-table-join",
+    "schema-normalization"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Aggregation",
+    "path": "CV/Segmentation/Feature_Engineering/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Build a canonical sample index by parsing identifiers + joining file paths",
+    "problem_type": "Image segmentation datasets where labels/metadata live in tables but pixels live in nested files with implicit attributes in filenames/paths",
+    "applicability": "Works well when (a) each training row is not a unique sample (e.g., one sample split across multiple rows/classes), (b) file paths encode useful attributes (resolution, spacing, acquisition settings), and (c) you need a single “one row per image” index for EDA, splitting, loading, and debugging",
+    "risk_warning": "Joining on partial identifiers can silently mismatch if naming conventions differ; always assert uniqueness and validate a random subset by opening files. Parsing-derived features can leak if they encode target-generating artifacts (rare but possible).",
+    "expected_improvement": "Indirect but high leverage: 5-30% faster iteration and fewer label/path bugs; can prevent catastrophic CV leakage or mis-training",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Create a single authoritative dataframe/index containing: sample id, resolved file path(s), parsed acquisition attributes, and a consolidated label representation per sample."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Slight upfront engineering time; negligible runtime overhead once cached.",
+      "expected_improvement": "Often prevents large metric loss from data misalignment; typical gains are from improved correctness rather than modeling"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_cleaning",
+      "eda",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "robustness",
+      "debuggable",
+      "reproducible"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "glob",
+      "os",
+      "re"
+    ],
+    "code_snippet": "import os, re\nimport pandas as pd\nfrom glob import glob\n\ndef build_canonical_index(annotations_df, root_dir, parse_id, parse_path, key_fields, modalities):\n    all_rows = []\n    for m in modalities:\n        for p in glob(os.path.join(root_dir, modalities[m], \"**\", \"*\"), recursive=True):\n            meta = parse_path(p)\n            meta.update({\"modality\": m, \"path\": p})\n            all_rows.append(meta)\n    files_df = pd.DataFrame(all_rows)\n\n    samples_df = annotations_df.copy()\n    id_meta = samples_df[\"sample_id\"].apply(parse_id).apply(pd.Series)\n    samples_df = pd.concat([samples_df, id_meta], axis=1)\n\n    def mk_key(df):\n        return df[key_fields].astype(str).agg(\"|\".join, axis=1)\n    files_df[\"join_key\"] = mk_key(files_df)\n    samples_df[\"join_key\"] = mk_key(samples_df)\n\n    canonical = samples_df\n    for m in modalities:\n        sub = files_df[files_df[\"modality\"] == m][[\"join_key\", \"path\"]].drop_duplicates(\"join_key\")\n        canonical = canonical.merge(sub, on=\"join_key\", how=\"left\", suffixes=(\"\", f\"_{m}\"))\n\n    return canonical",
+    "usage_example": "canonical_df = build_canonical_index(ann_df, data_root, parse_id, parse_path, key_fields=[...], modalities={...})",
+    "integration_notes": "Fits at the start of the pipeline: after raw data discovery (file globbing) and before EDA, preprocessing, and dataset/dataloader construction. The resulting canonical index should be the only object used for downstream sampling, splitting (group-wise), artifact caching (e.g., decoded masks), and training/inference input resolution.",
+    "strategy_description": "Build a metadata-driven index that maps each sample identifier to all required file-based modalities (e.g., image, mask, auxiliary metadata) by parsing identifiers and filenames, then merging those mappings into a single canonical table. This works because file trees often encode critical metadata (subject, timepoint, slice, resolution) in paths/names; extracting and normalizing that metadata yields a stable join key that unifies multimodal inputs, prevents misalignment bugs, and enables efficient filtering, grouping, and batching for downstream segmentation pipelines.",
+    "pseudocode": "1. Collect all file paths for each modality (e.g., images, masks, json metadata) using recursive glob.\n2. Define parsing functions:\n   a. parse_sample_id(id_str) -> dict of metadata fields (subject/time/slice/etc.)\n   b. parse_path(file_path) -> dict of metadata fields + modality-specific attributes\n3. Create a file index table:\n   a. For each file_path in all_files:\n      i. meta = parse_path(file_path)\n      ii. meta['path'] = file_path\n      iii. append meta to file_index_df\n4. Create a label/index table from annotations (if any):\n   a. For each row in annotations_df:\n      i. meta = parse_sample_id(row['sample_id'])\n      ii. attach annotation payloads (e.g., RLE strings) to meta\n      iii. append meta to sample_df\n5. Create a canonical join key:\n   a. join_key = concatenate(normalized metadata fields that uniquely identify a sample)\n   b. Compute join_key in both sample_df and file_index_df\n6. Merge modalities:\n   a. canonical_df = sample_df LEFT JOIN file_index_df filtered by modality='image' on join_key\n   b. Repeat merges for each additional modality (mask, json, etc.)\n7. Optional: consolidate multi-row annotations into one row per sample:\n   a. pivot/aggregate annotations so each class/channel becomes its own column\n   b. compute presence flags and counts (e.g., number_of_masks)\n8. Validate integrity:\n   a. assert no missing required paths for training rows\n   b. assert join_key uniqueness in canonical_df\n   c. log/handle duplicates or collisions\n9. Persist:\n   a. save canonical_df as parquet/csv\n   b. optionally materialize derived artifacts (e.g., decoded masks) keyed by join_key\n10. Use canonical_df as the single source of truth for data loading, EDA, preprocessing, and training.",
+    "key_parameters": {
+      "id_parse_regex": "Regex/pattern rules for extracting metadata fields from sample identifiers; keep strict and unit-tested. Use named capture groups; avoid overly permissive patterns.",
+      "path_parse_regex": "Regex/pattern rules for extracting metadata fields from file paths/names; should match the storage convention. Validate against a random sample of paths.",
+      "join_key_fields": "Ordered list of metadata fields that uniquely define a sample (e.g., subject, session, slice). Use the minimal set that guarantees uniqueness.",
+      "modality_priority": "When multiple files match a join key (duplicates/versions), choose by rule (latest timestamp, highest resolution, preferred extension).",
+      "aggregation_policy": "How to combine multi-row annotations into one row (pivot to wide, list-aggregate, first-non-null). For segmentation, typically pivot to per-class columns/channels.",
+      "missing_data_policy": "What to do when a modality is missing (drop row for training, keep for inference with nulls, or fallback to alternative sources).",
+      "validation_strictness": "Level of assertions/logging (warn vs error) for duplicates, missing paths, non-unique keys; recommended: error for training-required modalities.",
+      "cache_format": "Persisted index format (parquet recommended for speed/typing; csv acceptable for portability)."
+    },
+    "when_to_use": "Use when inputs are stored as separate files (images/masks/metadata) and must be aligned reliably; when filenames/paths encode structured metadata; when annotations are provided in a separate table and need joining to file paths; when you need consistent grouping (e.g., by subject/time) for CV splits or 3D/temporal batching; and when EDA/preprocessing requires fast filtering by metadata (size, spacing, modality presence).",
+    "when_not_to_use": "Avoid when data is already packaged in a single container with guaranteed alignment (e.g., TFRecords/NPZ/HDF5 with synchronized arrays), when identifiers are inconsistent/unparseable and cannot be normalized, or when the dataset is tiny and a simple direct loader is less error-prone. Also avoid fragile parsing without validation—silent mis-joins can be worse than failing fast.",
+    "example_impact": "Not quantitatively reported in the source notebook (no before/after metric). Primary impact is qualitative: enabled correct path-resolution, one-row-per-sample consolidation across multiple annotation rows, and metadata-driven EDA/visualization without manual bookkeeping."
+  },
+  "source": {
+    "notebook_id": "26287092",
+    "notebook_title": "UWM -  GI Tract Image Segmentation - EDA",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/dschettler8845_uwm-gi-tract-image-segmentation-eda/uwm-gi-tract-image-segmentation-eda.ipynb",
+    "competition": "UW-Madison GI Tract Image Segmentation",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Missing_Values"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:07:14.363532",
+  "version": "3.0"
+}

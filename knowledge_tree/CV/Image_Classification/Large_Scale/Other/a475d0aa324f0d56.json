@@ -1,0 +1,108 @@
+{
+  "id": "a475d0aa324f0d56",
+  "meta_tags": [
+    "caching",
+    "io_bottleneck",
+    "stochastic_views"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Image_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "In-memory feature cache + stochastic per-item sampling",
+    "problem_type": "Training slowdown caused by heavy on-the-fly preprocessing and/or repeated disk reads in large-scale supervised learning",
+    "applicability": "Works well when raw-to-model preprocessing is expensive (e.g., audio->spectrogram, text->tokenization+packing, image decoding/augmentations) and when each raw example can yield multiple training views; especially effective if the preprocessed representation fits in RAM or can be partially cached",
+    "risk_warning": "Requires sufficient RAM; can reduce data diversity if the cache only stores a limited number of views per sample; ensure randomness in sampling cached views to avoid overfitting to a fixed transformation set",
+    "expected_improvement": "20-60% wall-clock speedup per epoch; often enables 1.2-2x more training iterations within a fixed time budget (indirect metric gains)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.6,
+      "compatible_models": [
+        "pytorch_cnn",
+        "tensorflow_cnn",
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Most valuable when preprocessing dominates runtime and cached tensors/arrays can be reused across epochs while still sampling diverse views."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "calibration"
+      ],
+      "trade_off_description": "If cached views are too limited, models may overfit and appear better on internal validation than on true test.",
+      "expected_improvement": "0-5% relative metric gain indirectly by enabling more epochs/experiments; primary benefit is faster iteration"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "fast",
+      "scalable",
+      "iteration_speed"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "torchvision (optional, for image transforms)",
+      "joblib (optional, for parallel cache build)"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\nfrom torch.utils.data import Dataset, DataLoader\n\nclass CachedDataset(Dataset):\n    def __init__(self, item_ids, targets, cache, num_classes=None):\n        self.item_ids = list(item_ids)\n        self.targets = targets\n        self.cache = cache  # dict: item_id -> (K, ...)\n        self.num_classes = num_classes\n\n    def __len__(self):\n        return len(self.item_ids)\n\n    def __getitem__(self, idx):\n        item_id = self.item_ids[idx]\n        variants = self.cache[item_id]\n        x = variants[np.random.randint(len(variants))]\n        x = torch.from_numpy(x).float()\n        y = self.targets[item_id]\n        return x, y\n\ndef build_cache(item_ids, read_fn, preprocess_fn):\n    return {i: preprocess_fn(read_fn(i)) for i in item_ids}\n\n# cache = build_cache(train_ids, read_fn, preprocess_fn)\n# loader = DataLoader(CachedDataset(train_ids, targets, cache), batch_size=bs, shuffle=True, num_workers=0, pin_memory=True)",
+    "usage_example": "cache = build_cache(train_ids, read_fn, preprocess_fn)",
+    "integration_notes": "Fits between raw data discovery/indexing and DataLoader construction. Split preprocessing into (1) deterministic expensive steps moved into a cache build phase and (2) lightweight per-sample steps kept in __getitem__ (normalization, simple jitter). In training, the Dataset should sample from cached variants to retain stochasticity while keeping iteration time low.",
+    "strategy_description": "Precompute and cache expensive, deterministic preprocessing outputs (e.g., decoded/normalized tensors, spectrograms, resized images) in RAM (or a fast local store) so the training loop reads lightweight arrays instead of repeatedly performing heavy CPU work. At each training sample, efficiently draw one of multiple cached variants (e.g., multiple crops/segments per source item) to preserve randomness and augmentation-like diversity without recomputation. This reduces data-loader bottlenecks, increases GPU utilization, and stabilizes iteration time, especially when preprocessing is significantly slower than the forward/backward pass.",
+    "pseudocode": "1. Define an expensive_preprocess(raw_item) function (deterministic) that outputs one or more preprocessed tensors per raw item.\n2. Build an index of training items (paths/ids) and labels.\n3. Offline/at-start caching:\n   a. For each item_id in training_index (optionally in parallel):\n      i. raw = read_raw(item_id)\n      ii. processed_list = expensive_preprocess(raw)         # list/array of K variants\n      iii. cache[item_id] = processed_list                   # store in RAM or memory-mapped file\n4. Dataset.__getitem__(i):\n   a. item_id, target = index[i]\n   b. processed_list = cache[item_id]\n   c. j = random_int(0, len(processed_list)-1)               # efficient sampling\n   d. x = processed_list[j]\n   e. x = cheap_runtime_ops(x)                               # light transforms only (optional)\n   f. y = encode_target(target)                              # e.g., one-hot, multi-hot, smoothing\n   g. return x, y\n5. DataLoader:\n   - Use small num_workers if cache is in-process RAM (avoid duplication)\n   - Enable pin_memory for faster host->GPU transfer\n   - Shuffle indices for SGD\n6. Training loop:\n   - Iterate batches from DataLoader; compute loss/metrics; step optimizer/scheduler\n7. (Optional) Cache lifecycle:\n   - If RAM limited: use an LRU cache, per-epoch chunk caching, or memory-mapped arrays on SSD.",
+    "key_parameters": {
+      "cache_backend": "Where cached tensors live: in-process RAM (fastest), shared memory, or memory-mapped files (lower RAM). Choose based on dataset size and environment constraints.",
+      "max_cache_items_or_bytes": "Upper bound for cache size; use full cache when it fits, otherwise chunk/LRU. Typical: cache all if <50–70% of available RAM; otherwise cap aggressively.",
+      "num_variants_per_item (K)": "How many preprocessed variants per source item to cache (e.g., segments/crops). Higher K increases diversity but costs more RAM/time. Common range: 1–10.",
+      "variant_sampling_strategy": "How to choose a cached variant: uniform random, weighted by quality/length, or deterministic per-epoch seed. Uniform is a strong default.",
+      "parallel_cache_workers": "Parallelism for the initial cache build (threads/processes). Tune to saturate CPU/IO without thrashing; typical: 2–16 depending on cores and storage.",
+      "runtime_transforms_budget": "Keep only cheap ops at __getitem__ (e.g., normalization, channel stacking, lightweight noise). Heavy ops should be moved into caching.",
+      "dataloader_num_workers": "If cache is a Python dict in RAM, prefer 0–2 workers to avoid process-level duplication; if using memmap/shared store, you can increase workers.",
+      "pin_memory": "Enable for GPU training to speed transfers; typical: true.",
+      "prefetch_factor/persistent_workers": "Useful when using multiple workers and memmap; can improve throughput but may increase memory usage."
+    },
+    "when_to_use": "Use when preprocessing is expensive (decoding, feature extraction, resizing, tokenization, spectrogram generation) and repeated every epoch, and when the preprocessed representation is deterministic and reusable. Especially effective when GPU is underutilized due to input pipeline latency, when each raw example yields multiple reusable variants (crops/segments), or when storage/CPU is the bottleneck rather than model compute.",
+    "when_not_to_use": "Avoid when preprocessing must be stochastic per iteration (heavy random augmentations that must differ each time) unless you separate deterministic vs stochastic parts. Also avoid full in-RAM caching when the dataset is too large for memory and no fast disk/memmap alternative exists, or when distributed training workers cannot share the cache (leading to N-way duplication).",
+    "example_impact": "Not quantified in the source notebook; the notebook states the goal is to \"reduce training time\" by caching preprocessed inputs in RAM, but provides no before/after timing or metric delta."
+  },
+  "source": {
+    "notebook_id": "16403695",
+    "notebook_title": "Clean Fast & Simple Bird Identifier Training—Colab",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/kneroma_clean-fast-simple-bird-identifier-training-colab/clean-fast-simple-bird-identifier-training-colab.ipynb",
+    "competition": "BirdCLEF 2021 - Birdcall Identification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:17:21.940551",
+  "version": "3.0"
+}

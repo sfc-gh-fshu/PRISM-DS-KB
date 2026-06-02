@@ -1,0 +1,106 @@
+{
+  "id": "98a6fbdff74bb772",
+  "meta_tags": [
+    "warm_start",
+    "singleton_models",
+    "evaluation_acceleration"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Ranking",
+    "challenge": "Large_Scale",
+    "solution_family": "Neural_Network",
+    "path": "Multimodal/Ranking/Large_Scale/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Evaluator/model caching and warm-start scoring",
+    "problem_type": "High-overhead model initialization causing slow or unstable inference/validation loops",
+    "applicability": "Applies when you repeatedly call the same large models (LLMs/VLMs/CLIP/etc.) inside a loop. Works especially well in notebook/competition environments and microservice-like inference where repeated instantiation is costly.",
+    "risk_warning": "Be careful with device placement and memory fragmentation; caching can increase peak VRAM; global state may break multiprocessing/forking patterns if not designed carefully.",
+    "expected_improvement": "Often 2-10x speedup in iterative evaluation loops when initialization dominates",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 50,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when repeated scoring/inference calls reuse the same large neural components and you can keep them resident in memory."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Higher memory use may force smaller batch sizes or lower-resolution processing",
+      "expected_improvement": "Indirect: faster scoring enables more search/candidates/hyperparameter exploration within fixed budgets"
+    },
+    "code_stages": [
+      "validation",
+      "inference"
+    ],
+    "quick_tags": [
+      "speedup",
+      "caching",
+      "gpu_memory"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "transformers",
+      "accelerate (optional)",
+      "bitsandbytes (optional for quantization)",
+      "numpy",
+      "Pillow (or other image/IO libs as needed)"
+    ],
+    "code_snippet": "import torch\n\n_GLOBAL = {\"evaluator\": None}\n\ndef get_evaluator(config):\n    if _GLOBAL[\"evaluator\"] is None:\n        model = config[\"model_ctor\"]().to(config[\"device\"])\n        model.eval()\n        _GLOBAL[\"evaluator\"] = model\n    return _GLOBAL[\"evaluator\"]\n\ndef score_one(prediction, target, config):\n    model = get_evaluator(config)\n    x = config[\"preprocess\"](prediction, target)\n    with torch.inference_mode():\n        s = model(x)\n    return float(config[\"postprocess\"](s))\n\ndef warmup(config):\n    _ = get_evaluator(config)\n    if config.get(\"warmup_input\") is not None:\n        with torch.inference_mode():\n            _GLOBAL[\"evaluator\"](config[\"warmup_input\"])\n",
+    "usage_example": "warmup(config); scores = [score_one(y_hat[i], y[i], config) for i in range(n)]",
+    "integration_notes": "Fits in validation and inference scoring stages. Initialize/warm up evaluators once at the start of the run (before loops), then call a lightweight per-sample scoring function that only preprocesses inputs and runs forward passes. If generating multiple candidates per input, reuse the same cached evaluators across all candidates and only vary the per-sample preprocessing.",
+    "strategy_description": "Separate expensive, one-time model initialization (e.g., loading large neural networks, tokenizers/processors, weights, moving to GPU) from per-sample evaluation so that scoring many candidates does not repeatedly pay startup costs. Cache and reuse heavyweight evaluator objects across calls, and optionally “warm up” once before benchmarking or batch scoring. This reduces latency variance, prevents duplicated GPU memory churn, and makes large-scale ranking/evaluation feasible under tight runtime constraints.",
+    "pseudocode": "1. Define global_cache = {\"evaluator_a\": None, \"evaluator_b\": None, ...}\n2. Define function init_evaluators_if_needed(config):\n   a. If global_cache[\"evaluator_a\"] is None:\n      - load weights/tokenizer/processor\n      - move to target device(s)\n      - set eval mode, disable grads\n      - store in global_cache\n   b. Repeat for each heavy evaluator/model\n   c. Return cached evaluators\n3. Define function score_one(sample_output, sample_target, config):\n   a. evaluators = init_evaluators_if_needed(config)\n   b. Preprocess output into evaluator input (e.g., decode/render/resize/normalize)\n   c. With no_grad/inference_mode:\n      - compute metric components (e.g., semantic match, quality)\n   d. Combine components (e.g., weighted harmonic mean)\n   e. Return scalar score\n4. (Optional) Define warmup(config):\n   a. Call init_evaluators_if_needed(config)\n   b. Run a tiny dummy forward pass to trigger kernel compilation/caching\n5. In validation/inference loop:\n   a. Call warmup(config) once at the start (optional)\n   b. For each item/candidate:\n      - score = score_one(pred, target, config)\n      - store score\n   c. Aggregate scores (mean/median) for final metric\n6. If running in multi-process setting:\n   a. Initialize caches per process (do not rely on cross-process globals)\n   b. Optionally pin each evaluator to a specific device to avoid contention",
+    "key_parameters": {
+      "cache_scope": "Where caching lives: process-global (fastest, simplest), class-singleton, or dependency-injected object. Use process-global/singleton for single-process evaluation; use per-worker caches for multi-process.",
+      "device_placement": "Which accelerator each heavy model uses (e.g., one or multiple GPUs). Consider splitting evaluators across devices if memory is tight.",
+      "precision_mode": "Inference precision for evaluators (fp32/fp16/bf16/int8/int4). Lower precision reduces memory/latency but can change scores; typical range: fp16/bf16 for speed, 4-bit/8-bit when memory constrained.",
+      "warmup_runs": "Number of dummy forward passes to stabilize first-call latency (0–3 typical).",
+      "batch_size": "Batching per-sample scoring to amortize overhead (1 for strict online; >1 for throughput). Recommended: tune to fit memory.",
+      "preprocess_cache": "Whether to cache expensive deterministic preprocessing artifacts (e.g., rendered images, embeddings) keyed by a hash of the output. Useful when rescoring duplicates or iterating candidates.",
+      "no_grad_mode": "Use torch.inference_mode() / no_grad() to cut memory and speed up. Always enabled for evaluation.",
+      "threading_settings": "CPU thread limits for preprocess/render steps to reduce contention (e.g., set OMP_NUM_THREADS). Tune if preprocessing is CPU-heavy."
+    },
+    "when_to_use": "Use when evaluation or ranking requires heavyweight neural models (VLMs, encoders, diffusion-based scorers) and you must score many samples/candidates per run. Especially beneficial when per-item scoring is fast relative to model load time, when GPU memory allocations cause jitter, or when you iterate multiple attempts per input (best-of-N selection).",
+    "when_not_to_use": "Avoid if the evaluator is lightweight (load time negligible), if the environment restarts between every call (no persistent process), or if caching causes unacceptable memory pressure (e.g., multiple huge models cannot coexist). Also be careful when strict determinism is required and warmup/precision changes could slightly affect outputs.",
+    "example_impact": "Not quantitatively reported in the source notebook (no before/after timing or score deltas were provided)."
+  },
+  "source": {
+    "notebook_id": "78222120",
+    "notebook_title": "Stable Diffusion -> SVG -> Scoring Metric",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/richolson_stable-diffusion-svg-scoring-metric/stable-diffusion-svg-scoring-metric.ipynb",
+    "competition": "Drawing with LLMs",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:08:30.856520",
+  "version": "3.0"
+}

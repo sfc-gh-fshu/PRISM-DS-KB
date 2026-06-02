@@ -1,0 +1,107 @@
+{
+  "id": "0cb1dfeab60a6118",
+  "meta_tags": [
+    "chronological_holdout",
+    "early_stopping",
+    "refit_full_data"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Regression",
+    "challenge": "Cross_Validation",
+    "solution_family": "Time_Series_CV",
+    "path": "Time_Series/Regression/Cross_Validation/Time_Series_CV"
+  },
+  "preview_card": {
+    "method_name": "Purged chronological split + early-stopping, then refit on full history",
+    "problem_type": "Training/validation leakage and unreliable offline estimates in temporally ordered data",
+    "applicability": "Works when samples are time-ordered (possibly with multiple entities) and the test distribution is future data; especially when autocorrelation makes random KFold over-optimistic",
+    "risk_warning": "If the holdout horizon is too short/long, it can misestimate generalization; entity-level shifts can require grouped time splits; early stopping on a single split can overfit validation if iterated too much",
+    "expected_improvement": "Often 1-10% relative error reduction vs. leaky/random CV; more importantly improves offline-online correlation",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 5000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a strictly future validation window for early stopping/hyperparameters, then refit using full available training data with n_estimators set from best_iteration (optionally scaled slightly) for final inference."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "mae",
+        "rmse"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "Requires careful split design and typically slightly longer training due to refit.",
+      "expected_improvement": "0-10% improvement in MAE/RMSE and substantially better offline→online agreement"
+    },
+    "code_stages": [
+      "validation",
+      "training_loop",
+      "hyperparameter_tuning"
+    ],
+    "quick_tags": [
+      "leakage_safe",
+      "robust_validation",
+      "time_series"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "lightgbm"
+    ],
+    "code_snippet": "import numpy as np\nfrom lightgbm import LGBMRegressor\n\ndef time_holdout_refit(X, y, t, params, horizon, refit_mult=1.2, es_rounds=100):\n    order = np.argsort(t)\n    Xo, yo, to = X[order], y[order], t[order]\n\n    cutoff = np.unique(to)[-horizon] if horizon > 0 else np.unique(to)[-1]\n    train_mask = to < cutoff\n    valid_mask = ~train_mask\n\n    m1 = LGBMRegressor(**params)\n    m1.fit(Xo[train_mask], yo[train_mask],\n           eval_set=[(Xo[valid_mask], yo[valid_mask])],\n           callbacks=[\n               __import__('lightgbm').callback.early_stopping(es_rounds, verbose=False)\n           ])\n\n    best_iter = m1.best_iteration_ or params.get('n_estimators', 1000)\n    final_params = dict(params)\n    final_params['n_estimators'] = int(round(best_iter * refit_mult))\n\n    m2 = LGBMRegressor(**final_params)\n    m2.fit(Xo, yo)\n    return m2, best_iter, final_params['n_estimators']\n",
+    "usage_example": "final_model, best_iter, final_iter = time_holdout_refit(X_train, y_train, time_index, params, horizon=20)",
+    "integration_notes": "Apply after feature engineering that only uses past information (lags/rolling stats must be computed without future leakage). Use Stage-1 training inside validation/hyperparameter tuning to pick iteration budget; then perform Stage-2 refit once after selecting hyperparameters. This fits in the validation + training_loop stages; if tuning, wrap Stage-1 in a time-series CV outer loop and reserve the final contiguous horizon for a last unbiased check if possible.",
+    "strategy_description": "Use a leakage-safe time-based split that mimics deployment by training only on earlier timestamps and validating on a contiguous future horizon. Fit a first model with early stopping on this realistic holdout to pick the effective number of boosting iterations (or training epochs). Then refit a final model on all available training history using the chosen iteration budget (optionally scaled up slightly) to maximize data usage without peeking into the future.",
+    "pseudocode": "1. Sort data by time (and any secondary keys needed for deterministic ordering).\n2. Choose a contiguous holdout horizon H at the end of the available history (e.g., last N days/weeks).\n3. Define split:\n   a. train_idx = all rows with time <= cutoff_time\n   b. valid_idx = all rows with time > cutoff_time (size ~ H)\n4. Train Stage-1 (model selection):\n   a. Fit model on (X[train_idx], y[train_idx])\n   b. Evaluate on (X[valid_idx], y[valid_idx]) with early stopping\n   c. Record best_iteration (or best_epoch)\n5. Train Stage-2 (final refit):\n   a. Set final_iterations = round(best_iteration * refit_multiplier)\n   b. Refit the same model/hyperparameters on all available training data (X, y) using final_iterations and no early stopping\n6. (Optional) If you need multiple evaluations (hyperparameter tuning), repeat Steps 2–4 across multiple rolling/expanding time splits and aggregate scores, but keep Stage-2 refit only for the chosen hyperparameters.",
+    "key_parameters": {
+      "holdout_horizon_H": "Length of the final contiguous validation window that simulates the future. Typical: 5–20% of the timeline or a domain-relevant period (e.g., 2–8 weeks). Too short => noisy selection; too long => less training data.",
+      "cutoff_time": "Timestamp (or index) that separates train from validation. Usually set so that validation covers the last H time span.",
+      "split_type": "Expanding window (train grows over time) vs rolling window (fixed train length). Expanding is common when older data remains useful; rolling when concept drift is strong.",
+      "gap": "Optional embargo gap between train and validation to prevent leakage from near-boundary features (lags/aggregations). Typical: 0 to max_feature_lookback.",
+      "early_stopping_rounds": "Patience for early stopping in Stage-1. Typical: 50–300 depending on learning rate and noise.",
+      "refit_multiplier": "Scale factor applied to best_iteration for final refit (to compensate for more data than in Stage-1 training). Typical: 1.0–1.3; start with 1.1–1.2.",
+      "metric": "Validation metric aligned with the objective and leaderboard/business target (e.g., MAE, RMSE). Must be computed strictly on future holdout.",
+      "random_seed": "For reproducibility of any stochastic training components; keep fixed across comparisons.",
+      "hyperparameter_tuning_protocol": "If tuning, evaluate candidates only via time-based splits (rolling/expanding) and select on aggregated future-holdout performance; never tune on the final refit."
+    },
+    "when_to_use": "When observations have temporal dependence and the production setting predicts future from past (forecasting, event-time regression, sequential tabular problems). Especially useful when you need a single strong model and want iteration/epoch selection via early stopping without leaking future information, and when a final refit on all history is beneficial.",
+    "when_not_to_use": "Avoid when i.i.d. assumptions hold and time ordering is irrelevant (then random CV is fine), or when labels/features are generated with strong post-period revisions (you may need an embargo/gap or different labeling scheme). Also less helpful if the future regime differs drastically (severe concept drift) such that training on all history degrades performance—consider rolling windows or weighting recent data instead.",
+    "example_impact": "Offline holdout MAE reported around 5.85–5.86 (validation) with time-based splitting and early stopping; online MAE reported around 5.37 after final refit (values vary by feature set)."
+  },
+  "source": {
+    "notebook_id": "44859056",
+    "notebook_title": "⚡Optiver 🚀Robust Best ⚡ Single Model",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/lblhandsome_optiver-robust-best-single-model/optiver-robust-best-single-model.ipynb",
+    "competition": "Optiver - Trading at the Close",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:09:33.899643",
+  "version": "3.0"
+}

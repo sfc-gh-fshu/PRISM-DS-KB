@@ -1,0 +1,115 @@
+{
+  "id": "56db4953bb2a03a4",
+  "meta_tags": [
+    "quantization",
+    "lora",
+    "high_throughput_inference"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Neural_Network",
+    "path": "NLP/Text_Classification/Large_Scale/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Quantized base model + LoRA adapter loading for scalable inference",
+    "problem_type": "Running large LLM inference under GPU memory constraints and throughput requirements",
+    "applicability": "Works when you need near–state-of-the-art LLM quality but must fit within limited GPU memory; especially useful for batch inference and leaderboard settings where runtime matters",
+    "risk_warning": "Quantization can degrade accuracy on subtle tasks; LoRA compatibility depends on framework; mixing tensor parallelism/quantization/adapters can be fragile; watch max sequence length and KV-cache memory",
+    "expected_improvement": "2-10x throughput or ability to run a much larger model within the same memory budget (quality may increase if larger model becomes feasible)",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.4,
+      "compatible_models": [
+        "transformer_llm",
+        "lora_adapted_llm"
+      ],
+      "incompatible_models": [
+        "cpu_only_pipelines"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Load a quantized base LLM and apply task-specific LoRA adapters at inference time using an optimized engine (e.g., paged attention/prefix caching) to maximize throughput and fit larger models."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "latency"
+      ],
+      "secondary_metrics": [
+        "accuracy"
+      ],
+      "trade_off_metrics": [
+        "logloss"
+      ],
+      "trade_off_description": "Quantization may slightly worsen calibration/logloss; larger context lengths can increase memory sharply despite quantization.",
+      "expected_improvement": "Often enables using a larger model (potentially 1-4% absolute accuracy/F1 gain) while staying within memory limits"
+    },
+    "code_stages": [
+      "model_definition",
+      "inference"
+    ],
+    "quick_tags": [
+      "scalable",
+      "gpu_efficient",
+      "llm_serving"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "vllm",
+      "torch",
+      "transformers (tokenizer/chat template support, often via model repo)",
+      "numpy",
+      "pandas",
+      "scipy (softmax)",
+      "logits-processor utility (or custom logits processor for constrained labels)"
+    ],
+    "code_snippet": "def classify_with_quant_lora(texts, base_model_path, lora_path, labels, llm_engine_cls, logits_processor_cls):\n    llm = llm_engine_cls(\n        model=base_model_path,\n        quantization=\"gptq\",\n        tensor_parallel_size=get_num_gpus(),\n        gpu_memory_utilization=0.9,\n        dtype=\"half\",\n        max_model_len=4096,\n        enable_lora=True,\n        enable_prefix_caching=True,\n    )\n    tok = llm.get_tokenizer()\n\n    prompts = []\n    for t in texts:\n        messages = [\n            {\"role\": \"system\", \"content\": \"Classify the text into one label.\"},\n            {\"role\": \"user\", \"content\": t},\n        ]\n        p = tok.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)\n        prompts.append(p + \"Answer:\")\n\n    lp = logits_processor_cls(tok, choices=labels)\n    params = SamplingParams(max_tokens=1, logprobs=len(labels), logits_processors=[lp])\n    outs = llm.generate(prompts, params, lora_request=LoRARequest(\"task\", 1, lora_path))\n\n    probs = []\n    for o in outs:\n        token_lps = {x.decoded_token: x.logprob for x in o.outputs[0].logprobs[0].values()}\n        vec = np.array([token_lps.get(lbl, -1e9) for lbl in labels])\n        probs.append(softmax(vec))\n    return np.vstack(probs)",
+    "usage_example": "proba = classify_with_quant_lora(texts=X_test, base_model_path=BASE_MODEL, lora_path=LORA_DIR, labels=[\"Yes\",\"No\"], llm_engine_cls=LLM, logits_processor_cls=MultipleChoiceLogitsProcessor)",
+    "integration_notes": "Fits in the inference stage after you have a trained LoRA adapter (or multiple adapters for ensembling) and a compatible quantized base checkpoint. Upstream steps include prompt/template design and adapter training; downstream steps include probability calibration (optional), thresholding/argmax to labels, and writing predictions for evaluation/deployment.",
+    "strategy_description": "Deploy a large instruction-tuned LLM for text classification efficiently by combining low-bit quantization (to fit the base model in GPU memory) with LoRA adapters (to inject task-specific weights without full fine-tuning). Use a high-throughput inference engine to batch many prompts, optionally with tensor parallelism across multiple GPUs. Constrain decoding to a small set of label tokens (e.g., Yes/No) via a logits processor and compute class probabilities from returned logprobs for stable, fast, and deterministic classification.",
+    "pseudocode": "1. Load test (or inference) texts into a list: texts\n2. Initialize inference engine with a quantized base LLM:\n   a. Set quantization mode (e.g., GPTQ/AWQ)\n   b. Configure tensor parallelism = num_gpus (if multi-GPU)\n   c. Enable LoRA support and prefix caching\n3. Load tokenizer and define a generic instruction prompt for classification\n4. For each text sample:\n   a. Build chat/instruction messages (system + user)\n   b. Render to a single prompt via chat template\n   c. Append a fixed answer cue (e.g., \"Answer:\")\n5. Define label set = [label_1, label_2, ...]\n6. Create a logits processor that restricts next-token choices to the label tokens\n7. Run batched generation with:\n   a. max_tokens = 1 (or minimal needed to emit label)\n   b. logprobs enabled for all labels\n   c. attach LoRA adapter request pointing to adapter weights\n8. For each output:\n   a. Extract logprobs for each label\n   b. Convert to probabilities via softmax\n   c. Choose predicted label or store positive-class probability\n9. Write predictions to the required output format",
+    "key_parameters": {
+      "quantization": "Low-bit weight format for the base model (e.g., 'gptq', 'awq', 'bitsandbytes'). Choose based on available checkpoint type and engine support; lower bits reduce memory but may slightly affect accuracy.",
+      "dtype": "Compute dtype for activations (commonly float16/bfloat16). Use float16 for broad GPU support; bfloat16 can be more stable on supported hardware.",
+      "tensor_parallel_size": "Number of GPUs used to shard the model. Set to 1 for single GPU; scale up to available GPU count for very large models.",
+      "gpu_memory_utilization": "Fraction of GPU memory to allocate to the engine (typical 0.85–0.97). Higher increases capacity but risks OOM with long prompts/batches.",
+      "max_model_len": "Max context length to allocate (e.g., 2048–8192). Higher supports longer prompts but increases memory and can reduce throughput.",
+      "enable_lora": "Whether to allow LoRA adapters at inference. Must be true to apply task adapters.",
+      "lora_path / lora_request": "Location and identifier for LoRA adapter weights. Use one adapter per task or per fold/ensemble member.",
+      "enable_prefix_caching": "Cache shared prompt prefixes to speed up repeated templates. Most useful when prompts share a large common header.",
+      "sampling_max_tokens": "For classification with fixed labels, keep minimal (often 1). Increase only if labels are multi-token or need rationale (not recommended for strict classification).",
+      "logits_processor_choices": "Allowed label tokens/strings. Ensure they map cleanly to tokenizer tokens; consider leading spaces or casing to match tokenization.",
+      "logprobs_k": "Number of logprobs returned. Must cover all labels (>= number of choices) to compute probabilities.",
+      "enforce_eager / execution_mode": "Execution mode toggles (engine-specific). Eager can improve compatibility; graph mode can improve throughput when stable."
+    },
+    "when_to_use": "Use when you need to run inference with a very large LLM on limited GPU memory and want task adaptation without hosting multiple full model copies. Effective for text classification tasks where labels can be expressed as a small set of tokens and you want fast, batched, low-latency scoring over many samples. Particularly useful when prompts share common structure (enabling prefix caching) and when multi-GPU tensor parallelism is available for large checkpoints.",
+    "when_not_to_use": "Avoid when the task requires long-form generation, multi-step reasoning outputs, or free-form text where restricting to one token is invalid. Not ideal if your labels are hard to represent as single tokens (or tokenizer splits them unpredictably) unless you implement multi-token constrained decoding. Also avoid if quantization format is unsupported by your inference engine/hardware or if accuracy is highly sensitive to quantization artifacts.",
+    "example_impact": "Not reported in the source notebook (no before/after metric provided)."
+  },
+  "source": {
+    "notebook_id": "87847529",
+    "notebook_title": "Qwen2.5-LoRA-Finetune-Baseline-Inference",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/fuumin621_qwen2-5-lora-finetune-baseline-inference/qwen2-5-lora-finetune-baseline-inference.ipynb",
+    "competition": "Jigsaw - Agile Community Rules Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:16:31.482035",
+  "version": "3.0"
+}

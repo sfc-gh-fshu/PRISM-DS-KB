@@ -1,0 +1,104 @@
+{
+  "id": "efd2075cf37bd129",
+  "meta_tags": [
+    "group_inference",
+    "connected_components",
+    "validation_design"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Cross_Validation",
+    "solution_family": "Other",
+    "path": "Tabular/Classification/Cross_Validation/Other"
+  },
+  "preview_card": {
+    "method_name": "Connectivity-based grouping from rare-match evidence",
+    "problem_type": "Unknown grouping/splitting scheme (e.g., public/private or multi-source data) that causes inconsistent validation and unstable leaderboard feedback",
+    "applicability": "Applicable when you can infer that some rows are generated or derived from others and there exist 'anchors' (rare values or near-unique feature values) that link derived rows to source rows; you can build a graph of relationships and recover connected components as latent groups",
+    "risk_warning": "Can be computationally expensive (pairwise comparisons) without careful optimization; inferred links can be noisy, creating incorrect components; using this to tune to a leaderboard split can overfit and may violate competition spirit/rules depending on intent—use primarily to build robust validation groups",
+    "expected_improvement": "Primarily improves CV reliability; indirect 1-3% metric gain from better model selection",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": 20,
+      "requires_gpu": false,
+      "estimated_time_factor": 3.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Create edges between rows based on strong evidence of shared origin (e.g., matching on rare/unique values). Use unions/connected components to form latent groups and use them for grouped validation or targeted diagnostics."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May reduce apparent CV score (harder split) while improving true generalization.",
+      "expected_improvement": "Better offline selection; avoids choosing models that only perform well on one latent subset"
+    },
+    "code_stages": [
+      "eda",
+      "validation",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "graph_based",
+      "robust_cv",
+      "artifact_aware"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scipy"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom scipy.sparse import coo_matrix\nfrom scipy.sparse.csgraph import connected_components\n\ndef reconstruct_groups(X_eval, subsample=None, uniq_thr=1, freq_thr=1):\n    X = np.asarray(X_eval)\n    n, p = X.shape\n    counts = [pd.Series(X[:, j]).value_counts() for j in range(p)]\n    uniq_hits = np.zeros(n, dtype=int)\n    for j in range(p):\n        c = counts[j]\n        uniq_hits += np.array([1 if c.get(v, 0) == 1 else 0 for v in X[:, j]])\n    real_mask = uniq_hits >= uniq_thr\n    real_idx = np.where(real_mask)[0]\n    synth_idx = np.where(~real_mask)[0]\n    if subsample is not None and len(synth_idx) > subsample:\n        synth_idx = np.random.choice(synth_idx, subsample, replace=False)\n    X_real = X[real_idx]\n    rows, cols = [], []\n    for s in synth_idx:\n        gens = []\n        for j in range(p):\n            v = X[s, j]\n            match = np.where(X_real[:, j] == v)[0]\n            if len(match) <= freq_thr and len(match) > 0:\n                gens.append(match[0])\n        if len(gens) >= 2:\n            gens = sorted(set(gens))\n            for a, b in zip(gens[:-1], gens[1:]):\n                rows += [a, b]; cols += [b, a]\n    G = coo_matrix((np.ones(len(rows)), (rows, cols)), shape=(len(real_idx), len(real_idx)))\n    n_comp, labels = connected_components(G.tocsr(), directed=False)\n    return real_idx, labels, n_comp\n",
+    "usage_example": "real_idx, comp_labels, n_groups = reconstruct_groups(X_eval, subsample=20000)",
+    "integration_notes": "EDA: run on the evaluation set to test for synthetic/resampled structure and estimate proportion of real vs synthetic. Validation: use reconstructed connected components as group labels for GroupKFold/blocked splits to reduce leakage between correlated subsets. Post-processing: optionally segment predictions/analysis by inferred partitions or filter suspected synthetic rows from diagnostics.",
+    "strategy_description": "This strategy reconstructs hidden group structure in an evaluation set by leveraging rare (ideally unique) feature-value matches to infer which observed rows are “real” versus resampled/synthetic, and then builds connectivity between real rows via shared inferred generators. It works when synthetic/resampled rows are created by mixing or copying feature values from a subset of real rows: unique values act as anchors that identify real rows, and rare-value coincidences create edges that reveal which real rows belong to the same upstream partition (e.g., two leaderboard splits or source batches). The result is a partition of indices that can be used to create leakage-aware validation subsets or to analyze public/private evaluation composition.",
+    "pseudocode": "1. Inputs: matrix X_eval (n_eval x p), feature list feature_cols\n2. Compute per-feature value counts over X_eval:\n   For each feature j in feature_cols:\n     counts_j = value_counts(X_eval[:, j])\n3. Identify “anchor-real” rows using uniqueness evidence:\n   For each row i:\n     unique_hits_i = number of features j where counts_j[X_eval[i,j]] == 1\n   real_idx = {i | unique_hits_i > 0}\n   synth_idx = {i | unique_hits_i == 0}\n4. Build mapping from each synthetic row to candidate generator real rows:\n   X_real = X_eval[real_idx]\n   For each synthetic row s in synth_idx (optionally subsample for speed):\n     generators_s = empty set\n     For each feature j:\n       v = X_eval[s, j]\n       If count of v in X_real[:, j] == 1:  # “verified” rare match within real set\n          r = the unique real row index where X_real[r, j] == v\n          add r to generators_s\n     Store generators_s\n5. Reconstruct hidden partitions via graph/set connectivity:\n   - Create a graph G over real indices.\n   - For each generators_s set with size >= 2:\n       connect all nodes in generators_s (e.g., add edges between consecutive nodes after sorting)\n   - Compute connected components of G; each component is a reconstructed group.\n6. If you expect exactly K partitions (e.g., 2):\n   - Select K largest components or seed K components using different initial generator sets.\n7. Use reconstructed groups to:\n   - create group-aware CV splits (GroupKFold) so validation does not mix components\n   - analyze which eval rows likely belong to each hidden partition\n   - optionally filter suspected synthetic rows from certain analyses",
+    "key_parameters": {
+      "unique_hit_threshold": "Minimum number of globally-unique feature values required to label a row as “real”. Default 1; increase (2–5) for stricter precision if noise/collisions exist.",
+      "real_reference_scope": "Whether uniqueness is computed on eval-only, eval+train, or eval-real-only. Typical: detect real vs synthetic using eval-only uniqueness; verify generators using counts within real subset.",
+      "verified_match_frequency": "Frequency threshold to treat a value as an anchor within real rows. Default ==1 (unique). Can relax to <=2..5 if exact uniqueness is too strict but increases false links.",
+      "synthetic_subsample_size": "Number of synthetic rows to process when building edges. Use 5k–50k depending on p and compute; more improves connectivity discovery but costs time.",
+      "min_generators_per_synth": "Minimum anchors required to create edges from a synthetic row. Default 1 for seeding sets; 2+ to avoid noisy edges when forming graph components.",
+      "edge_construction_mode": "How to connect generator nodes: clique (all pairs), chain (consecutive pairs), or union-find by iterating pairs. Clique is most accurate but O(m^2) per synthetic row; chain is faster.",
+      "component_selection_rule": "How to map components to final partitions: largest-K, seeded expansion from K initial generator sets, or domain-driven labeling if known."
+    },
+    "when_to_use": "Use when you suspect the evaluation set contains resampled/synthetic rows created by sampling from a smaller set of real rows (feature-wise copying or distribution-based resampling), and when features have sufficiently high cardinality such that unique/rare values exist. Especially effective in tabular problems with many continuous or high-precision numeric features where exact duplicates are uncommon among real rows, making uniqueness a strong signal. Also useful when leaderboard/evaluation is split by underlying source groups that you want to avoid mixing in validation.",
+    "when_not_to_use": "Avoid when features are heavily discretized/low-cardinality (few unique values), when exact matching is unreliable due to rounding/noise, or when synthetic generation does not preserve exact feature values (e.g., adds perturbations) so rare-value anchors disappear. Also not suitable if evaluation rows are independently drawn (no resampling from a fixed real pool), because connectivity will be arbitrary and components meaningless.",
+    "example_impact": "The source notebook did not report a metric improvement; it reported discovering two large disjoint reconstructed sets (interpreted as two evaluation partitions) and saving their indices for downstream use."
+  },
+  "source": {
+    "notebook_id": "3338898",
+    "notebook_title": "List of Fake Samples and Public/Private LB split",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/yag320_list-of-fake-samples-and-public-private-lb-split/list-of-fake-samples-and-public-private-lb-split.ipynb",
+    "competition": "Santander Customer Transaction Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:09:32.969100",
+  "version": "3.0"
+}

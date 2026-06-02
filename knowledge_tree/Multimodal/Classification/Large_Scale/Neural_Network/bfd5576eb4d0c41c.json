@@ -1,0 +1,109 @@
+{
+  "id": "bfd5576eb4d0c41c",
+  "meta_tags": [
+    "profiling",
+    "compute_budget",
+    "sequence_generation"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Neural_Network",
+    "path": "Multimodal/Classification/Large_Scale/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Asymmetric encoder–decoder sizing for constrained autoregressive decoding",
+    "problem_type": "Sequence generation where inference cost is dominated by repeated decoder calls under strict latency/throughput limits",
+    "applicability": "Works well when you can encode the input once but must decode token-by-token (greedy/beam), especially when average output length is non-trivial and inference time is capped",
+    "risk_warning": "If the decoder is too small, language/sequence modeling capacity becomes the bottleneck; may underperform vs non-autoregressive or CTC-style approaches; requires careful profiling to confirm the decoder dominates runtime",
+    "expected_improvement": "1.2-5x inference throughput at similar quality after rebalancing capacity",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.7,
+      "compatible_models": [
+        "transformer_seq2seq",
+        "rnn_seq2seq",
+        "encoder_decoder"
+      ],
+      "incompatible_models": [
+        "pure_encoder_classifier"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Most beneficial when autoregressive decoding requires O(L) decoder passes and encoder is executed once per sample."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy"
+      ],
+      "secondary_metrics": [
+        "edit_distance"
+      ],
+      "trade_off_metrics": [
+        "accuracy"
+      ],
+      "trade_off_description": "Throughput gains can come at slight quality loss if decoder capacity is reduced too aggressively.",
+      "expected_improvement": "Often neutral on quality if capacity is preserved overall; occasionally 0-2% quality drop if decoder becomes too small"
+    },
+    "code_stages": [
+      "model_definition",
+      "inference"
+    ],
+    "quick_tags": [
+      "throughput",
+      "latency",
+      "resource_aware"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "tensorflow",
+      "numpy"
+    ],
+    "code_snippet": "import tensorflow as tf\n\nclass AsymmetricSeq2Seq(tf.keras.Model):\n    def __init__(self, encoder, decoder, vocab_size, sos_id, eos_id, max_len):\n        super().__init__()\n        self.encoder, self.decoder = encoder, decoder\n        self.vocab_size = vocab_size\n        self.sos_id, self.eos_id = sos_id, eos_id\n        self.max_len = max_len\n\n    @tf.function\n    def greedy_decode(self, x):\n        h = self.encoder(x, training=False)  # cache once\n        tokens = tf.fill([tf.shape(x)[0], 1], self.sos_id)\n        for _ in tf.range(self.max_len):\n            logits = self.decoder([h, tokens], training=False)  # per-step\n            next_id = tf.argmax(logits[:, -1, :], axis=-1, output_type=tf.int32)\n            tokens = tf.concat([tokens, next_id[:, None]], axis=1)\n            if tf.reduce_all(tf.equal(next_id, self.eos_id)):\n                break\n        return tokens\n",
+    "usage_example": "pred_token_ids = model.greedy_decode(X_batch)",
+    "integration_notes": "Applies at model_definition time (choose asymmetric encoder/decoder capacity) and at inference time (compute encoder once, reuse cached encoding across decoding steps). Pair with teacher-forcing training and PAD-masked loss; add EOS-based early stopping to reduce average decoding iterations. If available, implement incremental decoding caches (decoder KV cache) for further speedups, but encoder caching alone already captures the core strategy.",
+    "strategy_description": "Design an encoder–decoder autoregressive model so most computation happens once in the encoder, while the decoder is intentionally small because it is executed repeatedly during token-by-token inference. This asymmetry reduces end-to-end latency and compute cost under strict inference-time constraints, while preserving accuracy by allowing rich input representations from a heavy encoder. The approach works by caching encoder outputs and reusing them across all decoding steps, making the per-token cost dominated by the lightweight decoder.",
+    "pseudocode": "1. Define problem as sequence prediction with autoregressive decoding (predict next token given past tokens).\n2. Build a heavy encoder Enc(x):\n   a. Input: full feature sequence X (e.g., frames, audio chunks, sensor timesteps)\n   b. Produce contextual representation H = Enc(X)\n   c. Ensure encoder output is cacheable and independent of decoded tokens\n3. Build a lightweight decoder Dec(H, tokens_so_far):\n   a. Token embedding + positional encoding\n   b. Small number of transformer blocks / limited hidden size\n   c. Cross-attend to H (or use attention mask over valid input timesteps)\n   d. Output logits for next-token distribution\n4. Training (teacher forcing):\n   a. For each batch:\n      i. Compute H = Enc(X)\n     ii. Feed ground-truth prefix tokens to Dec(H, y_prefix)\n    iii. Compute loss on next-token targets (mask PAD)\n5. Autoregressive inference with caching:\n   a. Compute H = Enc(X) once\n   b. Initialize tokens = [SOS]\n   c. For t in 1..max_len:\n      i. logits = Dec(H, tokens)\n     ii. next_token = argmax/sampling(logits at position t)\n    iii. Append next_token to tokens\n     iv. If next_token == EOS: break\n   d. Return tokens (excluding SOS, optionally cut at EOS)\n6. Optimize for deployment:\n   a. Export separate encoder/decoder functions (or a wrapper) to ensure encoder is called once\n   b. Use compilation/graph mode where possible; keep decoder small to minimize repeated overhead",
+    "key_parameters": {
+      "encoder_width (d_enc)": "Hidden size of encoder; main accuracy lever. Typical 256–1024 depending on input complexity and budget.",
+      "encoder_depth (n_enc_layers)": "Number of encoder blocks; increases representational power. Typical 3–12.",
+      "decoder_width (d_dec)": "Hidden size of decoder; should be smaller than encoder to reduce per-step cost. Typical 128–512; often d_dec < d_enc.",
+      "decoder_depth (n_dec_layers)": "Number of decoder blocks; primary inference-time cost multiplier (per token). Typical 1–4 under tight latency.",
+      "num_attention_heads": "Parallel attention heads. Keep modest in decoder; ensure d_model divisible by heads. Typical 4–16.",
+      "attention_inner_dim / head_dim": "You can reduce attention projection dimension (e.g., use smaller Q/K/V depth) to lower MHA cost; typical 0.5–1.0× of d_model.",
+      "max_decode_len": "Maximum generated length; directly scales inference cost. Choose via task statistics + safety margin.",
+      "early_stopping_token (EOS)": "Token enabling early termination to reduce average decode steps; ensure decoder is trained to emit EOS reliably.",
+      "masking_strategy": "How to ignore padding/missing timesteps in encoder and cross-attention; crucial for variable-length inputs.",
+      "decoding_strategy": "Greedy vs beam search vs sampling; beam improves quality but increases decoder calls ~beam_size.",
+      "cache_policy": "Cache encoder outputs always; optionally cache decoder KV states if implementing incremental decoding (further speedup)."
+    },
+    "when_to_use": "Use when inference is autoregressive (token-by-token) and the decoder must be called many times per sample (e.g., seq2seq transcription, translation, captioning), especially under strict latency/throughput limits. Effective when inputs are long/high-dimensional so a strong encoder is beneficial, and average output length is moderate but non-trivial (so decoder cost matters). Particularly useful in deployment environments where you can cache encoder outputs but cannot afford large per-step decoder compute.",
+    "when_not_to_use": "Avoid when you can use non-autoregressive/CTC-style decoding (single-pass or few-pass decoding) and quality is acceptable, since autoregressive decoding inherently multiplies compute by output length. Also less beneficial if outputs are extremely short (decoder calls are few) or if your deployment stack cannot efficiently cache/reuse encoder results (or has high per-call overhead).",
+    "example_impact": "Notebook reports that due to repeated decoder calls during inference, making the decoder lightweight is necessary to stay within a strict inference-time limit; with JIT compilation, inference can reach ~30 samples/second, while the exported TFLite model runs at ~3 samples/second."
+  },
+  "source": {
+    "notebook_id": "40006578",
+    "notebook_title": "ASLFR - Transformer Training + Inference 🤟",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/markwijkhuizen_aslfr-transformer-training-inference/aslfr-transformer-training-inference.ipynb",
+    "competition": "Google - American Sign Language Fingerspelling Recognition",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:14:41.143434",
+  "version": "3.0"
+}

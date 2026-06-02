@@ -1,0 +1,105 @@
+{
+  "id": "a4ccc01d8afce897",
+  "meta_tags": [
+    "custom_metric",
+    "checkpointing",
+    "multilabel"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Cross_Validation",
+    "solution_family": "Other",
+    "path": "Time_Series/Classification/Cross_Validation/Other"
+  },
+  "preview_card": {
+    "method_name": "Metric-aligned validation & model selection (ranking-aware)",
+    "problem_type": "Multilabel classification where the leaderboard metric is ranking-based and not well-captured by loss alone",
+    "applicability": "Works well when labels are sparse/multilabel and the evaluation rewards correct ordering of class scores per sample (e.g., mAP/LWLRAP-like metrics), making pure loss monitoring insufficient",
+    "risk_warning": "Custom metric implementations can be slow and error-prone; ensure correct shapes, threshold-free scoring, and that validation computation doesn’t become a bottleneck",
+    "expected_improvement": "1-5% relative improvement on leaderboard-aligned metrics versus loss-only checkpointing",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow",
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when the target metric is ranking-based or otherwise not directly optimized by the training loss; compute it on a held-out split and select checkpoints by it."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map",
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "logloss"
+      ],
+      "trade_off_description": "May slightly worsen loss while improving ranking-based evaluation",
+      "expected_improvement": "More stable leaderboard correlation and reduced overfitting to loss"
+    },
+    "code_stages": [
+      "validation",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "robust",
+      "leaderboard_aligned",
+      "generalizable"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\n\ndef lwlrap(truth, scores):\n    # truth, scores: (n_samples, n_classes)\n    n, c = scores.shape\n    precisions = np.zeros((n, c), dtype=float)\n    for i in range(n):\n        pos = np.flatnonzero(truth[i] > 0)\n        if pos.size == 0:\n            continue\n        order = np.argsort(scores[i])[::-1]\n        rank = np.empty(c, dtype=int); rank[order] = np.arange(c)\n        hits = np.zeros(c, dtype=bool); hits[rank[pos]] = True\n        cum_hits = np.cumsum(hits)\n        precisions[i, pos] = cum_hits[rank[pos]] / (1.0 + rank[pos])\n    labels_per_class = (truth > 0).sum(axis=0)\n    weights = labels_per_class / max(1, labels_per_class.sum())\n    per_class = precisions.sum(axis=0) / np.maximum(1, labels_per_class)\n    return float((per_class * weights).sum())\n\ndef validate_and_checkpoint(model, val_loader, best_metric, path):\n    model.eval(); all_s, all_y = [], []\n    with torch.no_grad():\n        for xb, yb in val_loader:\n            s = torch.sigmoid(model(xb)).cpu().numpy()\n            all_s.append(s); all_y.append(yb.cpu().numpy())\n    metric = lwlrap(np.vstack(all_y), np.vstack(all_s))\n    if metric > best_metric:\n        torch.save(model.state_dict(), path)\n        best_metric = metric\n    return best_metric, metric\n",
+    "usage_example": "best_metric, val_metric = validate_and_checkpoint(model, val_loader, best_metric, 'best.ckpt')",
+    "integration_notes": "Integrate inside the training loop immediately after the validation forward pass. Use the task-aligned metric to (1) choose which checkpoint to save/load for inference, and optionally (2) drive early stopping and model selection across folds/hyperparameters. Keep the training loss for optimization, but do not use it alone to decide the 'best' model when the objective is ranking-based.",
+    "strategy_description": "In multilabel classification, select checkpoints and tune training based on a validation metric that matches the task’s evaluation goal (a ranking metric rather than loss/accuracy). Compute the task-aligned metric on a held-out validation split using model scores, and save the model whenever this metric improves. This works because loss can correlate poorly with ranking/decision quality under class imbalance and varying label cardinality, while a ranking metric directly rewards correct ordering of labels per sample.",
+    "pseudocode": "1. Split data into train/validation (or use K-fold CV): (X_tr, y_tr), (X_va, y_va)\n2. Initialize model, optimizer, LR scheduler, and multilabel loss (e.g., BCE-with-logits)\n3. best_metric = -inf; best_epoch = None\n4. For epoch in 1..E:\n   a. Train loop:\n      - model.train()\n      - For each batch (xb, yb):\n         i. logits = model(xb)\n         ii. loss = multilabel_loss(logits, yb)\n         iii. backprop + optimizer step\n   b. Validation loop:\n      - model.eval()\n      - Collect validation scores:\n         i. For each batch (xv, yv):\n            A. logits = model(xv) (no grad)\n            B. scores = sigmoid(logits) (or keep logits if metric expects them)\n            C. append scores and yv\n      - Compute task-aligned ranking metric (e.g., lwlrap/mAP@K) from (y_va_true, y_va_scores)\n   c. Step scheduler (if used)\n   d. If metric > best_metric:\n      - best_metric = metric\n      - best_epoch = epoch\n      - save_checkpoint(model_state, optimizer_state, epoch, best_metric)\n5. After training, load best checkpoint for final evaluation/inference",
+    "key_parameters": {
+      "validation_metric": "Ranking metric aligned with objective (e.g., LWLRAP, mean average precision, Precision@K). Choose the same family as the final evaluation metric when possible.",
+      "score_transform": "Whether to use probabilities (sigmoid) or raw logits. For most ranking metrics, monotonic transforms preserve ranking; use sigmoid if metric implementation assumes probabilities.",
+      "checkpoint_policy": "Rule to save best model: 'max metric' for ranking metrics. Optionally include tie-breakers (e.g., lower val_loss).",
+      "validation_scheme": "Holdout split or K-fold. K-fold reduces variance in metric estimates; holdout is faster. Typical: 80/20 holdout or 5 folds.",
+      "patience_early_stopping": "Number of epochs without improvement before stopping (commonly 5–20). Useful when metric plateaus/noisy.",
+      "metric_smoothing": "Optional EMA or averaging over last N epochs to reduce checkpoint thrashing when metric is high-variance (N=3–10).",
+      "batch_size_eval": "Larger eval batch sizes speed validation; ensure it fits memory.",
+      "class_weighting_in_metric": "For metrics like LWLRAP, the weighting scheme (label-frequency-weighted vs macro) changes what 'best' means; pick per use-case."
+    },
+    "when_to_use": "Use when the task is multilabel and success depends on ranking labels per sample (or per-class retrieval), especially with strong class imbalance, variable number of positive labels per sample, or when threshold selection is secondary to ordering quality. Particularly beneficial when validation loss decreases but real-world ranking quality does not improve.",
+    "when_not_to_use": "Avoid when the deployed decision rule is threshold-based with a fixed operating point (e.g., maximize F1 at a chosen threshold) and ranking quality is not the goal—then choose a threshold-aligned metric. Also be cautious with very small validation sets where ranking metrics become extremely noisy; prefer cross-validation or repeated splits.",
+    "example_impact": "Not quantified in the source notebook; the training loop selects and saves checkpoints based on validation LWLRAP (best_lwlrap) rather than validation loss."
+  },
+  "source": {
+    "notebook_id": "3654152",
+    "notebook_title": "Simple 2d-CNN Classifier with PyTorch",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/mhiro2_simple-2d-cnn-classifier-with-pytorch/simple-2d-cnn-classifier-with-pytorch.ipynb",
+    "competition": "Freesound Audio Tagging 2019",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:55:09.499224",
+  "version": "3.0"
+}

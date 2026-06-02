@@ -1,0 +1,106 @@
+{
+  "id": "020aa92411fd57fd",
+  "meta_tags": [
+    "checkpoint-compatibility",
+    "io-robustness",
+    "failure-handling"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Multimodal/Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Resilient inference engineering",
+    "problem_type": "Large-scale inference pipelines failing due to inconsistent checkpoints, corrupted files, or data loading errors",
+    "applicability": "Any production-like or competition inference where you load externally trained checkpoints, run on different hardware (single vs multi-GPU), and must complete inference despite occasional bad inputs.",
+    "risk_warning": "Silent fallbacks (e.g., substituting zeros/default predictions) can mask systemic issues and degrade performance if failures are frequent. Must log failure rates and sanity-check distributions.",
+    "expected_improvement": "Often 0% metric gain directly, but prevents disqualification/timeouts and reduces catastrophic score drops from failed samples",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.05,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when inference must be reliable under checkpoint/hardware differences and imperfect input files."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "inference_time"
+      ],
+      "trade_off_description": "Slight overhead for checks; may reduce peak performance if too many fallbacks are triggered.",
+      "expected_improvement": "Prevents missing predictions and submission invalidation; improves metric stability by avoiding NaNs/empty outputs"
+    },
+    "code_stages": [
+      "data_loading",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "reliability",
+      "fault_tolerant",
+      "deployment_ready"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "numpy"
+    ],
+    "code_snippet": "import torch\n\n\ndef load_state_dict_robust(model, ckpt_path, prefixes=(\"module.\",), device=\"cpu\"):\n    state = torch.load(ckpt_path, map_location=device)\n    if isinstance(state, dict) and \"state_dict\" in state:\n        state = state[\"state_dict\"]\n    fixed = {}\n    for k, v in state.items():\n        for p in prefixes:\n            if k.startswith(p):\n                k = k[len(p):]\n        fixed[k] = v\n    try:\n        model.load_state_dict(fixed, strict=True)\n    except RuntimeError:\n        model.load_state_dict(fixed, strict=False)\n    model.eval()\n    return model\n\n\ndef infer_robust(model, loader, device=\"cuda\", init_bs=None, neutral=0.5):\n    preds = []\n    model.to(device)\n    with torch.inference_mode():\n        for batch in loader:\n            x = batch[0] if isinstance(batch, (list, tuple)) else batch\n            try:\n                y = model(x.to(device))\n            except RuntimeError as e:\n                if \"out of memory\" in str(e).lower():\n                    torch.cuda.empty_cache()\n                    # fallback: per-sample inference\n                    y_list = []\n                    for xi in x:\n                        y_list.append(model(xi.unsqueeze(0).to(device)).detach().cpu())\n                    y = torch.cat(y_list, 0)\n                else:\n                    y = torch.full((len(x), 1), float(neutral))\n            preds.append(y.detach().cpu())\n    return torch.cat(preds, 0)\n",
+    "usage_example": "pred_tensor = infer_robust(model, test_loader, device=device)",
+    "integration_notes": "Fits across data_loading (fault-tolerant __getitem__ and DataLoader settings), inference (robust checkpoint loading, OOM backoff, ensemble skipping), and post_processing (shape/finite checks and neutral filling). Apply after preprocessing/transforms are defined and before exporting predictions; ensure logging/metrics capture how many samples/models used fallbacks.",
+    "strategy_description": "Harden the inference pipeline against common environment and I/O failures by adding defensive loading for model checkpoints, fault-tolerant sample reading, and runtime-safe batching. This improves reliability by ensuring inference continues even when checkpoints were saved under different parallelism settings (e.g., DataParallel prefixes), when individual files are unreadable/corrupted, or when GPU/CPU memory constraints require smaller batches. The approach prioritizes producing a complete prediction set (with sane fallbacks) over crashing, while keeping outputs reproducible and auditable via logging.",
+    "pseudocode": "1. Define robust checkpoint loader:\n   a. Instantiate model architecture\n   b. Load checkpoint state_dict\n   c. If keys contain a known prefix (e.g., 'module.'), strip/translate keys\n   d. Load with strict=True when possible; otherwise fall back to strict=False with warnings\n\n2. Define robust sample reader:\n   a. In dataset __getitem__, wrap file reads/decoding in try/except\n   b. On failure, return a sentinel tensor (zeros or cached average) + optional validity flag\n   c. Apply transforms only after a successful shape check; otherwise skip or apply minimal normalization\n\n3. Create DataLoader with safe settings:\n   a. Choose num_workers based on environment (0 for constrained/Windows, >0 otherwise)\n   b. Set pin_memory if using CUDA\n   c. Consider persistent_workers only if supported and stable\n\n4. Inference loop with batching constraints:\n   a. Start with a target batch_size\n   b. Try forward pass under no_grad/inference_mode\n   c. If out-of-memory or runtime error: reduce batch size (e.g., halve) and retry\n   d. Accumulate logits/probabilities on CPU to limit GPU memory growth\n\n5. Optional ensemble robustness:\n   a. For each model in ensemble, forward pass and sum logits\n   b. If a model fails to load or forward, skip it and renormalize by successful model count\n\n6. Post-processing robustness:\n   a. Validate prediction shapes, clamp/finite-check values\n   b. If any missing predictions exist, fill with neutral prior (e.g., 0.5 for sigmoid outputs)\n   c. Export predictions with consistent ordering and deterministic seeding",
+    "key_parameters": {
+      "checkpoint_prefixes_to_strip": "List of known prefixes to remove from state_dict keys (e.g., ['module.']). Use when checkpoints may be saved under DataParallel/DDP.",
+      "strict_state_dict_loading": "Try strict=True first for safety; fall back to strict=False only if necessary, and log missing/unexpected keys.",
+      "io_failure_fallback": "What to return when a sample cannot be read (zeros tensor, cached mean volume, or last-good sample). Zeros is simplest but may bias outputs; mean/neutral is often safer.",
+      "return_validity_flag": "Boolean: whether dataset should also return a per-sample 'is_valid' flag to support filtering/analysis downstream.",
+      "initial_batch_size": "Starting inference batch size. Choose as large as fits typical GPU memory; common values: 1–32 depending on 2D/3D and model size.",
+      "oom_backoff_factor": "How to reduce batch size on OOM (typically 0.5). Stop when batch_size==1 and still failing.",
+      "num_workers": "DataLoader workers; start with 0–2 for reliability in hosted notebooks; increase (4–16) for throughput if stable.",
+      "pin_memory": "Enable when using CUDA to improve host→device transfer (True/False).",
+      "device_map": "Target device selection and fallback (e.g., 'cuda' if available else 'cpu').",
+      "accumulation_on_cpu": "Store intermediate outputs on CPU to avoid GPU memory growth (True recommended).",
+      "neutral_fill_value": "Default probability for missing outputs (often 0.5 for sigmoid, 1/num_classes for softmax)."
+    },
+    "when_to_use": "Use when deploying or running inference in heterogeneous environments (local vs cloud, single-GPU vs multi-GPU checkpoints), when input files may be partially missing/corrupted, or when memory limits are uncertain (3D/volumetric models, large images, ensembles). Especially helpful for long-running batch inference where a single bad sample or mismatched checkpoint would otherwise crash the whole job.",
+    "when_not_to_use": "Avoid if failures should be treated as hard errors (e.g., regulated pipelines requiring strict completeness/traceability) and silent fallbacks are unacceptable. Also avoid using zero/neutral fallbacks without monitoring if missing/corrupt data is frequent, as it can materially skew predictions; in such cases, fix upstream data integrity or exclude failed samples explicitly.",
+    "example_impact": "Not reported in the source notebook (no quantitative before/after metric provided)."
+  },
+  "source": {
+    "notebook_id": "12246095",
+    "notebook_title": "MONAI 3D CNN - Inference",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/boliu0_monai-3d-cnn-inference/monai-3d-cnn-inference.ipynb",
+    "competition": "RSNA STR Pulmonary Embolism Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Missing_Values"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:03:35.014781",
+  "version": "3.0"
+}

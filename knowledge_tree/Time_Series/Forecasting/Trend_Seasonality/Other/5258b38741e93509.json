@@ -1,0 +1,109 @@
+{
+  "id": "5258b38741e93509",
+  "meta_tags": [
+    "two-stage-model",
+    "bias-correction",
+    "segmentation"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "Trend_Seasonality",
+    "solution_family": "Other",
+    "path": "Time_Series/Forecasting/Trend_Seasonality/Other"
+  },
+  "preview_card": {
+    "method_name": "Global trend + subgroup bias shifts",
+    "problem_type": "Forecasting targets that follow a strong global trend but exhibit systematic level offsets across subpopulations",
+    "applicability": "Works well when a simple global time trend explains much of the signal, yet residual errors correlate with a feature (or latent group) indicating different baseline levels (e.g., cohorts, ranges of a biomarker, customer segments).",
+    "risk_warning": "Subgroup shifts can overfit if groups are too small or defined using leakage-prone features; needs careful validation and preferably regularization/shrinkage toward 0.",
+    "expected_improvement": "1-5% relative improvement on MAE/SMAPE-type metrics when strong trend exists",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": 1,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "sklearn",
+        "statsmodels"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Use a simple trend model first; then add constant offsets per feature-defined group to correct systematic residual bias."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "mae",
+        "smape"
+      ],
+      "secondary_metrics": [
+        "rmse"
+      ],
+      "trade_off_metrics": [
+        "calibration"
+      ],
+      "trade_off_description": "Can hurt generalization if subgroup definitions are unstable or if shifts are tuned on the same folds used to assess performance.",
+      "expected_improvement": "Often improves SMAPE/MAE by reducing consistent under/over-prediction in certain segments"
+    },
+    "code_stages": [
+      "model_definition",
+      "feature_engineering",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "fast",
+      "interpretable",
+      "strong_baseline"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scipy"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom scipy.optimize import minimize_scalar\n\ndef smape(y, yhat, eps=1e-9):\n    denom = (np.abs(y) + np.abs(yhat)) / 2.0 + eps\n    return 100.0 * np.mean(np.abs(y - yhat) / denom)\n\ndef fit_trend_plus_group_shift(df, time_col, y_col, group_feat, quantiles=(0, .2, .8, 1)):\n    t = df[time_col].to_numpy(float)\n    y = df[y_col].to_numpy(float)\n    a, b = np.polyfit(t, y, 1)[1], np.polyfit(t, y, 1)[0]  # intercept, slope\n    edges = df[group_feat].quantile(list(quantiles)).to_numpy()\n    edges[0], edges[-1] = -np.inf, np.inf\n    bins = pd.cut(df[group_feat], bins=edges, include_lowest=True)\n    shifts = {}\n    for g in bins.unique():\n        m = (bins == g).to_numpy()\n        if m.sum() == 0: continue\n        base = a + b * t[m]\n        obj = lambda s: smape(y[m], base + s)\n        shifts[g] = minimize_scalar(obj, bracket=(-10, 10)).x\n    return (a, b), edges, shifts\n\ndef predict_trend_plus_shift(df, time_col, group_feat, trend, edges, shifts):\n    a, b = trend\n    base = a + b * df[time_col].to_numpy(float)\n    bins = pd.cut(df[group_feat], bins=edges, include_lowest=True)\n    adj = np.array([shifts.get(g, 0.0) for g in bins])\n    return base + adj\n",
+    "usage_example": "trend, edges, shifts = fit_trend_plus_group_shift(train_df, 'time', 'y', 'aux_feature'); y_pred = predict_trend_plus_shift(test_df, 'time', 'aux_feature', trend, edges, shifts)",
+    "integration_notes": "Feature engineering: create/align time index and ensure the subgroup feature is available at prediction time (impute/forward-fill if entity-based). Model definition: fit a global trend model on training data. Post-processing: apply per-group bias shifts to the trend predictions and enforce any output constraints (rounding/clipping) required by the task/metric.",
+    "strategy_description": "Fit a simple global time trend model for the target, then learn subgroup-specific additive bias corrections based on bins (e.g., quantiles) of an auxiliary feature measured at prediction time. This works when the main signal is a smooth temporal drift shared across the population, while specific subpopulations systematically deviate from that drift by roughly constant offsets. The final forecast is the global trend prediction plus the bias term corresponding to the instance’s subgroup.",
+    "pseudocode": "1. Inputs: table with time_index t, target y, optional entity_id, and subgroup_feature s available at inference.\n2. (Optional) Create multi-horizon training rows:\n   a. For each horizon h in horizons:\n      - For each (entity_id, t): define y_h = y at time (t+h) and pred_time = t+h\n      - Add rows (pred_time, y_h, s_at_time_t_or_latest)\n3. Fit global trend:\n   a. Choose a trend form (e.g., linear: y_hat = a + b*pred_time)\n   b. Estimate parameters (a,b) on all training rows using a robust loss aligned with evaluation (e.g., SMAPE, MAE).\n4. Define subgroups for the subgroup feature:\n   a. Choose binning scheme (e.g., quantile bins) with edges q_0..q_K\n   b. Assign each row to group g = bin(s)\n5. Learn group-specific bias corrections (additive shifts):\n   For each group g:\n     a. Compute baseline predictions y_base = trend(pred_time)\n     b. Find shift_g that minimizes loss(y_true, y_base + shift_g) on rows in group g\n        - Use 1D optimization or simply take median(y_true - y_base) for MAE\n6. Inference:\n   For each new example with pred_time and subgroup_feature s:\n     a. y_pred = trend(pred_time)\n     b. g = bin(s)\n     c. y_pred += shift_g (or 0 if unseen/empty group)\n     d. Apply any output constraints (rounding/clipping) required by the task\n7. (Optional) Validate with time-aware CV; tune binning and loss/regularization.",
+    "key_parameters": {
+      "trend_form": "Shape of the global time component (linear, piecewise-linear, spline). Start with linear; increase flexibility only if residuals show curvature.",
+      "horizons": "Forecast steps to include (e.g., [1, 2, 4] units). More horizons give more supervision but risk leakage if features aren’t available for all horizons.",
+      "binning_scheme": "How to form subgroups from the auxiliary feature: quantile bins (common), fixed thresholds, or clustering. Typical K=3–10 bins; use fewer bins for smaller data.",
+      "quantile_edges": "If using quantiles, edges like [0, 0.05, 0.95, 1.0] for extreme/typical/extreme or evenly spaced (e.g., 0,0.2,...,1).",
+      "bias_model": "Additive constant per group (default). Can extend to per-group slope, but that increases variance.",
+      "loss_function": "Metric-aligned loss (SMAPE/MAE/MSE). Prefer the competition/production metric; robust losses help with outliers.",
+      "optimizer": "For constant shift with non-differentiable metrics, use 1D derivative-free methods (Powell/Brent) or closed-form approximations where applicable.",
+      "min_group_size": "Minimum samples per bin before learning a shift (e.g., 50–500). Smaller groups should be merged or assigned shift=0.",
+      "regularization_strength": "Shrink shifts toward 0 to reduce overfitting (e.g., ridge on shifts or convex combination: shift = w*shift_hat, w in [0.3, 1]).",
+      "missing_feature_policy": "How to handle missing subgroup_feature at inference: forward-fill per entity, impute global median, and/or assign to a dedicated 'missing' bin."
+    },
+    "when_to_use": "Use when (1) time is a strong driver of the target with a mostly shared trend, (2) an auxiliary feature available at prediction time partitions the population into groups with consistent additive deviations, and (3) you need a lightweight, interpretable correction on top of a baseline forecaster. Works well with moderate data sizes where per-group modeling would otherwise overfit.",
+    "when_not_to_use": "Avoid when subgroup effects are highly non-additive (interact strongly with time or other features), when the auxiliary feature is unstable/noisy at inference, when there is strong seasonality requiring explicit modeling, or when binning would create tiny groups (high variance). Also avoid if the best model is already a rich global model that can learn these interactions directly.",
+    "example_impact": "Not reported in the source notebook (no before/after metric values were provided)."
+  },
+  "source": {
+    "notebook_id": "38173792",
+    "notebook_title": "Protein NPX Groups + Trend",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/vitalykudelya_protein-npx-groups-trend/protein-npx-groups-trend.ipynb",
+    "competition": "AMP®-Parkinson's Disease Progression Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Trend_Seasonality",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:06:00.466917",
+  "version": "3.0"
+}

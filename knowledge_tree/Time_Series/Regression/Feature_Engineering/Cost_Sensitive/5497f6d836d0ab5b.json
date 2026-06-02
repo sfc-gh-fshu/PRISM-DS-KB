@@ -1,0 +1,103 @@
+{
+  "id": "5497f6d836d0ab5b",
+  "meta_tags": [
+    "loss-design",
+    "metric-optimization",
+    "masking"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Regression",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Cost_Sensitive",
+    "path": "Time_Series/Regression/Feature_Engineering/Cost_Sensitive"
+  },
+  "preview_card": {
+    "method_name": "Masked/weighted regression loss aligned to evaluation",
+    "problem_type": "Regression where only a subset of observations/timesteps contributes to the leaderboard metric (or different parts are weighted differently)",
+    "applicability": "Use when evaluation ignores specific regions (e.g., certain time windows, invalid states, padding tokens) or applies known weights; incorporate a mask/weight tensor into the loss to focus learning capacity where it matters",
+    "risk_warning": "If the mask is noisy or misinterpreted, training can become unstable or biased; ensure weights are normalized to avoid gradient scale issues; beware of division by zero when all weights are masked in a batch item",
+    "expected_improvement": "Commonly 1-10% relative improvement on the target metric vs unweighted losses",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": 1,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.05,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow",
+        "jax",
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Implement a loss like sum(w * |y - yhat|) / sum(w), where w is a per-sample/per-timestep mask or weight derived from the scoring definition."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "mae",
+        "rmse"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "calibration"
+      ],
+      "trade_off_description": "May worsen performance on unscored regions and reduce global calibration if those regions are later important.",
+      "expected_improvement": "1-10% relative gain on the exact leaderboard metric"
+    },
+    "code_stages": [
+      "training_loop",
+      "validation"
+    ],
+    "quick_tags": [
+      "metric-aligned",
+      "masked-loss",
+      "weighted-objective"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch"
+    ],
+    "code_snippet": "import torch\nimport torch.nn as nn\n\nclass MaskedMAELoss(nn.Module):\n    def __init__(self, eps=1e-8, normalize_per_sample=True):\n        super().__init__()\n        self.eps = eps\n        self.normalize_per_sample = normalize_per_sample\n\n    def forward(self, y_pred, y_true, weight):\n        # y_pred, y_true, weight: [batch, time] (or any matching shape)\n        err = (y_true - y_pred).abs() * weight\n        if self.normalize_per_sample:\n            denom = weight.sum(dim=1).clamp_min(self.eps)\n            loss = (err.sum(dim=1) / denom).mean()\n        else:\n            denom = weight.sum().clamp_min(self.eps)\n            loss = err.sum() / denom\n        return loss\n\n# usage in training step:\n# loss = MaskedMAELoss()(y_pred, y_true, weight)",
+    "usage_example": "loss = MaskedMAELoss(eps=1e-8)(y_pred, y_true, weight_mask)",
+    "integration_notes": "Define the mask/weights during dataset/batch construction (alongside y_true). Use the masked/weighted loss in the training loop in place of generic losses. In validation, compute the same masked metric to ensure training objective and reported score are aligned. This sits in the training_loop and validation stages, after model forward pass and before backward/optimizer step.",
+    "strategy_description": "Replace generic training losses with a masked/weighted loss that exactly matches the evaluation metric’s scoring rule (e.g., only certain timesteps/regions count, or some samples have higher weight). This aligns gradient updates with what is actually rewarded at evaluation time, reducing train–metric mismatch and improving validation fidelity. In sequence regression, this is especially effective when some phases of a sequence should be ignored or down-weighted by the official metric.",
+    "pseudocode": "1. Read the metric definition and express it as a differentiable per-sample (or per-timestep) loss.\n2. Define a weight/mask tensor w with the same shape as predictions:\n   - w=1 where errors should count\n   - w=0 where errors should be ignored\n   - or any positive weights for partial credit/cost-sensitivity\n3. Implement a masked MAE (or the metric’s base error) with safe normalization:\n   - per_element_error = abs(y_true - y_pred)\n   - weighted_error = w * per_element_error\n   - loss_per_sequence = sum(weighted_error over time) / (sum(w over time) + eps)\n   - loss = mean(loss_per_sequence over batch)\n4. In the training loop:\n   a. Forward pass: y_pred = model(X)\n   b. Compute loss = masked_metric_loss(y_pred, y_true, w)\n   c. Backprop + optimizer step\n5. In validation:\n   a. Compute the same masked metric on full validation predictions\n   b. Report both training loss and validation metric (they should match by design)\n6. (Optional) If weights are highly sparse, consider gradient stabilization:\n   - add eps to denominator\n   - clamp minimal sum(w)\n   - accumulate gradients or adjust learning rate",
+    "key_parameters": {
+      "base_error_function": "Core error inside the metric (e.g., L1/MAE, L2/MSE, Huber). Use the same as the evaluation metric whenever possible.",
+      "mask_definition": "Rule producing weights w (binary mask or continuous weights). Must mirror evaluation scoring exactly.",
+      "normalization_axis": "How to normalize weighted error (e.g., per-sequence normalization by sum of weights vs global normalization). Match the metric definition; common for sequences is per-sample/per-sequence then batch-mean.",
+      "eps": "Small constant to avoid division by zero when sum(w)=0. Typical: 1e-8 to 1e-6.",
+      "weight_scale": "If using non-binary weights, overall scaling can affect learning-rate sensitivity; keep mean(weight) near 1 or adjust LR.",
+      "reduction": "How to reduce loss: mean over batch is typical; sometimes sum is used with LR adjustments."
+    },
+    "when_to_use": "Use when the evaluation metric ignores parts of the data (masked regions, specific timesteps, missing labels) or applies unequal importance (sample weights, cost-sensitive errors), and you can express the scoring rule as a differentiable loss. Particularly helpful in time-series/sequence regression with phase-based scoring, and in datasets with known non-scored or unreliable segments.",
+    "when_not_to_use": "Avoid when the official metric is non-differentiable in a way that cannot be reasonably approximated (e.g., discrete ranking metrics without surrogate loss) or when the mask/weights are noisy/unknown at training time (risking training on the wrong objective). Also avoid per-sample normalization schemes that can create instability if many samples have zero valid weight unless handled carefully.",
+    "example_impact": "Not reported in the source notebook (no before/after metric comparison provided)."
+  },
+  "source": {
+    "notebook_id": "20739658",
+    "notebook_title": "Deep Learning Starter : Simple LSTM",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/theoviel_deep-learning-starter-simple-lstm/deep-learning-starter-simple-lstm.ipynb",
+    "competition": "Google Brain - Ventilator Pressure Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:06:52.377824",
+  "version": "3.0"
+}

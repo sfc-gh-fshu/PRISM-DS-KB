@@ -1,0 +1,103 @@
+{
+  "id": "3e12e6cd7b1530bd",
+  "meta_tags": [
+    "chunking",
+    "streaming_aggregation",
+    "oom_prevention"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Aggregation",
+    "path": "Tabular/Classification/Large_Scale/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Chunked read with per-chunk aggregation",
+    "problem_type": "Training data too large to fit in memory, especially raw event/log tables that can be aggressively aggregated",
+    "applicability": "Works well when raw data has many rows per entity (user/session/device) and the model can be trained on entity-level aggregates; also useful when feature engineering reduces dimensionality substantially",
+    "risk_warning": "Must ensure aggregations are associative/consistent across chunks (e.g., sums, counts; for std/var use numerically stable online formulas). Also beware leakage if chunking breaks temporal logic you intended to preserve.",
+    "expected_improvement": "Enables training that would otherwise OOM; often yields 10-100x memory reduction with neutral to positive metric impact depending on aggregation quality",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use when raw tables are huge but can be summarized to entity-level features; chunking avoids RAM limits while preserving scalability."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Aggressive aggregation may remove useful sequential information if the task depends on event order.",
+      "expected_improvement": "Indirect—primarily prevents failure/OOM; if compared to naive sampling, can improve 1-5% relative by using all data"
+    },
+    "code_stages": [
+      "data_loading",
+      "feature_engineering",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "scalable",
+      "large_data"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "gc"
+    ],
+    "code_snippet": "import gc\nimport numpy as np\nimport pandas as pd\n\ndef chunked_group_agg(path, group_keys, num_cols, cat_cols, chunksize=1_000_000):\n    state = {}  # key -> dict of sufficient stats\n    for chunk in pd.read_csv(path, chunksize=chunksize):\n        # downcast\n        for c in num_cols:\n            chunk[c] = pd.to_numeric(chunk[c], errors='coerce').astype('float32')\n        # sufficient stats for numeric mean/std\n        g = chunk.groupby(group_keys)\n        cnt = g[num_cols].count()\n        s1 = g[num_cols].sum()\n        s2 = g[num_cols].apply(lambda df: (df * df).sum())\n        # categorical nunique (exact, potentially heavy)\n        nun = g[cat_cols].nunique() if cat_cols else None\n        for idx in cnt.index:\n            st = state.setdefault(idx, {'cnt': 0, 's1': None, 's2': None, 'nun': None})\n            st['cnt'] += cnt.loc[idx].iloc[0] if len(num_cols) else int(g.size().loc[idx])\n            st['s1'] = (s1.loc[idx] if st['s1'] is None else st['s1'] + s1.loc[idx])\n            st['s2'] = (s2.loc[idx] if st['s2'] is None else st['s2'] + s2.loc[idx])\n        if nun is not None:\n            # store as additive placeholder; replace with set/sketch if exact global needed\n            pass\n        del chunk, g, cnt, s1, s2, nun\n        gc.collect()\n    # finalize\n    rows = []\n    for k, st in state.items():\n        mean = st['s1'] / st['cnt']\n        var = np.maximum(st['s2'] / st['cnt'] - mean * mean, 0)\n        std = np.sqrt(var)\n        rows.append((k, *mean.values, *std.values))\n    cols = ['key'] + [f'{c}_mean' for c in num_cols] + [f'{c}_std' for c in num_cols]\n    return pd.DataFrame(rows, columns=cols).set_index('key')\n",
+    "usage_example": "features = chunked_group_agg('train.csv', group_keys=['entity_id'], num_cols=num_features, cat_cols=cat_features, chunksize=1_000_000)",
+    "integration_notes": "Fits in the pipeline at data_loading and feature_engineering: perform chunked ingestion from disk, compute/merge partial aggregates into a compact feature table, then proceed with standard data_preprocessing (missing value handling, encoding, scaling) and model training/CV. If using fold-based validation, ensure aggregation does not leak target information (aggregations should be unsupervised unless computed within folds).",
+    "strategy_description": "This strategy ingests very large tabular log/event data in memory-safe chunks and incrementally aggregates it into compact per-entity (and optionally per-time-slice) feature tables. It works by avoiding loading the full raw table at once, while ensuring the final features match what a full-data groupby/aggregation would produce. By aggregating on-the-fly (and merging partial aggregates), it drastically reduces RAM usage and makes large-scale feature engineering feasible on constrained environments.",
+    "pseudocode": "1. Define grouping keys (entity_id, optional segment key like time window) and aggregation specs:\n   - categorical: nunique\n   - numeric: mean, std, sum, etc.\n   - optional event indicators: count/sum\n2. (Optional) Pre-scan to compute chunk plan:\n   a. Read only grouping key column(s)\n   b. Compute per-entity row counts\n   c. Convert counts to chunk boundaries that target a safe number of rows per chunk\n3. Initialize an empty global_aggregate_state (dictionary keyed by group values).\n4. For each chunk i:\n   a. Read chunk rows from disk (by nrows/skiprows or iterator)\n   b. (Optional) Cast dtypes to reduce memory (categoricals, float32)\n   c. Compute chunk-level aggregates per group:\n      - For sum/count: compute directly\n      - For mean/std: store sufficient statistics (count, sum, sumsq) instead of final mean/std\n      - For nunique: store unique sets or approximate sketches (or compute per-chunk nunique and reconcile carefully)\n   d. Merge chunk aggregates into global_aggregate_state:\n      - sum_total += sum_chunk\n      - count_total += count_chunk\n      - sumsq_total += sumsq_chunk\n      - for event counts: add\n      - for nunique: merge sets/sketches (or accept approximation)\n   e. Delete chunk dataframe; run garbage collection\n5. Finalize global aggregates into a feature table:\n   a. mean = sum_total / count_total\n   b. std = sqrt(max(sumsq_total/count_total - mean^2, 0))\n   c. nunique = size(merged_set) or sketch estimate\n   d. Fill missing values, flatten multi-index columns, return features indexed by entity\n6. Feed aggregated features into downstream preprocessing/modeling (scaling, encoding, training, CV).",
+    "key_parameters": {
+      "chunk_size_rows": "Number of rows per chunk (or target rows). Tune to stay within RAM; typical 0.5M–5M rows depending on width/dtypes.",
+      "num_pieces": "If planning by pieces instead of fixed chunk_size, controls how many reads the file is split into (e.g., 5–50). More pieces lowers peak memory but increases overhead.",
+      "group_keys": "Columns used for aggregation (e.g., entity_id and optional segment/time bucket). More keys increase group cardinality and memory for aggregate state.",
+      "agg_spec": "Which aggregations to compute (sum/count/mean/std/nunique/event counts). Prefer sufficient-statistics-friendly metrics for exact incremental merging.",
+      "dtype_downcast": "Casting plan (float32/int32/category) to reduce memory; usually beneficial for large logs.",
+      "nunique_mode": "Exact (set-based), approximate (HyperLogLog/bloom sketch), or per-chunk nunique (not exact globally). Choose based on memory/accuracy needs.",
+      "gc_frequency": "How often to explicitly delete intermediates and call garbage collection (e.g., every chunk).",
+      "io_method": "Reading approach: pandas read_csv with iterator/chunksize, pyarrow dataset scan, or parquet row groups; impacts speed and memory."
+    },
+    "when_to_use": "Use when raw tabular logs/events are too large to fit in memory and the modeling features can be expressed as per-group aggregates (per user/session/device/time-slice). Especially effective for wide logs with repeated entities, when final training table should be much smaller than the raw data. Also useful in notebook/hosted environments with strict RAM limits.",
+    "when_not_to_use": "Avoid when the task requires row-level sequence modeling or order-dependent features that cannot be represented by aggregates alone, or when exact global nunique across chunks is required but cannot be supported (and approximation is unacceptable). Also less helpful if the dataset already fits comfortably in memory or is stored in a format enabling efficient full-table aggregation without memory pressure.",
+    "example_impact": "Enabled training after the dataset size increased to ~4.7GB by reading and feature-engineering the training data in 10 pieces, preventing memory errors (CV reported ~0.678 in the source notebook)."
+  },
+  "source": {
+    "notebook_id": "34877724",
+    "notebook_title": "XGBoost Baseline - [0.676]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/cdeotte_xgboost-baseline-0-680/xgboost-baseline-0-680.ipynb",
+    "competition": "Predict Student Performance from Game Play",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:17:47.941185",
+  "version": "3.0"
+}

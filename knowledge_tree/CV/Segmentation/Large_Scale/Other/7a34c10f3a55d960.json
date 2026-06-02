@@ -1,0 +1,107 @@
+{
+  "id": "7a34c10f3a55d960",
+  "meta_tags": [
+    "tfrecord",
+    "tfdata",
+    "tpu_gpu"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Segmentation/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "High-throughput TFRecord/tf.data input pipeline",
+    "problem_type": "Training deep vision models where I/O and CPU preprocessing become the bottleneck (especially on TPU/GPU)",
+    "applicability": "Works well when images/masks are large, dataset is sizable, and you need repeat/shuffle/batch/prefetch with parallel decoding/augmentation; especially effective on TPU where host input can starve accelerators",
+    "risk_warning": "TFRecord creation is an upfront cost; incorrect sharding/counting can break step scheduling; non-deterministic reads can hurt strict reproducibility; decoding/augmentations must be vectorized to avoid CPU bottlenecks",
+    "expected_improvement": "10-40% faster training wall-clock time (often enabling more epochs/CV within the same budget)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.7,
+      "compatible_models": [
+        "tensorflow_keras_unet",
+        "tensorflow_keras_cnn",
+        "vision_transformer_tensorflow"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use sharded TFRecords and a tf.data pipeline with parallel reads, map, batch(drop_remainder for TPU), and prefetch; optionally disable deterministic order for speed."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "dice",
+        "iou"
+      ],
+      "secondary_metrics": [
+        "loss"
+      ],
+      "trade_off_metrics": [
+        "reproducibility"
+      ],
+      "trade_off_description": "Higher throughput may reduce run-to-run determinism; requires careful bookkeeping of dataset size and steps per epoch.",
+      "expected_improvement": "Indirect: 0.5-3% relative metric gain by enabling more training/CV under fixed compute; direct: none"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "scalable",
+      "accelerator_friendly",
+      "throughput"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "tensorflow"
+    ],
+    "code_snippet": "import tensorflow as tf\n\nAUTO = tf.data.AUTOTUNE\n\ndef make_dataset(file_list, parse_fn, batch_size, training=True, deterministic=False,\n                 shuffle_buffer=2048):\n    opts = tf.data.Options()\n    opts.experimental_deterministic = deterministic\n\n    ds = tf.data.TFRecordDataset(file_list, num_parallel_reads=AUTO)\n    ds = ds.with_options(opts)\n    ds = ds.map(lambda x: parse_fn(x, training=training), num_parallel_calls=AUTO)\n\n    if training:\n        ds = ds.shuffle(shuffle_buffer)\n        ds = ds.repeat()\n\n    ds = ds.batch(batch_size, drop_remainder=True)\n    ds = ds.prefetch(AUTO)\n    return ds\n",
+    "usage_example": "train_ds = make_dataset(train_files, parse_fn, batch_size=global_bs, training=True, deterministic=False)",
+    "integration_notes": "Fits in data_loading/data_preprocessing: after you have a list of shard paths and a schema-aware parser, before model compilation/training. In the training_loop, pair repeat()+steps_per_epoch for training and keep validation deterministic with no stochastic augmentations.",
+    "strategy_description": "Build an end-to-end input pipeline that streams pre-serialized examples (e.g., TFRecords) through tf.data with parallel, non-deterministic reading and mapping, then batches and prefetches to keep accelerators (TPU/GPU) saturated. Disabling deterministic ordering allows the runtime to overlap I/O, decompression, parsing, and augmentation more aggressively, typically increasing throughput and reducing step time. This is especially effective when training is input-bound due to heavy augmentations, large images, or remote storage reads.",
+    "pseudocode": "1. Prepare sharded serialized datasets (e.g., TFRecord shards) with a parseable schema (features -> tensors).\n2. Define parse_fn(serialized_example, training):\n   a. Parse serialized_example into raw bytes / numeric features\n   b. Decode bytes into tensors (image/mask/label)\n   c. Reshape to expected dimensions\n   d. If training: apply random augmentations\n   e. Cast/normalize tensors\n   f. Return (inputs, targets)\n3. Define build_dataset(file_list, training, batch_size, ordered):\n   a. options = tf.data.Options()\n   b. options.experimental_deterministic = ordered  # set False for training throughput\n   c. ds = TFRecordDataset(file_list, num_parallel_reads=AUTO)\n   d. ds = ds.with_options(options)\n   e. ds = ds.map(lambda x: parse_fn(x, training), num_parallel_calls=AUTO)\n   f. If training:\n      - ds = ds.shuffle(buffer_size)\n      - ds = ds.repeat()\n   g. ds = ds.batch(batch_size, drop_remainder=True)\n   h. ds = ds.prefetch(AUTO)\n   i. Return ds\n4. Under a distribution strategy (TPU/GPU):\n   a. Compute global_batch_size = per_replica_batch_size * num_replicas\n   b. Create train_ds = build_dataset(train_files, training=True, ordered=False)\n   c. Create val_ds = build_dataset(val_files, training=False, ordered=True)\n   d. Train with model.fit(train_ds, validation_data=val_ds, steps_per_epoch=..., epochs=...)\n5. Monitor step time and input pipeline utilization; tune parallelism, shuffle buffer, and batch size to avoid stalls.",
+    "key_parameters": {
+      "file_format": "Serialized on-disk format for streaming (typically TFRecord). Use sharded files to enable parallel reads; aim for dozens to hundreds of shards for large datasets.",
+      "num_parallel_reads": "How many files to read concurrently. Use tf.data.AUTOTUNE as default; increase manually if input is remote/slow and CPU has headroom.",
+      "experimental_deterministic (ordered)": "When False, allows non-deterministic interleaving for higher throughput. Recommended: False for training, True for evaluation/reproducibility.",
+      "num_parallel_calls": "Parallelism for map(parse/augment). Use AUTOTUNE; reduce if CPU contention causes slowdown.",
+      "shuffle_buffer_size": "Randomization window. Typical range: 1k–50k examples depending on memory; larger improves mixing but costs RAM.",
+      "batch_size": "Global batch size for accelerator utilization. Scale with number of replicas; keep drop_remainder=True on TPUs to avoid shape issues.",
+      "prefetch_buffer": "Prefetch depth; AUTOTUNE usually best. If memory limited, set a small integer (e.g., 1–4).",
+      "repeat": "Repeat indefinitely for streaming training with steps_per_epoch. Use for large datasets or when shuffling each epoch is desired.",
+      "cache": "Optional. Use only if dataset fits in RAM/local SSD; avoid caching when data is huge or augmentations are stochastic (cache would freeze randomness).",
+      "augmentation_strength": "Amount of random augmentation inside map(). Heavier augmentation increases CPU load; balance with parallel calls and possibly move some ops to GPU/TPU-friendly ops."
+    },
+    "when_to_use": "Use when training on accelerators and you observe input bottlenecks (low device utilization, step time dominated by data). Most beneficial for large images/video, segmentation pipelines, heavy on-the-fly augmentation, remote/distributed storage reads, and multi-host TPU/GPU where global batch size is large.",
+    "when_not_to_use": "Avoid (or keep deterministic=True) when strict reproducibility, stable sample ordering, or exact debugging is required; when your training is compute-bound (model dominates step time) so input optimizations won’t matter; or when you have tiny datasets where TFRecord conversion and pipeline complexity outweigh benefits.",
+    "example_impact": "Not numerically isolated in the notebook; the overall training setup reports an out-of-fold Dice around ~0.88 and leaderboard around ~0.84–0.85 while using this high-throughput tf.data pipeline on TPU."
+  },
+  "source": {
+    "notebook_id": "13262382",
+    "notebook_title": "HuBMAP: TF with TPU EfficientUNet 512x512[train]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/wrrosa_hubmap-tf-with-tpu-efficientunet-512x512-train/hubmap-tf-with-tpu-efficientunet-512x512-train.ipynb",
+    "competition": "HuBMAP - Hacking the Kidney",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:13:54.539443",
+  "version": "3.0"
+}

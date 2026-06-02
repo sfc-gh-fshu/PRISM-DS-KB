@@ -1,0 +1,113 @@
+{
+  "id": "9a608cfa5107bd6c",
+  "meta_tags": [
+    "cascade_modeling",
+    "proposal_generation",
+    "patch_classification"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Coarse-to-fine detection/classification cascade",
+    "problem_type": "Infeasible end-to-end modeling on very large images/volumes where only small regions contain signal",
+    "applicability": "Works well when inputs are high-resolution (2D/3D) and the positive signal is spatially sparse; you can cheaply produce a high-recall proposal set (heuristics or a lightweight model), then run a heavier classifier only on extracted patches/proposals",
+    "risk_warning": "If candidate generation has low recall, downstream performance is capped; proposal bias can cause systematic misses; requires careful bookkeeping to avoid train/val leakage when generating candidates",
+    "expected_improvement": "10-50x inference/training cost reduction with equal or better accuracy; often 1-5% AUC/accuracy gains due to higher-capacity patch models",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 50,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a proposal mechanism to shrink search space, then train/evaluate a classifier on cropped regions; aggregate region predictions to a sample-level prediction."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "High-recall proposal stages can increase false positives, temporarily lowering precision until the second-stage classifier is tuned.",
+      "expected_improvement": "Often improves recall by 5-20% at fixed compute due to better coverage of plausible positives"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "model_definition",
+      "training_loop",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "compute_aware",
+      "high_recall"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scipy",
+      "scikit-image",
+      "scikit-learn",
+      "tensorflow/keras or pytorch (for CNN classifier)",
+      "SimpleITK (optional, for medical volumetric formats)"
+    ],
+    "code_snippet": "import numpy as np\nfrom skimage.measure import label, regionprops\nfrom skimage.morphology import binary_erosion, binary_closing, disk\nfrom skimage.segmentation import clear_border\n\ndef generate_candidates(volume, roi_thresh, close_r=5, erode_r=2):\n    # volume: (Z,H,W) or (H,W)\n    binary = volume < roi_thresh\n    binary = clear_border(binary) if binary.ndim == 2 else binary\n    lbl = label(binary)\n    # keep largest components\n    regions = sorted(regionprops(lbl), key=lambda r: r.area, reverse=True)\n    keep = set([r.label for r in regions[:2]])\n    roi = np.isin(lbl, list(keep))\n    roi = binary_erosion(roi, disk(erode_r))\n    roi = binary_closing(roi, disk(close_r))\n\n    # permissive candidate filter inside ROI (example: high-intensity voxels)\n    cand_mask = (volume > roi_thresh) & roi\n    cand_lbl = label(cand_mask)\n    centers = []\n    for r in regionprops(cand_lbl):\n        zyx = tuple(int(v) for v in r.centroid) if cand_mask.ndim == 3 else tuple(int(v) for v in r.centroid)\n        centers.append(zyx)\n    return centers\n\ndef extract_patches(volume, centers, half=18):\n    patches = []\n    for c in centers:\n        z,y,x = c\n        patches.append(volume[z-half:z+half, y-half:y+half, x-half:x+half])\n    return np.asarray(patches)\n",
+    "usage_example": "centers = generate_candidates(volume, roi_thresh=threshold_value); patches = extract_patches(volume, centers)",
+    "integration_notes": "Fits after basic data loading/normalization. Stage-1 candidate generation is part of data_preprocessing and inference; patch extraction bridges preprocessing to model_definition/training_loop for stage-2. Stage-2 classification runs in training_loop (train on patches) and inference (predict per candidate). Clustering/score aggregation belongs to post_processing.",
+    "strategy_description": "Build a two-stage detection/classification pipeline that first generates a high-recall set of candidate regions/points (cheap, permissive rules or a lightweight model) and then applies a more expensive, higher-precision classifier only on those candidates. This works because it massively reduces the search space while preserving true positives, enabling stronger models (e.g., 3D/patch-based CNNs) to focus on plausible targets and reducing false positives via learned discrimination.",
+    "pseudocode": "1. Load volumetric/image data as arrays + (optional) metadata (spacing/origin)\n2. Preprocess intensities:\n   a. Normalize/clip intensities to a stable range\n   b. Handle out-of-scan sentinel values\n3. Stage 1: High-recall candidate generation\n   a. Obtain a foreground mask (e.g., anatomical ROI) using segmentation:\n      - threshold -> clear border -> connected components -> keep largest components\n      - morphological ops (erosion/closing/fill holes) to refine\n   b. Restrict to plausible candidate voxels/pixels inside ROI\n   c. Apply permissive filters to propose candidates:\n      - intensity thresholding and/or blob-like filtering\n      - connected components on filtered volume\n      - optional shape heuristics to prune obvious non-target structures\n   d. Convert candidate components to candidate centers/points\n4. Extract training samples for Stage 2:\n   a. Positive samples: patches/cubes centered near known target locations (with small jitter augmentation)\n   b. Negative samples: patches from candidate set not overlapping targets (hard negatives) + some random background\n   c. Ensure class balance per batch or via sampling weights\n5. Stage 2: Focused classification (false positive reduction)\n   a. Train a patch-based classifier (2D/3D CNN or other model) on extracted patches\n   b. Validate with cross-validation; tune threshold for desired sensitivity/precision tradeoff\n6. Inference:\n   a. Run Stage 1 candidate generation on new volumes\n   b. Extract patches around each candidate\n   c. Predict per-candidate probabilities with Stage 2 classifier\n7. Post-processing:\n   a. Cluster nearby candidate points (e.g., DBSCAN) to merge duplicates\n   b. Aggregate probabilities per cluster (mean/max)\n   c. Produce final per-volume or per-object outputs as required",
+    "key_parameters": {
+      "roi_threshold": "Intensity cutoff (or learned mask threshold) used to separate ROI/foreground from background; choose via histogram inspection or small validation sweep.",
+      "morphology_kernel_size": "Radius/size for erosion/closing/opening to separate attachments and fill gaps; typically small-to-moderate relative to object size (e.g., 1–5 voxels/pixels for erosion; 5–20 for closing in 2D).",
+      "num_components_to_keep": "How many largest connected components to keep for ROI (often 1–2 for bilateral organs or dominant foreground).",
+      "candidate_intensity_filter": "Permissive intensity/response threshold for candidate proposal; set for high recall (lower threshold) then rely on stage-2 to reduce FPs.",
+      "patch_size": "Spatial context size around each candidate; should cover full object plus margin (common: 32–64 in 2D, 24–48 in 3D per side).",
+      "pos_jitter_range": "Random offsets around positive centers for augmentation; small relative to patch size (e.g., ±2 to ±6 voxels).",
+      "neg_sampling_strategy": "Mix of hard negatives (from candidates) vs random negatives; start with 50–80% hard negatives for better FP reduction.",
+      "class_balance_or_weights": "How to handle imbalance; use balanced minibatches or weighted loss (e.g., 1:1 to 1:4 pos:neg in batches).",
+      "classifier_architecture": "3D CNN for volumetric context; 2D CNN if slices dominate; depth/width tuned to compute budget.",
+      "clustering_eps": "Distance threshold (in voxels/mm) for merging nearby candidates; choose based on expected object diameter.",
+      "cluster_aggregation": "How to combine candidate scores (mean/max/top-k mean) to form object-level probability."
+    },
+    "when_to_use": "When the input is large (high-resolution images/volumes) and targets are sparse, making dense classification expensive; when high recall is required and false positives can be handled later; when you can define an ROI (anatomy/foreground) or generate candidates using simple rules or a lightweight segmentation model; especially effective under strong class imbalance (few true objects vs vast background).",
+    "when_not_to_use": "When targets are not localized (global label depends on diffuse patterns) so candidate cropping loses signal; when candidate generation cannot achieve high recall (misses many true targets); when data is already small and can be processed end-to-end at full resolution; when downstream requirements need pixel-perfect segmentation rather than candidate/object detection unless stage-2 is also segmentation.",
+    "example_impact": "Not reported in the source notebook (no quantitative before/after metrics provided)."
+  },
+  "source": {
+    "notebook_id": "162371",
+    "notebook_title": "Candidate Generation and LUNA16 preprocessing",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/arnavkj95_candidate-generation-and-luna16-preprocessing/candidate-generation-and-luna16-preprocessing.ipynb",
+    "competition": "Data Science Bowl 2017",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "High_Dimensionality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:09:38.500422",
+  "version": "3.0"
+}

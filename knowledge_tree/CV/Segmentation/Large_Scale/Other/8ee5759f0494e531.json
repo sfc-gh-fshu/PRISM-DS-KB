@@ -1,0 +1,109 @@
+{
+  "id": "8ee5759f0494e531",
+  "meta_tags": [
+    "tiling",
+    "windowed_io",
+    "padding"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Segmentation/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Windowed tiling pipeline with padding-aware indexing",
+    "problem_type": "Training segmentation models when raw images are too large to fit in memory/GPU and need to be processed as tiles",
+    "applicability": "Works well for very large 2D images (e.g., gigapixel pathology/remote sensing/industrial inspection) where you need reproducible tiling, consistent coverage at borders, and optional mask alignment",
+    "risk_warning": "Incorrect tile-to-image coordinate mapping or padding logic can silently corrupt labels; needs careful handling of edge tiles and consistent axis conventions when converting masks/encodings",
+    "expected_improvement": "Enables training at all under memory constraints; often improves stability and coverage vs. naive cropping (0-5% IoU/F1 depending on baseline)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "pytorch_unet",
+        "segformer",
+        "deeplabv3",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use block/window reads from disk, generate fixed-size tiles with symmetric padding to cover full image, and (optionally) generate aligned mask tiles to create a training set."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "iou",
+        "dice"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "More I/O and bookkeeping; preprocessing may take longer than naive full-image loading (if feasible).",
+      "expected_improvement": "0-5% IoU/Dice improvement via better border coverage and fewer label/feature misalignments"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "feature_engineering"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "scalable",
+      "robust_to_large_files"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "opencv-python (or PIL/skimage for resize/colorspace)",
+      "a windowed image reader (e.g., rasterio / openslide / tifffile+zarr)",
+      "torch (optional, for Dataset abstraction)"
+    ],
+    "code_snippet": "import numpy as np\n\nclass TiledWindowDataset:\n    def __init__(self, reader, mask_reader=None, tile_size=256, downsample=1):\n        self.reader = reader\n        self.mask_reader = mask_reader\n        self.H, self.W = reader.shape\n        self.ts = tile_size\n        self.ds = downsample\n        self.eff = tile_size * downsample\n        self.pad_h = (self.eff - (self.H % self.eff)) % self.eff\n        self.pad_w = (self.eff - (self.W % self.eff)) % self.eff\n        self.n_rows = (self.H + self.pad_h) // self.eff\n        self.n_cols = (self.W + self.pad_w) // self.eff\n\n    def __len__(self):\n        return self.n_rows * self.n_cols\n\n    def __getitem__(self, k):\n        r, c = divmod(k, self.n_cols)\n        x0 = -self.pad_h // 2 + r * self.eff\n        y0 = -self.pad_w // 2 + c * self.eff\n        x1, y1 = x0 + self.eff, y0 + self.eff\n        xr0, xr1 = max(0, x0), min(self.H, x1)\n        yr0, yr1 = max(0, y0), min(self.W, y1)\n        tile = np.zeros((self.eff, self.eff, self.reader.channels), np.uint8)\n        patch = self.reader.read_window(xr0, xr1, yr0, yr1)\n        tile[(xr0-x0):(xr1-x0), (yr0-y0):(yr1-y0)] = patch\n        m = None\n        if self.mask_reader is not None:\n            m = np.zeros((self.eff, self.eff), np.uint8)\n            mp = self.mask_reader.read_window(xr0, xr1, yr0, yr1)\n            m[(xr0-x0):(xr1-x0), (yr0-y0):(yr1-y0)] = mp\n        return tile, m, (x0, y0)\n",
+    "usage_example": "dataset = TiledWindowDataset(reader=image_reader, mask_reader=mask_reader, tile_size=256, downsample=4)",
+    "integration_notes": "Fits in data_loading and data_preprocessing: open large images with a window-capable backend, generate tiles on-the-fly (or export offline), optionally filter background tiles, compute normalization statistics, then feed tiles into the segmentation training pipeline. If performing full-image inference, store tile coordinates to stitch predictions back (optionally with overlap and blending) in postprocessing.",
+    "strategy_description": "Construct a tile-based segmentation dataset from very large images by reading fixed-size windows on-demand and padding tiles at the borders so every tile has the same shape. This avoids loading whole gigapixel images into memory, enables efficient training on standard GPUs, and preserves spatial context by using consistent tiling with optional overlap and downsampling. A padding-aware coordinate mapping ensures border tiles align correctly without out-of-bounds reads while still producing full-size tiles filled with zeros (or another pad value) where the image is missing.",
+    "pseudocode": "1. Inputs: list_of_image_paths, optional_list_of_masks (or mask_encodings), tile_size, downsample_factor, pad_mode, overlap\n2. For each image:\n   a. Open image with a window-capable reader (e.g., raster/WSI reader)\n   b. Get image height H and width W\n   c. Define effective_tile = tile_size * downsample_factor\n   d. Compute padding so (H + pad_h) and (W + pad_w) are divisible by effective_tile\n      pad_h = (effective_tile - (H % effective_tile)) % effective_tile\n      pad_w = (effective_tile - (W % effective_tile)) % effective_tile\n   e. Compute grid size:\n      n_rows = (H + pad_h) / effective_tile\n      n_cols = (W + pad_w) / effective_tile\n   f. If a mask is provided, prepare a random-access mask source (decode RLE/vector to array, or open raster mask similarly)\n3. Dataset indexing:\n   a. Map linear index k -> (r, c)\n      r = k // n_cols; c = k % n_cols\n   b. Compute top-left tile coordinate in original image space with centered padding:\n      x0 = -pad_h/2 + r * effective_tile\n      y0 = -pad_w/2 + c * effective_tile\n   c. Clamp read window to valid image bounds:\n      x_read0 = max(0, x0); x_read1 = min(H, x0 + effective_tile)\n      y_read0 = max(0, y0); y_read1 = min(W, y0 + effective_tile)\n   d. Allocate tile arrays:\n      tile_img = zeros([effective_tile, effective_tile, C])\n      tile_msk = zeros([effective_tile, effective_tile]) (if available)\n   e. Read only the valid window from disk:\n      patch = read_window(image, x_read0:x_read1, y_read0:y_read1)\n   f. Paste into allocated tile at offset:\n      tile_img[(x_read0-x0):(x_read1-x0), (y_read0-y0):(y_read1-y0)] = patch\n      Do same for mask if present\n   g. If downsample_factor > 1:\n      tile_img = resize(tile_img, [tile_size, tile_size], area/bilinear)\n      tile_msk = resize(tile_msk, [tile_size, tile_size], nearest)\n   h. Optional background/empty filtering:\n      - Compute simple heuristics (e.g., saturation, intensity variance, nonzero count)\n      - If below threshold, mark tile to skip or exclude from export\n   i. Return tile_img, tile_msk, tile_metadata (image_id, r, c, original_coords)\n4. (Optional) Offline export:\n   a. Iterate over all tiles, keep only non-empty tiles\n   b. Save image tiles and mask tiles to an efficient container (e.g., shards/zip/tar) and compute dataset mean/std for normalization\n5. Training-time use:\n   a. Train segmentation model on tiles; optionally reconstruct full prediction by stitching tiles back using stored coordinates (with blending if overlap).",
+    "key_parameters": {
+      "tile_size": "Final model input tile size (e.g., 256–1024). Smaller speeds prototyping; larger preserves context but increases memory.",
+      "downsample_factor": "Integer scale reduction applied after reading (e.g., 1, 2, 4). Higher reduces compute and storage; may remove fine details.",
+      "effective_tile_size": "Computed as tile_size * downsample_factor; determines on-disk window size to read before resizing.",
+      "padding_strategy": "How to handle borders: centered padding (pad split on both sides) vs top-left anchored; pad value usually 0 or reflect.",
+      "overlap": "Stride < tile_size to create overlapping tiles (e.g., 0–50%). Improves border predictions but increases tile count and export size.",
+      "background_filter_metric": "Heuristic such as saturation threshold, intensity variance, or tissue/non-tissue pixel count to drop empty tiles.",
+      "background_filter_threshold": "Minimum content required to keep a tile; tune to balance dataset size vs false drops.",
+      "mask_resampling": "Use nearest-neighbor for categorical masks to avoid label mixing; never use bilinear for masks.",
+      "window_reader_backend": "Library/driver capable of partial reads (e.g., rasterio/openslide/zarr); must support windowed I/O.",
+      "num_threads_or_workers": "Parallelism for window reads and export; tune to I/O bandwidth and CPU cores."
+    },
+    "when_to_use": "When images are too large to fit into RAM/VRAM (e.g., whole-slide microscopy, satellite rasters, large panoramas) and the task is dense prediction (segmentation) or patch-based learning. Especially useful when you need consistent fixed-size inputs, want to optionally downsample, and want to filter background tiles to reduce class imbalance and dataset size.",
+    "when_not_to_use": "Avoid when images are already small enough to load fully and tiling would break essential global context (e.g., tasks requiring whole-image relationships with no local proxy). Also avoid aggressive downsampling when the target structures are near or below the downsampled pixel resolution, or when padding artifacts would bias learning and you cannot use overlap/blending.",
+    "example_impact": "Not reported quantitatively in the source notebook (no metric comparison provided)."
+  },
+  "source": {
+    "notebook_id": "12924933",
+    "notebook_title": "256x256 images",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/iafoss_256x256-images/256x256-images.ipynb",
+    "competition": "HuBMAP - Hacking the Kidney",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:01:36.364000",
+  "version": "3.0"
+}

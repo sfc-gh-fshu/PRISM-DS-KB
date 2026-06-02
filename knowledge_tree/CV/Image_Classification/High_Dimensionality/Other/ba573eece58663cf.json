@@ -1,0 +1,111 @@
+{
+  "id": "ba573eece58663cf",
+  "meta_tags": [
+    "fixed_input_shape",
+    "volume_resampling",
+    "robust_preprocessing"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "High_Dimensionality",
+    "solution_family": "Other",
+    "path": "CV/Image_Classification/High_Dimensionality/Other"
+  },
+  "preview_card": {
+    "method_name": "Fixed-shape 3D volume construction for heterogeneous scan series",
+    "problem_type": "Model input inconsistency caused by variable slice counts, differing slice order, mixed single-file multi-frame vs multi-file series, and intensity scale differences",
+    "applicability": "Works well when each sample is a stack/sequence of slices (e.g., medical scans, industrial CT, microscopy z-stacks) with inconsistent depth and metadata quality, but where a 2D CNN can ingest depth-as-channels after standardization",
+    "risk_warning": "3D interpolation can blur small findings; incorrect slice sorting (bad/missing position metadata) can destroy anatomy order; aggressive clipping/normalization may remove signal; resizing to large H/W is memory intensive",
+    "expected_improvement": "1-5% AUC/logloss improvement from reduced input variance and fewer preprocessing failures",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "timm_cnn",
+        "torchvision_cnn",
+        "2d_cnn_with_multichannel_input",
+        "3d_cnn"
+      ],
+      "incompatible_models": [
+        "tabular_models_only"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use when raw examples are variable-length slice stacks and the downstream model expects fixed-shape tensors."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "logloss"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Increases preprocessing and inference time due to resampling/resize.",
+      "expected_improvement": "Lower variance across folds and fewer catastrophic preprocessing errors; typically 1-5% relative gain"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "robust",
+      "failure_resilient",
+      "scalable"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pydicom",
+      "scipy",
+      "opencv-python"
+    ],
+    "code_snippet": "import numpy as np\nfrom scipy import ndimage\n\ndef standardize_series(dicom_datasets, target_shape=(32, 384, 384)):\n    # 1) sort\n    def zpos(ds, i):\n        ipp = getattr(ds, \"ImagePositionPatient\", None)\n        if ipp is not None and len(ipp) >= 3:\n            return float(ipp[2])\n        return float(getattr(ds, \"InstanceNumber\", i))\n    dicom_datasets = sorted(dicom_datasets, key=lambda x_i: zpos(x_i[1], x_i[0]))\n\n    # 2) decode + (optional) rescale\n    slices = []\n    for i, ds in dicom_datasets:\n        img = ds.pixel_array.astype(np.float32)\n        if img.ndim == 3:  # multi-frame: take middle frame as a conservative default\n            img = img[img.shape[0] // 2]\n        slope = float(getattr(ds, \"RescaleSlope\", 1.0))\n        intercept = float(getattr(ds, \"RescaleIntercept\", 0.0))\n        img = img * slope + intercept\n\n        # 3) robust normalization\n        p1, p99 = np.percentile(img, [1, 99])\n        img = np.clip(img, p1, p99)\n        img = (img - p1) / (p99 - p1 + 1e-6)\n        slices.append(img)\n\n    vol = np.stack(slices, axis=0)  # (D,H,W)\n\n    # 4) 3D resample\n    zf = [t / s for t, s in zip(target_shape, vol.shape)]\n    vol = ndimage.zoom(vol, zf, order=1, mode='nearest')\n\n    # 5) crop/pad to exact\n    vol = vol[:target_shape[0], :target_shape[1], :target_shape[2]]\n    pad = [(0, max(0, t - vol.shape[i])) for i, t in enumerate(target_shape)]\n    if any(p[1] > 0 for p in pad):\n        vol = np.pad(vol, pad, mode='edge')\n\n    return vol.astype(np.float32)  # downstream can convert to (C,H,W)\n",
+    "usage_example": "volume = standardize_series(dicom_datasets, target_shape=(D_target, H_target, W_target))",
+    "integration_notes": "Place this in data_loading/data_preprocessing: after reading a series’ files but before any model-specific augmentations. Ensure the same ordering, intensity normalization, and resampling are applied consistently in both training and inference; only then apply model transforms (e.g., channel reordering, normalization to mean/std) and pass into the network.",
+    "strategy_description": "Convert a variable-length 3D medical image series (e.g., a DICOM stack) into a fixed-shape tensor suitable for CNN inference by (1) robustly ordering slices, (2) applying intensity normalization/windowing to stabilize contrast across scanners/protocols, and (3) resampling the 3D volume to a standardized depth/height/width. This works because most deep models require consistent input shapes, and consistent spatial ordering + intensity scaling reduces distribution shift and prevents the model from learning artifacts from inconsistent slice counts or acquisition differences.",
+    "pseudocode": "1. Collect all files belonging to a single imaging series\n2. Read metadata for each slice/frame\n3. Determine slice order:\n   a. If per-slice physical position along the acquisition axis exists, use it (e.g., position[axis])\n   b. Else fall back to instance index/number\n   c. Sort slices ascending by the chosen coordinate\n4. Convert each slice to a numeric array:\n   a. Decode pixel data\n   b. If multi-frame, select frames or iterate frames as slices\n   c. Apply rescale slope/intercept if present\n5. Intensity standardization per slice (or per volume):\n   a. If CT-like: apply robust clipping (e.g., fixed HU range or percentile-based) then scale to [0, 1]\n   b. If MR-like: percentile-based clipping then scale to [0, 1]\n   c. Optionally convert to uint8/float32 depending on downstream transforms\n6. Construct 3D volume by stacking slices: volume shape = (D, H, W)\n7. 2D in-plane resizing (optional): resize each slice to target (H, W)\n8. 3D resampling to fixed depth:\n   a. Compute zoom_factors = (D_target/D, H_target/H, W_target/W)\n   b. Apply 3D interpolation (linear for images)\n   c. Crop or pad to exactly (D_target, H_target, W_target)\n9. Output fixed-size tensor; if a 2D CNN expects channels-first, treat depth as channels (C=D_target) and reorder to (C, H_target, W_target)\n10. Use the standardized tensor for inference/training; ensure identical preprocessing at train and test time",
+    "key_parameters": {
+      "target_shape_(D,H,W)": "Final standardized volume size. Choose based on model capacity and GPU memory; common: D in [16, 64], H=W in [224, 512].",
+      "sort_key_priority": "Preferred metadata for ordering slices (e.g., physical position) with fallback to instance number/index to handle missing tags.",
+      "intensity_clipping_method": "Robust clipping via percentiles (e.g., 1–99%) or modality-specific fixed range. Percentiles are safer across sites; fixed ranges are common for CT.",
+      "clip_percentiles": "If using percentiles, typical (low, high) in [(0.5,99.5),(1,99)]. Wider ranges preserve more extremes; narrower reduces noise/outliers.",
+      "fixed_intensity_range": "If using a fixed range (common in CT), pick a modality-appropriate min/max. Keep configurable to avoid hardcoding.",
+      "interpolation_order": "Resampling interpolation; linear (order=1) is a good default for images. Nearest (0) for masks/labels.",
+      "padding_mode": "How to pad when volume is smaller than target after resampling/cropping (e.g., 'edge', 'constant'). 'Edge' avoids artificial borders.",
+      "output_dtype": "uint8 for compact storage; float32 for model input. If using normalization layers, float32 in [0,1] or standardized is typical.",
+      "frame_handling": "For multi-frame DICOM: use all frames as depth, or select representative frames (e.g., middle) depending on task and consistency."
+    },
+    "when_to_use": "Use when each sample is a 3D imaging series with variable slice count and/or varying pixel spacing/orientation, and you want to feed it into a fixed-input neural network (2D CNN with depth-as-channels or a 3D CNN). Especially effective when acquisition variability (contrast, scanner, protocol) causes intensity distribution shifts and when metadata can be leveraged to ensure anatomically consistent slice ordering.",
+    "when_not_to_use": "Avoid when exact physical geometry must be preserved for measurement tasks (unless you resample using true spacing and orientation), or when slice ordering metadata is unreliable and cannot be validated (risking anatomical scrambling). Also less suitable if the task depends on full-resolution fine details and aggressive downsampling to a small target shape would remove key signal, or if anisotropic spacing is extreme and naive zooming introduces distortions.",
+    "example_impact": "Improved leaderboard score to approximately 0.69 (as reported in the notebook title: 'LB 0.69')."
+  },
+  "source": {
+    "notebook_id": "89538367",
+    "notebook_title": "RSNA2025 32ch img infer [LB 0.69] share",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/yosukeyama_rsna2025-32ch-img-infer-lb-0-69-share/rsna2025-32ch-img-infer-lb-0-69-share.ipynb",
+    "competition": "RSNA Intracranial Aneurysm Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "High_Dimensionality",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:08:01.644025",
+  "version": "3.0"
+}

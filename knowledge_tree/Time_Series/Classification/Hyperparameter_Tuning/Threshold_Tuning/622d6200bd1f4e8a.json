@@ -1,0 +1,107 @@
+{
+  "id": "622d6200bd1f4e8a",
+  "meta_tags": [
+    "thresholds",
+    "oof_tuning",
+    "event_postprocessing"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Hyperparameter_Tuning",
+    "solution_family": "Threshold_Tuning",
+    "path": "Time_Series/Classification/Hyperparameter_Tuning/Threshold_Tuning"
+  },
+  "preview_card": {
+    "method_name": "Per-class threshold tuning + structured post-processing",
+    "problem_type": "Imbalanced/multi-label style classification where default probability cutoffs or argmax decisions hurt F1 and where outputs must satisfy structural constraints",
+    "applicability": "Works when evaluation is F1/F-beta (or similar) and miscalibration differs by class; especially helpful when classes have different base rates and costs, or when you must output non-overlapping segments, contiguous runs, or other constrained formats",
+    "risk_warning": "Thresholds can overfit if tuned on leaky folds or too few positives; needs out-of-fold predictions for honest tuning; post-processing rules must match evaluation constraints to avoid invalid submissions",
+    "expected_improvement": "2-15% relative F1 improvement on minority classes; often improves macro-F1",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": 2,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use out-of-fold probabilities to tune a threshold per class that maximizes the target metric; then convert per-timestep predictions into structured outputs (e.g., merge consecutive frames into events, enforce non-overlap constraints, drop invalid ranges)."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "More aggressive thresholds can increase false positives, reducing precision",
+      "expected_improvement": "5-15% improvement in minority class recall"
+    },
+    "code_stages": [
+      "hyperparameter_tuning",
+      "post_processing",
+      "validation",
+      "inference"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "metric_aligned",
+      "constraints_aware"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "optuna (optional, for threshold optimization)"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.metrics import f1_score\n\ndef tune_thresholds_oof(oof_probs, y_true, grid=np.linspace(0, 1, 201)):\n    # oof_probs: (n_samples, n_classes), y_true: (n_samples, n_classes) binary\n    n_classes = oof_probs.shape[1]\n    thresholds = np.full(n_classes, 0.5)\n    for c in range(n_classes):\n        best_t, best_s = 0.5, -1\n        for t in grid:\n            s = f1_score(y_true[:, c], (oof_probs[:, c] >= t).astype(int), zero_division=0)\n            if s > best_s:\n                best_t, best_s = t, s\n        thresholds[c] = best_t\n    return thresholds\n\ndef probs_to_segments(probs, thresholds):\n    # probs: (T, C) for one sequence\n    c_star = probs.argmax(1)\n    keep = probs.max(1) >= thresholds[c_star]\n    labels = np.where(keep, c_star, -1)\n    segs, start, cur = [], None, -1\n    for t, lab in enumerate(np.r_[labels, [-1]]):\n        if lab != cur:\n            if cur != -1:\n                segs.append((start, t, cur))\n            start, cur = (t, lab) if lab != -1 else (None, -1)\n    return segs",
+    "usage_example": "thresholds = tune_thresholds_oof(oof_probs, y_oof); segments = probs_to_segments(test_probs_seq, thresholds)",
+    "integration_notes": "Run threshold tuning after you have OOF probabilities from cross-validation (post hyperparameter tuning). Apply the learned per-class thresholds during inference before converting timestep predictions into segments, then apply validity/consistency post-processing before final evaluation/submission formatting.",
+    "strategy_description": "This strategy tunes a separate decision threshold for each class/action using out-of-fold (OOF) predicted probabilities to maximize a target metric (often F1/Fβ) under class imbalance. After thresholding, it converts frame- or timestep-level predictions into contiguous segments/events by detecting label changes over time, producing a valid event-based output. It works because per-class thresholds better calibrate precision–recall tradeoffs, and segment post-processing enforces temporal consistency and required output format constraints.",
+    "pseudocode": "1. Split data with group-aware CV (to avoid leakage across sequences/videos/subjects).\n2. For each class c:\n   a. Collect OOF predicted probabilities p_c for all samples where y_c is defined.\n   b. Sweep thresholds t in [0, 1] (grid) or optimize with Bayesian search.\n   c. Select t_c = argmax_t metric(y_c, p_c >= t).\n3. Fit final model(s) on full training data (per class or multi-output).\n4. In inference on each sequence:\n   a. Predict per-timestep probabilities P[t, c].\n   b. Choose a label per timestep:\n      - Option A (multiclass): c* = argmax_c P[t,c], keep c* only if P[t,c*] >= t_{c*}, else assign 'no-event'.\n      - Option B (multilabel): mark class c active if P[t,c] >= t_c; optionally resolve conflicts with priority rules.\n5. Convert timestep labels to segments:\n   a. For each entity/stream, scan timesteps in order.\n   b. Start a segment when label switches from 'no-event' to class c.\n   c. End a segment when label switches away from c.\n   d. Record (start_time, end_time, class, entity_ids).\n6. Post-process segments to satisfy validity constraints:\n   a. Remove empty/invalid segments (start >= end).\n   b. Enforce non-overlap rules within the same entity-pair (drop/merge conflicting segments).\n   c. Optionally fill missing predictions for sequences with required outputs (fallback policy).\n7. Validate end-to-end by scoring event outputs with the task’s official metric.",
+    "key_parameters": {
+      "threshold_search_method": "Grid search (fast, robust) or Bayesian optimization (Optuna) for each class; grid step typically 0.005–0.02.",
+      "per_class_threshold_default": "Fallback threshold for classes without enough positives/OOF support; often 0.2–0.5 depending on calibration.",
+      "optimization_metric": "Usually F1/Fβ for imbalanced event detection; choose β>1 to favor recall, β<1 to favor precision.",
+      "cv_scheme": "Use group-aware splitting when samples are temporally/subject correlated (e.g., GroupKFold/StratifiedGroupKFold).",
+      "label_selection_rule": "Multiclass argmax+threshold vs multilabel independent thresholds; argmax reduces conflicts, multilabel allows co-occurrence.",
+      "min_segment_length": "Optional pruning of short segments (in timesteps/seconds); typical 1–10 frames depending on noise level.",
+      "gap_merge_tolerance": "Optional merge if two segments of same class are separated by ≤k timesteps; typical 1–30.",
+      "conflict_resolution": "How to handle overlaps for the same entity (priority by probability, duration, or class ranking).",
+      "smoothing": "Optional temporal smoothing of probabilities/labels (moving average/median) to reduce flicker; window commonly 3–31 timesteps."
+    },
+    "when_to_use": "Use when (1) classes are imbalanced and a single global threshold underperforms, (2) the evaluation metric is event-/segment-based or strongly depends on precision–recall balance, (3) predictions are produced per timestep and must be converted into valid temporal events, and (4) there is correlation within sequences so group-aware OOF tuning is needed.",
+    "when_not_to_use": "Avoid when (1) your model outputs are already well-calibrated and the metric is threshold-free (e.g., logloss/AUC), (2) labels are purely multiclass with strict one-label-per-sample and you can optimize via class weights/cost-sensitive learning instead, (3) you have too few positives per class to tune thresholds reliably, or (4) post-processing constraints are unknown/unstable and may overfit validation behavior.",
+    "example_impact": "Not reported in the source notebook (no before/after numeric comparison for threshold tuning and segment post-processing)."
+  },
+  "source": {
+    "notebook_id": "97088022",
+    "notebook_title": "Social Action Recognition in Mice | XGBoost",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/ravaghi_social-action-recognition-in-mice-xgboost/social-action-recognition-in-mice-xgboost.ipynb",
+    "competition": "MABe Challenge - Social Action Recognition in Mice",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Imbalanced_Data",
+    "Hyperparameter_Tuning"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:56:16.750547",
+  "version": "3.0"
+}

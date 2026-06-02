@@ -1,0 +1,112 @@
+{
+  "id": "eb8a57a9834ae6dd",
+  "meta_tags": [
+    "tiling",
+    "sliding_window",
+    "coordinate_sampling"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Segmentation/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Patch/Tile-based learning with coordinate sampling",
+    "problem_type": "Pixel/voxel-level prediction on images too large to process end-to-end in memory",
+    "applicability": "Works well when labels are defined per pixel (or per location) and the input is a large 2D/3D raster/volume; especially useful when only a subset of pixels is valid or labeled and when GPU memory is the main bottleneck",
+    "risk_warning": "Can introduce border artifacts and distribution shift between train/inference if padding/tiling differs; may overfit to local context if patches are too small; requires careful mapping from patch predictions back to full-resolution outputs",
+    "expected_improvement": "Enables training/inference at native resolution (often the difference between a working model and OOM); typically 1-10% metric gain vs aggressive downsampling",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "unet",
+        "cnn",
+        "3d_cnn",
+        "vit"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a dataset that samples valid coordinates and extracts fixed-size patches/volumes; during inference, iterate over coordinates/tiles and write predictions back into a full-size mask."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1",
+        "iou"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Inference can be slower due to many patch forward passes unless batched and optimized",
+      "expected_improvement": "Often improves IoU/F1 by 1-10% compared to downsampled baselines while keeping memory bounded"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "training_loop",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "scalable",
+      "works_on_very_large_images"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "torchvision (optional)",
+      "PIL or imageio (for image I/O)",
+      "tqdm"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\nfrom torch.utils.data import Dataset, DataLoader\n\nclass PatchDataset(Dataset):\n    def __init__(self, images, labels=None, patch_size=(256,256), centers=None):\n        self.images, self.labels = images, labels\n        self.ph, self.pw = patch_size\n        self.index = centers or [(i,y,x) for i,img in enumerate(images)\n                                for y in range(img.shape[-2]) for x in range(img.shape[-1])]\n\n    def __len__(self): return len(self.index)\n\n    def __getitem__(self, k):\n        i,y,x = self.index[k]\n        img = self.images[i]\n        y0,y1 = y-self.ph//2, y+self.ph//2\n        x0,x1 = x-self.pw//2, x+self.pw//2\n        patch = np.zeros((self.ph,self.pw), np.float32)\n        ys0,ys1 = max(0,y0), min(img.shape[-2],y1)\n        xs0,xs1 = max(0,x0), min(img.shape[-1],x1)\n        py0,px0 = ys0-y0, xs0-x0\n        patch[py0:py0+(ys1-ys0), px0:px0+(xs1-xs0)] = img[ys0:ys1, xs0:xs1]\n        x_t = torch.from_numpy(patch)[None,None]  # (B=1,C=1,H,W) per-sample\n        y_t = None if self.labels is None else torch.tensor(self.labels[i][y,x]).float()\n        return x_t.squeeze(0), y_t\n\ndef sliding_window_predict(model, image, patch_size=(256,256), stride=128, device='cuda'):\n    ph,pw = patch_size\n    prob = np.zeros(image.shape, np.float32)\n    wmap = np.zeros(image.shape, np.float32)\n    model.eval()\n    with torch.no_grad():\n        for y in range(0, image.shape[0], stride):\n            for x in range(0, image.shape[1], stride):\n                cy,cx = min(y+ph//2, image.shape[0]-1), min(x+pw//2, image.shape[1]-1)\n                patch,_ = PatchDataset([image], None, patch_size, centers=[(0,cy,cx)])[0]\n                p = torch.sigmoid(model(patch.to(device))).item()\n                prob[cy,cx] += p; wmap[cy,cx] += 1.0\n    return prob / np.clip(wmap, 1e-6, None)",
+    "usage_example": "pred_map = sliding_window_predict(model, X_test_image, patch_size=(256,256), stride=128)",
+    "integration_notes": "Fits into: (1) data_loading by loading full images/volumes; (2) data_preprocessing by defining patch extraction, padding, and normalization; (3) training_loop by training on sampled patches (optionally balanced); (4) inference by sliding-window tiling and stitching; (5) post_processing by thresholding/smoothing and formatting outputs.",
+    "strategy_description": "Patch-based (sliding-window) training/inference breaks very large images or volumes into smaller fixed-size crops (“patches”) so a model can learn local patterns and fit into GPU memory. During training, patches are sampled (often around valid/foreground regions) to increase effective dataset size and focus learning where labels exist. During inference, the model is applied over patches that tile/slide across the full resolution, and predictions are stitched back into a full-size output map. This works well because many dense vision tasks are locally decidable while global context can be approximated through patch size, overlap, and multi-scale sampling.",
+    "pseudocode": "1. Define patch extraction rules:\n   - Choose patch_size (H, W) or (D, H, W) for 3D\n   - Choose sampling_mask (optional) to restrict centers to valid pixels/regions\n   - Choose stride/overlap for inference\n2. Build a PatchDataset:\n   a. For each image/volume:\n      - Load image/volume (and label map if training)\n      - Load/compute valid_mask (optional)\n      - Enumerate candidate patch centers (all pixels or masked subset)\n   b. __getitem__(idx):\n      - Select (image_id, center_coord)\n      - Extract patch around center; if near border, pad to patch_size\n      - Normalize/standardize patch\n      - Return patch tensor and target:\n         * segmentation: label patch\n         * classification of center pixel: label at center\n3. Training loop:\n   - For step in range(num_steps or epochs):\n     * Sample batch of patches\n     * Forward model(patches)\n     * Compute loss (e.g., BCE/CE/Dice)\n     * Backprop + optimizer step (+ scheduler)\n     * Track metrics on patch-level outputs\n4. Sliding-window inference:\n   a. For each test image/volume:\n      - Initialize prob_map (float) and weight_map (float)\n      - For each window position on a grid with stride:\n         * Extract patch (pad if needed)\n         * pred_patch = sigmoid/softmax(model(patch))\n         * Accumulate into prob_map region: prob_map += pred_patch * blend_weights\n         * Accumulate weights: weight_map += blend_weights\n      - Final_map = prob_map / clip(weight_map, eps)\n5. Post-processing:\n   - Threshold probabilities to binary mask (if needed)\n   - Optional: remove small components, fill holes, smooth\n   - Serialize output to required format (e.g., mask image, RLE, polygons)",
+    "key_parameters": {
+      "patch_size": "Spatial context per sample; larger captures more context but increases memory/compute. Typical: 128–512 (2D) or (16–64, 64–256, 64–256) for 3D depending on modality.",
+      "stride (inference)": "Controls overlap; smaller stride improves quality at borders but increases runtime. Typical: stride = patch_size * (0.25–0.75).",
+      "padding_mode": "How to handle borders (zero/reflect/replicate). Reflect/replicate often reduces edge artifacts; zero is simplest.",
+      "sampling_strategy": "How patch centers are chosen (uniform, valid-mask-only, balanced pos/neg). For imbalanced targets, oversample positives or hard negatives.",
+      "batch_size": "Patches per step; maximize under memory constraints. Typical: 4–64 depending on patch dimensionality.",
+      "normalization": "Per-image z-score, min-max, or fixed scaling; choose consistent scheme across train/test.",
+      "aggregation/blending": "How to stitch patches (uniform average, Gaussian weights, Hann window). Weighted blending reduces seam artifacts.",
+      "threshold": "Probability cutoff for binary outputs; tune on validation (often 0.3–0.7).",
+      "num_steps/epochs": "Total optimization budget; patch sampling effectively increases data size, so steps often matter more than epochs."
+    },
+    "when_to_use": "Use when inputs are too large to process end-to-end (high-resolution images/volumes), when labels are dense but locally determined, and when GPU memory is a limiting factor. Especially effective for segmentation/ink/defect detection, medical imaging, satellite imagery, microscopy, or any task where only parts of the image are valid/annotated and you can sample patches from those regions.",
+    "when_not_to_use": "Avoid when the task requires global context that cannot fit into a patch (e.g., whole-image relational reasoning), when objects span most of the image and boundaries are critical without sufficient overlap, or when patch sampling would destroy important long-range dependencies. Also less helpful if the full image already fits in memory and a fully-convolutional pass is simpler and faster.",
+    "example_impact": "Not reported in the source notebook (no before/after metric comparison provided)."
+  },
+  "source": {
+    "notebook_id": "35450127",
+    "notebook_title": "Vesuvius Challenge: Example submission",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/danielhavir_vesuvius-challenge-example-submission/vesuvius-challenge-example-submission.ipynb",
+    "competition": "Vesuvius Challenge - Ink Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "High_Dimensionality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:16:01.909323",
+  "version": "3.0"
+}

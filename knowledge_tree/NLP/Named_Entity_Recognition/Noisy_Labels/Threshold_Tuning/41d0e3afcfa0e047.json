@@ -1,0 +1,108 @@
+{
+  "id": "41d0e3afcfa0e047",
+  "meta_tags": [
+    "offset_mapping",
+    "span_postprocessing",
+    "confidence_filtering"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Named_Entity_Recognition",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Threshold_Tuning",
+    "path": "NLP/Named_Entity_Recognition/Noisy_Labels/Threshold_Tuning"
+  },
+  "preview_card": {
+    "method_name": "Offset-based span reconstruction with length/confidence filters",
+    "problem_type": "Token-level models producing fragmented/noisy spans that hurt span-level F1",
+    "applicability": "Works for any task where evaluation is span/segment-based (NER, argument mining, chunking) and model outputs are per-token class probabilities; especially helpful when predictions are choppy or labels are noisy",
+    "risk_warning": "Over-filtering can reduce recall; thresholds are metric- and dataset-dependent and should be tuned on validation; offset mapping must match tokenizer behavior",
+    "expected_improvement": "0.5-3.0 F1 points from cleaner spans and reduced false positives",
+    "conditions": {
+      "max_samples": 200000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "transformers",
+        "crf",
+        "pytorch"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use tokenizer offset mappings to align probabilities back to text/word spans, then build contiguous segments and filter by span length and mean confidence."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "recall",
+        "precision"
+      ],
+      "trade_off_description": "Precision increases by removing short/low-confidence spans; recall may drop if thresholds are too strict.",
+      "expected_improvement": "Typically improves precision 2-8% and overall F1 0.5-3 points"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing",
+      "validation"
+    ],
+    "quick_tags": [
+      "span_reconstruction",
+      "thresholding",
+      "robust"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "transformers",
+      "torch"
+    ],
+    "code_snippet": "def token_probs_to_spans(text, offsets, token_probs, id2label, min_len=None, min_conf=None):\n    import numpy as np\n    n_chars = len(text)\n    n_labels = token_probs.shape[-1]\n    char_probs = np.zeros((n_chars, n_labels), dtype=np.float32)\n    char_cnt = np.zeros((n_chars, 1), dtype=np.float32)\n\n    for (s, e), p in zip(offsets, token_probs):\n        if s is None or e is None or e <= s:  # special/empty\n            continue\n        s, e = max(0, s), min(n_chars, e)\n        char_probs[s:e] += p\n        char_cnt[s:e] += 1.0\n\n    char_probs = char_probs / np.maximum(char_cnt, 1.0)\n\n    words = text.split()\n    # naive word offsets; replace with a robust tokenizer if needed\n    w_off = []\n    cur = 0\n    for w in words:\n        cur = text.find(w, cur)\n        w_off.append((cur, cur + len(w)))\n        cur += len(w)\n\n    word_probs = np.stack([char_probs[s:e].mean(0) for s, e in w_off], axis=0)\n    word_lab = word_probs.argmax(-1)\n    word_conf = word_probs.max(-1)\n\n    spans = []\n    i = 0\n    while i < len(words):\n        lab = id2label[word_lab[i]]\n        if lab == 'O':\n            i += 1; continue\n        start = i\n        j = i + 1\n        while j < len(words) and id2label[word_lab[j]] == lab:\n            j += 1\n        conf = float(word_conf[start:j].mean())\n        span_len = j - start\n        if (min_len is None or span_len >= min_len.get(lab, 1)) and (min_conf is None or conf >= min_conf.get(lab, 0.0)):\n            spans.append({'label': lab, 'start_word': start, 'end_word': j, 'confidence': conf})\n        i = j\n    return spans",
+    "usage_example": "spans = token_probs_to_spans(text, offset_mapping, token_probs, id2label, min_len=type_min_len, min_conf=type_min_conf)",
+    "integration_notes": "Use after model inference produces per-token probabilities (optionally after ensembling across models/checkpoints). Requires offset mappings from the tokenizer at preprocessing time. Apply span decoding and threshold-based filtering in post-processing; if thresholds need tuning, do it using a validation set and the task’s span-level metric.",
+    "strategy_description": "This strategy converts noisy token-level sequence labeling probabilities into stable word/span segments by using tokenizer offset mappings to project predictions back to character space, then aggregating to word- or span-level scores. It reduces boundary jitter and subword fragmentation by averaging probabilities over characters/words and then extracting contiguous labeled regions. Finally, it applies post-hoc filters (minimum span length and minimum confidence) to suppress short or low-quality segments, improving precision and overall span-level F1 in NER-like evaluation.",
+    "pseudocode": "1. Tokenize each document with return_offsets_mapping=True (character start/end for each token).\n2. Run model(s) to get token_probs: shape [num_tokens, num_labels]. Optionally ensemble by averaging across models.\n3. Create a char_probs array: shape [num_chars, num_labels] initialized to zeros.\n4. For each token i with offsets (s,e):\n   a. If token is special/padding or (s,e) is empty, continue\n   b. Add token_probs[i] to char_probs[s:e]\n5. Normalize char_probs by the number of contributing models/tokens per character (track counts), producing mean char_probs.\n6. Convert document text to a word list and word_offsets (character start/end for each word).\n7. Build word_probs by averaging mean char_probs over each (word_start:word_end).\n8. Decode spans from word_probs:\n   a. word_label = argmax(word_probs, axis=-1)\n   b. word_conf  = max(word_probs, axis=-1)\n   c. Traverse words left-to-right; whenever a non-O label starts, grow a span while subsequent words remain compatible with that span label.\n   d. For each span, store (doc_id, span_type, word_start_idx..word_end_idx-1, span_conf=mean(word_conf in span))\n9. Post-hoc filtering:\n   a. Drop spans with length_in_words < min_len[span_type]\n   b. Drop spans with span_conf < min_conf[span_type]\n10. Output remaining spans in required format (e.g., start/end indices or a list of word indices).",
+    "key_parameters": {
+      "max_seq_length": "Maximum token length for truncation/padding. Choose based on document length distribution; common values 512–4096. Longer improves recall for long docs but increases compute.",
+      "label_scheme": "Decoding assumptions such as BIO/IO/BILOU. Must match training; affects how spans are started/extended.",
+      "aggregation_level": "Character-level then word-level (robust to subwords) vs directly token-to-word voting. Character+word averaging is typically most stable for subword tokenizers.",
+      "ensemble_reduction": "How to combine multiple models/checkpoints (mean of probabilities is default; alternatives: median, logit-mean). Mean is usually stable.",
+      "min_len_per_type": "Minimum span length (in words/tokens) to keep, optionally per entity type. Typical tuning range: 1–20 depending on expected entity granularity.",
+      "min_conf_per_type": "Minimum confidence threshold (mean or min over span) to keep, optionally per type. Typical tuning range: 0.3–0.9; tune on validation.",
+      "span_conf_aggregation": "How to compute span confidence (mean/max/min of word confidences). Mean is a good default; min is stricter and increases precision.",
+      "offset_handling": "How to treat special tokens and whitespace-only offsets; recommended: skip tokens with empty offsets and special/pad tokens.",
+      "overlap_resolution": "If spans can overlap, define resolution (keep higher-confidence, non-max suppression, or allow overlaps). Many NER tasks require non-overlapping spans."
+    },
+    "when_to_use": "Use when you have token/subword-level probabilities but evaluation/output requires coherent word- or character-span segments, especially with subword tokenizers (BPE/WordPiece) and long documents. Particularly effective when labels are noisy at boundaries, when ensembling multiple models/checkpoints, or when the metric rewards contiguous span matching rather than per-token accuracy.",
+    "when_not_to_use": "Avoid when the task is purely token-level evaluation (no span assembly needed), or when offsets are unavailable/unreliable (e.g., heavily normalized text without consistent character alignment). Also less beneficial when entities are truly single-token and boundary noise is minimal, or when aggressive thresholds would harm recall in highly sparse/rare-entity settings without careful tuning.",
+    "example_impact": "Not quantitatively reported in the source notebook; described as improving inference stability/safety (e.g., avoiding timeouts) rather than a measured metric gain."
+  },
+  "source": {
+    "notebook_id": "25168787",
+    "notebook_title": "【Infer】Fast Ensemble models",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/librauee_infer-fast-ensemble-models/infer-fast-ensemble-models.ipynb",
+    "competition": "Feedback Prize - Evaluating Student Writing",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels",
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:07:03.790147",
+  "version": "3.0"
+}

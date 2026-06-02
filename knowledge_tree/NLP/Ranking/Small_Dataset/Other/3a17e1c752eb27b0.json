@@ -1,0 +1,111 @@
+{
+  "id": "3a17e1c752eb27b0",
+  "meta_tags": [
+    "prompt_selection",
+    "likelihood_scoring",
+    "reranking"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Ranking",
+    "challenge": "Small_Dataset",
+    "solution_family": "Other",
+    "path": "NLP/Ranking/Small_Dataset/Other"
+  },
+  "preview_card": {
+    "method_name": "Perplexity-based template ranking",
+    "problem_type": "Selecting the best natural-language prompt/template when labels are missing, scarce, or expensive",
+    "applicability": "Works well when you can enumerate a small set of candidate prompts/instructions and you have access to an LM that can score sequences (logits) for the relevant text pairs/contexts",
+    "risk_warning": "Perplexity is a proxy objective and can prefer shorter/easier-to-predict text; results can be sensitive to tokenization, padding/masking, and prompt formatting. Also compute-heavy if many candidates are scored per example.",
+    "expected_improvement": "1-5% leaderboard-metric improvement versus a single untuned prompt (sometimes more when the baseline prompt is weak)",
+    "conditions": {
+      "max_samples": 500000,
+      "min_samples": 1,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "transformers_causallm",
+        "transformers_seq2seq"
+      ],
+      "incompatible_models": [
+        "non_neural_models"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when you can score candidate instructions/prompts via LM likelihood and choose the lowest-loss option per sample or globally."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "logloss",
+        "perplexity"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Increases inference-time compute proportional to number of candidates scored.",
+      "expected_improvement": "Lower loss / perplexity; often modest but reliable gains when prompt choice is a key bottleneck"
+    },
+    "code_stages": [
+      "validation",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "training_free",
+      "robust",
+      "template_search"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "transformers",
+      "numpy",
+      "pandas",
+      "tqdm",
+      "bitsandbytes (optional for 4-bit quantization)",
+      "accelerate (optional for device mapping)"
+    ],
+    "code_snippet": "import torch\nimport torch.nn as nn\n\nclass SequenceNLL(nn.Module):\n    def __init__(self):\n        super().__init__()\n        self.ce = nn.CrossEntropyLoss(ignore_index=-100, reduction=\"mean\")\n\n    def forward(self, logits, input_ids, attention_mask):\n        shift_logits = logits[:, :-1, :].contiguous()\n        shift_labels = input_ids[:, 1:].contiguous()\n        shift_mask = attention_mask[:, 1:].contiguous().bool()\n        shift_labels = shift_labels.masked_fill(~shift_mask, -100)\n        return self.ce(shift_logits.view(-1, shift_logits.size(-1)), shift_labels.view(-1))\n\ndef rank_prompts(lm, tokenizer, input_text, target_text, candidate_prompts, build_sequence, device=\"cuda\"):\n    seqs = [build_sequence(input_text, target_text, p) for p in candidate_prompts]\n    tok = tokenizer(seqs, return_tensors=\"pt\", padding=True, truncation=True, add_special_tokens=False).to(device)\n    with torch.no_grad():\n        logits = lm(**tok).logits\n    scorer = SequenceNLL().to(device)\n    scores = []\n    for i in range(len(candidate_prompts)):\n        s = scorer(logits[i:i+1], tok[\"input_ids\"][i:i+1], tok[\"attention_mask\"][i:i+1])\n        scores.append(float(s.detach().cpu()))\n    best_idx = min(range(len(scores)), key=lambda i: scores[i])\n    return candidate_prompts[best_idx], scores",
+    "usage_example": "best_prompt, scores = rank_prompts(lm, tokenizer, x, y, candidate_prompts, build_sequence)",
+    "integration_notes": "Use during validation to choose among prompt/templates before final inference. In inference, apply the chosen prompt deterministically (or keep top-k prompts for ensembling). Post-processing can log/store NLL/perplexity distributions, filter out ties, or fall back to a default prompt if scores are too close or sequences were truncated.",
+    "strategy_description": "Rank a set of candidate prompts/templates by scoring how well a pretrained causal language model predicts the observed target text conditioned on the input text plus each candidate prompt. The candidate that yields the lowest negative log-likelihood (i.e., lowest cross-entropy / perplexity) on the target tokens is selected, requiring no supervised training. This works because better prompts make the target continuation more probable under the model, providing an unsupervised signal for prompt quality.",
+    "pseudocode": "1. Load a pretrained causal LM and tokenizer (optionally quantized for memory).\n2. Define a function build_context(input_text, target_text, candidate_prompt) that formats a single sequence where:\n   - The model is conditioned on candidate_prompt + input_text\n   - The target_text appears as the continuation to be scored\n3. Define a token-level NLL scorer:\n   a. Tokenize a batch of sequences with padding and attention_mask\n   b. Run the LM forward pass to obtain logits\n   c. Shift logits/labels by one token\n   d. Mask out padding tokens (label = -100)\n   e. Compute mean cross-entropy per sequence (optionally exponentiate to perplexity)\n4. For each example in the evaluation set:\n   a. For each candidate_prompt in candidate_prompts:\n      i. sequence = build_context(input_text, target_text, candidate_prompt)\n   b. Batch tokenize all sequences for this example\n   c. Compute per-sequence NLL (or perplexity)\n   d. Select the prompt with minimal score\n5. Output the selected prompt per example (or top-k prompts), and optionally cache scores for analysis.",
+    "key_parameters": {
+      "candidate_prompts": "List of prompt/templates to rank; start with 5–50 diverse variants. More prompts increase compute linearly.",
+      "scoring_target_span": "Whether to score only the target/response tokens vs the entire concatenated sequence; recommended: score only target tokens to isolate prompt effect.",
+      "sequence_format": "Chat template vs plain text delimiters; must match model pretraining/instruction format to get reliable likelihoods.",
+      "max_length": "Tokenizer truncation length; set to fit GPU memory (e.g., 1024–4096). Ensure the target text remains included.",
+      "batch_size": "How many candidate sequences to score at once; tune for VRAM (often 1–16 depending on model/context).",
+      "reduction": "Mean NLL over tokens vs sum; mean is recommended to avoid favoring shorter targets.",
+      "precision_and_quantization": "fp16/bf16/4-bit quantization; 4-bit (nf4) is common to fit larger models with modest quality loss.",
+      "padding_side": "Left padding is often preferred for causal LMs when batching variable-length prompts.",
+      "device_map": "Auto or explicit device placement; use auto for multi-GPU or constrained VRAM setups."
+    },
+    "when_to_use": "When you have a small or zero-labeled setting for prompt selection, but you do have (input, desired-output) pairs (even a small validation set) to score against. Useful for prompt/template retrieval, instruction selection, or ranking alternative formatting choices where training a reward model or doing supervised finetuning is infeasible. Works best when candidate prompts are semantically similar and you need a principled tie-breaker based on model likelihood.",
+    "when_not_to_use": "Avoid when the evaluation target is not well-modeled as next-token prediction (e.g., non-linguistic targets) or when the desired output is highly open-ended and many different continuations would be acceptable (likelihood may not correlate with human preference). Also less useful if truncation removes important context/target text, or if the base LM is badly misaligned with the domain/style so likelihood is uninformative. Not ideal if you must optimize for a different metric (e.g., factuality, safety) that likelihood does not capture.",
+    "example_impact": "Not reported in the source notebook (no quantitative before/after metric provided)."
+  },
+  "source": {
+    "notebook_id": "51818236",
+    "notebook_title": "LLMlan3",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/levantaokkz_llm-prompt-recovey-phi2-model/llm-prompt-recovey-phi2-model.ipynb",
+    "competition": "LLM Prompt Recovery",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Small_Dataset"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:15:37.163982",
+  "version": "3.0"
+}

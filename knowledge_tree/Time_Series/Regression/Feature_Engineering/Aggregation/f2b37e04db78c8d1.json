@@ -1,0 +1,105 @@
+{
+  "id": "f2b37e04db78c8d1",
+  "meta_tags": [
+    "log_aggregation",
+    "multi_horizon_lags",
+    "entity_level_modeling"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Regression",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Aggregation",
+    "path": "Time_Series/Regression/Feature_Engineering/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Multi-scale log-to-tabular aggregation",
+    "problem_type": "Event/sequential data with variable-length records per entity but a fixed-size model input is needed",
+    "applicability": "Works well when you have per-entity sequences (clicks, edits, transactions, sensor events) and the target is per-entity; especially effective when behavior over different horizons matters (short vs long gaps)",
+    "risk_warning": "High feature count can increase leakage risk if aggregations accidentally include future information; heavy memory/time if you compute many lags and statistics; aggregation definitions must be consistent between train/test",
+    "expected_improvement": "3-15% error reduction (e.g., RMSE/MAE) vs. naive counts-only baselines",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 1000,
+      "max_features": 5000,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost",
+        "catboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Aggregate per-entity sequences using statistical summaries (mean/std/quantiles/skew/kurtosis/sum), plus lag-gap features over multiple gaps to capture local and global dynamics."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "mae"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "inference_time"
+      ],
+      "trade_off_description": "More aggregations and lag features increase training and inference time and can require stronger regularization.",
+      "expected_improvement": "Typically 3-15% improvement on RMSE/MAE depending on baseline strength"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "strong_baseline",
+      "works_with_gbdt"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "scipy"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\nAGGS = [\"count\",\"mean\",\"std\",\"min\",\"max\",\"median\",\"sum\"]\n\ndef multiscale_log_agg(logs_df, entity_col, time_start_col, time_end_col, numeric_cols, cat_cols, lag_gaps=(1,2,5,10)):\n    df = logs_df.sort_values([entity_col, time_start_col]).copy()\n\n    # inter-event gaps at multiple lags\n    for g in lag_gaps:\n        prev_end = df.groupby(entity_col)[time_end_col].shift(g)\n        df[f\"gap_{g}\"] = df[time_start_col] - prev_end\n\n    feats = pd.DataFrame({entity_col: df[entity_col].unique()})\n\n    # numeric aggregations (raw + derived)\n    num_all = list(numeric_cols) + [f\"gap_{g}\" for g in lag_gaps]\n    tmp = df.groupby(entity_col)[num_all].agg(AGGS)\n    tmp.columns = [f\"{c}__{a}\" for c, a in tmp.columns]\n    feats = feats.merge(tmp.reset_index(), on=entity_col, how=\"left\")\n\n    # categorical counts (proportions)\n    for c in cat_cols:\n        counts = df.pivot_table(index=entity_col, columns=c, values=time_start_col, aggfunc=\"count\", fill_value=0)\n        counts = counts.div(counts.sum(axis=1).replace(0, np.nan), axis=0).add_prefix(f\"{c}__prop_\")\n        feats = feats.merge(counts.reset_index(), on=entity_col, how=\"left\")\n\n    # cleanup\n    feats = feats.replace([np.inf, -np.inf], np.nan)\n    return feats\n",
+    "usage_example": "feat_df = multiscale_log_agg(logs_df, entity_col='entity_id', time_start_col='t0', time_end_col='t1', numeric_cols=num_cols, cat_cols=cat_cols)",
+    "integration_notes": "Use during feature_engineering/data_preprocessing after basic log cleaning (deduping, sorting, consistent timestamps) and before model training. Ensure all aggregations are computed separately on train/test (or fitted on train then applied) with identical feature schema; drop all-NaN/constant columns after joining all feature blocks. If using TF-IDF-style category weighting, compute global IDF on training data only and reuse for validation/test to avoid leakage.",
+    "strategy_description": "Convert variable-length event/sequential logs into a fixed-length, model-friendly tabular dataset by aggregating signals at multiple temporal scales. The core idea is to summarize per-entity behavior (e.g., per user/session/device) using distributional statistics, burst/pause dynamics, and multi-lag change features, which lets standard regressors/classifiers learn from sequential structure without sequence models. Multi-scale aggregation works because different behaviors manifest at different time horizons (immediate transitions vs. long-range drift), and combining them increases signal coverage and robustness.",
+    "pseudocode": "1. Inputs:\n   - logs_df with columns: entity_id, time_start, time_end, numeric_fields[], categorical_fields[]\n   - (optional) reconstructed_text_df with columns: entity_id, text\n2. Sort logs_df by (entity_id, time_start)\n3. Define lag_gaps = [g1, g2, ...] (e.g., small to large)\n4. For each numeric field n in numeric_fields:\n   a. For each gap g in lag_gaps:\n      - n_lag_g = shift(n within each entity by g)\n      - delta_n_g = n - n_lag_g\n      - abs_delta_n_g = abs(delta_n_g)\n      - for time fields: derive inter-event gap = time_start - shift(time_end, g)\n5. Define aggregation_funcs = [count, mean, std, min, max, median, quantiles, sum, skew, kurtosis, first, last]\n6. Build per-entity feature table feats_df initialized with unique entity_id\n7. Global summaries:\n   - For each raw numeric field and each derived lag feature, compute groupby(entity_id).agg(aggregation_funcs)\n   - Merge all summaries into feats_df\n8. Categorical distribution summaries:\n   - For each categorical field c:\n     a. Compute per-entity counts for each category (or top-K categories)\n     b. Optionally transform to TF-IDF-style weights:\n        tf = log1p(count / total_counts_per_entity)\n        idf = log(N_entities / (global_category_count + 1))\n        tfidf = tf * idf\n     c. Add as features\n   - Add per-entity nunique(c)\n9. Pause / burst dynamics (multi-scale temporal behavior):\n   - Compute inter-event gap in seconds (or consistent unit)\n   - Per entity: max/min/median gap, initial gap, counts above thresholds (e.g., >0.5s, >1s, >2s, >3s)\n   - Define burst runs using boolean conditions (e.g., gap < T), compute run lengths, then aggregate run-length stats per entity\n10. Optional text-derived multi-scale features (if text can be reconstructed or exists):\n   - Split text into units (words/sentences/paragraphs)\n   - Compute per-unit lengths and word counts\n   - Aggregate per entity with the same aggregation_funcs; merge into feats_df\n11. Feature hygiene:\n   - Drop features with all-NaN, infinite, or zero variance\n   - (Optional) impute remaining missing values\n12. Output feats_df as fixed-length features for downstream modeling",
+    "key_parameters": {
+      "lag_gaps": "Which history horizons to encode via shifts/deltas. Use a geometric-ish spread (e.g., [1,2,3,5,10,20,50,100]) for short+long context; adjust upper bound so most entities have >= gap events.",
+      "aggregation_funcs": "Which distribution summaries to compute. Typical set: count, mean, std, min, max, median, q25/q75, sum, skew, kurtosis, first/last. Add only what your model can handle without overfitting.",
+      "time_unit": "Scaling for time differences (ms→s, etc.). Choose a unit where thresholds are interpretable; keep consistent across train/test.",
+      "pause_thresholds": "Cut points used to count pauses (e.g., 0.5, 1.0, 1.5, 2.0, 3.0 seconds). Tune based on domain cadence; keep small set (4–6).",
+      "tfidf_counts": "Whether to TF-IDF transform categorical counts. Recommended when category vocab is fixed and informative but frequency-skewed; otherwise raw proportions may suffice.",
+      "top_k_categories": "If categories are very high-cardinality, keep top-K most frequent and bucket the rest as 'other' (K often 20–200 depending on sample size).",
+      "burst_condition": "Boolean rule defining a 'burst' (e.g., inter-event gap < T, or specific activity subset). T typically 1–3 seconds depending on domain speed.",
+      "text_unit_splitters": "How to segment text (word/sentence/paragraph). Use simple regex splitters for speed; consider NLP sentence splitters only if quality matters."
+    },
+    "when_to_use": "When you have event/sequential logs per entity with variable sequence lengths but want to use tabular models (GBDT/linear/MLP) for regression or classification. Especially effective when behavior is characterized by distributions (how often, how long, how variable) and by short/long horizon changes (drift, bursts, pauses). Works well when you have enough entities to support many aggregated features (typically thousands+) and when sequence ordering matters but a full sequence model is too heavy or data is too small.",
+    "when_not_to_use": "Avoid when the target depends on precise ordering patterns that cannot be summarized by distributional stats (e.g., exact motifs), unless you add specialized pattern features. Also avoid if you have extremely few entities relative to the feature count (high overfitting risk), or when logs are extremely sparse/short so lag features become mostly missing. If you already use strong sequence models with sufficient data (Transformers/RNNs) and compute budget, pure aggregation may add little.",
+    "example_impact": "Not explicitly quantified for this technique alone in the source notebook; the notebook reports OOF RMSE for downstream models after applying aggregated log features (e.g., printed \"OOF metric LGBM\" and \"OOF metric LightAutoML_NN\"), but does not isolate the incremental gain from multi-scale aggregation versus a baseline."
+  },
+  "source": {
+    "notebook_id": "48239595",
+    "notebook_title": "LGBM (X2) + NN + Fusion",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/kononenko_lgbm-x2-nn-fusion/lgbm-x2-nn-fusion.ipynb",
+    "competition": "Linking Writing Processes to Writing Quality",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "High_Dimensionality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:04:49.428787",
+  "version": "3.0"
+}

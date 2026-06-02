@@ -1,0 +1,109 @@
+{
+  "id": "16781c6cdfcc602d",
+  "meta_tags": [
+    "fasttext",
+    "oov",
+    "memory"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Text_Features",
+    "path": "NLP/Text_Classification/Large_Scale/Text_Features"
+  },
+  "preview_card": {
+    "method_name": "OOV-robust embedding strategy (subword embeddings + pragmatic fallbacks)",
+    "problem_type": "Embedding-based pipelines failing due to OOV tokens and large pretrained vector files",
+    "applicability": "Effective when domain text contains misspellings, rare terms, morphologically rich words, or rapidly changing vocabulary (new entities). Also relevant when deployment limits RAM/disk, requiring smaller or filtered embeddings.",
+    "risk_warning": "Subword models can blur distinctions for very short tokens; loading full pretrained vectors can exceed memory; random OOV vectors add noise if many OOVs occur—monitor OOV rate.",
+    "expected_improvement": "1-6% relative improvement vs dropping OOVs in OOV-heavy settings; large stability gains across domains",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 200,
+      "max_features": null,
+      "min_features": 1,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.3,
+      "compatible_models": [
+        "mlp",
+        "lightgbm",
+        "xgboost",
+        "logistic_regression"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Measure OOV rate; if high, use subword embeddings (FastText) or character-aware models; otherwise consider filtering embeddings to in-corpus vocab to fit memory."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1",
+        "accuracy"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency",
+        "memory"
+      ],
+      "trade_off_description": "Subword inference and large vectors can increase runtime/memory unless vectors are pruned.",
+      "expected_improvement": "Often +1-3 F1 in noisy/OOV-heavy corpora; reduces variance between train and inference"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "oov_robust",
+      "deployment_aware",
+      "subword"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\n\nclass OOVEmbeddingFeaturizer:\n    def __init__(self, embedding_lookup, dim, fallback=\"hash_buckets\", n_buckets=50000, seed=13):\n        self.E = embedding_lookup  # dict-like: token -> np.array(dim,)\n        self.dim = dim\n        self.fallback = fallback\n        self.n_buckets = n_buckets\n        rng = np.random.default_rng(seed)\n        self.bucket_table = rng.normal(0, 1, size=(n_buckets, dim)).astype(np.float32)\n        self.unk = np.zeros(dim, dtype=np.float32)\n\n    def _fallback_vec(self, token):\n        if self.fallback == \"unk_shared\":\n            return self.unk\n        if self.fallback == \"hash_buckets\":\n            idx = (hash(token) % self.n_buckets)\n            return self.bucket_table[idx]\n        raise ValueError(\"Unknown fallback\")\n\n    def transform(self, tokenized_texts, agg=\"mean\"):\n        X = np.zeros((len(tokenized_texts), self.dim), dtype=np.float32)\n        for i, tokens in enumerate(tokenized_texts):\n            vecs = [self.E[t] if t in self.E else self._fallback_vec(t) for t in tokens]\n            if not vecs:\n                continue\n            V = np.vstack(vecs)\n            X[i] = V.mean(axis=0) if agg == \"mean\" else V.max(axis=0)\n        return X\n",
+    "usage_example": "X_embed = OOVEmbeddingFeaturizer(embedding_lookup=E, dim=300, fallback=\"hash_buckets\").transform(X_tokens, agg=\"mean\")",
+    "integration_notes": "Fits in feature_engineering and inference. Apply after text normalization/tokenization (data_preprocessing) and before training a classifier/regressor. In inference, ensure identical preprocessing and keep embeddings/fallback tables loaded efficiently (mmap/lazy) to meet memory and latency budgets.",
+    "strategy_description": "This strategy designs an embedding-based text feature pipeline that remains robust when encountering out-of-vocabulary (OOV) tokens and when operating under RAM/VRAM or latency constraints. It works by (1) choosing embedding types that can produce vectors for unseen tokens (e.g., subword/character n-gram embeddings) or (2) defining explicit fallback behavior (UNK buckets, hashing, random/average vectors) while also constraining model size via vocabulary pruning, dimensionality choices, quantization, and streaming/batching. The result is a more reliable production pipeline that avoids runtime failures and reduces performance degradation when text distribution shifts.",
+    "pseudocode": "1. Define constraints:\n   a. max_ram_mb, max_latency_ms, expected_throughput\n   b. expected OOV rate (estimate on a held-out split or recent logs)\n2. Choose embedding strategy:\n   a. If high OOV risk or noisy/user-generated text: prefer subword embeddings (FastText/BPE/character model)\n   b. Else: word-level embeddings are acceptable, but still implement explicit OOV fallback\n3. Build/choose vocabulary and normalization:\n   a. Normalize text (lowercase, basic cleanup) consistent across train/inference\n   b. If training embeddings: set min_count and max_vocab_size to cap memory\n4. Define token-to-vector function get_vector(token):\n   a. If token in embedding_vocab: return embedding[token]\n   b. Else if subword model available: return subword_compose(token)\n   c. Else: return fallback_vector(token)\n       - options: shared UNK vector, hashed bucket vectors, or deterministic random seeded by token\n5. Convert text to fixed-size features:\n   a. Tokenize each document\n   b. Map tokens -> vectors using get_vector\n   c. Aggregate to document vector (mean/max/attention) OR feed sequence into a downstream model\n6. Memory/performance hardening:\n   a. Load only needed vectors (limit vocab, lazy-load, or memory-map)\n   b. Use float16/quantized vectors if acceptable\n   c. Batch inference and avoid expanding dense (n_docs x vocab) matrices\n7. Validation checks:\n   a. Track OOV rate, % fallback usage, and embedding coverage\n   b. Evaluate metric sensitivity vs. embedding dim, vocab cap, and fallback type\n8. Inference-time safeguards:\n   a. Enforce identical preprocessing/tokenization\n   b. If fallback usage spikes, log + trigger re-training or vocabulary refresh",
+    "key_parameters": {
+      "embedding_type": "Choice of representation: {'word', 'subword'}. Prefer 'subword' for noisy text/high OOV; 'word' for clean domain text with stable vocabulary.",
+      "vector_dim": "Embedding dimensionality. Typical 50–300 for classical embeddings; reduce (e.g., 50–200) under strict memory/latency constraints.",
+      "max_vocab_size": "Upper bound on stored word vectors when building/curating a vocab. Typical 50k–500k depending on RAM; smaller for edge deployment.",
+      "min_token_frequency": "Vocabulary pruning threshold when training/curating embeddings. Typical 2–10; higher reduces memory but increases OOV.",
+      "fallback_strategy": "How to represent OOV tokens: {'unk_shared', 'hash_buckets', 'deterministic_random', 'subword_compose'}. 'subword_compose' is most robust; 'hash_buckets' is robust and fast.",
+      "num_oov_buckets": "If using hashed buckets, number of buckets to reduce collisions. Typical 1k–100k depending on vocab diversity and memory budget.",
+      "aggregation": "How to build document features from token vectors: {'mean', 'max', 'mean+max'}. Mean is strong baseline; mean+max can help with salience.",
+      "dtype": "Numeric precision for stored vectors: {'float32', 'float16'}. float16 halves memory with small accuracy risk.",
+      "load_mode": "How to load embeddings: {'full_load', 'lazy', 'mmap'}. Use 'mmap'/'lazy' for multi-GB models or constrained RAM.",
+      "sequence_length_cap": "Max tokens per document to bound compute. Typical 128–512 depending on model and latency constraints."
+    },
+    "when_to_use": "Use when applying embeddings to text classification at scale, especially with user-generated/noisy text, multilingual inputs, or domain drift where OOV tokens are common. Also use when embedding files are large (hundreds of MB to multiple GB) and deployment has RAM/VRAM or cold-start constraints. Particularly helpful when you must avoid runtime KeyErrors/missing-vector failures and want predictable inference cost.",
+    "when_not_to_use": "Avoid if you are using an end-to-end subword transformer (e.g., modern tokenizers that inherently handle OOV via BPE/WordPiece) and you are not separately managing external word vectors. Also not ideal if text is extremely short and a simpler sparse method (hashed n-grams/TF-IDF) already meets accuracy/latency targets; embeddings may add complexity without gains.",
+    "example_impact": "Not reported in the source notebook (no task metric comparison; the notebook notes potential memory errors for dense one-hot and highlights large RAM usage for pre-trained embeddings)."
+  },
+  "source": {
+    "notebook_id": "22459338",
+    "notebook_title": "Text-Representations",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/nkitgupta_text-representations/text-representations.ipynb",
+    "competition": "Contradictory, My Dear Watson",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:10:32.801552",
+  "version": "3.0"
+}

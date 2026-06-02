@@ -1,0 +1,107 @@
+{
+  "id": "0139572c6065c9c9",
+  "meta_tags": [
+    "rolling_window",
+    "memoization",
+    "online_inference"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Regression",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Time_Series/Regression/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Streaming inference optimization (cache + incremental windowing)",
+    "problem_type": "Online/streaming inference where features require recent history and runtime per batch is constrained",
+    "applicability": "Applies when predictions are produced in sequential batches and features depend on recent observations per entity (user/device/item); works especially well when the environment provides an iterator and repeated recomputation is a bottleneck",
+    "risk_warning": "State bugs are common (mis-sorted history, leakage across groups, incorrect truncation); caching must be invalidated correctly when feature pipelines change; memory can grow if windowing is not enforced.",
+    "expected_improvement": "2-10x faster inference (wall-clock), enabling heavier feature sets/models within time limits",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.3,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Maintain a per-entity rolling cache of recent rows, compute features once per batch with memoization, and only slice the newest rows for prediction."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "latency",
+        "throughput"
+      ],
+      "secondary_metrics": [
+        "mae",
+        "rmse"
+      ],
+      "trade_off_metrics": [
+        "implementation_complexity"
+      ],
+      "trade_off_description": "More complex code paths can increase maintenance cost and risk of subtle leakage/ordering errors.",
+      "expected_improvement": "2-10x lower inference time; indirect score gains by allowing stronger models/features"
+    },
+    "code_stages": [
+      "inference",
+      "data_preprocessing",
+      "feature_engineering"
+    ],
+    "quick_tags": [
+      "streaming",
+      "low_latency",
+      "cache"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom collections import defaultdict, deque\n\nclass RollingFeatureServer:\n    def __init__(self, model, static_stats=None, window_size=50, max_cache=200000):\n        self.model = model\n        self.static = static_stats or {}\n        self.W = window_size\n        self.cache = {}  # (entity_id, ts) -> feature row\n        self.max_cache = max_cache\n        self.state = defaultdict(lambda: {\n            \"last_vals\": {},\n            \"lag_deque\": deque(maxlen=self.W)\n        })\n\n    def _evict_if_needed(self):\n        if len(self.cache) > self.max_cache:\n            for k in list(self.cache.keys())[: len(self.cache) - self.max_cache]:\n                del self.cache[k]\n\n    def _featurize_row(self, entity_id, ts, raw_row):\n        s = self.state[entity_id]\n        s[\"lag_deque\"].append(raw_row)\n        lag1 = s[\"lag_deque\"][-2] if len(s[\"lag_deque\"]) >= 2 else None\n        feat = {\n            \"static_a\": self.static.get(entity_id, {}).get(\"a\", 0.0),\n            \"raw_x\": float(raw_row.get(\"x\", 0.0)),\n            \"lag1_x\": float(lag1.get(\"x\", 0.0)) if lag1 is not None else 0.0,\n        }\n        return feat\n\n    def predict_batch(self, batch_df, entity_col=\"entity_id\", time_col=\"timestamp\"):\n        feats = []\n        for _, r in batch_df.iterrows():\n            key = (r[entity_col], r[time_col])\n            if key not in self.cache:\n                self.cache[key] = self._featurize_row(r[entity_col], r[time_col], r.to_dict())\n            feats.append(self.cache[key])\n        self._evict_if_needed()\n        X = pd.DataFrame(feats)\n        return self.model.predict(X)\n",
+    "usage_example": "preds = RollingFeatureServer(model, static_stats, window_size=50).predict_batch(X_batch)",
+    "integration_notes": "Fits in the inference stage after raw input parsing/validation and before model prediction. If you have heavy feature engineering, split it into (1) static stats computed offline during training and loaded at inference, and (2) incremental rolling features updated per batch. If ensembling multiple models, share the same rolling/stateful feature cache across models to avoid duplicate computation.",
+    "strategy_description": "Maintain a lightweight, rolling cache of the most recent observations and incremental feature state so that each inference step recomputes only what changed, rather than reprocessing the full history. This reduces per-batch latency by reusing previously computed features and by limiting feature engineering to a fixed-size window, while still preserving the temporal context needed for lag/rolling features. It works best when inference arrives as a stream (micro-batches) and the feature set depends on recent history (lags, diffs, rolling stats) that can be updated in O(1)–O(window) time.",
+    "pseudocode": "1. Initialize global state:\n   a. rolling_cache = empty table keyed by entity_id and ordered by timestamp\n   b. feature_cache = dict mapping (entity_id, timestamp) -> computed_feature_vector (optional)\n   c. rolling_state = dict mapping entity_id -> state needed for rolling features (last values, rolling sums, deques)\n2. Precompute and persist any global/static statistics from training (e.g., per-entity medians, normalization params).\n3. For each incoming inference batch B (rows with entity_id, timestamp, raw features):\n   a. Append B to rolling_cache\n   b. For each entity_id in B:\n      i. Trim rolling_cache[entity_id] to last W rows (rolling window)\n      ii. Update rolling_state[entity_id] with the new raw rows (push into deques, update sums/counts)\n   c. Build features only for rows in B:\n      i. For each row r in B:\n         - If feature_cache has (r.entity_id, r.timestamp): use cached features\n         - Else compute features using:\n             * static_stats[entity_id]\n             * rolling_state[entity_id] (for lag/diff/rolling)\n             * only the trimmed window from rolling_cache[entity_id] if needed\n           Store in feature_cache (optionally with eviction policy)\n   d. Run model inference on X_batch\n   e. (Optional) Post-process predictions (e.g., clipping, constraints) and emit\n4. Housekeeping:\n   a. Evict feature_cache entries older than TTL or beyond max_entries\n   b. Periodically compact rolling_cache and delete unused entities\n   c. Measure latency; if budget exceeded, reduce feature set, reduce W, or increase caching/Numba/Vectorization",
+    "key_parameters": {
+      "window_size_W": "Max historical rows kept per entity for stateful features; typical 10–500 depending on feature horizons and latency budget.",
+      "state_type": "Which rolling statistics are maintained incrementally (last_value, deque for lags, rolling_sum/mean/std); choose minimal set required by features.",
+      "cache_granularity": "Cache per-row features (entity,timestamp) vs. cache intermediate components (e.g., pairwise transforms) to reuse across multiple models; per-row is simplest.",
+      "feature_cache_ttl_or_max_entries": "Eviction control to prevent memory blow-up; TTL in seconds/minutes or max entries (e.g., 1e5–1e7 depending on RAM).",
+      "batch_size": "Streaming micro-batch size; smaller batches reduce staleness but can increase overhead; tune for throughput/latency.",
+      "recompute_policy": "When to invalidate cached features (schema change, missing values, corrected data); usually 'recompute if any required raw fields changed'.",
+      "vectorization_jit": "Use vectorized ops or JIT (e.g., Numba) for expensive derived features; enable when feature computation dominates latency.",
+      "sort_and_trim_policy": "How to maintain order (timestamp sort) and trimming (tail W) per entity; ensure deterministic and O(window) cost."
+    },
+    "when_to_use": "Use when inference is streaming or iterative, latency is constrained, and features depend on recent history (lags/diffs/rolling aggregates) or expensive cross-feature transforms. Especially effective when many consecutive batches share most of the same entities and only a few new rows arrive per step, making reuse and incremental updates high-leverage.",
+    "when_not_to_use": "Avoid when inference is purely offline/batch with no strict latency budget, when features do not depend on history (purely row-wise), or when the input stream frequently revises past rows (requiring broad cache invalidation). Also avoid if memory is highly constrained and caching would cause eviction thrash that negates benefits.",
+    "example_impact": "Not reported in the source notebook (no before/after latency or metric deltas provided)."
+  },
+  "source": {
+    "notebook_id": "47156646",
+    "notebook_title": "Fold CV 🚀 10 splits - mod weights",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/yongsukprasertsuk_fold-cv-10-splits-mod-weights/fold-cv-10-splits-mod-weights.ipynb",
+    "competition": "Optiver - Trading at the Close",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Non_Stationarity"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:04:02.843340",
+  "version": "3.0"
+}

@@ -1,0 +1,106 @@
+{
+  "id": "729ff97e9c746dbf",
+  "meta_tags": [
+    "windowing",
+    "aggregation",
+    "variable_length"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Aggregation",
+    "path": "Time_Series/Classification/Large_Scale/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Chunked (sliding-window) inference + prediction aggregation",
+    "problem_type": "Classification on long or variable-length sequences where the model expects fixed-size inputs",
+    "applicability": "Works well when inputs (audio, sensor streams, logs) can be segmented into meaningful fixed-duration/length windows and labels may occur sparsely within a long recording/sequence.",
+    "risk_warning": "Aggregation choice can bias metrics (e.g., union/max increases recall but can hurt precision); too-small windows miss context; too-many windows increases compute and latency.",
+    "expected_improvement": "1-5% absolute metric gain (often via recall) versus single-crop inference on long sequences",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "cnn",
+        "rnn",
+        "transformer",
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use fixed-size crops/windows at inference, run the model per window, then aggregate window-level outputs into a single prediction per original item (e.g., max/mean/union/top-k)."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Union/max aggregation can increase false positives, lowering precision if thresholds aren’t tuned.",
+      "expected_improvement": "Improves recall and F1 when positives are localized; recall +5-20% relative in sparse-event settings"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "robust_to_length",
+      "scalable",
+      "latency_tradeoff"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch (or another DL framework)",
+      "optional: librosa/opencv or task-specific feature libraries for window-to-feature transforms"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\n\n@torch.no_grad()\ndef sliding_window_predict(model, x, window_length, hop_length, agg='max',\n                          activation='sigmoid', batch_size=32, threshold=0.5, device='cuda'):\n    model.eval()\n    x = np.asarray(x)\n    if len(x) < window_length:\n        pad = window_length - len(x)\n        x = np.pad(x, (0, pad))\n\n    starts = list(range(0, len(x) - window_length + 1, hop_length))\n    windows = [x[s:s+window_length] for s in starts]\n\n    probs = []\n    for i in range(0, len(windows), batch_size):\n        batch = torch.tensor(np.stack(windows[i:i+batch_size]), dtype=torch.float32, device=device)\n        logits = model(batch)\n        if activation == 'sigmoid':\n            p = torch.sigmoid(logits)\n        elif activation == 'softmax':\n            p = torch.softmax(logits, dim=-1)\n        else:\n            p = logits\n        probs.append(p.detach().cpu().numpy())\n    probs = np.concatenate(probs, axis=0)\n\n    if agg == 'max':\n        seq_prob = probs.max(axis=0)\n    elif agg == 'mean':\n        seq_prob = probs.mean(axis=0)\n    else:\n        raise ValueError('Unknown aggregation')\n\n    pred = (seq_prob >= threshold) if activation == 'sigmoid' else int(seq_prob.argmax())\n    return seq_prob, pred\n",
+    "usage_example": "seq_prob, pred = sliding_window_predict(model, x_seq, window_length=1024, hop_length=512, agg='max', activation='sigmoid', threshold=0.5)",
+    "integration_notes": "Inference stage: after preprocessing/feature extraction is defined for a single fixed-size segment, but before final decision logic. Post-processing stage: apply aggregation across windows and then thresholding/top-k selection/calibration to produce final labels.",
+    "strategy_description": "Sliding-window inference runs a fixed-size model over long or variable-length sequences by slicing the input into overlapping (or non-overlapping) windows, producing per-window predictions. These window-level predictions are then aggregated (e.g., max/mean/logit-mean) into a single sequence-level output, or into aligned time-step outputs. This works because many sequence classifiers assume a fixed input size; windowing preserves local discriminative patterns while aggregation provides robustness to event timing and sequence length.",
+    "pseudocode": "1. Define window_length (in samples/frames/timesteps) and hop_length (stride between windows)\n2. For each sequence x in the inference set:\n   a. If len(x) < window_length: pad or skip according to policy\n   b. Create windows:\n      windows = []\n      for start in range(0, len(x) - window_length + 1, hop_length):\n          windows.append(x[start : start + window_length])\n      (Optionally add a final tail window to cover the end)\n   c. Batch windows and run model inference:\n      window_scores = model(windows)  # shape: [num_windows, num_classes] or [num_windows, ...]\n      window_probs = activation(window_scores)  # sigmoid/softmax depending on task\n   d. Aggregate across windows into sequence prediction:\n      - If multi-label: seq_prob = max(window_probs, axis=0)  (or mean/logit-mean)\n      - If multi-class: seq_prob = mean(window_probs, axis=0) (or logit-mean)\n   e. (Optional) If time-aligned outputs are needed:\n      - Initialize accumulator arrays for each timestep (sum and count)\n      - For each window i starting at start_i:\n          add window_probs[i] to accumulator over [start_i, start_i + window_length]\n      - time_prob[t] = sum[t] / count[t]\n   f. Convert aggregated probabilities to final decisions:\n      - Multi-label: labels = {c | seq_prob[c] >= threshold_c}\n      - Multi-class: label = argmax(seq_prob)\n3. Return predictions for all sequences (and optionally per-timestep predictions)",
+    "key_parameters": {
+      "window_length": "Length of each inference window in native units (samples/frames/timesteps). Choose to match what the model was trained on; common range: 0.5–10 seconds for audio/video, 32–512 timesteps for generic sequences.",
+      "hop_length": "Stride between consecutive windows. Smaller hop increases recall and smoothness but costs more compute. Typical: 25–75% of window_length (e.g., hop = window_length/2).",
+      "padding_policy": "How to handle sequences shorter than a window: 'pad' (zero/reflect), 'resize', or 'skip'. Padding is most common for fixed-input models.",
+      "tail_coverage": "Whether to include an extra window so the sequence end is covered ('force_last_window'=true). Useful when event may occur near the end.",
+      "batch_size_windows": "Number of windows per forward pass. Tune for GPU/CPU memory; typical 8–128 depending on model size and input shape.",
+      "aggregation": "How to combine window predictions: 'max' (good for rare events), 'mean' (stable for dense signals), 'logit_mean' (average logits then apply activation), 'topk_mean' (average top-k windows), or 'attention_weighted' (learned/heuristic weights).",
+      "activation": "Output mapping: sigmoid for multi-label, softmax for multi-class, identity if model already outputs probabilities.",
+      "decision_threshold": "Probability cutoff for multi-label predictions. Can be global (e.g., 0.3–0.7) or per-class (calibrated).",
+      "num_workers": "Data loading parallelism for window extraction/feature computation; increase when preprocessing is expensive."
+    },
+    "when_to_use": "Use when inference inputs are variable-length but the model expects fixed-size inputs, or when events can occur anywhere within long sequences and you want robust detection. Especially effective for multi-label problems with sparse/brief events, long recordings, or when training used short crops/segments. Also useful when memory limits prevent feeding full sequences at once.",
+    "when_not_to_use": "Avoid when the model is truly sequence-length invariant (e.g., fully convolutional/transformer with global pooling) and can process full sequences efficiently, or when strict temporal boundaries are required but windowing/aggregation would blur them without careful alignment. Also less helpful if the signal is uniformly distributed across time and full-context modeling is essential (windowing may lose long-range dependencies).",
+    "example_impact": "Not reported in the source notebook (no quantitative before/after comparison provided)."
+  },
+  "source": {
+    "notebook_id": "10503294",
+    "notebook_title": "[Inference] Birdsong Baseline: ResNeSt50-fast",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/ttahara_inference-birdsong-baseline-resnest50-fast/inference-birdsong-baseline-resnest50-fast.ipynb",
+    "competition": "Cornell Birdcall Identification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:05:08.209098",
+  "version": "3.0"
+}

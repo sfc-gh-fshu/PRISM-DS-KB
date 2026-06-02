@@ -1,0 +1,110 @@
+{
+  "id": "8e95e4f3bdffc4bc",
+  "meta_tags": [
+    "oof_predictions",
+    "weight_optimization",
+    "optuna"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Ensemble",
+    "solution_family": "Blending",
+    "path": "Tabular/Classification/Ensemble/Blending"
+  },
+  "preview_card": {
+    "method_name": "OOF-based metric-optimized weighted blending (Optuna)",
+    "problem_type": "When multiple reasonable models exist and naive averaging is suboptimal under a specific evaluation metric (often with class imbalance)",
+    "applicability": "Works well on tabular ML competitions where you can produce stable OOF predicted probabilities from diverse base learners (e.g., GBDTs with different hyperparameters/seeds) and the leaderboard metric is sensitive to calibration or class imbalance (log loss variants, Brier, etc.)",
+    "risk_warning": "If you tune blend weights on non-OOF/holdout predictions (or leak folds), it will overfit. Even with OOF, very small datasets can yield noisy weight estimates; consider weight regularization, limiting model count, or repeated CV.",
+    "expected_improvement": "0.5-5% relative improvement in logloss/AUC compared to mean averaging (can be larger when models are complementary)",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 200,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm",
+        "catboost",
+        "sklearn"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when you can compute OOF probabilities for each base model and the final objective is a smooth function of probabilities (loss-based metrics)."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "logloss",
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "accuracy"
+      ],
+      "trade_off_description": "Loss-optimized blends can shift optimal decision threshold; accuracy at 0.5 may not improve.",
+      "expected_improvement": "1-10% reduction in loss relative to equal-weight blend on imbalanced problems"
+    },
+    "code_stages": [
+      "validation",
+      "hyperparameter_tuning",
+      "ensemble",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "metric_aligned",
+      "oof",
+      "robust"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scikit-learn",
+      "optuna"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.model_selection import StratifiedKFold\nfrom sklearn.base import clone\nimport optuna\n\ndef oof_predictions(models, X_train, y_train, X_test=None, n_splits=5, seed=42):\n    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)\n    oof = {name: np.zeros(len(X_train)) for name in models}\n    test = {name: np.zeros(len(X_test)) for name in models} if X_test is not None else None\n    for name, model in models.items():\n        test_folds = []\n        for tr, va in skf.split(X_train, y_train):\n            m = clone(model).fit(X_train[tr], y_train[tr])\n            oof[name][va] = m.predict_proba(X_train[va])[:, 1]\n            if X_test is not None:\n                test_folds.append(m.predict_proba(X_test)[:, 1])\n        if X_test is not None:\n            test[name] = np.mean(test_folds, axis=0)\n    return oof, test\n\ndef optimize_blend(oof_dict, y_true, metric_fn, n_trials=500, seed=42):\n    names = list(oof_dict.keys())\n    P = np.vstack([oof_dict[n] for n in names]).T\n    def obj(trial):\n        w = np.array([trial.suggest_float(f\"w{i}\", 1e-12, 1.0) for i in range(P.shape[1])])\n        pred = (P @ w) / w.sum()\n        pred = np.clip(pred, 1e-15, 1 - 1e-15)\n        return metric_fn(y_true, pred)\n    study = optuna.create_study(direction=\"minimize\", sampler=optuna.samplers.CmaEsSampler(seed=seed))\n    study.optimize(obj, n_trials=n_trials)\n    w = np.array([study.best_params[f\"w{i}\"] for i in range(P.shape[1])])\n    return names, w / w.sum()\n",
+    "usage_example": "names, w = optimize_blend(oof_dict, y_train, metric_fn=balanced_log_loss, n_trials=1000)",
+    "integration_notes": "Fit this after you have trained/tuned base models and generated OOF predictions (validation stage), and before final submission inference (ensemble/post-processing stage). Use the same CV splits used for OOF generation to avoid leakage; apply the learned weights to the averaged per-model test predictions. If you also run stacking, treat weight-optimized blending as either a baseline ensemble or an additional input/model in a higher-level ensemble.",
+    "strategy_description": "Train multiple diverse base models and collect out-of-fold (OOF) predicted probabilities for each training row. Then directly optimize nonnegative blending weights to minimize the task’s evaluation metric computed on the OOF predictions (a leakage-free proxy for generalization). This works because it learns how to combine complementary error patterns of models while optimizing exactly what you are scored on, often outperforming naive averaging or weights based on single-model CV scores.",
+    "pseudocode": "1. Choose a CV scheme appropriate for classification (e.g., StratifiedKFold).\n2. Initialize containers:\n   - oof_preds[m][n_train] for each model m\n   - test_preds[m][n_test] for each model m (optional)\n3. For each model m in base_models:\n   a. For each fold (train_idx, val_idx) in CV split:\n      i. Fit model m on X_train[train_idx], y_train[train_idx]\n      ii. Predict probabilities on X_train[val_idx] -> p_val\n      iii. Store p_val into oof_preds[m][val_idx]\n      iv. (Optional) Predict probabilities on X_test -> p_test_fold; accumulate for averaging\n   b. (Optional) Set test_preds[m] = mean of p_test_fold over folds\n4. Define an objective function that takes a weight vector w (length = #models):\n   - blended_oof = weighted_average(oof_preds across models, weights=w)\n   - return competition_metric(y_train, blended_oof)\n5. Optimize weights w using a black-box optimizer (e.g., CMA-ES / Bayesian / random search):\n   - constrain weights to be >= 0 (and optionally normalize to sum to 1)\n   - minimize the objective\n6. Produce final predictions:\n   - blended_oof using optimized weights for diagnostics\n   - blended_test = weighted_average(test_preds across models, weights=w*)\n7. Validate:\n   - Report OOF metric, per-model metrics, and learned weights\n   - (Optional) Check stability of weights across seeds/folds\n8. Post-processing (optional):\n   - Clip probabilities to [eps, 1-eps] for numerical stability\n   - If required, calibrate blended probabilities using CV (but only if it improves the target metric).",
+    "key_parameters": {
+      "cv_strategy": "Cross-validation type; for classification usually StratifiedKFold. Typical: 5-10 folds; use shuffle=True for robustness.",
+      "n_folds": "Number of folds; common range 5–10. More folds reduce bias but increase runtime and variance in small data.",
+      "base_models": "Set of diverse learners (e.g., GBDTs, linear models, neural nets). Diversity generally matters more than sheer count.",
+      "oof_prediction_type": "Use predicted probabilities for probabilistic metrics (log loss, Brier); use decision scores only if metric supports it.",
+      "objective_metric": "Must match the competition metric (e.g., weighted/balanced log loss). Optimizing a mismatched metric can degrade leaderboard performance.",
+      "weight_constraints": "Typically nonnegative weights; optionally enforce sum-to-1 normalization. Nonnegativity improves interpretability and stability.",
+      "optimizer": "CMA-ES (good for continuous weights), Bayesian optimization, or random search. Choose based on dimensionality (#models) and budget.",
+      "n_trials": "Optimization budget; typical 200–3000 depending on #models and noise. More models usually require more trials.",
+      "random_seed": "Controls CV split reproducibility and optimizer stochasticity; consider running multiple seeds and averaging weights.",
+      "probability_clipping_eps": "Numerical stability for log loss; typical 1e-15 to 1e-6."
+    },
+    "when_to_use": "When you have multiple reasonably strong models with complementary strengths, and the evaluation metric is sensitive to probability quality (e.g., log loss variants). Especially effective on imbalanced classification when the metric includes class weighting and individual models optimize different biases/variances. Useful when stacking a meta-model is risky due to small sample size, but you still want a learned combination beyond uniform averaging.",
+    "when_not_to_use": "Avoid when you cannot generate reliable OOF predictions (e.g., severe leakage risk, improper CV for grouped/time data). Less beneficial if all models are highly correlated or very weak, or if the evaluation metric is discontinuous/noisy in a way that makes weight optimization unstable. Be cautious with extremely small datasets: weight optimization can overfit OOF noise unless constraints/regularization are used.",
+    "example_impact": "Not quantifiable from the provided notebook excerpt: the code prints ensemble and stacking BalancedLogLoss means ± std, but the actual numeric values are not included in the text provided here."
+  },
+  "source": {
+    "notebook_id": "38466643",
+    "notebook_title": "ICR IARC EDA| Ensemble and Stacking baseline",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/tetsutani_icr-iarc-eda-ensemble-and-stacking-baseline/icr-iarc-eda-ensemble-and-stacking-baseline.ipynb",
+    "competition": "ICR - Identifying Age-Related Conditions",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Hyperparameter_Tuning"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:11:37.244554",
+  "version": "3.0"
+}

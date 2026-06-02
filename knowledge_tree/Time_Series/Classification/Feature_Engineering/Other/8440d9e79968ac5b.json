@@ -1,0 +1,103 @@
+{
+  "id": "8440d9e79968ac5b",
+  "meta_tags": [
+    "transition_detection",
+    "interval_extraction",
+    "probability_aggregation"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Other",
+    "path": "Time_Series/Classification/Feature_Engineering/Other"
+  },
+  "preview_card": {
+    "method_name": "Transition-based post-processing for event extraction",
+    "problem_type": "Event/interval detection when the model outputs per-timestep class probabilities but evaluation expects discrete events or segments",
+    "applicability": "Use when labels/evaluation are based on starts/ends (onset/offset) or contiguous segments; works for binary state models (on/off) and multi-state with transitions",
+    "risk_warning": "Heuristics (min-duration, pairing starts/ends) can be metric-sensitive; poor probability calibration can mis-rank events; needs careful edge-case handling (missing start/end)",
+    "expected_improvement": "Can yield large gains (5-30% relative on event-based metrics) versus submitting raw timestep labels, by aligning outputs to the evaluation format",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "sklearn_random_forest",
+        "xgboost",
+        "lightgbm",
+        "neural_networks"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Find state transitions (diff of predicted labels), pair start/end boundaries, filter implausible short segments, and assign an event confidence using mean/peak probability over the interval."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "recall"
+      ],
+      "trade_off_description": "Strict min-duration filtering can drop true short events (recall loss) if not tuned to the domain.",
+      "expected_improvement": "Improves event localization and ranking, typically boosting event-based AP/F1"
+    },
+    "code_stages": [
+      "post_processing",
+      "inference",
+      "validation"
+    ],
+    "quick_tags": [
+      "event_detection",
+      "evaluation_alignment",
+      "low_cost"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef pointwise_to_intervals(df, prob_col, id_col, time_col,\n                           threshold=0.5, min_len=0,\n                           agg_fn=np.mean):\n    out = []\n    for sid, g in df.sort_values([id_col, time_col]).groupby(id_col):\n        t = g[time_col].to_numpy()\n        p = g[prob_col].to_numpy()\n        y = (p >= threshold).astype(np.int8)\n        dy = np.diff(y, prepend=y[0])\n        starts = t[dy == 1]\n        ends = t[dy == -1]\n        if len(ends) and len(starts) and ends[0] < starts[0]:\n            ends = ends[1:]\n        if len(starts) and len(ends) and starts[-1] > ends[-1]:\n            starts = starts[:-1]\n        for s, e in zip(starts, ends):\n            if (e - s) < min_len:\n                continue\n            m = (t >= s) & (t <= e)\n            score = float(agg_fn(p[m])) if m.any() else float('nan')\n            out.append((sid, s, e, score))\n    return pd.DataFrame(out, columns=[id_col, 'start', 'end', 'score'])\n",
+    "usage_example": "interval_df = pointwise_to_intervals(pred_df, prob_col='p', id_col='series_id', time_col='t')",
+    "integration_notes": "Fits in post-processing after model inference produces per-timestep probabilities. Use during validation to compute event-based metrics and during inference to generate submission/production event intervals. Can be paired with optional smoothing/hysteresis before thresholding and with duration filters to suppress spurious segments.",
+    "strategy_description": "This post-processing strategy converts per-timestep (pointwise) class predictions or probabilities from a time-series classifier into discrete event intervals by detecting state transitions (e.g., 0→1 as start, 1→0 as end). It then assigns a confidence score to each interval by aggregating the underlying per-timestep probabilities across the interval (e.g., mean, max, or quantile). This works because event-based evaluation and downstream consumers typically care about contiguous segments and their confidence, not noisy pointwise labels; transition detection denoises predictions and interval aggregation stabilizes scores.",
+    "pseudocode": "1. Inputs: df with columns [series_id, time_index], model that outputs p(t)=P(class=1 at time t)\n2. For each series_id:\n   a. Get ordered times and probabilities p[0..T-1]\n   b. Optional smoothing: p_smooth = smooth(p, method, window)\n   c. Convert to binary state: y_hat[t] = 1 if p_smooth[t] >= threshold else 0\n   d. Compute transitions:\n      start_times = times where y_hat[t]-y_hat[t-1] == +1\n      end_times   = times where y_hat[t]-y_hat[t-1] == -1\n   e. Fix edge cases:\n      - If first transition is an end before any start: drop that end\n      - If last transition is a start with no end: drop that start (or close at last time)\n      - Pair starts and ends in order\n   f. Filter intervals:\n      intervals = [(s,e) for (s,e) in zip(start_times, end_times) if duration(e-s) >= min_duration]\n   g. Score each interval:\n      for (s,e) in intervals:\n         segment_probs = p[(time>=s) and (time<=e)]\n         interval_score = aggregate(segment_probs, agg_fn)\n         emit two events or one interval record depending on required format\n3. Concatenate outputs for all series_id into an events/intervals table with fields like [series_id, start_time, end_time, score] (or boundary events with shared score)\n4. Use this table for event-based validation and for final inference output",
+    "key_parameters": {
+      "threshold": "Probability cutoff to binarize pointwise outputs into states. Typical range 0.3–0.7; tune on validation to match event metric.",
+      "smoothing_method": "Optional denoising before thresholding (e.g., moving average, median filter, hysteresis). Use when predictions are jittery; start with moving average.",
+      "smoothing_window": "Window length (in samples) for smoothing; common 5–101 depending on sampling rate and expected event duration.",
+      "min_duration": "Minimum allowed interval length to drop short, likely spurious segments. Set relative to sampling rate and domain (e.g., 5–30 minutes worth of samples).",
+      "agg_fn": "How to convert per-timestep probabilities into interval confidence: mean (stable), max (peaky), median/quantile (robust), or integral/sum (duration-sensitive).",
+      "boundary_handling": "Policy for unmatched starts/ends at series boundaries: drop, clamp to boundary, or infer missing boundary based on context."
+    },
+    "when_to_use": "Use when a model produces pointwise probabilities/labels over time but the task is evaluated or consumed as events/segments (onset/offset, start/end, intervals). Particularly effective when labels are contiguous in time and pointwise predictions are noisy, and when scoring prefers correctly localized transitions over frame-level accuracy.",
+    "when_not_to_use": "Avoid when true events are isolated impulses rather than contiguous states (no meaningful intervals), when sampling is irregular without a reliable time index (unless resampled), or when the model already directly predicts event timestamps. Also avoid aggressive min_duration filtering if short true events are important.",
+    "example_impact": "Not reported in the source notebook (validation scoring code was present but commented out; no numeric before/after provided)."
+  },
+  "source": {
+    "notebook_id": "43235931",
+    "notebook_title": "Feature Engineering and Random Forest Prediction",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/lccburk_feature-engineering-and-random-forest-prediction/feature-engineering-and-random-forest-prediction.ipynb",
+    "competition": "Child Mind Institute - Detect Sleep States",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Noisy_Labels"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:00:05.552726",
+  "version": "3.0"
+}

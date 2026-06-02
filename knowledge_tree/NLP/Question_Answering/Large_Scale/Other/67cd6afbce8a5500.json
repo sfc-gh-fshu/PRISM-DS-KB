@@ -1,0 +1,108 @@
+{
+  "id": "67cd6afbce8a5500",
+  "meta_tags": [
+    "time_budgeting",
+    "dynamic_max_tokens",
+    "throughput_optimization"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "NLP/Question_Answering/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Adaptive compute budgeting under runtime constraints",
+    "problem_type": "Hard per-query latency limits and limited GPU memory/throughput during LLM inference",
+    "applicability": "Best for online evaluation or serving setups where each query must finish within a deadline; also useful when throughput varies over time (queueing, GPU fragmentation)",
+    "risk_warning": "If budgeting is too aggressive, quality drops sharply; requires monitoring and conservative fallbacks; must ensure deterministic output format even in 'speedrun' mode",
+    "expected_improvement": "Often the difference between valid submission and timeout; quality-preserving gains come from better batching (0-5% accuracy) and avoiding forced truncation/timeouts (large impact)",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.0,
+      "compatible_models": [
+        "vllm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Precompute time cutoffs, adjust max tokens / number of sampled sequences as time runs out, batch requests aggressively, and provide safe fallback answers when near deadline."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy"
+      ],
+      "secondary_metrics": [
+        "runtime_success_rate"
+      ],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "May reduce reasoning depth late in the run due to smaller token budgets",
+      "expected_improvement": "Higher completion rate under deadlines; fewer truncated generations"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "serving",
+      "time_budget",
+      "batching"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "time",
+      "numpy",
+      "torch",
+      "an LLM inference engine with batching/parallelism support (e.g., vLLM, TensorRT-LLM, or HF text-generation-inference)"
+    ],
+    "code_snippet": "import time\n\nclass LatencyScheduler:\n    def __init__(self, hard_deadline_s, soft_checkpoints, base_tokens, base_candidates,\n                 min_tokens=128, min_candidates=4):\n        self.t0 = time.time()\n        self.hard_deadline = self.t0 + hard_deadline_s\n        self.checkpoints = sorted(self.t0 + t for t in soft_checkpoints)\n        self.base_tokens = base_tokens\n        self.base_candidates = base_candidates\n        self.min_tokens = min_tokens\n        self.min_candidates = min_candidates\n\n    def budgets(self):\n        now = time.time()\n        if now >= self.hard_deadline:\n            return None\n        stage = sum(now >= c for c in self.checkpoints)\n        pressure = stage / max(1, len(self.checkpoints))\n        shrink = max(0.25, 1.0 - 0.75 * pressure)\n        max_new_tokens = max(self.min_tokens, int(self.base_tokens * shrink))\n        num_candidates = max(self.min_candidates, int(self.base_candidates * shrink))\n        batch_size = max(1, int(128 * shrink))\n        return {\"max_new_tokens\": max_new_tokens, \"num_candidates\": num_candidates, \"batch_size\": batch_size}\n\ndef generate_with_deadline(model, prompts, scheduler, stop=None):\n    b = scheduler.budgets()\n    if b is None:\n        return [\"\" for _ in prompts]\n    return model.generate(prompts, max_new_tokens=b[\"max_new_tokens\"],\n                          num_candidates=b[\"num_candidates\"], stop=stop,\n                          batch_size=b[\"batch_size\"])\n",
+    "usage_example": "outputs = generate_with_deadline(model, prompt_list, scheduler, stop=[\"<END>\"])",
+    "integration_notes": "Applies during inference/serving: after prompt construction and before decoding, the scheduler selects generation/batching parameters based on remaining time. Post-processing should be robust to truncated outputs (early stops/timeouts) and include a fallback policy. If sampling multiple candidates, aggregate in post-processing (e.g., majority vote or best-parse selection) while respecting the same time budget.",
+    "strategy_description": "Latency-aware inference scheduling enforces hard response-time limits by dynamically adapting generation cost and throughput in real time. It monitors remaining time budget and (a) reduces per-request generation budget (e.g., max_new_tokens, number of sampled candidates) as deadlines approach, and (b) batches/parallelizes requests to maximize GPU utilization early. This works because most LLM inference time is dominated by token generation and under-utilized hardware; controlling token budgets and batch size provides predictable latency while preserving quality when time allows.",
+    "pseudocode": "1. Initialize global_start_time and hard_deadline_time\n2. Precompute a schedule of soft_deadlines (e.g., decreasing time checkpoints) to progressively tighten budgets\n3. Initialize model with parallel execution (multi-GPU / tensor parallel) and set max_batch_size\n4. For each incoming request q:\n   a. now = current_time()\n   b. If now > hard_deadline_time: return safe_fallback_answer()\n   c. Determine stage = get_stage(now, soft_deadlines)\n   d. Set inference_budget based on stage:\n      - max_new_tokens = base_tokens * shrink_factor(stage)\n      - num_candidates = base_candidates * shrink_factor(stage)\n      - decoding settings (temperature/top_p/min_p) as desired\n   e. Add q to a micro-batch queue\n   f. When queue reaches target_batch_size(stage) OR waiting_time exceeds max_queue_wait:\n      - Run batched generation for all queued prompts\n      - Optionally sort/reorder next-step processing by observed generation length (shortest-first) to reduce tail latency\n      - For each generated output:\n          i. Post-process to extract final answer\n          ii. If extraction fails: apply fallback selection / default\n          iii. Return result\n   g. After serving a request, optionally tighten future budgets (pop/advance schedule)\n5. Continue until service ends",
+    "key_parameters": {
+      "hard_deadline_seconds": "Absolute cutoff for producing an answer; set to the platform time limit minus a safety margin (e.g., 2–10 minutes).",
+      "soft_deadline_schedule": "A list of time checkpoints to progressively reduce compute; e.g., 10–100 steps from relaxed to strict.",
+      "base_max_new_tokens": "Upper bound on generated tokens per candidate under normal conditions; choose based on typical reasoning length (e.g., 512–4096).",
+      "min_max_new_tokens": "Floor for max_new_tokens near deadline to ensure quick responses (e.g., 64–512).",
+      "base_num_candidates": "Number of parallel sampled solutions / sequences; higher improves robustness but costs latency (e.g., 8–256).",
+      "min_num_candidates": "Minimum candidates near deadline (e.g., 1–16).",
+      "shrink_factor(stage)": "Rule mapping time pressure to reduced budgets; e.g., linear or piecewise: 1.0 → 0.7 → 0.5 → 0.3.",
+      "target_batch_size(stage)": "Batch size to maximize throughput early; reduce when close to deadline to reduce queueing latency (e.g., 64–256 early, 8–32 late).",
+      "max_queue_wait_ms": "Maximum time a request can wait for batching (e.g., 20–200 ms online; larger for offline batch scoring).",
+      "stop_sequences": "Early stopping tokens/strings to truncate unnecessary generation (e.g., end-of-thought markers).",
+      "gpu_parallelism": "Tensor/pipeline parallel degree; set to available GPUs for throughput under strict limits.",
+      "fallback_policy": "What to return on timeout/extraction failure (e.g., majority vote of partials, heuristic default, or best-effort parse)."
+    },
+    "when_to_use": "Use when serving LLM/Q&A generation under strict per-request or end-to-end time limits, especially with GPU inference where batching improves throughput and token generation dominates cost. Particularly effective when you can tolerate slightly reduced reasoning depth near deadlines, or when you can sample multiple candidates early to boost accuracy and then degrade gracefully. Works well for streaming/online evaluators, multi-query pipelines, or any setting where latency variance (tail latency) is a problem.",
+    "when_not_to_use": "Avoid when there are no meaningful latency constraints, or when output quality requires a fixed, long chain-of-thought budget that cannot be reduced without catastrophic failure. Also less useful if the serving stack cannot batch requests, or if requests are extremely sparse such that batching only adds queueing delay. If exact determinism is required, aggressive dynamic sampling/candidate reduction may introduce variability unless carefully controlled.",
+    "example_impact": "Not reported quantitatively in the source notebook (no explicit before/after latency or score deltas)."
+  },
+  "source": {
+    "notebook_id": "76489375",
+    "notebook_title": "thought-engineering-r1-distill-qwen-7b-awq",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/quannguyn12_lucky/lucky.ipynb",
+    "competition": "AI Mathematical Olympiad - Progress Prize 2",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:58:04.935012",
+  "version": "3.0"
+}

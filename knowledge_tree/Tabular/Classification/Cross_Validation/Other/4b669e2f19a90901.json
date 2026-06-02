@@ -1,0 +1,102 @@
+{
+  "id": "4b669e2f19a90901",
+  "meta_tags": [
+    "relative_time",
+    "global_alignment",
+    "event_logs"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Cross_Validation",
+    "solution_family": "Other",
+    "path": "Tabular/Classification/Cross_Validation/Other"
+  },
+  "preview_card": {
+    "method_name": "Virtual global timestamp via random per-entity offset",
+    "problem_type": "Cannot perform global time-based validation because timestamps are only relative within each entity/session, not absolute across entities",
+    "applicability": "When each group/entity has its own clock (e.g., time-since-first-event) but you need an approximate global ordering to simulate system-wide time splits; useful for event logs with many independent users/devices/sessions",
+    "risk_warning": "The induced ordering is approximate and stochastic; may not reflect true concurrency patterns. Use fixed random seeds for reproducibility and validate sensitivity across multiple seeds/offset schemes",
+    "expected_improvement": "Primarily improves CV reliability (often 0.5-3% better leaderboard alignment), not necessarily raw offline metric",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 100000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.3,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Add a per-entity random offset constrained so all events remain within a common horizon, then sort by this virtual time to enable temporal splitting."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Stochastic ordering can add variance; may slightly reduce metric stability unless averaged across folds/seeds.",
+      "expected_improvement": "Better estimate of generalization under temporal drift; reduces optimistic bias from user-tail splits"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "validation"
+    ],
+    "quick_tags": [
+      "scalable",
+      "reproducible_with_seed",
+      "temporal_cv_enabler"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef make_virtual_time_splits(df, entity_col, rel_time_col, n_folds=5,\n                             val_size=100000, seed=1, tie_col=None):\n    rng = np.random.default_rng(seed)\n    max_by_ent = df.groupby(entity_col)[rel_time_col].max()\n    global_max = max_by_ent.max()\n    intervals = (global_max - max_by_ent).clip(lower=0).astype(np.int64)\n    offsets = pd.Series(rng.integers(0, intervals.values + 1), index=max_by_ent.index)\n\n    out = df.copy()\n    out[\"virtual_time\"] = out[rel_time_col] + out[entity_col].map(offsets)\n\n    sort_cols = [\"virtual_time\"] + ([tie_col] if tie_col is not None else [])\n    out = out.sort_values(sort_cols).reset_index(drop=True)\n\n    splits = []\n    cur = out\n    for _ in range(n_folds):\n        valid = cur.iloc[-val_size:]\n        train = cur.iloc[:-val_size]\n        splits.append((train, valid))\n        cur = train\n    return splits",
+    "usage_example": "splits = make_virtual_time_splits(df, entity_col=\"entity_id\", rel_time_col=\"relative_time\", n_folds=5, val_size=200000, seed=42, tie_col=\"event_id\")",
+    "integration_notes": "Apply after basic cleaning and any row-type filtering, but before feature engineering that depends on temporal order (e.g., rolling stats). Use the produced time-ordered folds for backtesting-style validation; within each fold, compute any history-based features using only the fold’s training portion to avoid leakage.",
+    "strategy_description": "When event logs contain only per-entity relative timestamps (time since that entity’s first event), you cannot directly create a global chronological order for time-based validation. This strategy assigns each entity a random origin-time offset so that its last observed event aligns somewhere within a feasible global interval, creating a globally comparable “virtual time.” Sorting by this virtual time enables time-aware train/validation splits that better mimic real-world deployment where training precedes evaluation in time, while preserving each entity’s internal event order.",
+    "pseudocode": "1. Input: df with columns [entity_id, relative_time, ...]\n2. Compute per-entity max relative time:\n   a. max_time_by_entity = groupby(entity_id).max(relative_time)\n3. Compute global maximum relative time:\n   a. GLOBAL_MAX = max(max_time_by_entity)\n4. For each entity, sample a random origin offset so the entity’s timeline fits within [0, GLOBAL_MAX]:\n   a. interval = GLOBAL_MAX - max_time_by_entity[entity]\n   b. offset[entity] ~ UniformInteger(0, interval)\n5. Create virtual time:\n   a. df.virtual_time = df.relative_time + offset[df.entity_id]\n6. Sort events globally by [virtual_time, stable_tie_breaker]\n7. Create time-based CV folds:\n   a. Choose a validation block size (count-based) or cutoff quantiles of virtual_time\n   b. For fold i in 1..K:\n      - valid_i = latest block (largest virtual_time)\n      - train_i = all events earlier than valid_i\n      - Optionally persist or yield (train_i, valid_i)\n      - Remove valid_i from the tail and repeat (rolling-origin / backtesting style)\n8. Train/evaluate model per fold using the generated splits",
+    "key_parameters": {
+      "n_folds": "Number of backtesting folds. Typical: 3–10. More folds increases stability but costs compute.",
+      "validation_size": "Size of each validation block (rows) OR fraction/quantile of timeline. Common: 1–10% of data per fold, or a fixed row count if streaming-like evaluation is desired.",
+      "offset_distribution": "How to sample the origin offset. Default: discrete uniform in [0, GLOBAL_MAX - entity_max]. Alternatives: continuous uniform, or deterministic hash-based offset for reproducibility.",
+      "random_seed": "Controls reproducibility of offsets and thus split composition. Use a fixed integer seed for stable experiments.",
+      "tie_breaker": "Secondary sort key to stabilize ordering when virtual_time ties occur (e.g., original row order or an event index).",
+      "entity_scope": "Which entity defines a timeline (e.g., user, device, account). Must match the unit for which relative_time is defined.",
+      "filtering_rules": "Optional row filters applied before splitting (e.g., keep only the event type used for training). Keep consistent across train/valid."
+    },
+    "when_to_use": "Use when you need time-based validation but timestamps are only meaningful within each entity (relative clock), and you want a split that better approximates a global time ordering. Works well for sequential/tabular event classification/regression with many entities, varying activity lengths (heavy vs light entities), and when leakage risk exists if using random CV. Especially useful when the production/test scenario is ‘future events’ after ‘past events.’",
+    "when_not_to_use": "Avoid when you already have true absolute timestamps (use real time ordering instead), or when relative_time is not monotonic/consistent within entities. Also avoid if entity timelines overlap is critical to model behavior in a known way (random offsets may distort cross-entity concurrency patterns), or if you require strict causality across entities tied to real-world time (e.g., market-wide events). Not ideal when entities are very few (offset randomization adds noise without benefit).",
+    "example_impact": "In the source notebook, mean label rate between train and validation became closer: train ≈ 0.658 while validation ranged ≈ 0.642–0.655 across 5 folds (previous per-entity tail split produced a noticeably lower validation mean)."
+  },
+  "source": {
+    "notebook_id": "12645778",
+    "notebook_title": "CV Strategy",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/its7171_cv-strategy/cv-strategy.ipynb",
+    "competition": "Riiid Answer Correctness Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation",
+    "Non_Stationarity"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:04:05.617689",
+  "version": "3.0"
+}

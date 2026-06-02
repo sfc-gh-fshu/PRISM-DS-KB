@@ -1,0 +1,106 @@
+{
+  "id": "f8abdcee26facf71",
+  "meta_tags": [
+    "multi_task",
+    "auxiliary_loss",
+    "checkpoint_averaging"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Overfitting",
+    "solution_family": "Ensemble_Tricks",
+    "path": "NLP/Text_Classification/Overfitting/Ensemble_Tricks"
+  },
+  "preview_card": {
+    "method_name": "Auxiliary-task learning + checkpoint ensembling",
+    "problem_type": "Noisy labels/overfitting in deep text models where the main label is sparse or ambiguous",
+    "applicability": "Effective when you have extra related labels (or can define proxy targets) and when training is somewhat unstable; checkpoint ensembling helps when later epochs overfit while earlier epochs underfit",
+    "risk_warning": "Auxiliary targets must be genuinely related or they can hurt; checkpoint ensembling increases inference time/storage; weighting between main and aux losses needs tuning",
+    "expected_improvement": "0.3-1.5% AUC; improved stability and reduced variance across seeds",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use when extra supervision signals exist and you want better generalization without major architecture changes."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "logloss"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Main cost is additional complexity and slightly longer inference if averaging multiple checkpoints.",
+      "expected_improvement": "0.3-1.5% AUC or modest logloss reduction; reduced seed sensitivity"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop",
+      "inference",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "regularization",
+      "stability",
+      "deep_learning"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\nimport torch.nn as nn\n\nclass MultiHeadModel(nn.Module):\n    def __init__(self, encoder, hidden_dim, num_aux):\n        super().__init__()\n        self.encoder = encoder\n        self.main = nn.Linear(hidden_dim, 1)\n        self.aux = nn.Linear(hidden_dim, num_aux)\n    def forward(self, x):\n        h = self.encoder(x)              # [B, H]\n        return torch.cat([self.main(h), self.aux(h)], dim=1)\n\ndef train_with_checkpoint_ensemble(model, train_loader, infer_fn, epochs, w_main=1.0, w_aux=0.5, weights=None):\n    all_preds = []\n    for e in range(epochs):\n        model.train()\n        for xb, yb in train_loader:\n            logits = model(xb)\n            loss_main = nn.BCEWithLogitsLoss(reduction='none')(logits[:, :1], yb[:, :1])\n            if weights is not None: loss_main = loss_main * weights[:len(yb)].view(-1, 1)\n            loss_aux = nn.BCEWithLogitsLoss()(logits[:, 1:], yb[:, 1:])\n            loss = w_main * loss_main.mean() + w_aux * loss_aux\n            loss.backward(); model.zero_grad(set_to_none=True)\n        all_preds.append(infer_fn(model))\n    ckpt_w = np.array([2**i for i in range(epochs)], dtype=np.float32)\n    ckpt_w /= ckpt_w.sum()\n    return np.tensordot(ckpt_w, np.stack(all_preds, 0), axes=(0, 0))",
+    "usage_example": "final_probs = train_with_checkpoint_ensemble(model, train_loader, infer_fn, epochs=5, w_main=1.0, w_aux=0.3)",
+    "integration_notes": "Model definition: add an auxiliary output head sharing the same encoder. Training loop: compute a weighted sum of main and auxiliary losses; optionally apply per-sample weights to stabilize the primary objective. Inference/ensemble: store per-epoch predictions (or checkpoints) and compute a weighted average across epochs; optionally average across multiple random seeds after epoch-averaging.",
+    "strategy_description": "Train a sequence classifier with auxiliary (multi-target) supervision by predicting the main label plus related auxiliary labels from the same shared representation. This adds extra gradient signal, improves feature learning, and often reduces overfitting/instability compared to single-target training. During training, save per-epoch checkpoints and ensemble them at inference time via a weighted average of predictions (SWA-like checkpoint ensembling), which smooths training noise and typically improves generalization without extra training runs.",
+    "pseudocode": "1. Define targets:\n   a. main_target = y_main (shape [N, 1])\n   b. aux_targets = y_aux (shape [N, K])  # optional but recommended if related labels exist\n   c. combined_targets = concat(main_target, aux_targets)\n\n2. Build a multi-head sequence model:\n   a. shared_encoder = embedding + sequence_encoder (e.g., BiLSTM/Transformer)\n   b. pooled = pool(shared_encoder_outputs)  # e.g., mean+max pooling\n   c. main_head(pooled) -> logits_main (shape [B, 1])\n   d. aux_head(pooled) -> logits_aux (shape [B, K])\n   e. logits = concat(logits_main, logits_aux)\n\n3. Define a composite loss:\n   a. loss_main = BCEWithLogits(logits_main, y_main)\n   b. loss_aux = BCEWithLogits(logits_aux, y_aux)  # or CE/MSE depending on aux label types\n   c. total_loss = w_main * loss_main + w_aux * loss_aux\n   d. (optional) incorporate per-sample weights by scaling loss_main per sample\n\n4. Training loop with checkpoint ensembling:\n   a. Initialize list all_epoch_preds = []\n   b. For epoch in 1..E:\n      i. Train for one epoch on training loader\n     ii. Save model checkpoint (or keep in-memory state_dict)\n    iii. Run inference on validation/test to get probs_epoch\n     iv. Append probs_epoch to all_epoch_preds\n\n5. SWA-like checkpoint ensemble at inference:\n   a. Choose checkpoint_weights (e.g., increasing with epoch to favor later models)\n   b. final_probs = weighted_average(all_epoch_preds, weights=checkpoint_weights)\n   c. Use final_probs[:, 0] as main prediction; keep aux predictions if needed\n\n6. (Optional) Repeat steps 4-5 across multiple random seeds and average final_probs across seeds.",
+    "key_parameters": {
+      "num_aux_targets": "Number of auxiliary labels K. Use 0 if none; otherwise 1-20 typical. Aux labels should be correlated with the main task.",
+      "w_main": "Weight for main task loss. Commonly 1.0; increase (1-5) if aux dominates or main label is more important.",
+      "w_aux": "Weight for auxiliary loss. Commonly 0.1-1.0; tune so gradients from aux help but do not overwhelm.",
+      "sample_weighting": "Whether to apply per-example weights to the main loss (and/or aux). Useful for imbalance or fairness/robustness; typically normalized to mean 1.",
+      "n_epochs": "Number of epochs to collect checkpoints. Typically 3-10 for large text models; ensure at least 3 to benefit from averaging.",
+      "checkpoint_weights": "How to weight epoch predictions. Options: uniform; linear increasing; exponential increasing (favor later epochs). Increasing weights often work when later epochs are better-calibrated.",
+      "enable_checkpoint_ensemble": "Boolean. If false, use last epoch only; if true, average across epochs.",
+      "learning_rate_schedule": "Any stable schedule (step decay, cosine, one-cycle). Ensembling benefits when checkpoints represent slightly different solutions along the path.",
+      "pooling": "Representation aggregation (mean/max/attention). Mean+max is a strong default for RNNs.",
+      "dropout": "Regularization for the shared encoder. Typical 0.1-0.5; too high can hurt aux learning."
+    },
+    "when_to_use": "When training sequence models that show high variance across epochs or are prone to overfitting; when you have related auxiliary labels (multi-label facets, sub-tasks, weak labels) that can share representations; when you can afford a small inference-time cost (storing/averaging multiple epoch predictions). Particularly helpful for moderate dataset sizes, noisy labels, and multi-label text classification.",
+    "when_not_to_use": "Avoid when no meaningful auxiliary labels exist (random/uncorrelated aux tasks can harm); when inference latency/memory is extremely constrained and you cannot average predictions; when the model is already very stable and strongly regularized (checkpoint averaging may bring marginal gains); when checkpoints are from wildly different learning-rate regimes that degrade ensemble quality (e.g., severe overfitting late epochs without weighting/selection).",
+    "example_impact": "Source notebook reports a leaderboard score of 0.93844 using multi-target supervision plus checkpoint ensembling and blending; isolated ablation numbers are not provided."
+  },
+  "source": {
+    "notebook_id": "4085485",
+    "notebook_title": "BERT + LSTM (simple blender) - 0.93844 LB",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/timon88_bert-lstm-simple-blender-0-93844-lb/bert-lstm-simple-blender-0-93844-lb.ipynb",
+    "competition": "Jigsaw Unintended Bias in Toxicity Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Overfitting",
+    "Noisy_Labels",
+    "Ensemble"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:09:01.330508",
+  "version": "3.0"
+}

@@ -1,0 +1,106 @@
+{
+  "id": "9c8c7ba9390a325b",
+  "meta_tags": [
+    "ordinal_regression",
+    "cumulative_targets",
+    "bce"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Classification",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Other",
+    "path": "CV/Classification/Noisy_Labels/Other"
+  },
+  "preview_card": {
+    "method_name": "Cumulative link (ordinal) encoding + BCE",
+    "problem_type": "Ordinal classification where labels have an inherent order and near-miss errors should be penalized less than far-miss errors",
+    "applicability": "Works well when classes are ordered (grades, severities, ratings) and training data is limited/noisy; improves calibration and stability versus plain softmax",
+    "risk_warning": "Needs careful decoding (sum of sigmoid outputs or thresholding); can produce non-monotone probabilities if not constrained; metric alignment may still require threshold tuning",
+    "expected_improvement": "1-6% relative improvement on ordinal-aware metrics (e.g., QWK) versus standard multiclass CE",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.0,
+      "compatible_models": [
+        "cnn",
+        "vit",
+        "mlp",
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use K-1 (or K) cumulative binary targets indicating whether class >= t; train with BCE and decode by summing predicted probabilities/logits."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "calibration"
+      ],
+      "trade_off_description": "May require post-hoc calibration/thresholds to optimize a specific metric.",
+      "expected_improvement": "Typically reduces severe misclassification, improving ordinal-sensitive metrics"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "model_definition",
+      "training_loop",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "ordinal",
+      "robust",
+      "simple"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch"
+    ],
+    "code_snippet": "import torch\nimport torch.nn as nn\n\ndef ordinal_to_cumulative(y, num_classes):\n    # y: [B] int64 in [0, K-1]\n    K = num_classes\n    t = torch.arange(K - 1, device=y.device).unsqueeze(0)  # [1, K-1]\n    return (y.unsqueeze(1) > t).float()                    # [B, K-1]\n\nclass OrdinalHead(nn.Module):\n    def __init__(self, in_dim, num_classes):\n        super().__init__()\n        self.fc = nn.Linear(in_dim, num_classes - 1)\n    def forward(self, feats):\n        return self.fc(feats)  # logits [B, K-1]\n\nbce = nn.BCEWithLogitsLoss()\n\ndef train_step(model, X, y, num_classes, optimizer):\n    model.train(); optimizer.zero_grad()\n    logits = model(X)\n    y_cum = ordinal_to_cumulative(y, num_classes)\n    loss = bce(logits, y_cum)\n    loss.backward(); optimizer.step()\n    return loss.item()\n\ndef predict_class(logits, num_classes):\n    score = torch.sigmoid(logits).sum(dim=1)\n    return score.round().clamp(0, num_classes - 1).long()",
+    "usage_example": "y_pred = predict_class(model(X_batch), num_classes=K)",
+    "integration_notes": "Feature engineering is unchanged; this replaces the target representation, model output layer (K -> K-1 logits), loss function (CE -> BCE-with-logits), and post-processing (softmax argmax -> sum of sigmoid outputs + rounding). Use in the model_definition (ordinal head), training_loop (cumulative labels + BCE), and post_processing (decode summed probabilities to ordinal class).",
+    "strategy_description": "Convert an ordinal multi-class target (e.g., classes 0..K-1 with an inherent order) into a cumulative multi-label (a.k.a. CORAL-style) representation where each sample has K-1 binary thresholds. Train the model with independent sigmoid outputs and Binary Cross Entropy (BCE) on these threshold labels, which can be more robust to label noise and better reflect ordinal structure than standard softmax cross-entropy. At inference, recover the ordinal class by summing predicted threshold probabilities (or counting how many thresholds exceed 0.5), yielding a continuous severity score that maps naturally back to discrete ranks.",
+    "pseudocode": "1. Let classes be ordered integers: y in {0, 1, ..., K-1}\n2. Build cumulative targets (K-1 binaries):\n   - For each sample i and threshold t in [0..K-2]:\n       y_cum[i, t] = 1 if y[i] > t else 0\n     (equivalently, y_cum[i, :y[i]] = 1 and remaining 0)\n3. Define model head to output (K-1) logits: logits = f(X)  # shape [B, K-1]\n4. Train with BCE-with-logits loss:\n   loss = BCEWithLogitsLoss(logits, y_cum)\n5. Inference:\n   probs = sigmoid(logits)\n   score_continuous = sum(probs, axis=1)           # in [0, K-1]\n   y_pred = round(score_continuous)                # simple decoding\n   (optional alternatives)\n     - y_pred = sum(probs > 0.5)\n     - y_pred = argmin_c |c - score_continuous|\n6. Clamp predictions to valid range [0, K-1]\n7. Evaluate with ordinal-friendly metrics when relevant (e.g., quadratic weighted kappa, MAE).",
+    "key_parameters": {
+      "num_classes (K)": "Number of ordinal classes. Output dimension becomes K-1 cumulative thresholds.",
+      "target_encoding_rule": "Common: y_cum[t]=1 if y>t (or y_cum[:y]=1). Must be consistent with decoding.",
+      "loss": "Use BCEWithLogitsLoss for numerical stability. Consider pos_weight per threshold if severe class imbalance exists.",
+      "decode_method": "Options: round(sum(sigmoid(logits))), sum(sigmoid(logits)>0.5), or calibrated thresholds; start with round(sum(probs)).",
+      "decision_threshold": "If using count(probs>thr), typical thr=0.5; tune on validation for best ordinal metric.",
+      "label_smoothing (optional)": "Can smooth cumulative targets (e.g., 0.0/1.0 -> 0.05/0.95) to reduce overconfidence; use small values (0.01–0.1)."
+    },
+    "when_to_use": "Use when the target classes are inherently ordered and adjacent misclassifications are less severe than distant ones (e.g., grades, severity levels, ratings). Especially helpful when standard softmax training is unstable, when labels are noisy near class boundaries, or when you want a continuous severity score for calibration or thresholding. Works well with neural nets and any feature type (images, text, tabular) as long as you can output K-1 logits.",
+    "when_not_to_use": "Avoid when classes are nominal (no natural order), when K is extremely large (many thresholds increase output size and may complicate training), or when you need strict probability simplex over classes (e.g., some downstream constraints require a categorical distribution). If ordinal spacing is non-uniform or categories represent different concepts rather than severity, this encoding may mislead the model.",
+    "example_impact": "Source notebook reports leaderboard performance around 0.87 and validation quadratic weighted kappa up to ~0.90 (best epoch ~0.904) using cumulative multi-label BCE and decoding via summed sigmoid outputs."
+  },
+  "source": {
+    "notebook_id": "9848361",
+    "notebook_title": "Train EfficientNet-B0 w/ 36 tiles_256 [LB0.87]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/haqishen_train-efficientnet-b0-w-36-tiles-256-lb0-87/train-efficientnet-b0-w-36-tiles-256-lb0-87.ipynb",
+    "competition": "Prostate cANcer graDe Assessment (PANDA) Challenge",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:55:40.627535",
+  "version": "3.0"
+}

@@ -1,0 +1,106 @@
+{
+  "id": "dd5c9be13a316af2",
+  "meta_tags": [
+    "attention_mask",
+    "masked_pooling",
+    "time_dropout"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Overfitting",
+    "solution_family": "Neural_Network",
+    "path": "Time_Series/Classification/Overfitting/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Mask-aware transformers with random time-step dropping",
+    "problem_type": "Sequence classification with padded inputs where models overfit to presence/absence patterns or spurious timing artifacts",
+    "applicability": "When you pad sequences to a maximum length and use attention/temporal pooling; especially effective when many sequences are sparse or have variable amounts of real content",
+    "risk_warning": "Too much stochastic masking can underfit and harm classes that rely on brief signals; ensure masked samples are corrected to avoid fully-masked sequences; must propagate masks into both attention and pooling layers to avoid leakage from padding",
+    "expected_improvement": "1-4% absolute accuracy/top-k improvement via better regularization and correct handling of padding",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 2000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.05,
+      "compatible_models": [
+        "transformer",
+        "attention_pooling_models"
+      ],
+      "incompatible_models": [
+        "pure_tree_models_without_sequence_representation"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Works best when padding is substantial and attention-based models might otherwise attend to padded regions; stochastic masking acts like dropout in time."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy",
+        "top_k_accuracy"
+      ],
+      "secondary_metrics": [
+        "f1"
+      ],
+      "trade_off_metrics": [
+        "calibration"
+      ],
+      "trade_off_description": "May slightly worsen probability calibration unless paired with post-hoc calibration",
+      "expected_improvement": "Often 1-4% absolute gain from reduced overfitting and correct padding exclusion"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "regularization",
+      "robust_to_padding",
+      "simple_to_add"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "tensorflow"
+    ],
+    "code_snippet": "import tensorflow as tf\n\nclass MaskedMeanPooling(tf.keras.layers.Layer):\n    def call(self, x, mask):  # x: [B,T,D], mask: [B,T]\n        mask_f = tf.cast(mask, x.dtype)\n        mask_f = tf.expand_dims(mask_f, -1)\n        num = tf.reduce_sum(x * mask_f, axis=1)\n        den = tf.reduce_sum(mask_f, axis=1) + tf.constant(1e-6, x.dtype)\n        return num / den\n\ndef make_aug_mask(pad_mask, drop_rate, training):\n    if not training or drop_rate <= 0:\n        return pad_mask\n    keep = tf.cast(tf.random.uniform(tf.shape(pad_mask)) > drop_rate, pad_mask.dtype)\n    aug = pad_mask * keep\n    non_empty = tf.reduce_sum(aug, axis=1, keepdims=True) > 0\n    return tf.where(non_empty, aug, pad_mask)\n\n# usage inside model call:\n# pad_mask = tf.sequence_mask(lengths, maxlen=T)  # or derived from inputs\n# aug_mask = make_aug_mask(pad_mask, drop_rate=0.25, training=training)\n# attn_mask = tf.expand_dims(tf.expand_dims(aug_mask, 1), 1)  # [B,1,1,T]\n# x = transformer(x, attention_mask=attn_mask)\n# pooled = MaskedMeanPooling()(x, aug_mask)\n",
+    "usage_example": "aug_mask = make_aug_mask(pad_mask, drop_rate=0.25, training=True)",
+    "integration_notes": "Create the padding mask immediately after batching/padding (or after computing valid lengths). Pass the same (or augmented) mask into every attention block and use it again at the readout stage (pooling/aggregation) so masked positions never contribute. Apply stochastic masking only during training; keep inference deterministic by using the pure padding mask.",
+    "strategy_description": "Build and propagate an explicit padding mask for variable-length sequences and use it consistently in both self-attention and the final pooling/readout so padded timesteps never contribute to representations or logits. Then add stochastic masking during training (randomly dropping a subset of valid timesteps/features) to simulate missingness and prevent the model from over-relying on a few frames, improving generalization and reducing overfitting. This is especially effective for transformer-style time-series classifiers where padding artifacts and spurious correlations can dominate attention if masks are incomplete or only applied in some layers.",
+    "pseudocode": "1. Prepare batched sequences X with shape [B, T, ...] and a per-sample valid-length signal (lengths) or a padding indicator.\n2. Create padding mask:\n   a. pad_mask = 1 for valid timesteps, 0 for padded timesteps  (shape [B, T])\n   b. Expand/broadcast as needed for attention (e.g., [B, 1, 1, T] or [B, T, 1]).\n3. Training-time stochastic masking augmentation:\n   a. sample random_mask ~ Bernoulli(keep_prob) for valid positions only\n   b. aug_mask = pad_mask * random_mask\n   c. If aug_mask sums to 0 for any sample, fall back to pad_mask (ensure at least one valid step).\n4. Feed transformer:\n   a. Compute embeddings for each timestep.\n   b. In every attention layer, apply attention_mask so queries cannot attend to masked-out keys.\n5. Mask-aware pooling/readout:\n   a. masked_sum = sum(time_repr * aug_mask)\n   b. denom = sum(aug_mask) + eps\n   c. pooled = masked_sum / denom\n6. Classifier head on pooled representation.\n7. In evaluation/inference:\n   a. Use aug_mask = pad_mask (no stochastic masking) for deterministic predictions.",
+    "key_parameters": {
+      "mask_format": "How the mask is represented and broadcast (common: [B,T] for pooling; [B,1,1,T] or [B,T,T] for attention). Ensure consistency across all layers.",
+      "mask_value_definition": "How to detect padding (e.g., lengths, sentinel index, or all-zero timestep). Must be unambiguous to avoid masking real data.",
+      "stochastic_mask_rate": "Fraction of valid timesteps dropped during training; typical 0.1–0.5. Higher increases regularization but can hurt if sequences are already sparse.",
+      "stochastic_mask_granularity": "Mask per-timestep (drop frames), per-feature, or structured spans. Per-timestep is simplest; span masking can better match real missing segments.",
+      "ensure_non_empty": "Boolean safeguard to prevent all-valid timesteps being masked out; recommended True.",
+      "pooling_type": "Masked mean pooling is robust; masked sum with normalization; attention pooling must also use the same mask.",
+      "eps": "Small constant in masked mean denominator to avoid divide-by-zero; e.g., 1e-6.",
+      "apply_mask_in_all_blocks": "If True, every attention block receives the mask; strongly recommended to avoid leakage from padding."
+    },
+    "when_to_use": "Use for sequence/time-series classification with variable-length examples that are padded to a fixed length, especially with transformer/attention models or any pooling across time. Most effective when padding constitutes a non-trivial portion of the batch/time axis, when overfitting is observed (train >> val), or when real-world data contains missing/noisy timesteps and you want robustness.",
+    "when_not_to_use": "Avoid or reduce stochastic masking if sequences are very short, extremely sparse, or if each timestep is critical (dropping any can remove the label signal). If your model already uses packed sequences (no padding) and never pools over padded positions, explicit end-to-end masking may give limited benefit. Also be cautious when masking could conflict with causal/auto-regressive constraints unless designed accordingly.",
+    "example_impact": "Not quantified in the source notebook (no before/after metric reported)."
+  },
+  "source": {
+    "notebook_id": "37334655",
+    "notebook_title": "Transformer Model Training中文注释版",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/dengxianxu_transformer-model-training/transformer-model-training.ipynb",
+    "competition": "Google - Isolated Sign Language Recognition",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Missing_Values",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:09:35.644866",
+  "version": "3.0"
+}

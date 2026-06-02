@@ -1,0 +1,116 @@
+{
+  "id": "e776c976cb161f92",
+  "meta_tags": [
+    "kfold",
+    "checkpointing",
+    "oof"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Cross_Validation",
+    "solution_family": "Other",
+    "path": "CV/Segmentation/Cross_Validation/Other"
+  },
+  "preview_card": {
+    "method_name": "K-fold CV + best-checkpoint per fold",
+    "problem_type": "Unstable generalization and overfitting risk in limited/heterogeneous image segmentation datasets",
+    "applicability": "Works well when the dataset size is not huge, variance across samples is high, and you want robust model selection and more reliable offline validation before ensembling",
+    "risk_warning": "Training cost scales ~linearly with number of folds; leakage can occur if correlated samples exist and folds are not grouped/stratified appropriately",
+    "expected_improvement": "1-5% relative improvement in Dice/IoU and notably reduced variance across runs",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 200,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 4.0,
+      "compatible_models": [
+        "unet",
+        "deeplabv3",
+        "fpn",
+        "hrnet",
+        "segformer"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use K folds, train one model per fold, pick the best checkpoint on a validation metric, and optionally average predictions at inference for robustness."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "dice",
+        "iou"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "Compute cost increases proportionally to folds; inference can also be slower if you ensemble folds.",
+      "expected_improvement": "Typically +0.005 to +0.03 absolute Dice/IoU depending on baseline strength and dataset variance"
+    },
+    "code_stages": [
+      "training_loop",
+      "validation",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "robust",
+      "variance_reduction",
+      "competition_standard"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "torch",
+      "pytorch-lightning"
+    ],
+    "code_snippet": "from sklearn.model_selection import KFold\nimport numpy as np\nimport torch\nimport pytorch_lightning as pl\nfrom pytorch_lightning.callbacks import ModelCheckpoint, EarlyStopping\n\ndef train_kfold(model_fn, dataset_fn, X, y, cfg):\n    kf = KFold(n_splits=cfg[\"n_splits\"], shuffle=True, random_state=cfg[\"seed\"])\n    oof = np.zeros((len(X), cfg.get(\"n_outputs\", 1)), dtype=np.float32)\n    ckpts = []\n\n    for fold, (tr_idx, va_idx) in enumerate(kf.split(X)):\n        train_loader = dataset_fn(X[tr_idx], y[tr_idx], train=True, cfg=cfg)\n        valid_loader = dataset_fn(X[va_idx], y[va_idx], train=False, cfg=cfg)\n\n        model = model_fn(cfg)\n        ckpt_cb = ModelCheckpoint(monitor=cfg[\"monitor\"], mode=cfg[\"mode\"], save_top_k=1)\n        es_cb = EarlyStopping(monitor=cfg[\"monitor\"], mode=cfg[\"mode\"], patience=cfg[\"patience\"])\n        trainer = pl.Trainer(max_epochs=cfg[\"epochs\"], callbacks=[ckpt_cb, es_cb], logger=False)\n        trainer.fit(model, train_loader, valid_loader)\n\n        best = model.__class__.load_from_checkpoint(ckpt_cb.best_model_path, cfg=cfg)\n        preds = trainer.predict(best, dataloaders=valid_loader)\n        oof[va_idx] = torch.cat(preds).cpu().numpy()\n        ckpts.append(ckpt_cb.best_model_path)\n\n    return oof, ckpts",
+    "usage_example": "oof_preds, fold_checkpoints = train_kfold(make_model, make_dataloaders, X, y, cfg)",
+    "integration_notes": "Fits in the model-training stage after preprocessing/feature generation and before final inference. Produces (1) best-per-fold checkpoints for ensembling and (2) OOF predictions for unbiased metric estimation and optional stacking/blending. During inference, load each fold checkpoint, predict, then aggregate predictions before final post-processing.",
+    "strategy_description": "Train the same model across K data splits (folds) so each sample serves as validation once, producing robust out-of-fold (OOF) estimates and reducing dependence on a single train/validation split. Use a validation metric to checkpoint the best epoch per fold (model selection), then ensemble the K best checkpoints at inference to lower variance and improve generalization. This works well when performance is sensitive to data partitioning and when you want a reliable estimate of real-world performance without a dedicated holdout set.",
+    "pseudocode": "1. Choose CV splitter (KFold/StratifiedKFold/GroupKFold) based on task leakage risks.\n2. Add a fold_id assignment for each sample using the splitter.\n3. Initialize arrays for OOF predictions and list for best_checkpoint_paths.\n4. For each fold in selected_folds:\n   a. train_idx = samples where fold_id != fold\n   b. valid_idx = samples where fold_id == fold\n   c. Build train_loader and valid_loader (same preprocessing; train uses augmentation if applicable).\n   d. Initialize model, loss, optimizer, scheduler.\n   e. Configure callbacks:\n      - ModelCheckpoint(monitor=val_metric, mode=max/min, save_top_k=1)\n      - EarlyStopping(monitor=val_metric or val_loss, patience=...)\n      - Logger (CSV/TensorBoard) (optional)\n   f. Train loop:\n      - For each epoch:\n         i. Train on train_loader\n        ii. Validate on valid_loader; compute val_metric aggregated over the full validation set\n       iii. Callback saves best checkpoint for this fold\n        iv. Early stop if no improvement\n   g. Load best checkpoint for this fold.\n   h. Generate predictions on valid_loader and store them into oof_preds[valid_idx].\n   i. Record best checkpoint path.\n   j. Clear GPU/CPU memory to avoid fold-to-fold leakage.\n5. After all folds:\n   a. Compute overall OOF metric from oof_preds vs y_true (sanity check and model selection).\n6. Inference/Ensembling:\n   a. For each saved fold checkpoint:\n      - Load model weights\n      - Predict on test/inference loader\n   b. Combine fold predictions (mean/probability average; optionally weighted by fold score).\n   c. Apply post-processing (thresholding, decoding, etc.) appropriate to the task.\n7. Save final predictions and optionally persist OOF predictions for stacking.",
+    "key_parameters": {
+      "n_splits": "Number of folds. Common: 5; resource-constrained: 3–4; small datasets: 5–10.",
+      "splitter_type": "KFold for regression/continuous targets; StratifiedKFold for classification; GroupKFold when multiple samples per entity to prevent leakage.",
+      "shuffle": "Whether to shuffle before splitting. Usually true (with fixed seed) unless time series or ordered data.",
+      "random_seed": "Controls reproducibility of split and training. Fix for consistent fold assignment.",
+      "train_folds": "Subset of folds to train (e.g., [0..K-1] or fewer for quick experiments).",
+      "monitor_metric": "Validation metric used for checkpointing (e.g., dice/IoU/AUC/accuracy). Must correlate with leaderboard/business metric.",
+      "monitor_mode": "\"max\" for metrics like dice/AUC; \"min\" for losses.",
+      "save_top_k": "How many best checkpoints to keep per fold. Typical: 1 (best only); >1 if doing snapshot ensembling.",
+      "early_stopping_patience": "Epochs without improvement before stopping. Typical: 3–10 depending on noise/epoch length.",
+      "batch_size": "Train/valid batch sizes; may differ. Larger improves throughput; tune for memory.",
+      "num_workers": "DataLoader workers; tune for I/O bottlenecks.",
+      "scheduler": "LR schedule (cosine, plateau, warmup). Affects convergence and stability across folds.",
+      "ensemble_method": "Mean of probabilities/logits is standard; median can be more robust to outlier folds; weighted mean by fold score if folds vary."
+    },
+    "when_to_use": "Use when dataset size is moderate/small enough that a single validation split is high-variance, when you need reliable generalization estimates, or when ensembling multiple independently trained models is feasible. Particularly helpful for segmentation/vision tasks (noisy metrics), imbalanced classification, and any setting where hyperparameter decisions depend on validation performance.",
+    "when_not_to_use": "Avoid for time series or ordered data unless using a time-aware splitter (e.g., forward chaining). Also avoid when training is extremely expensive and K-fold multiplies cost without practical benefit, or when data leakage exists that CV cannot fix without grouping (e.g., multiple samples per subject) and you cannot construct appropriate groups.",
+    "example_impact": "Not reported quantitatively in the source notebook (no before/after metric deltas provided)."
+  },
+  "source": {
+    "notebook_id": "40161796",
+    "notebook_title": "[GR-ICRGW] Training with 4 folds",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/egortrushin_gr-icrgw-training-with-4-folds/gr-icrgw-training-with-4-folds.ipynb",
+    "competition": "Google Research - Identify Contrails to Reduce Global Warming",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation",
+    "Overfitting",
+    "Ensemble"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:59:20.723541",
+  "version": "3.0"
+}

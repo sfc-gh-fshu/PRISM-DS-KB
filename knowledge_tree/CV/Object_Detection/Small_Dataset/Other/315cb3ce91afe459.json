@@ -1,0 +1,109 @@
+{
+  "id": "315cb3ce91afe459",
+  "meta_tags": [
+    "tracking",
+    "video_inference",
+    "postprocessing"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Object_Detection",
+    "challenge": "Small_Dataset",
+    "solution_family": "Other",
+    "path": "CV/Object_Detection/Small_Dataset/Other"
+  },
+  "preview_card": {
+    "method_name": "Detection-to-track propagation (online tracker as post-processing)",
+    "problem_type": "Low recall / intermittent missed detections in temporally ordered frames",
+    "applicability": "Works well when test data has temporal continuity (videos, sequential frames) and objects move smoothly relative to frame rate, allowing short-term propagation of boxes across adjacent frames",
+    "risk_warning": "Can create false positives via drift; sensitive to distance thresholds and motion dynamics; may hurt precision-focused metrics; adds runtime and statefulness to inference",
+    "expected_improvement": "~1-5% relative improvement on recall-weighted detection metrics (e.g., F-beta with beta>1)",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "yolox",
+        "yolov5",
+        "yolov8",
+        "faster_rcnn",
+        "retinanet",
+        "efficientdet"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when per-frame detector is decent but occasionally misses objects; tracking bridges gaps by re-emitting recent tracks for 1-2 frames."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May decrease precision if tracks persist without true objects or if matching threshold is too permissive",
+      "expected_improvement": "2-10% improvement in recall (and F-beta with beta>1) by filling single-frame gaps"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "recall_boost",
+      "temporal_consistency",
+      "low_overhead"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "opencv-python (optional for IO/visualization)",
+      "a detector framework (PyTorch/TensorFlow/etc.)",
+      "an online tracking library (e.g., norfair) or custom tracker"
+    ],
+    "code_snippet": "import numpy as np\n\nclass SimpleCenterTracker:\n    def __init__(self, dist_thresh=30, max_age=1):\n        self.dist_thresh, self.max_age = dist_thresh, max_age\n        self.tracks, self.next_id = {}, 0  # id -> dict(center, wh, score, age)\n\n    def update(self, dets):  # dets: list of (xc,yc,w,h,score)\n        for tid in list(self.tracks):\n            self.tracks[tid][\"age\"] += 1\n            if self.tracks[tid][\"age\"] > self.max_age:\n                del self.tracks[tid]\n\n        used = set()\n        for xc,yc,w,h,s in dets:\n            best = None; best_d = self.dist_thresh\n            for tid,t in self.tracks.items():\n                if tid in used: continue\n                d = np.hypot(xc-t[\"xc\"], yc-t[\"yc\"])\n                if d < best_d: best_d, best = d, tid\n            if best is None:\n                self.tracks[self.next_id] = {\"xc\":xc,\"yc\":yc,\"w\":w,\"h\":h,\"s\":s,\"age\":0}\n                self.next_id += 1\n            else:\n                self.tracks[best] = {\"xc\":xc,\"yc\":yc,\"w\":w,\"h\":h,\"s\":s,\"age\":0}\n                used.add(best)\n        return self.tracks\n\ndef recover_missing(dets_xyxy, tracks, max_forward_frames=1):\n    # dets_xyxy: list of (x1,y1,x2,y2,score)\n    out = list(dets_xyxy)\n    if len(dets_xyxy) > 0: return out\n    for t in tracks.values():\n        if t[\"age\"] == 1 and max_forward_frames >= 1:\n            x1 = int(round(t[\"xc\"] - t[\"w\"]/2)); y1 = int(round(t[\"yc\"] - t[\"h\"]/2))\n            x2 = int(round(t[\"xc\"] + t[\"w\"]/2)); y2 = int(round(t[\"yc\"] + t[\"h\"]/2))\n            out.append((x1,y1,x2,y2,float(t[\"s\"])))\n    return out\n",
+    "usage_example": "tracks = tracker.update(current_frame_dets_centerwh); final_dets = recover_missing(current_frame_dets_xyxy, tracks)",
+    "integration_notes": "Fits in inference/post-processing for video detection: run detector per frame → threshold/NMS → update tracker → optionally add recovered boxes for missed detections → optional final NMS/cleanup → output predictions. Keep the tracker state across frames within each video/sequence and reset between sequences.",
+    "strategy_description": "Run your object detector per frame as usual, then add a lightweight online tracker that maintains short-lived tracks across adjacent frames. When the detector misses an object in the current frame, the tracker can “carry forward” the object’s last known state (e.g., bbox center/size) to produce a plausible fallback detection. This improves recall and downstream metrics in videos where objects move smoothly and detector false negatives occur intermittently.",
+    "pseudocode": "1. Initialize detector_model and set detection thresholds (conf_threshold, nms_threshold)\n2. Initialize online_tracker with:\n   - distance_function for association (e.g., center-point Euclidean)\n   - distance_threshold\n   - track inertia / TTL parameters\n3. For each frame_t in video_stream:\n   a. dets = detector_model.predict(frame_t)\n   b. dets = filter_by_confidence_and_nms(dets)\n   c. tracker_dets = convert_detections_for_tracker(dets)\n      - store per-detection state: center_point, bbox_size, conf_score, frame_index\n   d. tracks = online_tracker.update(tracker_dets)\n   e. output_dets = dets\n   f. For each track in tracks:\n        i. If track has NO matched detection at frame_t:\n           - If track was last detected at frame_(t-1) (or within max_forward_frames):\n               * reconstruct bbox from track.estimate_center and stored bbox_size\n               * assign score from last detection (optionally decay it)\n               * append reconstructed bbox to output_dets\n   g. (Optional) clip boxes to image bounds, remove duplicates via IoU-NMS with detector dets\n   h. Emit output_dets for evaluation/submission\n4. End",
+    "key_parameters": {
+      "conf_threshold": "Minimum detector confidence before feeding detections to output/tracker. Typical 0.2–0.6; higher reduces false positives but weakens tracking input.",
+      "nms_threshold": "IoU threshold for NMS in detector post-processing. Typical 0.3–0.7; tune to reduce duplicate boxes before tracking.",
+      "distance_function": "Association metric between detection and track (e.g., Euclidean distance between centers, 1-IoU). Use center distance for small objects and stable camera; IoU-based for larger boxes/scale changes.",
+      "distance_threshold": "Max allowed distance to match a detection to an existing track. Typical 10–100 pixels (or normalized units); scale with resolution and expected motion per frame.",
+      "initialization_delay": "How many hits needed before a track becomes valid. Typical 0–3; larger reduces noisy tracks but delays recovery.",
+      "hit_inertia_min/max (or track_ttl/inertia)": "How long to keep a track alive without matches. Typical 2–10 frames; too high increases ghost boxes.",
+      "max_forward_frames": "How many consecutive missed frames you allow track-based recovery. Recommended 1–3 for conservative recovery; larger risks drift.",
+      "score_decay": "Optional multiplicative decay applied to recovered detections per missed frame (e.g., 0.7–0.95). Helps prevent overconfident ghost detections.",
+      "duplication_suppression_iou": "Optional IoU threshold to suppress recovered boxes that overlap strong detector outputs. Typical 0.5–0.9."
+    },
+    "when_to_use": "Video or sequential-frame object detection where objects persist across frames, motion is relatively smooth, and the base detector occasionally misses objects (false negatives). Especially helpful when the evaluation metric rewards recall (e.g., F-beta with beta>1) and when you need an online method (no future frames).",
+    "when_not_to_use": "Single-image detection (no temporal continuity), highly erratic motion or frequent scene cuts, heavy occlusions causing long gaps, or when false positives are heavily penalized. Avoid aggressive track carryover if the detector already has high recall or if the tracker frequently drifts due to camera motion/zoom without compensation.",
+    "example_impact": "Improved leaderboard score from ~0.53 (no tracking) to ~0.539 (with tracking)."
+  },
+  "source": {
+    "notebook_id": "22997338",
+    "notebook_title": "YoloX inference + Tracking on COTS [LB 0.539]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/parapapapam_yolox-inference-tracking-on-cots-lb-0-539/yolox-inference-tracking-on-cots-lb-0-539.ipynb",
+    "competition": "TensorFlow - Help Protect the Great Barrier Reef",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Small_Dataset",
+    "Noisy_Labels"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:06:52.042734",
+  "version": "3.0"
+}

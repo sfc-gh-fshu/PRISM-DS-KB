@@ -1,0 +1,108 @@
+{
+  "id": "a8c04b352e844a84",
+  "meta_tags": [
+    "constrained_decoding",
+    "output_normalization",
+    "label_mapping"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Low_Resource",
+    "solution_family": "Other",
+    "path": "NLP/Text_Classification/Low_Resource/Other"
+  },
+  "preview_card": {
+    "method_name": "Constrained-choice prompting with robust output normalization",
+    "problem_type": "LLM-assisted classification/ranking where outputs must map reliably to a known label set under noisy generations",
+    "applicability": "Works well when you can provide a shortlist of plausible labels/items in the prompt and need the LLM to pick/describe one, but must convert outputs into a canonical label deterministically",
+    "risk_warning": "If the shortlist misses the true label, the model is forced to choose wrong; overly strict constraints can reduce reasoning quality; normalization logic must handle edge cases (empty/partial/just-a-number outputs)",
+    "expected_improvement": "Reduces invalid/uncertain LLM outputs by 50-95% and can yield 1-5% relative improvement on downstream accuracy/MAP by preventing parsing failures",
+    "conditions": {
+      "max_samples": 500000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "llm-instruct",
+        "chat-models"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Useful when you must map free-form LLM text to a closed label set; numbered options + post-processing makes the system robust for automated pipelines."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy",
+        "map@k"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Extra parsing/normalization code and slight prompt length increase.",
+      "expected_improvement": "Often prevents catastrophic drops from unparsable outputs; modest but consistent gains in stable scoring"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "robust",
+      "production_friendly",
+      "llm_prompting"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "regex (re)",
+      "sentence-transformers",
+      "torch",
+      "transformers (for chat templating / LLM client)"
+    ],
+    "code_snippet": "import re\nimport numpy as np\n\n_num_re = re.compile(r\"^\\s*(\\d+)\\.?\\s*\")\n\ndef recover_llm_label(llm_text, num_to_label, default_num=\"1\"):\n    s = (llm_text or \"\").strip()\n    m = _num_re.match(s)\n    if not m:\n        return s\n    n = m.group(1)\n    tail = s[m.end():].strip()\n    if tail == \"\":\n        return num_to_label.get(n, num_to_label.get(default_num, \"\"))\n    return tail\n\ndef topk_cosine(q_emb, label_embs, k):\n    scores = (label_embs @ q_emb).astype(float)  # assume normalized embeddings\n    return np.argsort(-scores)[:k].tolist()",
+    "usage_example": "llm_clean = recover_llm_label(llm_raw, num_to_label_for_sample); final_ids = topk_cosine(embed(llm_clean + \"\\n\\n\" + sample_text), label_embs, K2)",
+    "integration_notes": "Feature engineering: compute embeddings and first-stage retrieval shortlist before LLM calls. Inference: generate LLM outputs using prompts containing numbered candidates and strict output formatting. Post-processing: immediately normalize/parse/map LLM output to a clean label phrase. Then run second-stage retrieval to produce final ranked label IDs for evaluation/submission.",
+    "strategy_description": "Retrieve a shortlist of plausible class labels, present them to an LLM as a numbered candidate list with strict output constraints, then deterministically post-process the LLM output to recover a valid label description (or index). Finally, run a second semantic retrieval using the LLM’s cleaned label text + original sample text to produce the final top-K label IDs. This works because (1) retrieval narrows the search space for the LLM, (2) numbering + constraints reduce free-form drift, and (3) a deterministic mapping step guarantees recoverability even when the LLM replies with only an index.",
+    "pseudocode": "1. Build label_corpus = [label_text_i for i in 1..L]\n2. Train/load embedding_model for semantic similarity\n3. FEATURE_ENGINEERING (First retrieval)\n   a. For each sample x in X:\n      i. query_text1 = build_short_query(x)  # e.g., topic + metadata + brief context\n      ii. emb_q1 = embed(query_text1)\n   b. emb_labels = embed(label_corpus)\n   c. For each sample x:\n      i. cand_ids1 = topK_cosine(emb_q1[x], emb_labels, K1)\n      ii. cand_list_text = format_numbered_list([(j+1, label_corpus[cand_ids1[j]]) for j in 0..K1-1])\n      iii. store mapping: num_to_label[x][str(j+1)] = label_corpus[cand_ids1[j]]\n\n4. INFERENCE (LLM prompting)\n   a. For each sample x:\n      i. prompt = template(\n           task_instructions,\n           sample_context=render_sample(x),\n           candidates=cand_list_text,\n           output_constraints=\"Return ONLY the candidate number or a short label phrase\"\n         )\n      ii. llm_raw = LLM.generate(prompt, decoding=\"deterministic\")\n      iii. store llm_raw\n\n5. POST_PROCESSING (Deterministic recovery)\n   a. For each sample x:\n      i. s = normalize(llm_raw[x])\n      ii. if matches_leading_number(s):\n            n = extract_leading_number(s)  # e.g., '3' or '3.'\n            if s is only the number (or nearly empty after stripping):\n                llm_clean = num_to_label[x].get(n, num_to_label[x]['1'])\n            else:\n                llm_clean = strip_leading_number(s)\n          else:\n            llm_clean = s\n      iii. store llm_clean\n\n6. FEATURE_ENGINEERING (Second retrieval)\n   a. For each sample x:\n      i. query_text2 = llm_clean[x] + \"\\n\\n\" + build_richer_query(x)  # include more context\n      ii. emb_q2 = embed(query_text2)\n      iii. cand_ids2 = topK_cosine(emb_q2, emb_labels, K2)\n\n7. OUTPUT\n   a. Return predicted label IDs as ranked list cand_ids2 per sample (or top-1).",
+    "key_parameters": {
+      "K1_first_retrieval": "Number of candidate labels shown to the LLM. Typical 50–200; larger increases recall but risks longer prompts and more LLM confusion.",
+      "K2_second_retrieval": "Final returned top-K labels after refinement. Typical 10–50 depending on evaluation metric (e.g., MAP@K).",
+      "embedding_model": "Sentence embedding model for label/sample similarity (e.g., SBERT/BGE/E5). Choose a model strong on short-text similarity; domain-tuned is best.",
+      "text_normalization": "Lowercasing, whitespace/punctuation cleanup, escaping artifacts. Keep stable between retrieval and post-processing to reduce embedding noise.",
+      "prompt_output_constraints": "Force output to be a single integer or short phrase; include explicit 'output only' rules to simplify parsing.",
+      "llm_decoding": "Deterministic generation (temperature=0, low/top_p=1) to reduce variance and improve parseability.",
+      "fallback_policy": "If parsing/mapping fails, backoff to candidate #1 or re-run with stricter prompt; choose based on latency tolerance.",
+      "candidate_list_format": "Strict numbering '1. ...' per line to maximize reliable index extraction with regex."
+    },
+    "when_to_use": "Use when you have a large label set (hundreds to tens of thousands) with textual descriptions, limited supervised data, and you need ranked label predictions. Works especially well when labels are semantically meaningful and an embedding model can retrieve a high-recall shortlist, and when LLM outputs may be imperfect but you can enforce a constrained interface (numbers + post-processing).",
+    "when_not_to_use": "Avoid when labels are not meaningfully described in text (e.g., arbitrary IDs), when retrieval cannot achieve decent recall (labels too similar or queries too ambiguous), or when latency/cost constraints prohibit LLM inference. Also less useful if you already have abundant labeled data for direct fine-tuning of a classifier that outperforms retrieval+LLM.",
+    "example_impact": "Validation: ~0.451 MAP@K reported by the notebook's local validation snippet (sampled subset), using two-stage retrieval with LLM feature + post-processing."
+  },
+  "source": {
+    "notebook_id": "68443663",
+    "notebook_title": "Eedi Qwen-2.5 32B AWQ two-time retrieval",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/takanashihumbert_eedi-qwen-2-5-32b-awq-two-time-retrieval/eedi-qwen-2-5-32b-awq-two-time-retrieval.ipynb",
+    "competition": "Eedi - Mining Misconceptions in Mathematics",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "High_Cardinality",
+    "Noisy_Labels"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:58:00.873126",
+  "version": "3.0"
+}

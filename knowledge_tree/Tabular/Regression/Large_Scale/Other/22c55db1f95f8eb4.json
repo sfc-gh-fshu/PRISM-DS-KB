@@ -1,0 +1,110 @@
+{
+  "id": "22c55db1f95f8eb4",
+  "meta_tags": [
+    "gpu_dataframe",
+    "groupby_acceleration",
+    "iteration_speed"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Tabular/Regression/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Compute-accelerated feature engineering to expand experimentation budget",
+    "problem_type": "Feature engineering requires many groupby-aggregate and join operations that become the bottleneck, limiting the number of hypotheses you can test",
+    "applicability": "Most useful when your workflow is dominated by dataframe operations (groupby aggregations for encodings, frequency counts, joins) and you want to evaluate many candidate features/interactions within a fixed time budget.",
+    "risk_warning": "GPU/accelerated backends can change dtypes/NA semantics and may require careful validation for exactness. Hardware availability and memory constraints can limit applicability.",
+    "expected_improvement": "Indirect: enables 5-50× more feature candidates tested in the same wall-clock time, often translating to meaningful leaderboard/CV gains",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 50000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.3,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use accelerated dataframe execution (GPU cuDF, Polars, optimized Pandas patterns) for aggregation-heavy pipelines so you can iterate on more candidate engineered features under the same compute budget."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse"
+      ],
+      "secondary_metrics": [
+        "rmsle"
+      ],
+      "trade_off_metrics": [
+        "engineering_complexity"
+      ],
+      "trade_off_description": "Adds infrastructure/compatibility complexity; speedups depend on operation mix and dataset size.",
+      "expected_improvement": "Varies widely; commonly 0.2-1.0% from enabling better feature search"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "feature_selection",
+      "hyperparameter_tuning"
+    ],
+    "quick_tags": [
+      "scalable",
+      "compute_budget",
+      "experimentation"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "xgboost",
+      "rapids-cudf (optional, for GPU acceleration)",
+      "cudf.pandas (optional, pandas-API acceleration layer)"
+    ],
+    "code_snippet": "import numpy as np\n\n# Optional: zero/low-code acceleration if available\ntry:\n    import cudf.pandas  # RAPIDS\n    cudf.pandas.install()  # routes many pandas ops to GPU\nexcept Exception:\n    pass\n\nimport pandas as pd\n\ndef oof_target_encode(df, y, group_cols, n_folds=5, smooth=20.0, agg=\"mean\"):\n    df = df.copy()\n    df[\"__fold\"] = np.arange(len(df)) % n_folds\n    global_stat = getattr(y, agg)() if agg != \"nunique\" else 0.0\n    out = np.zeros(len(df), dtype=np.float32)\n\n    for f in range(n_folds):\n        tr = df[df[\"__fold\"] != f]\n        va_idx = df.index[df[\"__fold\"] == f]\n        g = pd.concat([tr[group_cols], y.loc[tr.index]], axis=1)\n        stats = g.groupby(group_cols)[y.name].agg([agg, \"count\"]).reset_index()\n        stats[\"enc\"] = ((stats[agg] * stats[\"count\"]) + global_stat * smooth) / (stats[\"count\"] + smooth)\n        va = df.loc[va_idx, group_cols].merge(stats[group_cols + [\"enc\"]], on=group_cols, how=\"left\")\n        out[va_idx] = va[\"enc\"].fillna(global_stat).astype(\"float32\").to_numpy()\n\n    return out\n",
+    "usage_example": "X_train[\"te_feat\"] = oof_target_encode(X_train, y_train.rename(\"target\"), group_cols=[\"cat_a\",\"cat_b\"], n_folds=5, smooth=20)",
+    "integration_notes": "Fits in feature_engineering (build groupby-derived encodings/aggregates), feature_selection (evaluate many candidate combos and keep only improving features), and hyperparameter_tuning (once feature set stabilizes, tune model). Apply OOF encodings inside CV to prevent leakage; recompute final encodings on full train before transforming test and fitting the final model.",
+    "strategy_description": "Accelerate large-scale tabular feature engineering by moving heavy dataframe operations (groupby/agg, merge/join, factorization/encoding) from CPU pandas to faster vectorized backends such as GPU cuDF (or other columnar engines). This reduces wall-clock time for repeated feature-generation loops (e.g., target/count encoding for many feature combinations), enabling broader search/selection under fixed compute budgets. The approach works because most feature engineering time is spent in a small set of highly-parallelizable dataframe primitives that can be executed efficiently on GPU/columnar runtimes.",
+    "pseudocode": "1. Choose an accelerated dataframe backend (GPU cuDF, Polars, DuckDB, Dask, etc.) based on hardware and data size.\n2. Load train/test into a unified table to ensure consistent encoding and dtypes.\n3. Preprocess:\n   a. Convert datetimes to multiple numeric parts if relevant.\n   b. Label/factorize categorical columns; downcast numeric types (int32/float32).\n4. Define a feature-generation loop over candidate column combinations (pairs/tuples):\n   For each combo in candidate_combos:\n     a. For each CV fold:\n        i. On fold-train rows, compute group statistics by combo (e.g., target mean/median/min/max, count, nunique).\n        ii. Apply smoothing toward a global prior.\n        iii. Join these stats back to fold-valid rows to produce out-of-fold encoded features.\n     b. Fit a lightweight model (or reuse a fixed model config) to score the newly added feature(s).\n     c. Keep features that improve CV; optionally apply forward selection / early stopping.\n5. After selecting the best engineered features, recompute encodings using full train (with smoothing) and transform test.\n6. Train the final model on the full engineered feature set and run inference.\n7. (Practical) Cache intermediate groupby results, avoid Python loops inside folds, and keep operations as backend-native until final export.",
+    "key_parameters": {
+      "backend": "Execution engine for dataframe ops. Options: 'cudf' (GPU), 'polars' (CPU SIMD), 'duckdb' (SQL/columnar), 'dask_cudf' (multi-GPU). Choose based on available hardware and dataset size.",
+      "k_folds": "Number of folds for out-of-fold encodings to prevent leakage. Typical 5-10; increase for more stable encodings but higher compute.",
+      "smoothing_strength": "Prior weight toward global target statistic in target encoding. Typical 5-50; higher reduces variance for rare groups.",
+      "aggregations": "Which group statistics to compute (mean/median/min/max/count/nunique). More aggs = more features and compute; start with mean+count, then expand.",
+      "combo_size_range": "Tuple sizes for feature combinations (e.g., 2-6). Larger tuples increase cardinality and compute; restrict by time/memory.",
+      "candidate_sampling": "How many combos to evaluate (random sampling vs exhaustive). Use random/heuristic sampling when combinations explode.",
+      "dtype_downcast": "Use float32/int32 to reduce memory and speed transfers; keep consistent types across train/test.",
+      "join_strategy": "How to bring group stats back (hash join via merge/join). Prefer backend-native joins; avoid converting back to pandas mid-pipeline.",
+      "caching_level": "Cache per-combo groupby outputs or per-fold stats to avoid recomputation. Useful when multiple aggs share the same grouped table.",
+      "selection_criterion": "Metric and threshold for keeping new features (e.g., CV improvement > 0, or top-N). Controls feature_selection stage."
+    },
+    "when_to_use": "When tabular feature engineering is dominated by repeated groupby/aggregate + join/merge operations (e.g., target/count encoding, frequency stats, interaction aggregates), especially with medium-to-large row counts (hundreds of thousands to tens of millions) and/or many candidate feature combinations. Most effective when you need to search many engineered features under a strict time budget and you have GPU access or a faster columnar backend.",
+    "when_not_to_use": "Avoid when data is very small (CPU pandas already fast), when the bottleneck is model training rather than feature engineering, or when the environment lacks compatible acceleration (no GPU/driver, limited memory). Also avoid GPU acceleration if frequent host-device transfers are required (e.g., mixing many non-native Python ops) or if the pipeline relies heavily on unsupported pandas corner cases.",
+    "example_impact": "Enabled searching thousands of feature combinations by accelerating dataframe operations; notebook reports end-to-end runtime under ~2 hours on a single T4 GPU and achieved CV RMSLE ≈ 1.016 and LB ≈ 1.016 (single model)."
+  },
+  "source": {
+    "notebook_id": "73865166",
+    "notebook_title": "First Place - Single Model - [CV 1.016 LB 1.016]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/cdeotte_first-place-single-model-cv-1-016-lb-1-016/first-place-single-model-cv-1-016-lb-1-016.ipynb",
+    "competition": "Regression with an Insurance Dataset",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:00:22.069855",
+  "version": "3.0"
+}

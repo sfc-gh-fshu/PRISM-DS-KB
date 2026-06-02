@@ -1,0 +1,104 @@
+{
+  "id": "7cb5573494479cdf",
+  "meta_tags": [
+    "caching",
+    "throughput",
+    "reproducibility"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Multimodal/Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Feature precomputation + runtime fallback",
+    "problem_type": "Training bottleneck caused by expensive per-sample preprocessing (e.g., signal/image/text transforms) on large datasets",
+    "applicability": "Works well when raw inputs require heavy deterministic transforms (or mostly-deterministic) and repeated epochs make recomputation wasteful; also useful when you need a quick debug/iteration mode and a full-scale mode",
+    "risk_warning": "Caching can lock in preprocessing choices (harder to iterate on transforms), can be I/O bound if storage is slow, and requires careful keying/metadata to avoid train/val mismatches or stale caches",
+    "expected_improvement": "1.5-10x faster training iterations; indirect 1-5% metric gain due to enabling more epochs/sweeps",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.3,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow",
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when preprocessing is the dominant cost and can be memoized per sample (or per window/chunk) without harming augmentation diversity."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "If you precompute post-augmentation features, you may reduce effective data diversity.",
+      "expected_improvement": "Mostly compute/throughput improvement; metric gains come from enabling more training/validation iterations"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "scalable",
+      "iteration_speed",
+      "memory_vs_compute_tradeoff"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch"
+    ],
+    "code_snippet": "import os\nimport numpy as np\nimport torch\nfrom torch.utils.data import Dataset\n\nclass CachedFeatureDataset(Dataset):\n    def __init__(self, items, labels, transform_fn, cache_path=None,\n                 use_cache=True, fallback_on_the_fly=True):\n        self.items, self.labels = items, labels\n        self.transform_fn = transform_fn\n        self.use_cache = use_cache\n        self.fallback = fallback_on_the_fly\n        self.cache = None\n        if use_cache and cache_path is not None:\n            try:\n                self.cache = np.load(cache_path, allow_pickle=True).item()\n            except Exception:\n                self.cache, self.use_cache = None, False\n\n    def __len__(self):\n        return len(self.items)\n\n    def __getitem__(idx):\n        x_id = self.items[idx]\n        feat = None\n        if self.use_cache and x_id in self.cache:\n            feat = self.cache[x_id]\n        elif self.fallback:\n            feat = self.transform_fn(x_id)\n        if feat is None:\n            feat = np.zeros((1,), dtype=np.float32)\n        return torch.tensor(feat), torch.tensor(self.labels[idx])\n",
+    "usage_example": "dataset = CachedFeatureDataset(X, y, transform_fn=make_features, cache_path='features.npy', use_cache=True)",
+    "integration_notes": "Fits in data_loading/data_preprocessing: implement inside the Dataset (or a feature store wrapper) so the training loop remains unchanged. Add an optional offline precompute step before training to generate the cache, and include cache invalidation via a transform/version hash when preprocessing parameters change.",
+    "strategy_description": "Precompute expensive feature transformations (e.g., audio-to-spectrogram, text embeddings, image augment-free preprocessing) and cache them to disk or memory so training/inference can reuse them without repeating heavy computation. At runtime, attempt to load cached features first; if unavailable or corrupted, fall back to on-the-fly feature generation to keep the pipeline robust. This reduces wall-clock time, stabilizes throughput, and makes experiments faster while preserving correctness via a deterministic fallback path.",
+    "pseudocode": "1. Define a deterministic feature_transform(raw_input, config) -> feature_tensor\n2. Choose a cache backend:\n   a. Single file mapping id->feature (e.g., NPZ/NPY/LMDB)\n   b. Per-sample files in a cache directory\n3. At the start of the run:\n   a. If use_cache:\n      i. Try to load cache index/object\n      ii. If load fails: set use_cache = False\n4. In the Dataset.__getitem__(i):\n   a. sample_id = get_unique_id(i)\n   b. If use_cache and cache_contains(sample_id):\n        feature = cache_read(sample_id)\n      Else:\n        feature = feature_transform(load_raw(sample_id), config)\n        If feature is valid and write_missing_to_cache:\n            cache_write(sample_id, feature)\n   c. If feature is None/invalid: feature = safe_default_feature()\n   d. Return feature, target\n5. Optionally (recommended for large jobs):\n   a. Run an offline precompute stage:\n      i. For each sample_id: compute feature and write to cache\n      ii. Save cache manifest + metadata (transform version, config hash)\n6. Training loop remains unchanged; it consumes features provided by the Dataset.",
+    "key_parameters": {
+      "use_cache": "Whether to load and use precomputed features (True/False). Default True for repeated experiments.",
+      "cache_path": "Location of the cache artifact(s) (file or directory). Use fast local storage when possible.",
+      "cache_backend": "Storage format: 'single_mapping_file' (NPY/NPZ), 'per_sample_files', or 'kv_store' (LMDB). KV stores scale best for very large datasets.",
+      "fallback_on_the_fly": "If True, compute features when missing/unloadable; if False, raise an error. Default True for robustness.",
+      "write_missing_to_cache": "If True, newly computed features are written back to cache during training. Useful for gradually building cache; disable if I/O is a bottleneck.",
+      "transform_version_or_config_hash": "String/hash embedded in cache metadata to invalidate stale caches when the transform parameters change.",
+      "num_workers": "DataLoader worker count; higher values increase parallel on-the-fly generation but can overload CPU/disk. Typical range 2–16 depending on hardware.",
+      "validate_cached_shapes_and_dtype": "Check feature shape/dtype and value ranges upon load. Recommended True to detect silent cache corruption."
+    },
+    "when_to_use": "Use when feature computation is significantly slower than model forward/backward (e.g., signal processing, tokenization+embedding, heavy image decoding), when you expect to run multiple training runs or cross-validation, or when training is I/O-bound and precomputing can make batch delivery consistent. Especially helpful for large-scale classification where the same raw items are revisited across epochs/folds.",
+    "when_not_to_use": "Avoid when features must change every epoch due to strong online augmentations applied in feature space, when storage is extremely limited and cached artifacts would be too large, or when the transform is cheap relative to training so caching adds complexity without meaningful speedup. Also be cautious if the transform depends on non-deterministic steps and you require exact reproducibility without storing RNG state.",
+    "example_impact": "Not quantitatively reported in the source notebook (no before/after timing or metric delta provided)."
+  },
+  "source": {
+    "notebook_id": "78727667",
+    "notebook_title": "EfficientNet B0 Pytorch [Train] | BirdCLEF'25",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/kadircandrisolu_efficientnet-b0-pytorch-train-birdclef-25/efficientnet-b0-pytorch-train-birdclef-25.ipynb",
+    "competition": "BirdCLEF+ 2025",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:05:03.871554",
+  "version": "3.0"
+}

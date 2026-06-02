@@ -1,0 +1,107 @@
+{
+  "id": "41750f72297a5c87",
+  "meta_tags": [
+    "tracking",
+    "temporal_consistency",
+    "majority_vote"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Object_Detection",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Other",
+    "path": "CV/Object_Detection/Noisy_Labels/Other"
+  },
+  "preview_card": {
+    "method_name": "Tracking-and-vote post-processing for consistent identities across frames",
+    "problem_type": "Per-frame detections/assignments are noisy or inconsistent over time in video (ID switches, flickering labels)",
+    "applicability": "Works when the same objects appear across multiple adjacent frames and a tracker can associate detections into tracklets; useful when evaluation rewards temporal consistency or identity stability",
+    "risk_warning": "Tracking failures (occlusion, fast motion, crowded scenes) can propagate wrong IDs to many frames; requires careful association between tracker outputs and original detections; added compute cost, often GPU-dependent",
+    "expected_improvement": "1-10% relative metric improvement (sometimes larger when base predictions are unstable)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "yolov5",
+        "detectron2",
+        "mmcv"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Video/object detection pipelines where you can run an online tracker (e.g., DeepSORT/ByteTrack) and then enforce consistent labels per track using aggregation (majority vote or confidence-weighted vote)."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map",
+        "accuracy"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "If tracking merges different objects, precision can drop due to incorrect forced consistency.",
+      "expected_improvement": "Reduced ID-switch errors and improved temporal consistency can yield 1-10% relative gains"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing",
+      "validation"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "video",
+      "post_processing"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "opencv-python (optional, if tracker needs frames)",
+      "a multi-object tracking library (e.g., DeepSORT/ByteTrack/SORT implementation)"
+    ],
+    "code_snippet": "def temporal_label_smooth(frames, detections_by_frame, tracker, vote_rule='majority',\n                          min_conf=0.0, min_len=3, rel_thr=0.0):\n    # detections_by_frame[t] = list of dicts: {'box':(x1,y1,x2,y2), 'label':int, 'conf':float}\n    track_labels, track_confs, det_to_track = {}, {}, []\n\n    for t in frames:\n        dets = [d for d in detections_by_frame[t] if d['conf'] >= min_conf]\n        tracks = tracker.update([d['box'] for d in dets], frame=None)  # returns list of (box, track_id)\n        # match dets to tracks (assume tracker returns aligned order or match by IoU in practice)\n        for d, (_, tid) in zip(dets, tracks):\n            det_to_track.append((t, d, tid))\n            track_labels.setdefault(tid, []).append(d['label'])\n            track_confs.setdefault(tid, []).append(d['conf'])\n\n    track_final = {}\n    for tid, labs in track_labels.items():\n        if len(labs) < min_len:\n            continue\n        if vote_rule == 'weighted_by_conf':\n            w = track_confs[tid]\n            scores = {}\n            for lab, wi in zip(labs, w):\n                scores[lab] = scores.get(lab, 0.0) + wi\n            best_lab = max(scores, key=scores.get)\n            rel = scores[best_lab] / (sum(scores.values()) + 1e-9)\n        else:  # majority\n            vals, cnts = __import__('numpy').unique(labs, return_counts=True)\n            best_lab = int(vals[cnts.argmax()])\n            rel = float(cnts.max() / len(labs))\n        if rel >= rel_thr:\n            track_final[tid] = best_lab\n\n    smoothed = {t: [] for t in frames}\n    for t, d, tid in det_to_track:\n        out = dict(d)\n        if tid in track_final:\n            out['label'] = track_final[tid]\n        smoothed[t].append(out)\n    return smoothed\n",
+    "usage_example": "smoothed_detections = temporal_label_smooth(frames, detections_by_frame, tracker, vote_rule='majority', min_len=5, rel_thr=0.6)",
+    "integration_notes": "Fits after per-frame inference (detector/classifier) and before final submission/export. Often combined with other post-processing (deduplication, constraint enforcement). During validation, compare base vs smoothed metrics and tune tracker association + vote reliability thresholds jointly.",
+    "strategy_description": "This strategy reduces noisy per-frame (or per-timestep) class/ID assignments by using temporal tracking to cluster detections that belong to the same physical object over time, then replacing each detection’s label with a track-level consensus (e.g., majority vote). It works because true identities are temporally consistent while frame-level predictions are often intermittently wrong due to occlusion, blur, or detector jitter. By aggregating evidence across time within each track, you smooth label noise without retraining the detector/classifier.",
+    "pseudocode": "1. Run base detector/classifier on each frame to get detections with boxes and predicted labels\n2. For each video/sequence:\n   a. Initialize a multi-object tracker (MOT) and set tracking hyperparameters\n   b. For each timestep t:\n      i. Convert detections to tracker input format (e.g., xywh)\n      ii. Update tracker with detections and the current frame (if required)\n      iii. Associate tracker outputs with the original detections (via IoU/nearest-center matching)\n      iv. Store (detection_id, track_id, predicted_label, confidence, timestep)\n3. After processing the full sequence:\n   a. For each track_id:\n      i. Collect all predicted_label values (optionally filter by confidence and/or warm-up frames)\n      ii. Compute a track-level label using an aggregation rule:\n          - Majority vote, or\n          - Confidence-weighted vote, or\n          - Most frequent label after removing outliers\n      iii. Optionally compute track-level reliability (e.g., vote share, count)\n   b. Replace each detection’s label with its track-level label (optionally only if reliability >= threshold)\n4. Post-process:\n   a. Resolve any task-specific constraints (e.g., one label per frame) by choosing highest-confidence per label or per track\n   b. Export final predictions\n5. (Optional validation) Compare base vs smoothed predictions on labeled sequences and tune tracker + vote parameters",
+    "key_parameters": {
+      "tracker_type": "Choice of MOT algorithm (e.g., DeepSORT/ByteTrack/SORT). Use appearance-based trackers when objects overlap frequently; use IoU-based when appearance is unreliable.",
+      "max_age": "How many consecutive missed frames a track is kept alive. Higher increases continuity through occlusions but can increase ID switches. Typical range: 10–100 frames depending on FPS/occlusion.",
+      "n_init": "Number of frames before a track is considered confirmed. Higher reduces false tracks but delays smoothing. Typical: 2–10.",
+      "min_confidence": "Minimum detection confidence to feed into tracker or to include in voting. Typical: 0.2–0.6 depending on detector calibration.",
+      "max_iou_distance / association_threshold": "Gating threshold for matching detections to tracks (IoU/center distance). Tighter reduces mismatches; looser increases recall. Typical IoU gate: 0.5–0.9; center-distance depends on resolution.",
+      "vote_rule": "Aggregation rule: 'majority', 'weighted_by_conf', or 'topk_majority'. Majority is robust; weighted helps when confidence is meaningful.",
+      "min_track_length": "Only smooth labels for tracks with enough evidence. Typical: 3–20 detections.",
+      "reliability_threshold": "Minimum vote share (e.g., top label fraction) required to override per-frame labels. Typical: 0.5–0.8.",
+      "warmup_ignore": "Ignore first k frames of a track for voting to avoid early instability. Typical: 0–5."
+    },
+    "when_to_use": "Use when predictions are made on sequential data (video, time series of detections) where the underlying identity/class should remain consistent for multiple timesteps, and when per-timestep labels are noisy due to occlusion, motion blur, missed detections, or imperfect matching. Most effective when objects persist across frames long enough to accumulate evidence and when the tracker can maintain stable associations (moderate FPS, limited extreme crowding).",
+    "when_not_to_use": "Avoid when labels legitimately change rapidly over time (true state transitions), when objects appear for only 1–2 frames (insufficient evidence), or when tracking is highly unreliable (severe camera cuts, extreme density causing frequent ID switches). Also avoid if your evaluation heavily penalizes temporal lag or if enforcing a single label per track violates task semantics (e.g., multi-label or identity reuse).",
+    "example_impact": "Validation score improved from roughly ~0.30 (before temporal smoothing) to a higher score after applying track-based majority vote (exact per-video values varied and were printed during debug runs)."
+  },
+  "source": {
+    "notebook_id": "20453497",
+    "notebook_title": "\bTuning DeepSort + Helmet Mapping_high_score",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/jianghanhan_tuning-deepsort-helmet-mapping-high-score/tuning-deepsort-helmet-mapping-high-score.ipynb",
+    "competition": "NFL Health & Safety - Helmet Assignment",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:57:13.043607",
+  "version": "3.0"
+}

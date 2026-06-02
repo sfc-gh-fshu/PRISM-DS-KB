@@ -1,0 +1,109 @@
+{
+  "id": "a2e37f95efb2c3bf",
+  "meta_tags": [
+    "connected_components",
+    "thresholding",
+    "metric_alignment"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Hyperparameter_Tuning",
+    "solution_family": "Threshold_Tuning",
+    "path": "CV/Segmentation/Hyperparameter_Tuning/Threshold_Tuning"
+  },
+  "preview_card": {
+    "method_name": "Connected-component cleanup + size/threshold tuning",
+    "problem_type": "Segmentation outputs contain small spurious regions or merged blobs that hurt instance-level scoring",
+    "applicability": "Useful when evaluation rewards correct object instances/regions and predictions contain salt-and-pepper noise or tiny false positives; especially for small datasets where model uncertainty is high",
+    "risk_warning": "Over-filtering removes true small objects; thresholds can overfit to validation split; consider cross-validation or stability checks",
+    "expected_improvement": "1-6% absolute improvement in instance-aware metrics (mAP, PQ) or cleaner IoU/Dice",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 100,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.02,
+      "compatible_models": [
+        "unet",
+        "deeplab",
+        "fcn",
+        "segformer",
+        "maskrcnn"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Convert probability maps to binary masks, label connected components, remove components below a tuned size, and tune thresholds against the target metric."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "mAP",
+        "iou"
+      ],
+      "secondary_metrics": [
+        "dice"
+      ],
+      "trade_off_metrics": [
+        "recall"
+      ],
+      "trade_off_description": "May reduce recall for genuinely small objects if size cutoff is too high",
+      "expected_improvement": "Reduces false positives substantially with small impact on true positives when tuned well"
+    },
+    "code_stages": [
+      "validation",
+      "post_processing",
+      "inference",
+      "hyperparameter_tuning"
+    ],
+    "quick_tags": [
+      "fast",
+      "high_impact"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scikit-image",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nfrom skimage.measure import label\n\n\ndef postprocess_instances(prob_map, prob_thr=0.5, min_area=1, max_area=None, connectivity=2):\n    bin_mask = (prob_map >= prob_thr).astype(np.uint8)\n    lab = label(bin_mask, connectivity=connectivity)\n    if lab.max() == 0:\n        return lab\n    ids, counts = np.unique(lab, return_counts=True)\n    keep = set(ids[ids != 0])\n    for _id, c in zip(ids, counts):\n        if _id == 0:\n            continue\n        if c < min_area or (max_area is not None and c > max_area):\n            keep.discard(_id)\n    out = np.zeros_like(lab, dtype=np.int32)\n    new_id = 1\n    for _id in sorted(keep):\n        out[lab == _id] = new_id\n        new_id += 1\n    return out\n\n\ndef tune_min_area(val_prob_maps, val_true_labels, metric_fn, prob_thr=0.5, min_area_grid=(1, 3, 5, 10, 20)):\n    best = (-np.inf, None)\n    for min_area in min_area_grid:\n        preds = [postprocess_instances(p, prob_thr=prob_thr, min_area=min_area) for p in val_prob_maps]\n        score = float(metric_fn(val_true_labels, preds))\n        if score > best[0]:\n            best = (score, min_area)\n    return {\"best_score\": best[0], \"best_min_area\": best[1]}\n",
+    "usage_example": "params = tune_min_area(val_prob_maps, val_true_instances, metric_fn); inst = postprocess_instances(test_prob_map, min_area=params[\"best_min_area\"])",
+    "integration_notes": "Fit this after model prediction (probability map output) and before any instance export/encoding step. For tuning, run post-processing inside the validation loop using the same instance-level evaluation metric as the final objective; then freeze thresholds and apply identically at inference time. If training uses resized/cropped images but inference uses original sizes, ensure thresholds are defined in a resolution-aware way (e.g., scale by image area) and validate under the same resizing policy used at inference.",
+    "strategy_description": "This strategy post-processes a segmentation model’s predicted probability maps by converting them to instance masks via connected-component labeling, then filtering out components outside plausible object-size ranges. Object-size thresholds are treated as hyperparameters and tuned on a validation split using the same instance-level metric used for final evaluation, which improves precision by removing small spurious blobs and sometimes suppressing merged artifacts. It works best when the raw model output contains noisy speckles or fragmented regions that do not correspond to real objects, and when the evaluation metric rewards correct instance counts and overlaps.",
+    "pseudocode": "1. Train a segmentation model to produce per-pixel probabilities P (shape HxW).\n2. Create a validation split (or K-fold CV) representative of inference conditions.\n3. Define a post-processing pipeline:\n   a. Binarize: B = (P >= prob_threshold)\n   b. Label instances: L = connected_components(B)\n   c. Compute each component's area (pixel count)\n   d. Filter components by size:\n      - remove components with area < min_area\n      - optionally remove components with area > max_area\n   e. (Optional) Re-label remaining components to keep IDs contiguous\n4. Define a validation objective aligned with the final evaluation (e.g., mean AP over IoU thresholds for instances).\n5. Hyperparameter tuning loop:\n   for each candidate (prob_threshold, min_area, max_area):\n       - Apply post-processing to each validation probability map\n       - Compute instance-level metric against validation ground truth\n       - Aggregate metric across validation set\n   Select parameters with best aggregated metric.\n6. Freeze selected post-processing parameters.\n7. In inference:\n   - Predict probability maps on new images\n   - Apply the tuned post-processing pipeline\n   - Export instances in the required format (e.g., per-instance masks or encodings).",
+    "key_parameters": {
+      "prob_threshold": "Binarization cutoff for probability-to-mask conversion. Typical range: 0.3–0.7 (often start at 0.5). Tune jointly with size thresholds because they interact.",
+      "min_area": "Minimum connected-component area (in pixels) to keep as a valid object. Typical range: 1–1000 depending on image resolution; consider scaling with image area if input sizes vary.",
+      "max_area": "Maximum connected-component area (in pixels) to keep; helps remove large merged regions. Optional. Typical range: 1e4–1e7 depending on resolution; set to None if not needed.",
+      "connectivity": "Neighborhood definition for connected components (4-connectivity vs 8-connectivity in 2D). 8-connectivity often better for natural shapes; 4-connectivity can reduce diagonal merges.",
+      "area_scaling": "Rule to adapt min_area/max_area to variable image sizes (e.g., scale proportional to H*W relative to a reference size). Use when inference images have heterogeneous resolutions.",
+      "tuning_method": "How to search hyperparameters: grid search (small discrete sets), random search, or Bayesian optimization. Grid works well for 1–3 parameters.",
+      "validation_scheme": "Holdout vs K-fold. K-fold reduces variance and is preferred when dataset is small or diverse."
+    },
+    "when_to_use": "Use when (1) segmentation outputs are probability maps or semantic masks but evaluation or use-case requires instance masks, (2) predictions contain many small false-positive blobs, holes, or fragmented pieces, (3) object sizes are somewhat consistent or at least bounded, and (4) you can evaluate on a validation set with a metric that matches deployment/leaderboard goals (instance IoU/precision rather than pixel IoU alone).",
+    "when_not_to_use": "Avoid when (1) objects have extremely variable size without meaningful bounds (size filtering will remove true positives), (2) the metric is purely pixel-wise and not instance-based (size filtering may not correlate with objective), (3) post-processing would violate task constraints (e.g., need to preserve tiny legitimate objects), or (4) validation labels are too noisy or too small to reliably tune thresholds (high risk of overfitting).",
+    "example_impact": "Validation score reported around ~0.45 for a constrained training setup; test score reported as 0.352. The notebook demonstrates tuning the minimum object size by sweeping candidate values and comparing validation score statistics (min/mean/std/max)."
+  },
+  "source": {
+    "notebook_id": "562100",
+    "notebook_title": "Nuclei DSB 2018 TensorFlow U-Net Score 0.352",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/raoulma_nuclei-dsb-2018-tensorflow-u-net-score-0-352/nuclei-dsb-2018-tensorflow-u-net-score-0-352.ipynb",
+    "competition": "2018 Data Science Bowl",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Hyperparameter_Tuning",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:58:20.451091",
+  "version": "3.0"
+}

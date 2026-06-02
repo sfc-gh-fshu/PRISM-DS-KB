@@ -1,0 +1,109 @@
+{
+  "id": "017c291bfcb46389",
+  "meta_tags": [
+    "data_indexing",
+    "id_joining",
+    "dataset_integrity"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Image_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Hierarchical image-metadata index (study/series/instance mapping)",
+    "problem_type": "Multi-file imaging datasets where labels/annotations live in tables and images are stored as nested directories or many individual files",
+    "applicability": "Works well when each sample is composed of multiple related assets (e.g., multiple image series, pages, frames) and you need deterministic joins between tabular metadata, labels, and raw files for training/validation/inference",
+    "risk_warning": "Indexing can be slow if you repeatedly scan the filesystem; cache indices (e.g., parquet/json) and be careful with type casting (string vs int IDs) to avoid silent join failures",
+    "expected_improvement": "5-20% iteration speedup and fewer label/image mismatches; indirect metric gain via cleaner training data",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Most valuable when many-to-one relationships exist between labels and raw assets and you need reliable retrieval of the correct underlying data unit."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Primarily an engineering/quality improvement; metric gains depend on how many mismatches existed before.",
+      "expected_improvement": "0-3% via reduced data leakage/mislabeled samples; larger gains via faster experimentation"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_cleaning",
+      "eda",
+      "validation",
+      "inference"
+    ],
+    "quick_tags": [
+      "scalable",
+      "robust",
+      "reduces_bugs"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "os",
+      "glob",
+      "pathlib",
+      "pandas",
+      "tqdm"
+    ],
+    "code_snippet": "from pathlib import Path\nimport pandas as pd\nfrom functools import lru_cache\n\ndef build_hier_index(root_dir: str, meta_df: pd.DataFrame = None):\n    root = Path(root_dir)\n    meta_lookup = {}\n    if meta_df is not None:\n        # expects meta_df columns that can form (entity_id, sub_id) -> description\n        for row in meta_df.itertuples(index=False):\n            meta_lookup[(str(row.entity_id), str(row.sub_id))] = getattr(row, 'description', None)\n\n    index = {}\n    for entity_path in root.iterdir():\n        if not entity_path.is_dir() or entity_path.name.startswith('.'):\n            continue\n        entity_id = entity_path.name\n        index[entity_id] = {'path': str(entity_path), 'children': {}}\n        for sub_path in entity_path.iterdir():\n            if not sub_path.is_dir() or sub_path.name.startswith('.'):\n                continue\n            sub_id = sub_path.name\n            files = sorted(sub_path.glob('*'), key=lambda p: int(p.stem) if p.stem.isdigit() else p.stem)\n            items = [{'item_id': f.stem, 'path': str(f)} for f in files if f.is_file()]\n            index[entity_id]['children'][sub_id] = {\n                'path': str(sub_path),\n                'description': meta_lookup.get((entity_id, sub_id)),\n                'items': items,\n                'item_lookup': {it['item_id']: k for k, it in enumerate(items)}\n            }\n    return index\n\n@lru_cache(maxsize=128)\ndef load_item(path: str, loader_fn):\n    return loader_fn(path)\n",
+    "usage_example": "hier_index = build_hier_index(root_dir, meta_df=meta_df)",
+    "integration_notes": "Fits at data_loading/data_cleaning boundary: build the hierarchical index immediately after reading label/metadata tables and before EDA or dataset class construction. Use the index to validate label-file integrity (validation stage), to implement efficient __getitem__ (training/inference), and to power slice-level visualization and coordinate overlays (EDA).",
+    "strategy_description": "Build a hierarchical in-memory index that mirrors the raw file organization (e.g., study → series → instance/slice) and reconciles it with label/metadata tables via shared identifiers. This creates a single source of truth for mapping labels to exact files/slices, enabling fast random access for visualization, training sampling, validation checks, and inference-time retrieval. It works by precomputing lookups once (O(N) scan) and then serving repeated queries in O(1) or O(log N), avoiding repeated directory walks and joins.",
+    "pseudocode": "1. Load label_table and metadata_table (tabular sources)\n2. Discover raw files on disk:\n   a. Enumerate all top-level entities (e.g., studies)\n   b. For each entity, enumerate sub-entities (e.g., series)\n   c. For each sub-entity, enumerate items (e.g., slices/files)\n3. Build hierarchical_index:\n   hierarchical_index[entity_id] = {\n       'path': entity_path,\n       'children': {\n           sub_id: {\n               'path': sub_path,\n               'description': lookup_description(metadata_table, entity_id, sub_id),\n               'items': [\n                   { 'item_id': item_id, 'path': file_path, 'sort_key': sort_key(file_path) }, ...\n               ],\n               'item_lookup': { item_id: position_in_items }\n           }, ...\n       }\n   }\n4. Normalize/sort items within each sub-entity by an ordering key (e.g., numeric instance number or acquisition order)\n5. Reconcile labels with files:\n   a. For each row in label_table:\n      - Resolve entity_id → sub_id → item_id in hierarchical_index\n      - If missing, record an audit issue (unmatched label, missing file, duplicate id)\n6. Provide utility accessors:\n   - get_item(entity_id, sub_id, item_id) → file path or decoded object\n   - get_series(entity_id, sub_id) → ordered list of items\n   - iter_labeled_items() → yields (file_path, label_info)\n7. Cache heavy objects optionally (e.g., decoded images) using an LRU cache to balance speed vs memory\n8. Persist index optionally (JSON/pickle) for reuse across runs; include a version hash of directory state",
+    "key_parameters": {
+      "entity_id_type": "Identifier type/format (string vs int); ensure consistent casting across filesystem names and tables. Recommended: normalize to string keys internally.",
+      "file_extensions": "Which raw file types to index (e.g., ['.dcm', '.png']). Recommended: explicit allowlist to avoid hidden/system files.",
+      "ignore_patterns": "Filename/folder patterns to skip (hidden files, temp artifacts). Recommended: ['.*', '__MACOSX', 'Thumbs.db'] or regex equivalents.",
+      "item_sort_key": "How to order items within a series (numeric filename, parsed instance number, timestamp). Recommended: prefer metadata-derived order when available; fallback to numeric filename parsing.",
+      "description_join_keys": "Keys used to attach metadata descriptions to sub-entities (e.g., (entity_id, sub_id)). Recommended: composite key dict for O(1) lookup.",
+      "audit_strictness": "Behavior on mismatches: {'warn', 'error', 'collect'}. Recommended: 'collect' during EDA, 'error' in training pipeline.",
+      "cache_decoded_items": "Whether to cache decoded files/arrays. Values: {true,false}. Recommended: true for interactive EDA; false or small LRU for training at scale.",
+      "lru_cache_size": "Max number of decoded items to retain. Recommended range: 32–512 depending on item size and RAM.",
+      "persist_index": "Whether to serialize the built index to disk for reuse. Values: {true,false}. Recommended: true for large datasets.",
+      "max_items_per_entity": "Optional cap for debugging/EDA to limit load time. Recommended: small integer during prototyping."
+    },
+    "when_to_use": "Use when raw data is stored in nested folders with multiple identifiers (e.g., subject/study/series/slice) and labels live in separate tables that reference those identifiers. Especially effective when you need repeated random access to specific slices or need to join per-item labels/coordinates to exact files. Helpful in large-scale imaging/sequence tasks where directory traversal and repeated table joins become bottlenecks.",
+    "when_not_to_use": "Avoid when data is already in a single flat manifest with direct file paths and aligned labels, or when the dataset is tiny and one-off scans are sufficient. Also avoid building a full in-memory index if memory is severely constrained and you only need sequential streaming once; prefer an on-disk manifest or database-backed index instead.",
+    "example_impact": "Not reported in the source notebook (the notebook demonstrates indexing for visualization and lookup, but does not quantify runtime/metric improvements)."
+  },
+  "source": {
+    "notebook_id": "57463447",
+    "notebook_title": "Anatomy & Image Visualization Overview-RSNA RAIDS",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/abhinavsuri_anatomy-image-visualization-overview-rsna-raids/anatomy-image-visualization-overview-rsna-raids.ipynb",
+    "competition": "RSNA 2024 Lumbar Spine Degenerative Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "High_Cardinality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:05:04.743025",
+  "version": "3.0"
+}

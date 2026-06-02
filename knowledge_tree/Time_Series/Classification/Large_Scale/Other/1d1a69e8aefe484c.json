@@ -1,0 +1,104 @@
+{
+  "id": "1d1a69e8aefe484c",
+  "meta_tags": [
+    "stratified_subsampling",
+    "early_stopping",
+    "dynamic_metric"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Time_Series/Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Stratified subsample + early-stopping wrapper for boosted trees",
+    "problem_type": "Large-scale classification where full training is too slow/expensive and labels may be highly imbalanced",
+    "applicability": "Useful when you have millions of rows (often from per-timestep labeling) and want fast iteration; works best with tree boosting libraries that support early stopping and class-imbalance controls; especially effective when positives are rare and you need PR-based monitoring",
+    "risk_warning": "Subsampling can miss rare regimes unless stratification (and sometimes group-aware sampling) is used; early stopping can be unstable if validation has too few positives—use caps/minimum validation size and switch to logloss when validation becomes single-class",
+    "expected_improvement": "2-10x faster iteration with minimal performance loss; often 0-3% F1/AUPRC gain from better early stopping/imbalance handling",
+    "conditions": {
+      "max_samples": 20000000,
+      "min_samples": 50000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.4,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm",
+        "catboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": 0.001,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Train on a stratified subset for speed, hold out a stratified validation split for early stopping, and adapt eval metric/patience based on observed positive rate."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1",
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "If subsample is too small, precision/recall can become noisy; choose subset size based on rare-class coverage",
+      "expected_improvement": "Improves minority-class recall stability and reduces overfitting via early stopping"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop",
+      "validation"
+    ],
+    "quick_tags": [
+      "scalable",
+      "fast_iteration",
+      "imbalance_aware"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.base import BaseEstimator, ClassifierMixin, clone\nfrom sklearn.model_selection import StratifiedShuffleSplit\n\nclass StratifiedSubsampleWithES(BaseEstimator, ClassifierMixin):\n    def __init__(self, estimator, n_samples=None, valid_size=0.1, val_cap_ratio=0.25,\n                 es_metric=\"auto\", es_rounds=\"auto\", random_state=0):\n        self.estimator = estimator; self.n_samples = n_samples\n        self.valid_size = valid_size; self.val_cap_ratio = val_cap_ratio\n        self.es_metric = es_metric; self.es_rounds = es_rounds; self.random_state = random_state\n\n    def fit(self, X, y):\n        X = np.asarray(X); y = np.asarray(y)\n        n = len(y)\n        rng = np.random.default_rng(self.random_state)\n\n        def strat_split(idx, test_size):\n            sss = StratifiedShuffleSplit(1, test_size=test_size, random_state=self.random_state)\n            tr, va = next(sss.split(np.zeros(len(idx)), y[idx]))\n            return idx[tr], idx[va]\n\n        idx_all = np.arange(n)\n        if self.n_samples is None or self.n_samples >= n:\n            tr_idx, va_idx = strat_split(idx_all, self.valid_size) if self.valid_size > 0 else (idx_all, None)\n        else:\n            tr_idx, rest_idx = strat_split(idx_all, 1 - self.n_samples / n)\n            min_val = int(np.ceil(self.n_samples * self.valid_size))\n            want_val = min(len(rest_idx), max(min_val, int(self.val_cap_ratio * self.n_samples)))\n            va_idx = rest_idx[:want_val] if want_val >= min_val else None\n\n        est = clone(self.estimator)\n        if va_idx is not None and len(va_idx) > 0:\n            est.fit(X[tr_idx], y[tr_idx], eval_set=[(X[va_idx], y[va_idx])], verbose=False)\n        else:\n            est.fit(X[tr_idx], y[tr_idx])\n        self.est_ = est\n        return self\n\n    def predict_proba(self, X):\n        return self.est_.predict_proba(X)\n",
+    "usage_example": "model = StratifiedSubsampleWithES(estimator=gbm, n_samples=500000, valid_size=0.1, es_metric='auto').fit(X_train, y_train)",
+    "integration_notes": "Place this wrapper at the model-training stage after feature engineering and train/validation design. It replaces (or augments) the standard fit call by adding stratified subsampling plus an internal validation split used solely for early stopping and metric-driven model selection; downstream prediction/inference is unchanged.",
+    "strategy_description": "Train large-scale classifiers efficiently by fitting on a stratified subsample of the full training set while reserving a small internal stratified validation split to drive early stopping. This reduces memory/time cost without losing rare-class signal (stratification preserves class ratios) and improves generalization by stopping at the best validation iteration. For extreme class imbalance, choose an early-stopping metric (e.g., PR-AUC) and patience dynamically based on the observed positive rate so the stopping criterion remains informative and stable.",
+    "pseudocode": "1. Inputs: estimator (supports early stopping), X_train, y_train, n_samples (optional), valid_size, val_cap_ratio, es_metric='auto', es_rounds='auto', random_state\n2. If n_samples is None or n_samples >= len(y_train):\n   a. If valid_size > 0 and y has >=2 classes:\n      - Stratified split indices into train_idx, val_idx with test_size=valid_size\n   b. Else: train_idx = all indices shuffled; val_idx = None\n3. Else (need subsampling):\n   a. Draw train_idx using StratifiedShuffleSplit with train_size=n_samples\n   b. Let rest_idx = remaining indices\n   c. Compute min_val_needed = ceil(n_samples * valid_size)\n   d. Compute val_cap = max(min_val_needed, round(val_cap_ratio * n_samples))\n   e. want_val = min(len(rest_idx), val_cap)\n   f. If valid_size<=0 OR rest has <2 classes OR len(rest_idx) < min_val_needed:\n      - Fall back to Step 2 (full-data split)\n   g. Else: stratified sample want_val points from rest_idx as val_idx\n4. Build X_tr, y_tr from train_idx; X_va, y_va from val_idx (if exists)\n5. Compute pos_rate = mean(y_va==1) if validation exists else None\n6. Choose early-stopping metric:\n   a. If es_metric != 'auto': metric = es_metric\n   b. Else if pos_rate is None or pos_rate in {0,1}: metric = 'logloss'\n   c. Else: metric = 'aucpr' (PR-AUC)\n7. Choose early-stopping patience:\n   a. If es_rounds is int: patience = es_rounds\n   b. Else: base = max(30, round(0.2 * n_estimators))\n      - If pos_rate is very small (e.g., <0.5%): patience = round(1.75 * base)\n      - Else if pos_rate is small (e.g., <2%): patience = round(1.4 * base)\n      - Else: patience = base\n8. Apply imbalance handling on training split:\n   a. For gradient-boosted trees: set class weights or scale_pos_weight = n_neg/n_pos based on y_tr\n9. Fit estimator:\n   a. If X_va exists: fit with eval_set=(X_va,y_va) and early stopping on chosen metric and patience\n   b. Else: fit normally without early stopping\n10. Return fitted wrapper; predict/predict_proba delegate to underlying estimator",
+    "key_parameters": {
+      "n_samples": "Number of training rows to fit on (stratified). Use when full data is too large for memory/time. Typical: 1e5–5e6 depending on feature dimensionality and model.",
+      "valid_size": "Fraction of data (or of subsample scale) reserved for early stopping. Typical: 0.05–0.2; smaller for very large data to reduce overhead.",
+      "val_cap_ratio": "Caps validation size relative to n_samples when subsampling from the remainder, preventing an oversized validation set. Typical: 0.1–0.5.",
+      "es_metric": "Early-stopping metric. 'auto' chooses PR-AUC for imbalanced binary classification, logloss when validation has a single class. Alternatives: 'auc', 'logloss', custom metrics.",
+      "es_rounds": "Early-stopping patience. 'auto' scales with total boosting rounds and increases when positives are extremely rare. Typical fixed values: 30–300.",
+      "random_state": "Seed for reproducible stratified sampling/splitting. Any int.",
+      "imbalance_weighting": "How to reweight classes (e.g., scale_pos_weight, class_weight='balanced'). Recommended when positive rate < 10%."
+    },
+    "when_to_use": "Use for large-scale supervised classification where full training is slow or memory-limited, especially with gradient-boosted trees or similar iterative learners that support early stopping. Particularly effective for heavily imbalanced binary/multi-label tasks where PR-AUC (or similar) is more informative than ROC-AUC/logloss, and where a validation split can be created without violating grouping/leakage constraints.",
+    "when_not_to_use": "Avoid when you cannot create an i.i.d. validation split (e.g., strong temporal/group leakage) unless you adapt the splitter to respect groups/time. Also avoid for tiny datasets where subsampling harms performance, or for models that do not support early stopping / evaluation sets (unless you only want subsampling). For tasks where PR-AUC is not appropriate (well-balanced classes or regression), use a different metric/selection scheme.",
+    "example_impact": "Not quantified in the source notebook (no before/after metric deltas were reported)."
+  },
+  "source": {
+    "notebook_id": "98948959",
+    "notebook_title": "MABe extra trees GPU",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/mattiaangeli_mabe-extra-trees-gpu/mabe-extra-trees-gpu.ipynb",
+    "competition": "MABe Challenge - Social Action Recognition in Mice",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Imbalanced_Data",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:04:10.652592",
+  "version": "3.0"
+}

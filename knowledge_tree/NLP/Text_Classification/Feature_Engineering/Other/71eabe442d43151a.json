@@ -1,0 +1,99 @@
+{
+  "id": "71eabe442d43151a",
+  "meta_tags": [
+    "train_serve_skew",
+    "artifact_freeze",
+    "runtime_guard"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Other",
+    "path": "NLP/Text_Classification/Feature_Engineering/Other"
+  },
+  "preview_card": {
+    "method_name": "Feature pipeline stabilization + execution-path guards",
+    "problem_type": "Pipelines that break or shift behavior between local validation and production/scoring due to different data availability or feature vocabularies",
+    "applicability": "Useful when feature extraction depends on corpus-derived artifacts (e.g., vocabularies, tokenizers) and the scoring environment may provide placeholder data, partial data, or different distributions. Particularly relevant for text vectorizers/tokenizers and any learned preprocessing",
+    "risk_warning": "Guards can hide real issues if misused; always ensure the same feature definitions are used for training and inference; avoid using true test data for artifact fitting unless rules/setting permit—prefer external unlabeled corpora or training-only fitting",
+    "expected_improvement": "0-3% metric improvement directly, but can prevent catastrophic failures or invalid submissions",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.0,
+      "compatible_models": [
+        "any"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Freeze preprocessing artifacts (tokenizer/vocabulary) and ensure inference uses the identical mapping; add runtime checks to choose safe execution paths when full data/artifacts are unavailable."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Little direct metric gain; focuses on reproducibility and preventing pipeline failures",
+      "expected_improvement": "Primarily improves reliability; may indirectly improve generalization by avoiding accidental refits"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "reproducible",
+      "failsafe",
+      "deployment_ready"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scikit-learn",
+      "joblib (or pickle) for artifact persistence"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.feature_extraction.text import TfidfVectorizer\nimport joblib\n\ndef fit_and_save_artifacts(text_train, artifact_path, vec_params=None):\n    vec = TfidfVectorizer(**(vec_params or {}))\n    X = vec.fit_transform(text_train)\n    joblib.dump(vec, artifact_path)\n    return X\n\ndef load_transform_with_guards(text_infer, artifact_path, min_n=20, zero_frac_thr=0.5):\n    vec = joblib.load(artifact_path)\n    X = vec.transform(text_infer)\n    nnz_per_row = np.asarray(X.getnnz(axis=1)).ravel()\n    zero_frac = float((nnz_per_row == 0).mean()) if X.shape[0] else 1.0\n    if len(text_infer) < min_n or zero_frac >= zero_frac_thr:\n        return None  # trigger fallback upstream\n    return X\n\n# Fallback example: if X is None, emit constant probability prior.\n",
+    "usage_example": "X_test = load_transform_with_guards(X_text_test, 'artifacts/vectorizer.joblib') or fallback_predictions",
+    "integration_notes": "Data_preprocessing: fit feature artifacts once and persist them. Inference: strictly load artifacts and transform; add guards to detect missing/degenerate features and trigger a safe fallback path. Post_processing: ensure output conforms to expected schema even in fallback mode.",
+    "strategy_description": "This strategy prevents train/serve skew in text classification by making feature extraction deterministic and consistent across training, validation, and inference environments. It does so by freezing feature artifacts (e.g., tokenizer vocabulary and vectorizer feature space) and by adding runtime guards that detect \"mock\"/degenerate test inputs or missing artifacts, then fall back to a safe behavior (e.g., skip training, emit placeholder predictions, or load prebuilt artifacts). This works because many NLP pipelines silently depend on corpus-derived statistics; if those statistics are computed on different data at training vs. serving, model inputs can collapse (all-zero vectors) or shift, causing errors or severe performance drops.",
+    "pseudocode": "1. Define a feature pipeline with explicit artifacts (tokenizer_model, vectorizer_vocab, idf_stats, etc.).\n2. During training:\n   a. Fit tokenizer/vectorizer ONLY on a designated corpus (preferably training text; optionally include an allowed unlabeled corpus if it will also be available at serving).\n   b. Transform train/validation text using the frozen artifacts.\n   c. Save artifacts to disk (tokenizer config + vectorizer vocabulary/params).\n3. During inference/serving:\n   a. Load saved artifacts; do NOT refit.\n   b. Run text -> tokens -> vectorizer.transform.\n   c. Runtime guard checks:\n      - If artifact files missing OR transformed feature matrix is degenerate (e.g., near-all zeros) OR input batch is suspiciously small:\n          i. Trigger fallback (e.g., return default probabilities, or skip model fitting, or use a minimal baseline).\n      - Else proceed with normal prediction.\n4. Post-processing:\n   a. Ensure prediction output format is valid even in fallback mode (correct length, valid probability range).\n5. (Optional) In CV:\n   a. Ensure artifacts are either fixed globally (trained once) or fit only within each fold but applied consistently within that fold; never leak validation/test-specific fitting into training unintentionally.",
+    "key_parameters": {
+      "artifact_scope": "What data is allowed to fit feature artifacts on. Recommended: 'train_only' for strict setups; 'train_plus_allowed_unlabeled' only if the same unlabeled distribution will exist at serving.",
+      "freeze_vocabulary": "Whether to fix the vectorizer feature space (vocabulary). Recommended: true for linear/GBDT models on sparse text features to avoid feature drift.",
+      "degeneracy_threshold": "Threshold to detect collapsed features, e.g., fraction of rows with nnz==0. Recommended: 0.2–0.8 depending on domain; start with 0.5.",
+      "min_inference_batch_size": "Guard against mock/synthetic tiny batches. Recommended: 10–100 depending on typical serving batch size.",
+      "fallback_strategy": "What to do if guards trigger: 'emit_priors', 'emit_zeros', 'load_baseline_model', or 'skip_training_and_write_stub'. Choose based on platform constraints.",
+      "vectorizer_params": "Parameters affecting stability and drift (e.g., ngram_range, analyzer, lowercase, normalization). Keep identical between train and serve; store them with artifacts."
+    },
+    "when_to_use": "Use when your NLP pipeline learns corpus-dependent artifacts (tokenizer vocab, BPE merges, TF-IDF vocabulary/IDF) and you deploy to environments where the available inference text may differ from training text (size, domain, preprocessing) or may be mocked/placeholder. Especially important for sparse vector models (linear models, Naive Bayes, gradient boosting on TF-IDF) where an all-zero or shifted feature space can cause crashes or unpredictable outputs.",
+    "when_not_to_use": "Avoid relying on this as a substitute for proper validation if your real serving distribution is unknown or highly non-stationary; instead, design a robust modeling approach. Also less critical for end-to-end neural models that use a fixed pretrained tokenizer and do not refit vectorizers at runtime (though runtime guards can still be useful for empty/invalid inputs).",
+    "example_impact": "Observed AUC approximately CV=0.9983 and leaderboard=0.96 after adding runtime guards to avoid failures in environments with non-representative test inputs."
+  },
+  "source": {
+    "notebook_id": "47208993",
+    "notebook_title": "LLM DAIGT CV_0.9983~LB_0.960",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/batprem_llm-daigt-cv-0-9983-lb-0-960/llm-daigt-cv-0-9983-lb-0-960.ipynb",
+    "competition": "LLM - Detect AI Generated Text",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:14:40.355320",
+  "version": "3.0"
+}

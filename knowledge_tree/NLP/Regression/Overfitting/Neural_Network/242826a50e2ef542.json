@@ -1,0 +1,107 @@
+{
+  "id": "242826a50e2ef542",
+  "meta_tags": [
+    "multisample_dropout",
+    "layernorm_head",
+    "transformer_finetuning"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Regression",
+    "challenge": "Overfitting",
+    "solution_family": "Neural_Network",
+    "path": "NLP/Regression/Overfitting/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "LayerNorm + dropout-averaged regression/classification head",
+    "problem_type": "Transformer fine-tuning overfits due to small datasets and high-capacity encoders",
+    "applicability": "Works well when using pretrained transformers and the dataset is not large enough to reliably fit a complex head. Multi-sample dropout (averaging several dropout passes) is a cheap approximation to ensembling inside a single checkpoint.",
+    "risk_warning": "Too much dropout can underfit; multi-sample dropout increases compute slightly. For some transformer variants, using token_type_ids may be unsupported/unused—verify to avoid silent no-ops or confusion.",
+    "expected_improvement": "0.5-3% relative improvement on error metrics; often improves CV stability",
+    "conditions": {
+      "max_samples": 500000,
+      "min_samples": 200,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "transformers",
+        "pytorch_nn"
+      ],
+      "incompatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Attach a simple head (LayerNorm -> Dropout -> Linear) on top of pooled CLS/sequence representation; optionally average multiple dropout passes for regularization."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "mae",
+        "logloss",
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "Slight compute increase; excessive dropout can hurt peak performance.",
+      "expected_improvement": "Improves generalization and reduces fold-to-fold variance"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "regularization",
+      "stable_cv",
+      "low_overhead"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "transformers"
+    ],
+    "code_snippet": "import torch\nimport torch.nn as nn\n\nclass TransformerWithMSD(nn.Module):\n    def __init__(self, backbone, hidden_size, k=5, p=0.5):\n        super().__init__()\n        self.backbone = backbone\n        self.norm = nn.LayerNorm(hidden_size)\n        self.dropouts = nn.ModuleList([nn.Dropout(p) for _ in range(k)])\n        self.head = nn.Linear(hidden_size, 1)\n\n    def forward(self, input_ids, attention_mask=None, labels=None):\n        out = self.backbone(input_ids=input_ids, attention_mask=attention_mask)\n        pooled = out.pooler_output if hasattr(out, \"pooler_output\") else out.last_hidden_state[:, 0]\n        x = self.norm(pooled)\n        preds = sum(self.head(d(x)) for d in self.dropouts) / len(self.dropouts)\n        preds = preds.view(-1)\n        if labels is None:\n            return preds\n        loss = torch.mean((preds - labels.view(-1)) ** 2)  # MSE\n        return loss, preds\n",
+    "usage_example": "model = TransformerWithMSD(backbone=pretrained_model, hidden_size=hidden_dim, k=5, p=0.5)",
+    "integration_notes": "Model definition stage: replace/augment the default transformer head with LayerNorm + (optional) multi-sample dropout + linear regressor/classifier. Training loop stage: unchanged aside from using the model’s returned loss/predictions; compute standard regression/classification loss and proceed with optimizer/scheduler as usual.",
+    "strategy_description": "Attach a small task-specific prediction head on top of a pretrained transformer, and regularize it with LayerNorm plus (optionally) multi-sample dropout. LayerNorm stabilizes the pooled representation fed into the head, while averaging predictions across several dropout masks reduces variance and mitigates overfitting during fine-tuning—especially when labeled data is limited. This keeps most of the modeling power in the backbone while making the head robust and less sensitive to any single dropout realization.",
+    "pseudocode": "1. Load a pretrained transformer backbone (e.g., encoder model) with pooled output enabled.\n2. Define a lightweight regression head:\n   a. Take pooled_output from backbone\n   b. Apply LayerNorm to pooled_output\n   c. For k dropout samples:\n      i. Apply Dropout(p) to normalized pooled_output\n      ii. Pass through Linear(hidden_size -> 1) to get prediction_i\n   d. Average predictions: prediction = mean(prediction_i for i in 1..k)\n3. Training loop:\n   a. For each batch:\n      i. Forward pass through backbone + normalized head\n      ii. Compute regression loss (e.g., MSE or RMSE) against y_batch\n      iii. Backprop + optimizer step + scheduler step\n4. Inference:\n   a. Disable gradient\n   b. Use model in eval mode (dropout disabled); if you want ensembling-like behavior at inference, keep dropout enabled intentionally (MC dropout), but this is optional and separate.\n5. Tune k and dropout p to trade off regularization vs. underfitting.",
+    "key_parameters": {
+      "multisample_dropout": "Whether to use multiple dropout passes and average predictions. Values: true/false. Use true when overfitting is observed or data is small.",
+      "n_dropout_samples (k)": "Number of dropout masks to average. Typical: 3–8 (common default 5). Larger k increases compute linearly.",
+      "dropout_p": "Dropout probability in the head. Typical: 0.1–0.6; common starting points: 0.2–0.5. Higher values add regularization but can underfit.",
+      "use_layer_norm": "Apply LayerNorm before the head. Typically true; helps stabilize representation scale and training.",
+      "pooling_choice": "Which backbone representation to feed the head (pooled/CLS vs. mean pooling). Pooled/CLS is common; mean pooling can help when pooled output is weak.",
+      "loss_function": "Regression loss used for optimization (MSE, RMSE, Huber). RMSE-as-loss can align with metric; Huber can help with outliers.",
+      "head_hidden_layers": "Keep head lightweight (0–1 hidden layers). More layers increase capacity and can overfit."
+    },
+    "when_to_use": "Transformer fine-tuning for regression (or classification) where training loss drops faster than validation performance (clear overfitting), especially with small-to-medium labeled datasets, noisy labels, or short training schedules. Also useful when you want a simple regularization gain without changing the backbone or adding heavy ensembling.",
+    "when_not_to_use": "Very large labeled datasets where the model is not overfitting (multi-sample dropout may add unnecessary compute and slightly slow convergence). Also avoid very high dropout or large k when the task is already underfitting or training is compute-constrained (latency/throughput sensitive).",
+    "example_impact": "Not reported in the provided notebook (inference-only; no before/after metrics shown)."
+  },
+  "source": {
+    "notebook_id": "17052686",
+    "notebook_title": "CommonLit Readability Prize - RoBERTa Torch|Infer",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/rhtsingh_commonlit-readability-prize-roberta-torch-infer/commonlit-readability-prize-roberta-torch-infer.ipynb",
+    "competition": "CommonLit Readability Prize",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Small_Dataset",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:05:06.504645",
+  "version": "3.0"
+}

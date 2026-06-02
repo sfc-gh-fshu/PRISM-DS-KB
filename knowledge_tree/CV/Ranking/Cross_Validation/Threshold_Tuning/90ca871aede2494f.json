@@ -1,0 +1,107 @@
+{
+  "id": "90ca871aede2494f",
+  "meta_tags": [
+    "threshold_search",
+    "oof_predictions",
+    "metric_alignment"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Ranking",
+    "challenge": "Cross_Validation",
+    "solution_family": "Threshold_Tuning",
+    "path": "CV/Ranking/Cross_Validation/Threshold_Tuning"
+  },
+  "preview_card": {
+    "method_name": "CV-driven threshold tuning for post-processing rules",
+    "problem_type": "Model outputs require a thresholded decision (e.g., 'unknown/other' class vs known classes) and the optimal threshold is metric-dependent",
+    "applicability": "Use when you have a gating rule (accept match vs reject to 'other') or when you blend candidates based on similarity/confidence; especially important when label distribution differs between validation and test (public/private split, dataset shift)",
+    "risk_warning": "Can overfit to validation if folds are not representative; thresholds may drift under domain shift; requires careful fold construction and metric computation matching the leaderboard",
+    "expected_improvement": "0.5-3% metric improvement from correct calibration/threshold selection",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "any"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Tune thresholds/post-processing decisions using out-of-fold predictions and the true target metric."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map@k",
+        "f1"
+      ],
+      "secondary_metrics": [
+        "precision",
+        "recall"
+      ],
+      "trade_off_metrics": [
+        "precision",
+        "recall"
+      ],
+      "trade_off_description": "Raising the threshold usually increases precision but lowers recall (or vice versa), so choose based on the target metric.",
+      "expected_improvement": "Commonly +0.5-3% absolute on leaderboard-aligned metrics"
+    },
+    "code_stages": [
+      "validation",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "calibration",
+      "cv",
+      "metric_aligned"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\n\ndef map_at_k(y_true, y_pred_list, k=5):\n    out = []\n    for yt, preds in zip(y_true, y_pred_list):\n        preds = preds[:k]\n        out.append(1.0 / (preds.index(yt) + 1) if yt in preds else 0.0)\n    return float(np.mean(out))\n\ndef apply_threshold(candidates, scores, t, k=5, unknown_label=\"UNKNOWN\"):\n    order = np.argsort(scores)[::-1]\n    labels = [candidates[i] for i in order]\n    top_label, top_score = labels[0], scores[order[0]]\n    if top_score >= t:\n        ranked = [top_label, unknown_label]\n    else:\n        ranked = [unknown_label, top_label]\n    for lab in labels[1:]:\n        if lab not in ranked:\n            ranked.append(lab)\n        if len(ranked) >= k:\n            break\n    return ranked[:k]\n\ndef tune_threshold(oof_candidates, oof_scores, y_true, thresholds, k=5, weights=None, subgroup=None):\n    best_t, best = None, -1\n    for t in thresholds:\n        pred_lists = [apply_threshold(c, s, t, k=k) for c, s in zip(oof_candidates, oof_scores)]\n        if weights is None:\n            score = map_at_k(y_true, pred_lists, k=k)\n        else:\n            score = 0.0\n            for g, w in weights.items():\n                idx = (subgroup == g)\n                score += w * map_at_k(np.array(y_true)[idx], np.array(pred_lists, dtype=object)[idx].tolist(), k=k)\n        if score > best:\n            best, best_t = score, t\n    return best_t, best\n",
+    "usage_example": "best_t, best_cv = tune_threshold(oof_candidates, oof_scores, y_oof, thresholds=np.linspace(0, 1, 21), k=5)",
+    "integration_notes": "Fits in the validation and post-processing stages: after generating out-of-fold predictions (probabilities or similarity-based candidate scores) but before final inference. The chosen threshold is then frozen and applied during test-time ranking/list construction. If you retrain on all data after tuning, ensure the post-processing logic and score definition are identical between CV and final inference.",
+    "strategy_description": "This strategy selects and calibrates a decision threshold for post-processing (e.g., whether to assign an existing class vs. an \"unknown\"/\"new\" class) by optimizing the same ranking metric used for evaluation via cross-validation. It works because the optimal threshold depends on embedding quality, class frequency, and the downstream top-k ranking rule; tuning it on out-of-fold predictions prevents overfitting to a single split. If the evaluation metric is sensitive to the mix of \"known\" vs. \"unknown\" items, the threshold can be tuned using a weighted mixture that reflects the expected deployment/test distribution.",
+    "pseudocode": "1. Define the ranking metric function metric_at_k(y_true, pred_list, k) (e.g., MAP@k / recall@k / precision@k).\n2. Split data into K folds (StratifiedKFold when possible; otherwise GroupKFold/time-based split as appropriate).\n3. For each fold f in 1..K:\n   a. Train model on train_f.\n   b. Produce scores for val_f for candidate labels (e.g., class probabilities, similarity to gallery, nearest-neighbor similarities).\n   c. Store out-of-fold (OOF) per-item candidate list with scores and the true label.\n4. Aggregate OOF predictions across all folds into a single table: (item_id, candidate_label, score).\n5. Choose a threshold search space T (grid, random, or continuous optimization).\n6. For each threshold t in T:\n   a. Convert scored candidates into final top-k prediction lists using the threshold rule:\n      - If top_score >= t: place top_label early, and place \"unknown\" later (or vice-versa depending on rule).\n      - If top_score < t: promote \"unknown\" earlier.\n      - Fill remaining slots up to k with next-best unique labels.\n   b. Compute CV_metric(t) = mean over items of metric_at_k(y_true_i, preds_i, k).\n7. Optional distribution-aware tuning (class-mixture sensitivity):\n   a. Partition items into subgroups (e.g., known vs unknown, or frequent vs rare classes).\n   b. Compute subgroup metrics CV_metric_g(t).\n   c. Combine: CV_metric_mixed(t) = sum_g weight_g * CV_metric_g(t), where weight_g reflects expected test-time mixture.\n8. Select best threshold t* = argmax_t CV_metric(t) (or CV_metric_mixed).\n9. Retrain on full training data (or use all embeddings/gallery), then apply the same threshold t* in inference post-processing.",
+    "key_parameters": {
+      "n_folds": "Number of CV folds used to generate OOF predictions; typical 5-10. More folds reduce variance but increase compute.",
+      "split_strategy": "How folds are formed (stratified / grouped / time-based). Should match leakage risks and label structure.",
+      "threshold_grid": "Candidate threshold values to evaluate. Use coarse-to-fine search; start with 10-50 points, then refine around the best region.",
+      "k": "Top-k size used by the competition/metric (e.g., 5). Must match evaluation exactly.",
+      "score_definition": "What score is thresholded (max class prob, similarity, margin, etc.). Ensure scores are comparable across items (normalize if needed).",
+      "unknown_token_policy": "How the threshold affects ranking order (e.g., insert \"unknown\" at rank-1 vs rank-2 when confidence is low). This can materially change MAP@k.",
+      "mixture_weights": "Weights for subgroup mixture tuning (e.g., expected fraction of unknowns). Should reflect deployment/test distribution; test several plausible values if uncertain.",
+      "candidate_pool_size": "How many candidates per item are considered before building the final top-k list (e.g., nearest neighbors / top probabilities). Larger pool increases chance to include true label but costs memory/compute."
+    },
+    "when_to_use": "Use when predictions require a thresholded post-processing step (unknown class, abstention, novelty detection, or ranking list construction) and the evaluation metric is top-k/ranking-based. Especially helpful when model scores are not well-calibrated, when the test distribution differs in the prevalence of special classes (e.g., \"unknown\"), or when small threshold shifts strongly affect the ordering of the top-k list.",
+    "when_not_to_use": "Avoid when there is no discrete threshold decision in the pipeline (pure argmax classification with fixed labels) or when you cannot produce reliable OOF predictions (very small datasets or heavy leakage). Also less useful if the evaluation metric is threshold-free and insensitive to ranking order (e.g., logloss without post-processing).",
+    "example_impact": "The notebook reports a cross-validated sweep over thresholds and selects a best threshold (and an adjusted best threshold using a weighted mixture); it does not provide a before/after metric improvement number."
+  },
+  "source": {
+    "notebook_id": "24355225",
+    "notebook_title": "HappyWhale ArcFace Baseline (TPU)",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/ks2019_happywhale-arcface-baseline-tpu/happywhale-arcface-baseline-tpu.ipynb",
+    "competition": "Happywhale - Whale and Dolphin Identification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation",
+    "Imbalanced_Data"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:16:27.364599",
+  "version": "3.0"
+}

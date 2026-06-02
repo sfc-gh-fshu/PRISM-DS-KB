@@ -1,0 +1,108 @@
+{
+  "id": "ea35f368b60e8946",
+  "meta_tags": [
+    "threshold_sweep",
+    "early_stopping",
+    "model_selection"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Cross_Validation",
+    "solution_family": "Stratified_KFold",
+    "path": "Tabular/Classification/Cross_Validation/Stratified_KFold"
+  },
+  "preview_card": {
+    "method_name": "Threshold sweep with CV + early stopping",
+    "problem_type": "Uncertain feature-selection cutoff leading to either over-pruning (underfit) or keeping noise (overfit)",
+    "applicability": "Any time features are ranked/scored and you need to choose a cutoff; particularly for GBDT models where training is fast enough to evaluate multiple subsets and where stratification matters (classification).",
+    "risk_warning": "Multiple evaluations can overfit to the validation protocol if you try too many thresholds and then report the best; keep a final holdout or nested CV if selection is extensive; compute cost scales with number of thresholds.",
+    "expected_improvement": "0-1.0% AUC improvement and/or reduced model size by 20-80% at similar score",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 3000,
+      "max_features": null,
+      "min_features": 20,
+      "requires_gpu": false,
+      "estimated_time_factor": 3.0,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "For a grid of feature-score thresholds, retrain using stratified K-fold CV with early stopping; choose the smallest feature subset within a tolerance of the best CV metric (or best mean-std tradeoff)."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "If the objective is precision at high thresholds, smaller feature sets may reduce calibration/precision in the top tail.",
+      "expected_improvement": "Improves generalization stability and reduces variance across folds"
+    },
+    "code_stages": [
+      "feature_selection",
+      "validation",
+      "hyperparameter_tuning"
+    ],
+    "quick_tags": [
+      "practical",
+      "reduces_overfitting",
+      "compute_moderate"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "lightgbm"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.model_selection import StratifiedKFold\nfrom sklearn.metrics import roc_auc_score\nimport lightgbm as lgb\n\ndef cv_earlystop_auc(X, y, features, cat_features=None, params=None,\n                     n_splits=5, seed=42, max_rounds=5000, patience=50):\n    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)\n    scores = []\n    for tr_idx, va_idx in skf.split(X, y):\n        X_tr, X_va = X.iloc[tr_idx][features], X.iloc[va_idx][features]\n        y_tr, y_va = y.iloc[tr_idx], y.iloc[va_idx]\n        dtr = lgb.Dataset(X_tr, y_tr, categorical_feature=cat_features or [])\n        dva = lgb.Dataset(X_va, y_va, categorical_feature=cat_features or [])\n        booster = lgb.train(params or {}, dtr, num_boost_round=max_rounds,\n                            valid_sets=[dva], callbacks=[lgb.early_stopping(patience, verbose=False)])\n        pred = booster.predict(X_va, num_iteration=booster.best_iteration)\n        scores.append(roc_auc_score(y_va, pred))\n    return float(np.mean(scores)), float(np.std(scores))\n\ndef pick_simplest_threshold(X, y, feature_scores, thresholds, base_features=None, tol=0.001):\n    results = []\n    for t in thresholds:\n        feats = [f for f, s in feature_scores.items() if s >= t]\n        if base_features: feats = sorted(set(feats) | set(base_features))\n        mean_auc, std_auc = cv_earlystop_auc(X, y, feats)\n        results.append((t, len(feats), mean_auc, std_auc))\n    best = max(r[2] for r in results)\n    eligible = [r for r in results if r[2] >= best - tol]\n    return min(eligible, key=lambda r: r[1]), results\n",
+    "usage_example": "chosen, table = pick_simplest_threshold(X, y, feature_scores, thresholds=[0.0, 0.1, 0.2, 0.3], tol=0.001)",
+    "integration_notes": "Place after you have computed feature relevance scores/rankings (feature_selection stage) and before final model training. This step serves as a validation gate to select a cutoff (validation stage) and should keep model hyperparameters fixed; once the subset is chosen, optionally re-run hyperparameter tuning on the reduced feature set (hyperparameter_tuning stage).",
+    "strategy_description": "This strategy validates feature-selection thresholds by re-training a model under stratified cross-validation with early stopping for multiple candidate feature subsets, then choosing the smallest subset whose mean CV performance is indistinguishable from the best. It works because early stopping yields a fair comparison across subsets by preventing overfitting and adapting the number of boosting iterations per subset, while stratified CV reduces variance in the estimate (especially under class imbalance). The outcome is a principled trade-off: simpler feature set with preserved generalization.",
+    "pseudocode": "Inputs: X (dataframe), y (labels), feature_scores (per-feature score), thresholds (list), model_params, cv_config, early_stopping\n\n1. Define function CV_EARLYSTOP_SCORE(X, y, feature_list, cat_feature_list=None):\n   a. Initialize stratified K-fold splitter with n_splits, shuffle, seed\n   b. For each fold:\n      i. Split X,y into X_tr, y_tr, X_va, y_va\n      ii. Train gradient-boosted trees on X_tr[feature_list] with evaluation on X_va[feature_list]\n          - Use early stopping with patience (e.g., 50 rounds)\n          - Track best iteration and validation metric (e.g., AUC)\n      iii. Store fold best metric\n   c. Return mean_metric, std_metric, mean_best_iteration\n\n2. For each threshold t in thresholds:\n   a. Select features_t = {f | feature_scores[f] >= t}\n   b. Derive cat_features_t = features_t ∩ categorical_features (optional)\n   c. Compute (mean_t, std_t, iters_t) = CV_EARLYSTOP_SCORE(X, y, features_t, cat_features_t)\n   d. Log: threshold, |features_t|, mean_t, std_t, iters_t\n\n3. Identify best_mean = max_t(mean_t)\n\n4. Choose simplest subset preserving performance:\n   a. Define tolerance = max(absolute_margin, relative_margin * best_mean, k * best_std_at_best)\n   b. Among thresholds with mean_t >= best_mean - tolerance, pick the one with minimum |features_t|\n\n5. Retrain final model on full training data using chosen feature set:\n   a. Optionally re-run CV to estimate final performance\n   b. Fit on all data using best_iteration from CV (or re-early-stop on a held-out split)\n\nOutputs: chosen_threshold, chosen_features, CV table of results",
+    "key_parameters": {
+      "thresholds": "Candidate cutoffs over the feature-score scale. Use a coarse-to-fine sweep (e.g., quantiles of scores or 0..100 if scores are percentile-like). Typical: 10–20 values.",
+      "cv_n_splits": "Number of stratified folds. Typical 5; use 3 for small data, 5–10 for larger datasets.",
+      "cv_shuffle": "Whether to shuffle before splitting. Usually True to reduce fold bias.",
+      "cv_random_seed": "Seed for reproducibility. Any fixed int.",
+      "metric": "Validation metric aligned with the task (e.g., AUC for binary, logloss for probabilistic). Must be consistent across thresholds.",
+      "early_stopping_rounds": "Patience for early stopping (no improvement rounds). Typical 30–200; common default 50.",
+      "max_boost_rounds": "Upper bound on boosting iterations. Set high enough (e.g., 1000–5000) so early stopping governs.",
+      "model_params": "Hold fixed across thresholds to ensure a fair comparison. Only tune after selecting the feature subset (or tune jointly if budget allows).",
+      "performance_tolerance": "Rule for 'preserves performance' (e.g., within 0.1–0.3 CV std of the best, or within an absolute delta like 0.001 AUC). Balances simplicity vs risk.",
+      "categorical_handling": "How categorical variables are encoded/declared (native categorical support vs encoding). Must be consistent across thresholds to avoid confounding."
+    },
+    "when_to_use": "Use when you have a ranked/scored feature list (from null-importance, permutation importance, SHAP, univariate tests, etc.) and want an evidence-based cutoff rather than an arbitrary threshold. Particularly effective for tabular classification with tree/GBDT models and moderate-to-strong class imbalance, where stratified CV stabilizes metric estimates and early stopping prevents subset-dependent overfitting. Also useful when model deployment benefits from fewer features (latency, cost, leakage risk) without sacrificing performance.",
+    "when_not_to_use": "Avoid when CV is too expensive (very large datasets with many thresholds) unless you reduce thresholds or folds. Not ideal when feature interactions are critical and the scoring method is purely univariate (the thresholded subset may drop synergistic features). Also avoid using this as the only guardrail if there is time-based leakage or grouped dependence—then use TimeSeriesSplit/GroupKFold instead of StratifiedKFold.",
+    "example_impact": "Not reported numerically in the source notebook; the notebook prints CV AUC mean/std for multiple thresholds but does not provide a single summarized before/after value."
+  },
+  "source": {
+    "notebook_id": "1062852",
+    "notebook_title": "Feature Selection with Null Importances",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/ogrellier_feature-selection-with-null-importances/feature-selection-with-null-importances.ipynb",
+    "competition": "Home Credit Default Risk",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:58:18.204808",
+  "version": "3.0"
+}

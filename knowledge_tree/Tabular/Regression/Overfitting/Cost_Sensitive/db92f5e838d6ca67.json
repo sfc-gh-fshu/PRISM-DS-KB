@@ -1,0 +1,106 @@
+{
+  "id": "db92f5e838d6ca67",
+  "meta_tags": [
+    "custom_metric",
+    "sample_weighting",
+    "early_stopping"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Overfitting",
+    "solution_family": "Cost_Sensitive",
+    "path": "Tabular/Regression/Overfitting/Cost_Sensitive"
+  },
+  "preview_card": {
+    "method_name": "Loss/metric alignment with weights + custom eval",
+    "problem_type": "Regression where relative/percentage errors matter more than absolute errors and target scale varies widely",
+    "applicability": "Useful when the evaluation metric is not standard MSE/MAE (e.g., percentage error, weighted error, asymmetric costs) and the target distribution has strong heteroscedasticity",
+    "risk_warning": "Weights like 1/y^2 can be unstable when targets approach 0; may overemphasize small targets and degrade absolute accuracy; requires careful clipping/flooring and sanity checks",
+    "expected_improvement": "0.5-5% relative improvement on the target metric when misalignment is significant",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost",
+        "catboost",
+        "sklearn_gbdt"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Implement the evaluation metric as a custom eval function and approximate it during training using sample weights (or a custom objective when available) so early stopping and model selection optimize the right target."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "custom_metric",
+        "rmse"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "mae"
+      ],
+      "trade_off_description": "Optimizing for relative error can increase absolute error on large targets.",
+      "expected_improvement": "Improves the aligned metric; absolute error metrics may slightly worsen (often 0-3%)"
+    },
+    "code_stages": [
+      "training_loop",
+      "validation"
+    ],
+    "quick_tags": [
+      "metric_aligned",
+      "low_overhead",
+      "robust_cv"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scikit-learn",
+      "lightgbm"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.model_selection import KFold\nimport lightgbm as lgb\n\ndef metric_rmspe(y, yhat, eps=1e-8):\n    return np.sqrt(np.mean(((y - yhat) / (y + eps))**2))\n\ndef weight_rmspe(y, eps=1e-8):\n    return 1.0 / ((y + eps)**2)\n\ndef lgb_feval_rmspe(yhat, dset):\n    y = dset.get_label()\n    return \"RMSPE\", metric_rmspe(y, yhat), False\n\ndef fit_cv_metric_aligned(X, y, X_test, params, n_splits=5, seed=42):\n    oof = np.zeros(len(y)); pred_test = np.zeros(len(X_test))\n    for tr_idx, va_idx in KFold(n_splits=n_splits, shuffle=True, random_state=seed).split(X):\n        w_tr = weight_rmspe(y[tr_idx]); w_va = weight_rmspe(y[va_idx])\n        dtr = lgb.Dataset(X[tr_idx], label=y[tr_idx], weight=w_tr)\n        dva = lgb.Dataset(X[va_idx], label=y[va_idx], weight=w_va)\n        m = lgb.train(params, dtr, valid_sets=[dva], feval=lgb_feval_rmspe,\n                      num_boost_round=5000, early_stopping_rounds=50, verbose_eval=False)\n        oof[va_idx] = m.predict(X[va_idx])\n        pred_test += m.predict(X_test) / n_splits\n    return oof, pred_test",
+    "usage_example": "oof_pred, test_pred = fit_cv_metric_aligned(X_train.values, y_train.values, X_test.values, params)",
+    "integration_notes": "Use during training_loop and validation: after feature engineering and train/validation splitting, before final model selection. Replace default loss monitoring with the business metric via custom evaluation, and pass sample weights into the learner so optimization better matches the target KPI.",
+    "strategy_description": "Train the model to optimize the same error measure used for evaluation/business decisions by (1) applying per-sample weights that make the training objective equivalent (or closer) to the target metric, and (2) using a custom evaluation function for early stopping and model selection. This reduces metric mismatch, improving generalization on the true KPI—especially when the metric is scale-dependent (e.g., percentage error) and the target magnitude varies widely across samples.",
+    "pseudocode": "1. Define the business/competition metric M(y, y_hat) (e.g., percentage-based error).\n2. Derive sample weights w_i so that minimizing weighted MSE approximates minimizing M:\n   - Example for RMSPE: w_i = 1 / (y_i^2 + eps)\n3. Split data using cross-validation.\n4. For each fold:\n   a. Build train/valid matrices: X_tr, y_tr, X_va, y_va\n   b. Compute weights: w_tr = weight_fn(y_tr), w_va = weight_fn(y_va)\n   c. Train the model with weights w_tr in the training objective.\n   d. Provide a custom eval callback that computes M(y_va, y_hat_va) for early stopping.\n   e. Save out-of-fold predictions and accumulate test predictions.\n5. After CV:\n   - Report CV metric on out-of-fold predictions using M.\n   - (Optional) retrain on full data with weights and best iteration.\n6. Use the trained model(s) for inference; keep metric computation consistent.",
+    "key_parameters": {
+      "metric_fn": "Business/competition metric to align to (e.g., RMSPE, MAPE, weighted RMSE). Must be stable for y≈0; add epsilon if needed.",
+      "weight_fn": "Mapping from target to per-sample weights. For RMSPE alignment: w=1/(y^2+eps). For MAPE alignment: w=1/(|y|+eps).",
+      "epsilon": "Small constant to avoid division by zero/huge weights; typical 1e-8 to 1e-3 depending on target scale.",
+      "use_weighted_training_objective": "Whether the learner supports sample_weight/instance_weight; should be enabled when available.",
+      "custom_eval_for_early_stopping": "Use the aligned metric for early stopping/model selection; typically enabled to avoid optimizing a mismatched default loss.",
+      "cv_strategy": "KFold/GroupKFold/TimeSeriesSplit depending on leakage risks; 5–10 folds typical.",
+      "early_stopping_rounds": "Patience for stopping on the aligned metric; common 20–100 depending on noise and boosting rounds.",
+      "max_boost_rounds_or_epochs": "Upper bound training budget; set high enough so early stopping finds optimum."
+    },
+    "when_to_use": "When the evaluation/KPI is not the model’s default loss (e.g., percentage error, asymmetric cost, weighted errors), when target values span multiple orders of magnitude, or when you observe good RMSE but poor KPI. Particularly effective for tabular regression with boosting models or neural nets that support per-sample weighting and custom validation metrics.",
+    "when_not_to_use": "Avoid if the aligned metric is extremely unstable (many near-zero targets) and you cannot safely regularize weights with epsilon/capping; if the business metric is non-decomposable and cannot be approximated by weighting (e.g., ranking metrics) without more specialized methods; or if weighting would over-emphasize noisy small targets and harm overall utility.",
+    "example_impact": "Not explicitly quantified in the notebook; the approach is used as the core training/early-stopping criterion (RMSPE-aligned weights and custom eval)."
+  },
+  "source": {
+    "notebook_id": "20683787",
+    "notebook_title": "2LGBM + 2NN",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/realtimshady_2lgbm-2nn/2lgbm-2nn.ipynb",
+    "competition": "Optiver Realized Volatility Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Overfitting",
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:11:38.632954",
+  "version": "3.0"
+}

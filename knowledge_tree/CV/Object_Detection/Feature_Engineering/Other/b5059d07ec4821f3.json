@@ -1,0 +1,110 @@
+{
+  "id": "b5059d07ec4821f3",
+  "meta_tags": [
+    "dataset_adapter",
+    "annotation_parsing",
+    "coordinate_sanity_checks"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Object_Detection",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Other",
+    "path": "CV/Object_Detection/Feature_Engineering/Other"
+  },
+  "preview_card": {
+    "method_name": "Custom dataset adapter for detection/segmentation frameworks",
+    "problem_type": "Training object detectors when raw data/labels are not natively compatible with the chosen framework (e.g., labels in CSV/JSON, images in specialized formats, varying channels)",
+    "applicability": "Works well whenever you need to map external annotations (boxes/polygons) into the model’s expected training targets (instance masks, class_ids), and enforce consistent image sizing/channel conventions across the pipeline",
+    "risk_warning": "Most common failure modes are off-by-one coordinate errors, swapped x/y, incorrect scaling after resizing/letterboxing, and silently wrong background/empty-target handling; requires careful visualization-based sanity checks",
+    "expected_improvement": "Often the difference between 'model fails to learn' and a working baseline; 10-50% relative improvement vs. buggy/naive label ingestion",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 50,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "detectron2",
+        "mmdetection",
+        "mask_rcnn",
+        "yolov5",
+        "yolov8"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best practice when data must be converted into per-image targets (boxes/masks/classes) and images may need channel/shape standardization."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "mAP"
+      ],
+      "secondary_metrics": [
+        "recall"
+      ],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "Slightly more engineering time and modest overhead for mask construction/verification.",
+      "expected_improvement": "Large when it fixes target misalignment; typically +0.05 to +0.20 mAP for corrected pipelines"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "feature_engineering",
+      "validation"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "framework_integration",
+      "debuggable"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "opencv-python (or equivalent for rasterization)",
+      "pandas (optional, for parsing tabular annotations)",
+      "an image I/O library (e.g., PIL, imageio, pydicom for DICOM)"
+    ],
+    "code_snippet": "import numpy as np\nimport cv2\n\nclass DetectionDatasetAdapter:\n    def __init__(self, image_paths, ann_index, class_map):\n        self.image_paths = image_paths\n        self.ann_index = ann_index  # dict: image_id -> list[ann]\n        self.class_map = class_map  # dict: label -> int\n\n    def load_image(self, image_id):\n        img = read_image(self.image_paths[image_id])  # returns HxW or HxWxC\n        if img.ndim == 2:\n            img = np.repeat(img[..., None], 3, axis=2)\n        return img\n\n    def load_mask(self, image_id, orig_h, orig_w):\n        anns = self.ann_index.get(image_id, [])\n        masks, class_ids = [], []\n        for ann in anns:\n            x, y, w, h = to_xywh(ann)  # convert raw ann -> xywh in pixels\n            m = np.zeros((orig_h, orig_w), dtype=np.uint8)\n            cv2.rectangle(m, (x, y), (x + w, y + h), 1, thickness=-1)\n            masks.append(m)\n            class_ids.append(self.class_map[to_label(ann)])\n        if not masks:\n            return np.zeros((orig_h, orig_w, 0), bool), np.zeros((0,), np.int32)\n        return np.stack(masks, axis=-1).astype(bool), np.asarray(class_ids, np.int32)\n",
+    "usage_example": "dataset = DetectionDatasetAdapter(image_paths, ann_index, class_map)",
+    "integration_notes": "Fits at data_loading/data_preprocessing: parse raw labels into an index, then wrap them in a framework-compatible Dataset class. Runs before feature_engineering/augmentation (so transforms can be applied consistently to both images and targets) and before validation (so visualization and metric code consume the same canonical targets). During inference/export, reuse the same resize policy and inverse-transform logic to map predictions back to original coordinates.",
+    "strategy_description": "Create a thin dataset adapter that converts annotations from a non-standard or storage-oriented format (e.g., CSV rows, JSON, DICOM SR) into the exact tensors your vision framework expects (images plus masks and/or bounding boxes). This works because detection/segmentation libraries assume strict conventions for shapes, coordinate order, and datatypes; centralizing the conversion in a dataset class guarantees consistency across training, validation, visualization, and inference. The adapter also becomes the single source of truth for resizing logic and coordinate transforms, preventing silent label misalignment.",
+    "pseudocode": "1. Inventory framework requirements:\n   a. Image format: HxWxC, dtype, color channels\n   b. Target format: boxes (y1,x1,y2,x2) or (x,y,w,h), masks (HxWxN), class_ids (N,)\n   c. Expected coordinate convention (inclusive/exclusive ends), and resizing/padding behavior\n2. Parse raw annotation files into an index keyed by image identifier:\n   a. image_paths = list_all_images(image_dir)\n   b. ann_index = {img_id: [ann1, ann2, ...]}\n3. Implement DatasetAdapter:\n   a. __init__: register class labels; register each image with path, original size, and its annotations\n   b. load_image(i): read image; normalize channels (e.g., convert grayscale->3ch); return HxWxC array\n   c. load_targets(i):\n      - if no annotations: return empty targets (no boxes/masks) in framework-safe shapes\n      - else: for each annotation:\n          i. convert raw annotation to canonical box in a single internal convention\n         ii. optionally rasterize box/polygon into a binary mask\n        iii. append class_id\n      - return masks/boxes + class_ids with correct dtypes\n4. Handle geometry transforms consistently:\n   a. If framework resizes images internally, either:\n      - provide targets in original coordinates and let framework transform them, OR\n      - apply the exact same resize/pad transform to targets in the adapter\n   b. Store and reuse scale/padding to map predictions back to original space during inference/export\n5. Validate adapter correctness:\n   a. Visualize random samples with overlaid masks/boxes\n   b. Assert shapes, dtype, and coordinate monotonicity (x2>x1, y2>y1)\n   c. Unit-test a few known annotations against expected pixel regions\n6. Integrate into pipeline:\n   a. Build train/val splits using image ids\n   b. Train model using DatasetAdapter\n   c. During inference: resize image using same policy; map predicted boxes back; export in required format",
+    "key_parameters": {
+      "coord_convention": "Defines box representation and axis order (e.g., xywh vs y1x1y2x2). Pick one canonical internal format and convert at boundaries; must match the framework exactly.",
+      "pixel_inclusive_exclusive": "Whether x2/y2 are inclusive or exclusive when rasterizing or computing width/height. Keep consistent to avoid 1px shifts; typically use exclusive ends for array slicing.",
+      "empty_target_policy": "How to represent images with no objects (e.g., masks shape HxWx0 or HxWx1 all-zeros; class_ids empty vs length-1 zeros). Must follow framework expectations.",
+      "mask_generation_mode": "How to produce masks: rasterize polygons, rectangles, or decode RLE. Choose 'rect' for box-only labels, 'poly' for polygon labels, 'rle' for compressed masks.",
+      "image_channel_policy": "Handling grayscale/alpha/multi-spectral inputs (e.g., replicate grayscale to 3 channels, drop alpha, or keep N channels). Must match model backbone requirements.",
+      "resize_policy": "Exact resize/pad/crop used by the framework (min_dim, max_dim, keep_aspect, padding). Targets must be transformed with identical parameters if not handled by the framework.",
+      "min_object_area": "Optional filter to drop tiny/degenerate annotations after transforms (e.g., area < 1–16 px) to prevent training instability.",
+      "dtype_policy": "Images (uint8/float32), masks (bool/uint8), class_ids (int32). Incorrect dtypes often cause silent bugs or memory blowups."
+    },
+    "when_to_use": "Use when annotations are stored in a format that does not directly match your training framework (CSV tables, custom JSON, DICOM-based metadata, RLE strings, polygon lists) and you need reliable conversion into masks/boxes. Especially effective when you must support multiple downstream steps (training, visualization, inference export) and when resizing/padding is involved (high risk of coordinate mismatch).",
+    "when_not_to_use": "Avoid if your framework already provides a tested dataset loader for your exact annotation format and geometry transforms, or if you can convert the full dataset once into a native format (e.g., COCO) without needing dynamic transforms. Also avoid building complex adapters without tests when labels are noisy/ambiguous—debugging coordinate conventions becomes difficult.",
+    "example_impact": "Not reported in the source notebook (no quantitative before/after metric provided; training was for demonstration with a single epoch)."
+  },
+  "source": {
+    "notebook_id": "1527320",
+    "notebook_title": "Mask-RCNN Sample Starter Code",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/drt2290078_mask-rcnn-sample-starter-code/mask-rcnn-sample-starter-code.ipynb",
+    "competition": "RSNA Pneumonia Detection Challenge",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:55:37.721098",
+  "version": "3.0"
+}

@@ -1,0 +1,112 @@
+{
+  "id": "75bea330d39f8cd3",
+  "meta_tags": [
+    "centernet",
+    "heatmap",
+    "multihead-regression"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Object_Detection",
+    "challenge": "Small_Dataset",
+    "solution_family": "Neural_Network",
+    "path": "CV/Object_Detection/Small_Dataset/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Anchor-free heatmap-based detection with per-pixel regression",
+    "problem_type": "Object detection where number of instances varies per image and precise localization/regression is needed with limited labeling volume",
+    "applicability": "CV object detection/instance localization tasks where objects can be represented by centers (or keypoints) and you can regress additional attributes (size, depth, pose, offsets) at detected locations",
+    "risk_warning": "Heatmap thresholding and duplicate suppression matter; can miss small/overlapping objects if resolution is too low; balancing classification vs regression losses is critical",
+    "expected_improvement": "Often 5-20% relative improvement vs naive global regression; competitive with anchor-based detectors with less tuning in some regimes",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow"
+      ],
+      "incompatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when you can frame detection as finding peaks on a heatmap and regressing attributes only at those peaks."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map"
+      ],
+      "secondary_metrics": [
+        "mae"
+      ],
+      "trade_off_metrics": [
+        "recall"
+      ],
+      "trade_off_description": "If thresholds/NMS-like duplicate clearing are mis-set, recall can drop even when precision improves.",
+      "expected_improvement": "mAP gains vary widely; commonly 2-10 points vs weaker baselines when tuned"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "anchor-free",
+      "multi-task",
+      "strong-baseline"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "torchvision"
+    ],
+    "code_snippet": "import torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\nclass CenterHead(nn.Module):\n    def __init__(self, in_ch, k):\n        super().__init__()\n        self.hm = nn.Conv2d(in_ch, 1, 1)\n        self.reg = nn.Conv2d(in_ch, k, 1)\n    def forward(self, feat):\n        return self.hm(feat), self.reg(feat)\n\ndef centernet_loss(hm_logits, reg_pred, hm_t, reg_t, reg_mask, lam=1.0):\n    hm_loss = F.binary_cross_entropy_with_logits(hm_logits, hm_t)\n    # reg_mask: [B,1,H,W] or [B,H,W]\n    m = reg_mask.unsqueeze(1) if reg_mask.dim()==3 else reg_mask\n    reg_l1 = (reg_pred - reg_t).abs() * m\n    reg_loss = reg_l1.sum() / (m.sum().clamp_min(1.0))\n    return hm_loss + lam * reg_loss\n\ndef decode(hm_logits, reg_pred, score_thr=0.3):\n    hm = hm_logits.sigmoid()\n    pts = (hm[0,0] > score_thr).nonzero(as_tuple=False)\n    out = []\n    for y,x in pts:\n        v = reg_pred[0,:,y,x]\n        out.append({\"grid_yx\": (int(y),int(x)), \"reg\": v.detach().cpu()})\n    return out\n",
+    "usage_example": "loss = centernet_loss(hm_logits, reg_pred, hm_target, reg_target, reg_mask, lam=1.0)",
+    "integration_notes": "Fits in the standard CV detection pipeline: after defining a backbone/decoder, add a heatmap head plus regression heads; during data loading, generate dense heatmap and sparse regression targets; during inference, decode peaks then apply suppression/refinement before formatting final predictions.",
+    "strategy_description": "Train a fully-convolutional detector to predict a dense per-pixel (or per-cell) center heatmap plus multiple regression heads (e.g., offsets, size, pose) at each location. Object instances are recovered by thresholding/peaking the heatmap and reading the corresponding regression vectors, which naturally supports a variable number of objects per image without proposals or fixed-size output. This works well when object centers are a stable cue and dense supervision provides strong learning signals even on modest datasets.",
+    "pseudocode": "1. Define an output stride S (e.g., 4/8) so model outputs a grid H'=H/S, W'=W/S.\n2. For each training image:\n   a. Apply geometric/photometric augmentation (optionally horizontal flip).\n   b. Build center targets:\n      - Create heatmap_target[H', W'] initialized to 0.\n      - For each object:\n          i. Compute its center (cx, cy) in image coordinates.\n         ii. Map to grid coords (gx, gy) = (cx/S, cy/S).\n        iii. Set heatmap_target[gy, gx] = 1 (or draw a small Gaussian around center).\n      - Create reg_target[K, H', W'] initialized to 0.\n      - For each object, write its regression vector into reg_target[:, gy, gx].\n      - Create reg_mask[H', W'] = 1 at object centers else 0.\n3. Model definition:\n   a. Backbone CNN (e.g., ResNet/EfficientNet) producing feature map at stride S.\n   b. Optional decoder/upsampling (UNet/FPN) to reach desired output resolution.\n   c. Heads:\n      - heatmap_head -> 1 channel logits.\n      - reg_head -> K channels (continuous targets).\n4. Loss:\n   a. Heatmap loss: BCEWithLogits or focal loss over all grid cells.\n   b. Regression loss: L1 / SmoothL1 computed only where reg_mask==1.\n   c. Total loss = heatmap_loss + λ * reg_loss.\n5. Training loop:\n   a. For each batch: forward -> compute losses -> backprop -> optimizer step -> scheduler step.\n6. Inference:\n   a. Forward pass -> heatmap = sigmoid(logits), reg = reg_head outputs.\n   b. Find candidate centers via thresholding + local maxima (NMS) or top-K.\n   c. For each center (gy, gx):\n      - Read regression vector v = reg[:, gy, gx].\n      - Convert v back to original units (denormalize; invert sin/cos if used).\n      - Convert grid center to image center: (cx, cy) = ((gx+offset_x)*S, (gy+offset_y)*S) if offsets are predicted.\n      - Form object prediction.\n7. Post-processing:\n   a. Remove duplicates by distance-based suppression in the predicted parameter space.\n   b. Optionally refine predictions with a lightweight optimization that enforces projection/geometry consistency (if you have a known mapping).\n   c. Return variable-length list of objects per image.",
+    "key_parameters": {
+      "output_stride_S": "Downsampling factor between input image and output grid. Common values: 4 or 8. Smaller S improves localization but increases compute/memory.",
+      "heatmap_target_type": "Binary centers (0/1) or Gaussian blobs. Gaussian (radius 1–4 cells) often stabilizes training for small objects/low-res grids.",
+      "heatmap_loss": "BCEWithLogits for simplicity; focal loss (gamma 2–4, alpha 0.25–0.75) for strong class imbalance (few positives).",
+      "regression_channels_K": "Number of continuous parameters predicted per center (e.g., offsets, sizes, angles, depth). Keep minimal; normalize targets for stability.",
+      "target_normalization": "Scale continuous targets to roughly O(1) (e.g., divide by constant or dataset std). Recommended: per-dimension standardization or simple scaling.",
+      "angle_parameterization": "Use sin/cos for periodic angles to avoid discontinuities. For an angle θ, predict (sinθ, cosθ) and reconstruct with atan2.",
+      "lambda_reg (λ)": "Weight of regression loss relative to heatmap loss. Typical range 0.1–5; tune so both losses have similar magnitude.",
+      "peak_selection": "Threshold (e.g., 0.1–0.5) and/or top-K (e.g., 50–200) peaks. Use local-max suppression to avoid adjacent duplicates.",
+      "duplicate_suppression_distance": "Distance threshold in predicted space (image space or 3D/parameter space). Typical: a few pixels on grid or task-specific units.",
+      "augmentation_flip_prob": "Horizontal flip probability (e.g., 0.1–0.5). Must also transform targets/regression signs consistently."
+    },
+    "when_to_use": "Use when images can contain a variable (and potentially large) number of instances, objects are reasonably center-localizable, and you want a proposal-free, efficient detector. Particularly effective for small-to-medium datasets because dense heatmap supervision provides many training signals per image, and for tasks needing extra per-object continuous outputs (pose, keypoints, depth, attributes) via regression heads.",
+    "when_not_to_use": "Avoid when object centers are ambiguous/overlapping heavily (extreme crowding) without sufficient resolution, when objects are highly elongated such that center alone is insufficient, or when precise instance segmentation is required (use mask-based methods). Also less ideal if you cannot define consistent center targets or if label noise in centers is high.",
+    "example_impact": "Reported leaderboard metric improvements with inference refinements and preprocessing changes: ~0.093 → ~0.089 → ~0.066 (lower is better) across notebook iterations."
+  },
+  "source": {
+    "notebook_id": "6389363",
+    "notebook_title": "CenterNet Baseline",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/hocop1_centernet-baseline/centernet-baseline.ipynb",
+    "competition": "Peking University/Baidu - Autonomous Driving",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Small_Dataset",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:07:09.067636",
+  "version": "3.0"
+}

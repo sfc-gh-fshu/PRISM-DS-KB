@@ -1,0 +1,105 @@
+{
+  "id": "b6968945a0b47cf5",
+  "meta_tags": [
+    "groupwise_imputation",
+    "forward_fill",
+    "train_serve_parity"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "Missing_Values",
+    "solution_family": "Imputation",
+    "path": "Time_Series/Forecasting/Missing_Values/Imputation"
+  },
+  "preview_card": {
+    "method_name": "Group-aware forward-fill imputation with safe fallback",
+    "problem_type": "Missing values that are informative of temporal continuity (values should persist within an entity/session), common in panel/sequence data",
+    "applicability": "Works well when data is organized by entity (user/device/item) over time and missingness arises from sparse updates; forward-fill within each entity preserves continuity better than global mean/zero filling",
+    "risk_warning": "Incorrect grouping or ordering can introduce leakage or nonsensical fills; forward-fill can propagate outliers—consider clipping/winsorization or maximum fill window if needed",
+    "expected_improvement": "Small to moderate (0.2-2% relative) depending on missingness rate and whether continuity holds",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Within each entity, sort by time, forward-fill numeric features, then fill any remaining missing values with a conservative constant (e.g., 0) to avoid NaNs at inference."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "mae"
+      ],
+      "secondary_metrics": [
+        "r2"
+      ],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Adds preprocessing cost and requires correct entity/time ordering.",
+      "expected_improvement": "0.2-2% relative improvement when missingness is structured and continuity assumptions hold"
+    },
+    "code_stages": [
+      "data_cleaning",
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "missingness",
+      "panel_data",
+      "simple"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef impute_ffill_then_fallback(df, group_keys, time_key, feature_cols,\n                              fallback_values=None, cache=None):\n    df = df.sort_values(group_keys + [time_key]).copy()\n\n    # Batch ffill (training/offline)\n    if cache is None:\n        df[feature_cols] = df.groupby(group_keys, sort=False)[feature_cols].ffill()\n    else:\n        # Streaming-safe row-wise ffill using cache\n        for idx, row in df.iterrows():\n            g = tuple(row[k] for k in group_keys)\n            cache.setdefault(g, {})\n            for c in feature_cols:\n                v = row[c]\n                if pd.isna(v) and c in cache[g]:\n                    df.at[idx, c] = cache[g][c]\n                elif not pd.isna(v):\n                    cache[g][c] = v\n\n    # Fallback for remaining NaNs\n    if fallback_values is None:\n        fallback_values = {c: 0.0 for c in feature_cols}\n    df[feature_cols] = df[feature_cols].fillna(fallback_values)\n    return df, cache",
+    "usage_example": "X_imputed, state_cache = impute_ffill_then_fallback(X_batch, group_keys, time_key, feature_cols, fallback_values=train_fallbacks, cache=state_cache)",
+    "integration_notes": "Apply after basic type casting/outlier handling and before feature scaling/encoding that cannot handle NaNs. In training, compute fallback_values from the training split only (to prevent leakage) and reuse the same fallback at inference. In online inference, keep a persistent per-group cache between predict calls to replicate the training-time availability of prior observations.",
+    "strategy_description": "Impute temporally structured missing values by first forward-filling within each entity (e.g., instrument/user/device) in chronological order, then applying a global fallback imputation (e.g., constant or training-set statistics). This preserves short-range temporal continuity while ensuring no missing values remain for models that cannot handle NaNs. Critically, the same group-wise ffill + fallback logic must be applied identically in both training and inference to avoid distribution shift from inconsistent missingness handling.",
+    "pseudocode": "1. Define: group_keys (entity identifiers), time_key (ordering), feature_cols, fallback_strategy\n2. TRAIN PREP:\n   a. Sort training data by group_keys + time_key\n   b. For each group in group_keys:\n        forward-fill feature_cols in time order\n   c. Apply fallback imputation to remaining NaNs in feature_cols (e.g., fill with 0 or train medians)\n   d. Train model(s) on imputed features\n3. INFERENCE PREP (streaming-safe):\n   a. Maintain a per-group state cache of last-seen values for feature_cols (and/or last full row)\n   b. For each incoming batch/window:\n        i. Sort by group_keys + time_key (or process in arrival order if guaranteed)\n       ii. For each row:\n             - if value is NaN, replace with cached last value for that group/feature (forward-fill)\n             - after update, write non-NaN values back to cache\n      iii. After ffill, apply fallback imputation to any still-missing values\n   c. Predict using trained model(s)\n4. Persist/restore cache across inference calls so later time steps can reuse earlier values within the same entity.",
+    "key_parameters": {
+      "group_keys": "Columns that define an entity whose values evolve over time (e.g., customer_id, instrument_id). Must match the temporal dependence structure; typically 1-3 keys.",
+      "time_key": "Monotonic ordering field (timestamp or sequence index). Required for correct forward-fill; ensure stable sorting within each group.",
+      "feature_cols": "Numeric (and optionally encoded categorical) columns to impute. Exclude leakage-prone targets; include lag/derived signals if they can be missing at inference.",
+      "fallback_strategy": "How to fill remaining NaNs after ffill. Common choices: constant 0 (fast, robust), per-feature train median/mean (often better), or per-group default (more complex).",
+      "cache_scope": "Lifetime of the per-group cache at inference. Options: per-session, per-day, per-file, or reset on explicit boundary events; choose to mirror training assumptions.",
+      "max_cache_size": "Upper bound on stored groups to control memory (e.g., LRU eviction). Needed when entity cardinality is large or unbounded in streaming.",
+      "boundary_reset_rule": "Optional rule to clear cache at known regime boundaries (e.g., new episode/day). Use only if training also resets context; otherwise keep continuity."
+    },
+    "when_to_use": "Use when data are time-ordered within entities and missingness is temporally correlated (values often repeat or change slowly). Especially effective in streaming/online inference where the same entity appears across multiple calls and you can reuse the last observed values. Helpful when models require complete features or when inconsistent imputation between train and inference can cause a measurable performance drop.",
+    "when_not_to_use": "Avoid when missingness is not temporally meaningful (e.g., missing implies a distinct state, or values should not be carried forward), when time order within groups is unreliable, or when forward-filling risks leaking future information (e.g., if rows are not strictly causal). Also less useful if the model natively handles NaNs well and training/inference missingness mechanisms are already aligned.",
+    "example_impact": "Leaderboard improved by approximately +0.001 (from a small inference-time consistency fix)."
+  },
+  "source": {
+    "notebook_id": "73481604",
+    "notebook_title": "[LB: 0.0077] Micro Boost: Tiny Change for a 0.001",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/taikimori_lb-0-0077-micro-boost-tiny-change-for-a-0-001/lb-0-0077-micro-boost-tiny-change-for-a-0-001.ipynb",
+    "competition": "Jane Street Real-Time Market Data Forecasting",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Missing_Values",
+    "Non_Stationarity"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:05:55.026517",
+  "version": "3.0"
+}

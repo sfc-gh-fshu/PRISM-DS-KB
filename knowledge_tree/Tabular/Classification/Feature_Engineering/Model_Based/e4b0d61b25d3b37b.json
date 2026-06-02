@@ -1,0 +1,113 @@
+{
+  "id": "e4b0d61b25d3b37b",
+  "meta_tags": [
+    "skew_handling",
+    "univariate_screening",
+    "correlation_control"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Model_Based",
+    "path": "Tabular/Classification/Feature_Engineering/Model_Based"
+  },
+  "preview_card": {
+    "method_name": "Per-feature numeric transformation selection via univariate cross-validation",
+    "problem_type": "Skewed, heavy-tailed numeric variables where a single global transform (e.g., log) is suboptimal",
+    "applicability": "Tabular ML with several continuous features showing skew/outliers; useful when you can cheaply score candidate transforms and want an automatic, feature-wise choice",
+    "risk_warning": "If scoring is not nested properly, you may overfit the transformation choice; also can create leakage when using target-informed steps outside CV. Adds feature-generation compute and can create multicollinearity if you keep too many variants.",
+    "expected_improvement": "0.5-3% accuracy/AUC improvement (often larger for linear models; smaller but still positive for GBDTs when distributions are extreme)",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 1000,
+      "max_features": 500,
+      "min_features": 5,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "logistic_regression",
+        "linear_svm",
+        "xgboost",
+        "lightgbm",
+        "catboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Generate a small menu of monotonic transforms (log1p, sqrt, Box-Cox/Yeo-Johnson, power) per numeric feature, score each in CV with a simple model, keep only the top-performing representation per parent feature to reduce noise and correlation."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "accuracy"
+      ],
+      "secondary_metrics": [
+        "log_loss"
+      ],
+      "trade_off_metrics": [
+        "calibration"
+      ],
+      "trade_off_description": "Aggressive transforms can slightly worsen probability calibration unless followed by calibration (Platt/Isotonic) or handled by tree ensembles.",
+      "expected_improvement": "0.5-3% AUC/accuracy"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "feature_selection",
+      "validation"
+    ],
+    "quick_tags": [
+      "robust_to_outliers",
+      "feature_compression",
+      "model_agnostic"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "from sklearn.model_selection import StratifiedKFold\nfrom sklearn.preprocessing import MinMaxScaler, PowerTransformer\nfrom sklearn.linear_model import LogisticRegression\nfrom sklearn.metrics import roc_auc_score\nimport numpy as np\nimport pandas as pd\n\ndef pick_best_transform_per_feature(X_train, y_train, X_test, numeric_cols, n_splits=5, seed=42):\n    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)\n    scaler = MinMaxScaler()\n    kept = {}\n    Xtr_out, Xte_out = X_train.copy(), X_test.copy()\n\n    for f in numeric_cols:\n        xtr = X_train[[f]].values\n        xte = X_test[[f]].values\n        xtr_s = scaler.fit_transform(xtr)\n        xte_s = scaler.transform(xte)\n\n        cands = {\n            f: (xtr, xte),\n            f+\"__log1p\": (np.log1p(xtr_s), np.log1p(xte_s)),\n            f+\"__sqrt\": (np.sqrt(xtr_s), np.sqrt(xte_s)),\n            f+\"__yj\": (PowerTransformer('yeo-johnson').fit_transform(xtr), PowerTransformer('yeo-johnson').fit(xtr).transform(xte)),\n        }\n\n        best_name, best_score = None, -np.inf\n        for name, (a, _) in cands.items():\n            oof = np.zeros(len(X_train))\n            for tr_idx, va_idx in skf.split(X_train, y_train):\n                m = LogisticRegression(max_iter=1000)\n                m.fit(a[tr_idx], y_train.iloc[tr_idx])\n                oof[va_idx] = m.predict_proba(a[va_idx])[:, 1]\n            score = roc_auc_score(y_train, oof)\n            if score > best_score:\n                best_name, best_score = name, score\n\n        kept[f] = best_name\n        Xtr_out[best_name] = cands[best_name][0].ravel()\n        Xte_out[best_name] = cands[best_name][1].ravel()\n\n    return Xtr_out, Xte_out, kept",
+    "usage_example": "X_train_fe, X_test_fe, transform_map = pick_best_transform_per_feature(X_train, y_train, X_test, numeric_cols)",
+    "integration_notes": "Use after basic cleaning/imputation (so transforms don’t amplify missingness) and before global feature selection and model training. If you also apply scaling/encoding later, treat the chosen transformed columns as the canonical numeric inputs; drop the non-selected candidates to control multicollinearity and feature explosion. Ensure all transform parameters (scalers/power transformers) are fit on training data only, ideally within CV folds for strictest hygiene if you later reuse the same scorer model.",
+    "strategy_description": "For each numeric feature that appears skewed, generate multiple candidate transformations (e.g., log, sqrt, power, Box-Cox, Yeo-Johnson, or a 1D combination) and evaluate each variant using univariate cross-validated performance against the target. Keep only the single best-performing variant per original feature and discard the rest. This works because many tabular models (especially linear models) benefit when a feature’s distribution is closer to symmetric/linear with respect to the log-odds, and univariate CV provides a cheap guardrail against adding noisy or harmful transforms.",
+    "pseudocode": "1. Inputs: X_train (dataframe), y_train (binary labels), X_test (dataframe), numeric_cols\n2. Choose candidate transforms T = {identity, log1p(scaled), sqrt(scaled), boxcox(scaled+shift), yeojohnson(raw), power_a(scaled), power_b(scaled), optional: 1D linear combination via SVD/PCA over candidates}\n3. For each feature f in numeric_cols:\n   a. Create candidate columns C_f = {t(f) for t in T} on train and test using train-fitted params only\n   b. Handle invalid values produced by transforms (e.g., negatives for Box-Cox) via shifting and/or imputing NaN to a constant\n   c. For each candidate c in C_f:\n      i. Run K-fold CV using only X = train[[c]]\n      ii. Fit a simple univariate scorer model (e.g., LogisticRegression)\n      iii. Get out-of-fold probabilities and compute a classification metric (e.g., accuracy with a fold-derived threshold, or AUC/logloss)\n      iv. Store mean CV score for candidate c\n   d. Select best candidate c* = argmax mean_CV_score\n   e. Keep c* (optionally drop original f if c* != f), and drop all other candidates in C_f \\ {c*}\n4. Return transformed X_train, X_test, plus a mapping {f: c*} for reproducibility",
+    "key_parameters": {
+      "numeric_cols": "Which numeric features to search over; typically continuous features with noticeable skew/outliers. Common rule: dtype numeric and nunique > 10.",
+      "transform_set": "Which transformations to consider. Typical: ['identity','log1p','sqrt','yeojohnson','boxcox','power_0.25','power_0.1'] plus optional 'svd_1d_combo'.",
+      "scaler_for_positive_transforms": "Scaling used before log/sqrt/power to enforce non-negativity; common: MinMaxScaler to [0,1].",
+      "boxcox_shift": "Small positive shift added before Box-Cox to ensure strictly positive input; e.g., +1 after MinMax scaling.",
+      "nan_fill_value": "Value used when a transform yields NaN/inf; common: 0 or feature median after scaling.",
+      "cv_folds": "Number of folds for univariate scoring; common: 5–10. More folds = stabler but slower.",
+      "cv_splitter": "KFold vs StratifiedKFold for classification; typically StratifiedKFold for imbalanced targets.",
+      "scoring_metric": "Metric used to pick best transform. Recommended: AUC or logloss if using probabilities; accuracy/F1 if thresholded.",
+      "threshold_selection": "If using accuracy/F1: how to choose threshold per fold (e.g., maximize accuracy on ROC thresholds, or maximize F1 on PR thresholds).",
+      "base_model": "Simple univariate model to score transforms; common: LogisticRegression (robust baseline) or linear SVM; keep it consistent across candidates."
+    },
+    "when_to_use": "When you have tabular classification with several continuous/skewed numeric features and you suspect monotonic-but-nonlinear relationships with the target. Especially useful if you plan to use linear or distance-based models, or you want lightweight feature engineering before heavier modeling. Works best when you have enough rows to run CV reliably (hundreds to thousands+) and when feature distributions differ substantially from Gaussian (heavy skew, long tails, outliers).",
+    "when_not_to_use": "Avoid when using strictly tree-based models only (GBDT/RandomForest) and you are compute-constrained—trees are often robust to monotonic transforms, so gains may be marginal. Also avoid when you have very small datasets (high variance CV selection), severe leakage risk (e.g., time series without proper time splits), or when the feature has many zeros/negatives and you cannot define stable, meaningful transforms without excessive ad-hoc fixes.",
+    "example_impact": "Not quantified as a single before/after metric in the source notebook; the notebook reports per-feature CV accuracy for original vs best transformation in a summary table, and retains only the best variant per feature."
+  },
+  "source": {
+    "notebook_id": "37922855",
+    "notebook_title": "🛸 Space Titanic| EDA|Advanced Feature Engineering",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/arunklenin_space-titanic-eda-advanced-feature-engineering/space-titanic-eda-advanced-feature-engineering.ipynb",
+    "competition": "Spaceship Titanic",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Feature_Selection",
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:03:18.445160",
+  "version": "3.0"
+}

@@ -1,0 +1,105 @@
+{
+  "id": "816a4461962131d3",
+  "meta_tags": [
+    "grouped_metric",
+    "rank_within_group",
+    "time_splits"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Ranking",
+    "challenge": "Cross_Validation",
+    "solution_family": "Time_Series_CV",
+    "path": "Time_Series/Ranking/Cross_Validation/Time_Series_CV"
+  },
+  "preview_card": {
+    "method_name": "Metric-faithful time-series CV with per-timestamp ranking evaluation",
+    "problem_type": "Temporal generalization when the leaderboard metric depends on within-time ranking/portfolio construction rather than pointwise error",
+    "applicability": "Use when labels are time-dependent and leakage is likely; especially important when the final score is computed after grouping by time and transforming predictions into ranks/decisions",
+    "risk_warning": "Standard random KFold will overestimate performance; incorrectly implementing the metric (e.g., ranking across all rows instead of within each timestamp/group) gives misleading CV; gaps/embargo may be needed if strong autocorrelation or delayed effects exist",
+    "expected_improvement": "Prevents 10-50% relative overestimation in offline score; typically yields 1-5 leaderboard positions improvement by reducing overfit and aligning training choices",
+    "conditions": {
+      "max_samples": 50000000,
+      "min_samples": 5000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.3,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Split folds by time order; evaluate by grouping rows by timestamp, converting predictions to ranks within each timestamp, then computing the competition/target metric on the derived decisions."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "More folds and metric simulation increase compute cost modestly",
+      "expected_improvement": "Usually improves leaderboard stability; offline-to-online correlation often increases materially"
+    },
+    "code_stages": [
+      "validation",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "leakage_prevention",
+      "metric_alignment",
+      "time_series_cv"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.model_selection import TimeSeriesSplit\n\ndef score_rank_metric(df, time_col, target_col, pred_col, k=200, w_top=2.0):\n    df = df.copy()\n    df[\"rank\"] = df.groupby(time_col)[pred_col].rank(method=\"first\", ascending=False).astype(int) - 1\n    weights = np.linspace(w_top, 1.0, num=k)\n    def per_time(g):\n        g = g.sort_values(\"rank\")\n        long = (g[target_col].iloc[:k].to_numpy() * weights).sum() / weights.mean()\n        short = (g[target_col].iloc[-k:].to_numpy()[::-1] * weights).sum() / weights.mean()\n        return long - short\n    daily = df.groupby(time_col, sort=True).apply(per_time)\n    return float(daily.mean() / daily.std())\n\ndef time_cv_rank_eval(X, y, time_index, model, n_splits=5, gap=0):\n    tscv = TimeSeriesSplit(n_splits=n_splits, gap=gap)\n    scores = []\n    for tr, va in tscv.split(X):\n        model.fit(X.iloc[tr], y[tr])\n        pred = model.predict(X.iloc[va])\n        tmp = pd.DataFrame({\"t\": time_index.iloc[va].values, \"y\": y[va], \"p\": pred})\n        scores.append(score_rank_metric(tmp, \"t\", \"y\", \"p\"))\n    return np.mean(scores), np.std(scores)\n",
+    "usage_example": "mean_score, std_score = time_cv_rank_eval(X, y, time_index, model, n_splits=10, gap=0)",
+    "integration_notes": "Use during the validation stage for model selection and hyperparameter tuning, ensuring all feature engineering uses only past data. Apply the same prediction-to-ranking post-processing during inference/submission so outputs satisfy per-timestamp rank constraints and match the metric definition.",
+    "strategy_description": "Use time-ordered cross-validation to estimate generalization performance without leaking future information, then evaluate each fold using the task’s true ranking-based metric rather than a surrogate regression/classification loss. This works because the model is trained to predict a continuous signal, but the system is judged on per-timestamp rank ordering and a downstream metric computed from ranked groups, so the validation loop must reproduce that full translation from predictions → ranks → metric. The result is a validation score that better matches real-world/online evaluation and a safer estimate under temporal distribution shift.",
+    "pseudocode": "1. Sort data by time (and optionally by entity within time) and keep a time_index column.\n2. Define a time-series CV splitter (walk-forward / expanding window), optionally with a gap/embargo to prevent leakage from lookback features.\n3. For each fold:\n   a. Split indices into train_idx and val_idx in time order.\n   b. Fit model on train fold using only features available at prediction time.\n   c. Predict on validation fold to get y_pred.\n   d. Convert predictions to per-time ranks:\n      - For each timestamp t in validation:\n          i. subset = rows where time_index == t\n         ii. rank_pred = rank(subset.y_pred, descending=True, tie_break='first')\n        iii. store ranks aligned back to rows\n   e. Compute the true evaluation metric using (time_index, rank_pred, realized_target):\n      - For each timestamp t:\n          i. Sort by rank_pred\n         ii. Form long group = top K, short group = bottom K\n        iii. Apply any rank-based weights if required\n         iv. Compute spread_return_t = weighted_mean(long_targets) - weighted_mean(short_targets)\n      - Aggregate across time: score = mean(spread_return_t) / std(spread_return_t) (or the task’s defined aggregation).\n   f. Record fold score (and optionally auxiliary losses like MAE/RMSE).\n4. Report mean and std of fold scores; use these for model selection / hyperparameter tuning.\n5. (Post-processing) For deployment/inference, repeat the same prediction→per-time ranking procedure to produce outputs that satisfy rank constraints (e.g., ranks must be 0..N-1 each timestamp).",
+    "key_parameters": {
+      "cv_n_splits": "Number of walk-forward folds. Typical: 5–10; increase for more stable estimates if enough time periods exist.",
+      "cv_type": "Expanding window vs rolling window. Expanding is common when learning accumulates over time; rolling can adapt to regime changes.",
+      "gap_or_embargo": "Number of most-recent observations excluded between train and validation to reduce leakage from lag/rolling features. Typical: 0 to several lookback windows.",
+      "time_grouping_key": "Timestamp granularity used to rank within (e.g., day/week). Must match how the evaluation ranks are computed.",
+      "rank_tie_break": "How to break equal predictions when converting to ranks (e.g., 'first' for deterministic unique ranks).",
+      "portfolio_size_K": "How many items are taken from top/bottom ranks for the metric. Use the evaluation definition; if unknown, treat as a tunable proxy for business objective.",
+      "toprank_weight_ratio": "Relative weight of the top-ranked item vs the lowest within the selected group (linear weighting is common). Typical: 1 (uniform) to 3.",
+      "metric_aggregation": "How per-time returns are aggregated (e.g., mean/std for Sharpe-like, or sum/mean for others). Must replicate the official metric.",
+      "val_time_filtering": "Optionally exclude edge timestamps in each fold if the target or features require forward-looking alignment (e.g., next-period returns). Common: drop first/last time in val if labels are incomplete."
+    },
+    "when_to_use": "When data is time-ordered and the deployed setting predicts future periods from past data (financial series, demand forecasting, churn over time, streaming risk). Especially important when evaluation is based on within-time ranking (top-K selection, pairwise ordering) and/or when the official metric is a downstream portfolio/utility function not equal to the training loss. Useful under non-stationarity where random CV would overestimate performance.",
+    "when_not_to_use": "Avoid if observations are i.i.d. with no temporal dependence (standard random CV is fine), or if the evaluation does not depend on time grouping/ranking. Also avoid naive time CV if entities can leak across folds via shared future information (e.g., features computed using global future statistics) unless you enforce proper feature construction and embargo. If the metric requires strict production constraints you cannot reproduce offline (e.g., external execution prices), this may still miscalibrate absolute performance.",
+    "example_impact": "Reported average time-series cross-validation score (Sharpe-like) ≈ 0.129 with standard deviation ≈ 0.13."
+  },
+  "source": {
+    "notebook_id": "27148618",
+    "notebook_title": "JPX Stock Market Analysis & Prediction with LGBM",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/kellibelcher_jpx-stock-market-analysis-prediction-with-lgbm/jpx-stock-market-analysis-prediction-with-lgbm.ipynb",
+    "competition": "JPX Tokyo Stock Exchange Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation",
+    "Non_Stationarity"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:03:25.301864",
+  "version": "3.0"
+}

@@ -1,0 +1,111 @@
+{
+  "id": "1e25d14cc9f2c00e",
+  "meta_tags": [
+    "peft",
+    "lora",
+    "quantization",
+    "throughput"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Neural_Network",
+    "path": "NLP/Text_Classification/Large_Scale/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Quantized LLM + LoRA adapter inference",
+    "problem_type": "Large transformer inference under GPU memory constraints (long inputs and/or high throughput requirements)",
+    "applicability": "Effective when you need LLM-level language understanding but must fit within limited VRAM; especially useful when the task can be solved with a small adapter trained offline and applied at inference time",
+    "risk_warning": "Quantization can shift logits and worsen calibration; some kernels/features may be unsupported depending on hardware/driver; ensure correctness tests vs FP16 on a subset",
+    "expected_improvement": "Enables 2-4x larger models or 2-3x batch size at similar VRAM; indirect metric gains from using a stronger model family",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.7,
+      "compatible_models": [
+        "transformers"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Load the base LLM in 8-bit (or 4-bit) and attach LoRA adapters for sequence classification; use mixed precision to maximize throughput while keeping VRAM manageable."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "logloss"
+      ],
+      "secondary_metrics": [
+        "accuracy"
+      ],
+      "trade_off_metrics": [
+        "ece"
+      ],
+      "trade_off_description": "May slightly degrade calibration/accuracy if quantization is aggressive; mitigate via calibration or less aggressive quantization.",
+      "expected_improvement": "Typically neutral-to-slight logloss change vs FP16; large practical gain from being able to run a stronger model at all"
+    },
+    "code_stages": [
+      "model_definition",
+      "inference"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "scalable",
+      "gpu"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "transformers",
+      "peft",
+      "bitsandbytes",
+      "numpy",
+      "pandas"
+    ],
+    "code_snippet": "def peft_quant_infer(texts, base_model_name, adapter_path, tokenizer_name=None,\n                    num_labels=3, max_length=1024, batch_size=8, device=\"cuda\"):\n    import torch\n    from transformers import AutoTokenizer, AutoModelForSequenceClassification, BitsAndBytesConfig\n    from peft import LoraConfig, get_peft_model\n\n    tok = AutoTokenizer.from_pretrained(tokenizer_name or base_model_name)\n    bnb = BitsAndBytesConfig(load_in_8bit=True, bnb_8bit_compute_dtype=torch.float16)\n    base = AutoModelForSequenceClassification.from_pretrained(\n        base_model_name, num_labels=num_labels, quantization_config=bnb, device_map=device\n    )\n    lora_cfg = LoraConfig(\n        r=16, lora_alpha=32, lora_dropout=0.0, bias=\"none\",\n        task_type=\"SEQ_CLS\", target_modules=[\"q_proj\", \"k_proj\", \"v_proj\", \"o_proj\"],\n        inference_mode=True,\n    )\n    model = get_peft_model(base, lora_cfg)\n    model.load_state_dict(torch.load(adapter_path, map_location=\"cpu\"), strict=False)\n    model.eval()\n\n    probs_all = []\n    for i in range(0, len(texts), batch_size):\n        enc = tok(texts[i:i+batch_size], padding=True, truncation=True,\n                  max_length=max_length, return_tensors=\"pt\").to(device)\n        with torch.no_grad(), torch.cuda.amp.autocast():\n            logits = model(**enc).logits\n        probs_all.append(torch.softmax(logits, dim=-1).float().cpu())\n    return torch.cat(probs_all, dim=0).numpy()",
+    "usage_example": "probs = peft_quant_infer(X_text, base_model_name, adapter_path, num_labels=K)",
+    "integration_notes": "Use after text construction/normalization and tokenization decisions are finalized. Fits in the model_definition stage when loading the quantized backbone and attaching LoRA adapters, and in the inference stage for batched forward passes (optionally multi-GPU parallel). If ensembling with other models, combine predicted probabilities after this step.",
+    "strategy_description": "Load a large pretrained language model in low-bit (e.g., 8-bit or 4-bit) quantized form to fit GPU memory and speed up inference, then attach parameter-efficient fine-tuning (PEFT) adapters such as LoRA that store only small rank-decomposition weights. This keeps the base model frozen and compact while still injecting task-specific behavior via lightweight adapter weights, enabling fast, memory-feasible deployment for classification or scoring tasks. The approach works because quantization reduces the memory/compute cost of the backbone, while LoRA provides most of the fine-tuning benefit with a tiny number of additional parameters. Optionally, shard inference across multiple GPUs by loading separate quantized copies plus the same LoRA adapters per device and running batches in parallel.",
+    "pseudocode": "1. Choose a pretrained LLM backbone compatible with your task (e.g., sequence classification head or custom pooling + classifier).\n2. Build a text formatting function to combine inputs into a single model string (prompt + context + candidate outputs, etc.).\n3. Tokenize texts with truncation and padding to a chosen max_length.\n4. Configure quantization (8-bit or 4-bit) for the backbone to fit on target GPU(s).\n5. Load the quantized backbone model onto device(s).\n6. Define a PEFT/LoRA configuration:\n   - task_type (e.g., SEQ_CLS)\n   - target_modules (e.g., attention projection layers)\n   - rank r, alpha, dropout\n   - inference_mode = True\n7. Wrap the backbone with PEFT and load adapter weights (LoRA checkpoint).\n8. Run batched inference:\n   a. Move batch tensors to device\n   b. Forward pass under no_grad (optionally mixed precision autocast)\n   c. Convert logits -> probabilities (softmax for multiclass)\n   d. Accumulate outputs\n9. (Optional multi-GPU) Split examples into chunks, run inference on each GPU concurrently, then concatenate predictions in original order.\n10. Return prediction matrix for downstream evaluation, ensembling, or submission/export.",
+    "key_parameters": {
+      "quantization_mode": "Low-bit loading mode; common values: 8-bit (faster, simpler) or 4-bit (more memory savings, sometimes slower). Choose based on GPU memory and latency constraints.",
+      "compute_dtype": "Computation dtype for quantized kernels (often fp16 or bf16). fp16 is widely supported; bf16 may be more stable on newer GPUs.",
+      "max_length": "Tokenizer truncation length; tradeoff between accuracy (more context) and latency/memory. Typical range: 256–4096 depending on task and model context window.",
+      "batch_size": "Inference throughput control; increase until you hit OOM or latency constraints. Typical range: 1–64 depending on max_length and GPU memory.",
+      "lora_r": "LoRA rank controlling adapter capacity; common values: 4–64. Higher can improve accuracy but increases memory/compute.",
+      "lora_alpha": "LoRA scaling factor; common values: 8–128. Often set proportional to r (e.g., 2*r).",
+      "lora_dropout": "Adapter dropout; 0.0 for pure inference, 0.05–0.15 during training; for inference it can be left as trained but model should be in eval mode.",
+      "target_modules": "Which layers receive LoRA adapters (e.g., attention projection layers like q_proj/k_proj/v_proj/o_proj or MLP projections). More modules increases capacity and cost.",
+      "num_labels": "Number of output classes for classification heads; must match the fine-tuned adapter/checkpoint.",
+      "device_map": "Placement of model on device(s); single-GPU (one device) or multi-GPU (replicate and split batches).",
+      "parallel_inference_workers": "Number of concurrent workers/threads/processes for multi-GPU inference; typically equals number of GPUs used."
+    },
+    "when_to_use": "When you need to run inference with a large LLM under strict GPU memory limits, or need higher throughput/latency efficiency than full-precision models. Particularly effective when you already have LoRA/PEFT fine-tuned weights for a task and want to deploy them without merging into full model weights. Works well for text classification, reranking, preference modeling, or scoring tasks where you can batch inputs and tolerate truncation.",
+    "when_not_to_use": "Avoid if you require maximum numerical fidelity (some tasks can be sensitive to quantization) or if your deployment environment does not support low-bit quantization kernels. Not ideal when sequence lengths are extremely long and truncation would remove critical information, unless you implement chunking/long-context strategies. If you only have full fine-tuned weights (not adapters) and cannot convert to PEFT, this strategy provides less benefit.",
+    "example_impact": "Not reported explicitly in the source notebook (no before/after metric provided)."
+  },
+  "source": {
+    "notebook_id": "57794663",
+    "notebook_title": "LMSYS-CAHPP Llama3 8b Inference Baseline",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/siddhvr_lmsys-cahpp-llama3-8b-inference-baseline/lmsys-cahpp-llama3-8b-inference-baseline.ipynb",
+    "competition": "LMSYS - Chatbot Arena Human Preference Predictions",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:17:58.665641",
+  "version": "3.0"
+}

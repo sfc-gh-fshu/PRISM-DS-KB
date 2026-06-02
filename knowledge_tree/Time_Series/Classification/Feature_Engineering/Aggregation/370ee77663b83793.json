@@ -1,0 +1,108 @@
+{
+  "id": "370ee77663b83793",
+  "meta_tags": [
+    "groupby-aggregation",
+    "robust-statistics",
+    "fft-features"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Aggregation",
+    "path": "Time_Series/Classification/Feature_Engineering/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Entity-level feature aggregation for fixed-length modeling",
+    "problem_type": "Multivariate time-series classification where each example is a short sequence and classical sequence models are not required",
+    "applicability": "Works well when you can group rows into sequences/entities and the label is per-sequence; especially effective when sequences are moderate-length and you want a fast, interpretable baseline with tree models",
+    "risk_warning": "May lose discriminative temporal ordering information; too many handcrafted features can overfit; FFT features assume roughly consistent sampling and sequence length",
+    "expected_improvement": "3-15% accuracy/F1 improvement versus using raw per-timestep rows or minimal statistics",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 200,
+      "max_features": 5000,
+      "min_features": 3,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.6,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "If labels are per-sequence, summarize each channel using robust stats (mean/std/quantiles/skew/kurtosis, abs-change, zero-crossings, waveform length) and optionally add compact spectral power features (FFT magnitudes) to capture periodicity."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1",
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Macro-F1 can improve while precision for rare classes may dip if aggregation washes out class-specific transient patterns.",
+      "expected_improvement": "2-10% improvement in macro-F1 when class separation is driven by distributional/spectral differences"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "model_definition"
+    ],
+    "quick_tags": [
+      "fast",
+      "interpretable",
+      "strong_baseline"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scipy",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom scipy.stats import skew, kurtosis\n\n\ndef build_entity_features(df, entity_col, time_col, sensor_cols, first_k_fft=32):\n    df = df.sort_values([entity_col, time_col]).copy()\n\n    def zc(x):\n        x = np.asarray(x)\n        return np.sum((x[:-1] * x[1:]) < 0)\n\n    feats = []\n    for eid, g in df.groupby(entity_col):\n        row = {entity_col: eid}\n        for c in sensor_cols:\n            x = g[c].to_numpy()\n            x = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)\n            dx = np.diff(x)\n            row |= {\n                f\"{c}_mean\": x.mean(), f\"{c}_std\": x.std(), f\"{c}_min\": x.min(), f\"{c}_max\": x.max(),\n                f\"{c}_q25\": np.quantile(x, 0.25), f\"{c}_q75\": np.quantile(x, 0.75),\n                f\"{c}_skew\": float(skew(x)), f\"{c}_kurt\": float(kurtosis(x)),\n                f\"{c}_mad\": np.mean(np.abs(x - x.mean())), f\"{c}_mean_abs_diff\": np.mean(np.abs(dx)) if len(dx) else 0.0,\n                f\"{c}_zero_cross\": zc(x)\n            }\n            spec = np.abs(np.fft.rfft(x))\n            spec = spec[1:1+first_k_fft]  # drop DC\n            row[f\"{c}_spec_power\"] = float(np.sum(spec**2))\n            row[f\"{c}_spec_peak\"] = float(np.max(spec)) if len(spec) else 0.0\n        feats.append(row)\n\n    return pd.DataFrame(feats).set_index(entity_col)\n",
+    "usage_example": "X_train_agg = build_entity_features(X_train, 'entity_id', 'time', sensor_cols)",
+    "integration_notes": "Use after basic cleaning (sorting, missing value handling) and before model training. If you also do scaling, apply it after aggregation (on the per-entity feature table) and fit scalers within cross-validation folds. Ensure your CV split is leakage-safe at the entity/session level.",
+    "strategy_description": "Convert fixed-length (or windowed) multivariate time-series into one row per entity by aggregating each sensor channel into robust summary statistics in both time and frequency domains. This preserves discriminative characteristics such as central tendency, variability, dynamics (changes/zero crossings), and spectral energy distribution while enabling strong tabular classifiers (e.g., tree ensembles) to learn non-linear class boundaries efficiently. The approach works well because many classification signals are invariant to exact time alignment but are captured by distributional and spectral summaries.",
+    "pseudocode": "1. Inputs: raw_df with columns [entity_id, time_index, sensor_1..sensor_k], labels y_df keyed by entity_id (train only)\n2. Preprocess per entity:\n   a. Sort by time_index\n   b. Optionally impute missing values per sensor (e.g., forward-fill then 0) and cap infinities\n3. (Optional) Create derived channels per row (e.g., vector magnitudes, ratios) using only sensor values\n4. Build per-entity time-domain features:\n   For each sensor channel c:\n     - groupby(entity_id) and compute: mean, median, std, min, max, range\n     - robust quantiles: q25, q75, q95, iqr=q75-q25\n     - shape: skewness, kurtosis, MAD\n     - dynamics: mean_abs_diff, mean_abs_second_diff, abs_max, abs_min, zero_crossings, waveform_length\n     - counts: n_zeros, n_pos, n_neg, (optional) unique_count after rounding\n5. Build per-entity frequency-domain features:\n   For each sensor channel c:\n     - per entity: compute FFT magnitude spectrum on the ordered sequence\n     - drop DC component; optionally keep first N/2 bins\n     - summarize spectrum with: total_power, band_powers, spectral_centroid, spectral_entropy, peak_freq_bin, top_k_bin_magnitudes\n6. Concatenate all per-entity features into feature_table indexed by entity_id\n7. Merge labels for training entities\n8. Train a strong tabular model (e.g., RandomForest/GBDT) using cross-validation that respects grouping/leakage constraints (e.g., grouped CV if sessions exist)\n9. Fit on full training data and predict probabilities/classes for test feature_table",
+    "key_parameters": {
+      "windowing_or_entity_definition": "How you define one prediction unit (entity_id or sliding window). Use entity-level aggregation when labels are per entity; use windows when labels vary over time.",
+      "sorting_key": "Time index used to order samples before differencing/FFT; must reflect true temporal order.",
+      "imputation_strategy": "How missing/inf values are handled (e.g., forward/back fill then 0, median per sensor). Keep simple and consistent between train/test.",
+      "time_domain_stats_set": "Which statistics to compute. Recommended baseline: mean/median/std/min/max/range + quantiles (25/75/95) + skew/kurtosis + mean_abs_diff + zero_crossings.",
+      "diff_order_for_dynamics": "Use first difference for mean_abs_diff; second difference for 'change of abs change'. Typical: 1 and 2.",
+      "rounding_for_uniques": "Decimal rounding before unique counts to reduce noise; typical 2–4 decimals depending on sensor precision.",
+      "fft_method": "Use rFFT for real signals; compute magnitude spectrum. Typical: drop DC and keep first N_bins (e.g., half-spectrum).",
+      "fft_normalization": "Whether to scale FFT magnitudes (e.g., divide by sqrt(L) or L) to compare across lengths; important if series lengths vary.",
+      "frequency_feature_design": "Number of bins to keep (top_k or first_k) and/or band definitions for band power. Typical first_k: 16–64 bins for short sequences.",
+      "model_choice": "Tree ensembles (RandomForest, Gradient Boosting, XGBoost/LightGBM/CatBoost) are strong defaults for aggregated features.",
+      "cv_strategy": "Use grouped CV when entities share acquisition sessions or other leakage sources; otherwise stratified K-fold for classification."
+    },
+    "when_to_use": "Use when labels are per entity/sequence (or can be windowed), raw sequences are relatively short-to-moderate, and the discriminative signal is more about distributional/spectral characteristics than exact temporal alignment. Especially effective when you want fast iteration with strong tabular models, have limited data for deep sequence models, or expect non-linear interactions among summary statistics.",
+    "when_not_to_use": "Avoid when the task depends on precise temporal patterns (order-sensitive motifs) that summary stats will destroy, when sequences have highly variable lengths without careful normalization, or when end-to-end sequence models (CNN/RNN/Transformers) are feasible and clearly outperform. Also avoid naive entity aggregation if there is label drift within an entity (multiple classes per sequence) unless you window appropriately.",
+    "example_impact": "Cross-validated accuracy reported around ~0.92 using a tree ensemble after feature preparation/engineering (average accuracy across folds)."
+  },
+  "source": {
+    "notebook_id": "3337689",
+    "notebook_title": "#1 Smart Robots. Most Complete Notebook 🤖",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/jesucristo_1-smart-robots-most-complete-notebook/1-smart-robots-most-complete-notebook.ipynb",
+    "competition": "CareerCon 2019 - Help Navigate Robots",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "High_Dimensionality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:55:19.336267",
+  "version": "3.0"
+}

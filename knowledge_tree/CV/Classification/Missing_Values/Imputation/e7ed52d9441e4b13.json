@@ -1,0 +1,108 @@
+{
+  "id": "e7ed52d9441e4b13",
+  "meta_tags": [
+    "roi_interpolation",
+    "detection_gaps",
+    "fallback_strategy"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Classification",
+    "challenge": "Missing_Values",
+    "solution_family": "Imputation",
+    "path": "CV/Classification/Missing_Values/Imputation"
+  },
+  "preview_card": {
+    "method_name": "Temporal interpolation + fallback ROI for imperfect detections",
+    "problem_type": "Classification on cropped regions when object detections/tracks are noisy, intermittent, or missing",
+    "applicability": "Use when you rely on external detectors/tracking to define crops and the detection stream has gaps; interpolation across time stabilizes crops and reduces label-noise-like effects from jitter/misses",
+    "risk_warning": "Interpolation can drift if the object leaves the scene or IDs switch; needs guards (bounds checks, max-gap limits) and a sensible fallback (blank/center crop) to avoid crashing and silent data corruption",
+    "expected_improvement": "0.5-3% absolute improvement in F1/MCC by reducing crop noise and training/inference failures",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow",
+        "opencv"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Interpolate bounding boxes across frames, clamp to image bounds, and return a deterministic fallback crop/tensor when detections are missing."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Fallback crops can add easy negatives and slightly reduce precision if overused",
+      "expected_improvement": "Improves stability/recall by preventing bad or empty crops from dominating"
+    },
+    "code_stages": [
+      "data_cleaning",
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "robustness",
+      "missing_data",
+      "cv_pipeline"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "opencv-python",
+      "torch"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nimport cv2\n\ndef build_roi_sequence(dets_df, frame_reader, times, obj_ids, out_hw=(256, 256), crop_hw=(256, 256)):\n    sub = dets_df[(dets_df[\"time\"].isin(times)) & (dets_df[\"object_id\"].isin(obj_ids))]\n    if len(sub) == 0:\n        return np.zeros((len(times), *out_hw), np.float32)\n\n    agg = sub.groupby(\"time\")[[\"x\", \"y\", \"w\", \"h\"]].median()  # or mean\n    seq = pd.DataFrame(index=times, columns=[\"x\",\"y\",\"w\",\"h\"], dtype=float)\n    seq.loc[agg.index] = agg\n    seq = seq.interpolate(limit_direction=\"both\")\n\n    usable = np.isfinite(seq.values).all() and (seq[[\"w\",\"h\"]] > 0).all().all()\n    out = []\n    for t in times:\n        roi = np.zeros(out_hw, np.float32)\n        if usable and frame_reader.exists(t):\n            img = frame_reader.read_gray(t)\n            x,y,w,h = seq.loc[t]\n            cx, cy = int(x + w/2), int(y + h/2)\n            ch, cw = crop_hw\n            y0,y1 = cy-ch//2, cy+ch//2\n            x0,x1 = cx-cw//2, cx+cw//2\n            crop = img[max(0,y0):max(0,y1), max(0,x0):max(0,x1)]\n            roi[:crop.shape[0], :crop.shape[1]] = crop\n        out.append(roi)\n    return np.stack(out, axis=0)\n",
+    "usage_example": "roi_seq = build_roi_sequence(detections_df, frame_reader, times=time_grid, obj_ids=sample_obj_ids)",
+    "integration_notes": "Fits in data_cleaning/data_preprocessing to convert sparse detection tables into dense, fixed-shape temporal tensors; also used at inference to guarantee a valid ROI tensor per sample. Apply before augmentations/normalization and before batching; pair with auxiliary-feature missing-value filling to keep multimodal inputs consistent.",
+    "strategy_description": "Construct robust, time-consistent regions of interest (ROIs) by aligning object detections to a target timestamp, explicitly representing missing boxes, and interpolating gaps across neighboring frames. When detections are absent or frames are out of range, fall back to safe default crops (e.g., blank images or padded crops) so the model always receives fixed-shape tensors. This improves stability for video/temporal models by reducing noise from missed detections and preventing runtime failures due to missing crops.",
+    "pseudocode": "1. Inputs: detections table with (time, object_id, bbox), list of target samples with (target_time, object_ids), frame_store, window_size, stride\n2. For each sample:\n   a. Define time grid: times = [target_time - window_size .. target_time + window_size] stepping by stride\n   b. For each view/stream (optional):\n      i. Filter detections to the sample's object_ids and times within [min(times), max(times)]\n      ii. Aggregate multiple detections per time (e.g., mean/median bbox per time)\n      iii. Build bbox_sequence aligned to `times`:\n           - If bbox exists at time t: bbox_sequence[t] = bbox\n           - Else: bbox_sequence[t] = NaNs (explicit missing)\n      iv. Interpolate bbox_sequence over time (linear), limit_direction='both' to fill edge gaps\n      v. Determine availability flag:\n           - If all boxes missing or invalid after interpolation => flag = 0 else flag = 1\n      vi. For each time t in times:\n           - Initialize roi_frame as zeros (fixed HxW)\n           - If flag==1 AND frame exists for time t:\n               * Read frame\n               * Compute crop center/size from bbox_sequence[t]\n               * Crop with boundary checks; pad if needed\n               * Place/paste into roi_frame\n           - Append roi_frame to sequence\n   c. Stack sequence frames into tensor with fixed shape (H, W, T or C)\n   d. Return (roi_tensor, auxiliary_features_with_missing_filled, label if available)\n3. During inference: if ROI missing -> rely on blank tensor + auxiliary features so prediction still produced",
+    "key_parameters": {
+      "window_size": "Temporal context around the target timestamp (e.g., 8–32 frames or equivalent time steps). Larger improves robustness but increases compute/memory.",
+      "stride": "Sampling interval within the window (e.g., 1–4). Higher stride reduces compute but may lose motion detail.",
+      "aggregation_method": "How to combine multiple detections per time (mean/median/max-confidence). Median is robust to outliers; mean is smooth.",
+      "interpolation_method": "Linear interpolation is a strong default; consider spline/kalman for smoother motion if FPS is high and trajectories are smooth.",
+      "interpolation_limit_direction": "Use 'both' to fill missing at edges of the window; use 'forward'/'backward' if causality constraints apply.",
+      "valid_bbox_criteria": "Rules to treat interpolated boxes as usable (e.g., positive width/height, within image bounds, finite values).",
+      "crop_size": "Fixed ROI size (e.g., 128–320 px). Larger captures context; smaller focuses on object and reduces noise.",
+      "padding_mode": "How to handle crops extending outside frame (zero-pad/reflect/edge). Zero-pad is simplest and stable.",
+      "missing_roi_fallback": "Blank ROI, full-frame downsample, or last-known crop. Blank ROI is safest for avoiding leakage; last-known may help continuity.",
+      "aux_missing_fill_value": "Sentinel value for missing auxiliary/tabular features (e.g., -1 or 0) plus optional missingness indicators."
+    },
+    "when_to_use": "Use when training/inferencing temporal CV models that depend on object-centric crops but detections are intermittent (misses, occlusions, low confidence), or when you must guarantee fixed-shape inputs for batching. Especially helpful when labels are aligned to specific timestamps and detection jitter/missingness would otherwise destabilize crops.",
+    "when_not_to_use": "Avoid when you have near-perfect tracking (interpolation adds unnecessary smoothing), when interpolation could create misleading boxes (very fast/camera cuts/teleports), or when the task requires strict causality and you cannot use future frames to fill missing boxes (then restrict interpolation to past-only).",
+    "example_impact": "Not reported in the source notebook (no quantitative ablation provided)."
+  },
+  "source": {
+    "notebook_id": "33534715",
+    "notebook_title": "NFL 2.5D CNN",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/royalacecat_nfl-2-5d-cnn/nfl-2-5d-cnn.ipynb",
+    "competition": "1st and Future - Player Contact Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Missing_Values",
+    "Noisy_Labels"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:04:32.012219",
+  "version": "3.0"
+}

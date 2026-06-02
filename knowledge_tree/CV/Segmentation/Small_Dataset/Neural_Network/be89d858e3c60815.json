@@ -1,0 +1,113 @@
+{
+  "id": "be89d858e3c60815",
+  "meta_tags": [
+    "foundation_models",
+    "frozen_backbone",
+    "lightweight_decoder"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Small_Dataset",
+    "solution_family": "Neural_Network",
+    "path": "CV/Segmentation/Small_Dataset/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Frozen foundation encoder + small decoder head",
+    "problem_type": "Segmentation with limited labeled data and risk of overfitting",
+    "applicability": "Works well when you can leverage a strong pretrained/foundation vision model (e.g., DINO/CLIP/MAE) and only need to learn a small mapping from embeddings to pixel/region outputs; especially helpful when labels are scarce or noisy and training a full model is unstable",
+    "risk_warning": "May underperform if the pretrained representation is too mismatched to the domain; freezing can cap peak performance versus full fine-tuning; can be compute-heavy at inference depending on encoder size and input resolution",
+    "expected_improvement": "3-15% relative improvement in segmentation IoU/F1 versus training from scratch (varies widely by domain shift)",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 50,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "torch",
+        "timm",
+        "transformers"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when a general-purpose pretrained vision backbone can be reused and the dataset is too small to reliably fine-tune end-to-end."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [
+        "auc"
+      ],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Inference can be slower due to large transformer backbone; freezing reduces training time but may require higher resolution inputs.",
+      "expected_improvement": "2-10% absolute gain in pixel/region F1 in low-data regimes"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop",
+      "inference"
+    ],
+    "quick_tags": [
+      "low_data",
+      "transfer_learning",
+      "stable_training"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "transformers",
+      "numpy",
+      "opencv-python",
+      "Pillow"
+    ],
+    "code_snippet": "import torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\nclass FrozenViTSegmenter(nn.Module):\n    def __init__(self, encoder, processor, feat_dim, out_ch=1):\n        super().__init__()\n        self.encoder, self.processor = encoder.eval(), processor\n        for p in self.encoder.parameters():\n            p.requires_grad = False\n        self.head = nn.Sequential(\n            nn.Conv2d(feat_dim, 256, 3, padding=1), nn.ReLU(),\n            nn.Conv2d(256, 64, 3, padding=1), nn.ReLU(),\n            nn.Conv2d(64, out_ch, 1)\n        )\n\n    @torch.no_grad()\n    def encode(self, images_float_bchw):\n        imgs_uint8 = (images_float_bchw * 255).clamp(0, 255).byte()\n        imgs_hwc = imgs_uint8.permute(0, 2, 3, 1).cpu().numpy()\n        inputs = self.processor(images=list(imgs_hwc), return_tensors=\"pt\").to(images_float_bchw.device)\n        tokens = self.encoder(**inputs).last_hidden_state  # (B, N, C)\n        feat = tokens[:, 1:].permute(0, 2, 1)              # drop CLS\n        s = int(feat.shape[-1] ** 0.5)\n        return feat.reshape(feat.shape[0], feat.shape[1], s, s)\n\n    def forward(self, images_float_bchw, out_hw):\n        feat_map = self.encode(images_float_bchw)\n        logits = self.head(feat_map)\n        return F.interpolate(logits, size=out_hw, mode=\"bilinear\", align_corners=False)\n",
+    "usage_example": "probs = torch.sigmoid(model(images_bchw, out_hw=(H, W)))",
+    "integration_notes": "Use after basic image loading/augmentation and resizing. The frozen encoder replaces a fully-trainable backbone; train only the segmentation head in the model_definition/training_loop stage. In inference, optionally add TTA and post-processing before formatting outputs for downstream evaluation or submission.",
+    "strategy_description": "Use a large self-supervised Vision Transformer (ViT) pretrained on generic images as a frozen feature encoder, then train only a small task-specific head (e.g., a lightweight decoder) for segmentation. This works because the frozen backbone provides strong, general-purpose representations even with limited labeled data, while the small head adapts to the target mask space with far fewer trainable parameters (reducing overfitting and training cost). At inference, optional test-time augmentation (TTA) and simple post-processing can improve mask stability and convert soft probabilities into clean binary regions.",
+    "pseudocode": "1. Load a pretrained self-supervised ViT encoder and its image preprocessor\n2. Freeze encoder parameters (no gradient updates)\n3. Build a lightweight segmentation head:\n   - input: patch-token feature map from encoder\n   - output: 1-channel (or K-channel) logit map\n   - upsample logits to training image resolution\n4. Training loop (small dataset friendly):\n   a. For each batch (images, masks):\n      i. Preprocess images using the encoder's processor\n      ii. Extract encoder features (no_grad)\n      iii. Reshape patch tokens -> 2D feature map\n      iv. Forward through segmentation head -> logits\n      v. Compute loss (e.g., BCEWithLogits/Dice/Focal)\n      vi. Backprop only through head parameters; step optimizer\n   b. Validate; save best head weights (and config)\n5. Inference:\n   a. Resize/normalize input image to model resolution\n   b. Predict probability map (sigmoid/softmax)\n   c. Optional TTA:\n      - run on original + flipped/rotated variants\n      - inverse-transform predictions and average\n   d. Post-process:\n      - optional edge/gradient enhancement\n      - smoothing (e.g., small Gaussian blur)\n      - threshold to binary mask (global/adaptive)\n      - morphological open/close to remove noise and fill holes\n      - resize mask back to original image size\n   e. (Optional) Apply simple heuristics on mask area/confidence to suppress tiny/low-confidence detections\n6. Export predictions in the required format (e.g., binary mask files or encoded strings)",
+    "key_parameters": {
+      "backbone_name_or_path": "Which pretrained SSL ViT to use (e.g., DINOv2 ViT-B/L). Larger backbones often improve quality but increase memory/latency.",
+      "freeze_encoder": "Whether to keep encoder frozen. Recommended: true for small labeled datasets; consider partial unfreezing for larger datasets.",
+      "input_resolution": "Training/inference resize (e.g., 224–1024). Higher improves localization but costs memory; choose based on smallest forgery/object size.",
+      "feature_layer": "Which encoder output to use (last hidden state vs intermediate). Last layer is simplest; intermediate layers can help fine details.",
+      "patch_grid_reconstruction": "How to reshape tokens to (C, H, W): remove CLS token, set H=W=sqrt(num_patches). Must match encoder patching.",
+      "head_capacity": "Channels/blocks in decoder head (e.g., [256, 64]). Too small underfits; too large overfits on tiny datasets.",
+      "loss_function": "BCEWithLogits for binary masks; Dice/Focal for imbalance; common mixes: BCE+Dice.",
+      "tta_transforms": "Set of flips/rotations/scales. Typical: horizontal+vertical flips; more transforms increase latency.",
+      "postprocess_threshold": "Probability thresholding strategy (fixed like 0.4–0.7, mean+K*std, or Otsu). Tune on validation.",
+      "morph_kernel_sizes": "Open/close kernel sizes (e.g., 3–7). Larger removes noise but can erase thin structures.",
+      "min_region_area": "Suppress tiny predicted regions (task-dependent; tune on validation).",
+      "confidence_gate": "Reject masks with low mean/max probability inside predicted region (e.g., <0.2–0.5)."
+    },
+    "when_to_use": "When you have a small-to-medium labeled image dataset (especially for segmentation/localization) and want strong performance without training a full backbone. Particularly effective when labels are expensive, class imbalance is high, or you need a fast, stable baseline leveraging strong pretrained representations.",
+    "when_not_to_use": "Avoid if the domain is extremely out-of-distribution from natural images and you cannot adapt the encoder at all (frozen features may be insufficient). Also less suitable if you require very fine boundary accuracy at native resolution but cannot afford high input resolution or a stronger decoder, or if you already have abundant labeled data where full fine-tuning outperforms freezing.",
+    "example_impact": "Not reported in the source notebook (no quantitative metric deltas provided)."
+  },
+  "source": {
+    "notebook_id": "100928419",
+    "notebook_title": "Scientific Image Forgery Detection | DINOv2",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/ravaghi_scientific-image-forgery-detection-dinov2/scientific-image-forgery-detection-dinov2.ipynb",
+    "competition": "Recod.ai/LUC - Scientific Image Forgery Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Small_Dataset",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:59:48.519505",
+  "version": "3.0"
+}

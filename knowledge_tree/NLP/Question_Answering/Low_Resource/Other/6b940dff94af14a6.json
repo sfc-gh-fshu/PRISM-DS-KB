@@ -1,0 +1,110 @@
+{
+  "id": "6b940dff94af14a6",
+  "meta_tags": [
+    "execution_loop",
+    "symbolic_math",
+    "verifier"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Low_Resource",
+    "solution_family": "Other",
+    "path": "NLP/Question_Answering/Low_Resource/Other"
+  },
+  "preview_card": {
+    "method_name": "Program-aided reasoning with runtime feedback",
+    "problem_type": "Tasks where LLMs can outline correct methods but make arithmetic/logic slips without an external verifier",
+    "applicability": "Effective when answers can be computed/verified by a deterministic tool (e.g., symbolic algebra, numeric solvers, unit tests) and when partial outputs can guide subsequent generation",
+    "risk_warning": "Sandboxing and timeouts are mandatory; code execution can fail frequently and needs robust error handling; tool choice limits coverage (not all problems map cleanly to code)",
+    "expected_improvement": "5-25% relative accuracy improvement on computation-heavy QA vs. text-only reasoning (high variance)",
+    "conditions": {
+      "max_samples": 200000,
+      "min_samples": 10,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Works best when you can convert reasoning into executable steps and iterate by incorporating tool outputs (or failures) into the next generation."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "If error handling is weak, execution failures can lower effective coverage; may increase latency.",
+      "expected_improvement": "N/A for AUC/F1; typically improves exact-match/accuracy by eliminating arithmetic hallucinations and enabling verification"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "tool_augmented",
+      "verifiable",
+      "safer_outputs"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "python>=3.10",
+      "transformers",
+      "torch",
+      "sympy",
+      "numpy",
+      "pandas (optional, for batch orchestration)",
+      "tqdm (optional, progress bars)"
+    ],
+    "code_snippet": "import re, subprocess, sys, textwrap\n\nBOX_RE = re.compile(r\"\\\\boxed\\{([^}]+)\\}\")\n\ndef run_python(code: str, timeout_sec: int = 5):\n    wrapped = \"from sympy import *\\n\" + code\n    path = \"_tmp_tool.py\"\n    with open(path, \"w\", encoding=\"utf-8\") as f:\n        f.write(wrapped)\n    cmd = f\"timeout {timeout_sec} {sys.executable} {path}\"\n    out = subprocess.check_output(cmd, shell=True, stderr=subprocess.STDOUT).decode()\n    last = out.strip().splitlines()[-1] if out.strip() else \"\"\n    return out, last\n\ndef extract_answer(text: str):\n    m = BOX_RE.findall(text)\n    if m: return m[-1].strip()\n    digits = re.findall(r\"\\d+\", text)\n    return digits[-1] if digits else None\n\ndef solve_with_tools(llm_generate, problem_text: str, max_rounds: int = 6):\n    convo = f\"Solve and use Python if helpful. Final in \\\\boxed{{}}.\\nProblem: {problem_text}\\n\"\n    cumulative_code = \"\"\n    for _ in range(max_rounds):\n        out = llm_generate(convo)\n        ans = extract_answer(out)\n        if ans is not None:\n            return ans\n        code_blocks = re.findall(r\"```python\\s*(.*?)```\", out, flags=re.S)\n        if not code_blocks:\n            convo += \"\\n\" + out\n            continue\n        cumulative_code += \"\\n\" + code_blocks[-1]\n        tool_full, tool_last = run_python(cumulative_code)\n        convo = out + f\"\\n```output\\n{tool_last}\\n```\\n\"\n    return None\n",
+    "usage_example": "answer = solve_with_tools(llm_generate=my_llm, problem_text=question_text)",
+    "integration_notes": "Inference-time technique used inside the prediction loop: after prompt construction and generation, intercept code blocks, execute them, and append outputs back into the context before continuing generation. Optionally wrap the whole process in self-consistency by repeating multiple sampled runs and aggregating final parsed answers. Post-processing includes robust parsing of boxed answers and/or tool outputs, plus optional validation/canonicalization (e.g., integer casting).",
+    "strategy_description": "Generate reasoning that includes executable code blocks, run those blocks in a constrained sandbox during inference, and feed the computed outputs back into the model to guide subsequent reasoning and reduce arithmetic/logic hallucinations. This execution-in-the-loop pattern turns the LLM into a controller that iteratively proposes computations, validates them with a tool (e.g., Python/SymPy), and converges to a verified final answer. It is especially effective for math/logic QA where intermediate symbolic or numeric calculations can be checked deterministically.",
+    "pseudocode": "1. Define a prompt template that instructs the model to:\n   a) explain steps briefly\n   b) write Python (optionally using a CAS like SymPy)\n   c) print intermediate/final numeric results\n   d) output the final answer in a canonical format (e.g., \\boxed{...}).\n2. For each problem:\n   a. Initialize conversation_text = format(prompt_template, problem_text)\n   b. Initialize cumulative_code = \"\"\n   c. Repeat until termination (token budget reached, no tool call, or answer produced):\n      i. model_output = LLM.generate(conversation_text, sampling_params)\n     ii. If model_output contains a code block:\n          - Extract code_chunk\n          - cumulative_code += code_chunk\n          - Execute cumulative_code in a sandbox with:\n              * time limit\n              * restricted imports / allowed packages\n              * captured stdout/stderr\n          - If execution succeeds:\n              * Parse a concise result from stdout (e.g., last printed line)\n              * Append a tool-result block to conversation_text containing that result\n            Else (execution fails):\n              * Append error message to conversation_text\n              * Optionally rollback the last code_chunk (keep last known-good code)\n              * Optionally stop after repeated identical errors\n        iii. Else (no code block):\n              - Attempt to parse final answer from model_output\n              - If parse succeeds, break\n   d. Independently parse:\n      - (1) final answer from text (boxed/regex)\n      - (2) final answer from last successful tool output (if available)\n   e. If using self-consistency:\n      - Repeat steps 2a–2d multiple times with sampling\n      - Aggregate candidate answers by majority vote / highest frequency\n3. Return the aggregated answer (or the best validated tool-derived answer).",
+    "key_parameters": {
+      "n_samples": "Number of independent sampled runs for self-consistency; typical 5–30 depending on latency budget.",
+      "temperature_text": "Sampling temperature for natural-language reasoning segments; common range 0.2–1.0 (higher increases diversity).",
+      "temperature_code": "Sampling temperature for code-generation segments; common range 0.1–0.9 (lower reduces syntax errors).",
+      "top_p": "Nucleus sampling probability mass; common range 0.8–1.0.",
+      "max_new_tokens": "Token budget per run; set to fit worst-case reasoning depth while respecting runtime limits.",
+      "stop_sequences": "Delimiters that indicate tool-call boundaries (e.g., start/end of code blocks); must match your prompting convention.",
+      "sandbox_timeout_sec": "Hard limit for code execution to prevent hangs; typical 1–10 seconds per tool call.",
+      "max_tool_calls": "Maximum executions per run to cap cost; typical 1–10 depending on task complexity.",
+      "error_retry_limit": "How many repeated tool failures to tolerate before abandoning a run; typical 1–3.",
+      "allowed_packages": "Whitelisted libraries for execution (e.g., math, sympy, numpy); restrict for safety and determinism.",
+      "output_parser": "Rules for extracting the final numeric answer (boxed regex, last-printed-line, modulo, integer casting)."
+    },
+    "when_to_use": "Use when tasks require reliable intermediate computation (symbolic algebra, numeric evaluation, combinatorics, geometry with formulas, unit conversions, programmatic search) and when a deterministic tool can validate steps. Works well when the model can express a solution as a sequence of computations and when incorrect answers often come from arithmetic slips or unverified algebra. Particularly helpful in low-resource or zero-shot settings where you can’t fine-tune but can add tooling and sampling.",
+    "when_not_to_use": "Avoid when answers are subjective, non-computational, or require external knowledge not available to the sandbox (e.g., open-domain facts). Also avoid if execution is unsafe/unavailable, latency is extremely constrained, or the problem cannot be expressed as code without heavy engineering (e.g., complex diagrams without a parser). If the model frequently produces code that is hard to sandbox safely (file/network access needed), the overhead may outweigh gains.",
+    "example_impact": "Not reported in the source notebook (no quantitative before/after metric was provided)."
+  },
+  "source": {
+    "notebook_id": "55042215",
+    "notebook_title": "Updated Code Interpretation",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/abdurrafae_improved-code-interpretation/improved-code-interpretation.ipynb",
+    "competition": "AI Mathematical Olympiad - Progress Prize 1",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Low_Resource"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:13:57.855370",
+  "version": "3.0"
+}

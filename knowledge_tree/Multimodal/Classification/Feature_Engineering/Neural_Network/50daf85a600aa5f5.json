@@ -1,0 +1,119 @@
+{
+  "id": "50daf85a600aa5f5",
+  "meta_tags": [
+    "late_fusion",
+    "pretrained_backbone",
+    "tabular_mlp"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Classification",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Neural_Network",
+    "path": "Multimodal/Classification/Feature_Engineering/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Late-fusion multimodal neural model (CNN/ViT + tabular MLP)",
+    "problem_type": "Image-only models miss predictive non-image signals available as structured metadata; tabular-only models underuse visual evidence",
+    "applicability": "Works well when (1) images/audio/text provide high-dimensional signal and (2) a small set of structured features adds complementary information (demographics, device info, context, measurements). Particularly effective with transfer learning on the high-dimensional modality.",
+    "risk_warning": "Tabular branch can overfit if features are noisy/high-leakage; requires careful normalization/encoding. Fusion can be dominated by one modality; monitor ablations. Slightly higher implementation complexity and tuning.",
+    "expected_improvement": "1-6% AUC improvement over image-only baselines when metadata is informative",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 2000,
+      "max_features": 500,
+      "min_features": 1,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.3,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow"
+      ],
+      "incompatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Concatenate a pretrained backbone embedding (or logits) with tabular MLP features, then train a joint head; strong baseline for multimodal tasks."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "logloss"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Inference becomes slower and slightly more memory-intensive due to fusion branch.",
+      "expected_improvement": "Often improves AUC by 0.01-0.05 when metadata adds independent signal"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "model_definition",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "transfer_learning",
+      "multimodal",
+      "strong_baseline"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "torch",
+      "torchvision",
+      "albumentations"
+    ],
+    "code_snippet": "import torch, torch.nn as nn\n\nclass LateFusionModel(nn.Module):\n    def __init__(self, image_encoder, img_dim, tab_dim, tab_hidden=256):\n        super().__init__()\n        self.image_encoder = image_encoder  # outputs (B, img_dim)\n        self.tab_mlp = nn.Sequential(\n            nn.Linear(tab_dim, tab_hidden), nn.BatchNorm1d(tab_hidden), nn.ReLU(), nn.Dropout(0.2),\n            nn.Linear(tab_hidden, tab_hidden), nn.BatchNorm1d(tab_hidden), nn.ReLU(), nn.Dropout(0.2),\n        )\n        self.head = nn.Linear(img_dim + tab_hidden, 1)\n\n    def forward(self, image, tabular):\n        img_feat = self.image_encoder(image)\n        tab_feat = self.tab_mlp(tabular)\n        fused = torch.cat([img_feat, tab_feat], dim=1)\n        return self.head(fused)\n\ndef predict_proba(model, loader, device):\n    model.eval(); out_all = []\n    with torch.no_grad():\n        for (img, tab), _ in loader:\n            logits = model(img.to(device), tab.to(device))\n            out_all.append(torch.sigmoid(logits).cpu())\n    return torch.cat(out_all, 0)\n",
+    "usage_example": "model = LateFusionModel(image_encoder=backbone, img_dim=img_dim, tab_dim=X_tab.shape[1]).to(device)",
+    "integration_notes": "Fits after standard preprocessing: image decoding/augmentation pipeline plus tabular cleaning/encoding/scaling. In the modeling stage, define two branches (image encoder + tabular MLP) and fuse at the logits head (late fusion). In training, use the same CV strategy you would use for single-modality models; optionally add TTA and fold ensembling at inference.",
+    "strategy_description": "Multimodal late-fusion trains a single classifier by combining (1) embeddings from a pretrained image backbone and (2) a small MLP over tabular metadata, concatenated just before the final classification head. This works because the image encoder captures rich visual patterns while the tabular branch captures complementary non-visual signals; late fusion is simple, stable, and often improves discrimination when modalities provide non-redundant information. Using a pretrained backbone reduces data requirements and speeds convergence, while the lightweight MLP limits overfitting on small tabular feature sets.",
+    "pseudocode": "1. Prepare data\n   a. Split data into train/valid folds (use stratification; optionally group by entity to avoid leakage).\n   b. Preprocess tabular features: impute missing values; encode categoricals; scale/normalize numerics.\n   c. Define image transforms: strong augmentation for train; minimal transforms for valid; optionally apply test-time augmentation.\n\n2. Build a multimodal dataset\n   a. __getitem__(idx):\n      - Load image from path, apply transforms -> image_tensor\n      - Extract tabular row -> tab_tensor (float)\n      - Return ((image_tensor, tab_tensor), label) for train/valid; return (image_tensor, tab_tensor) for test.\n\n3. Define the late-fusion model\n   a. Image encoder: load pretrained CNN/ViT backbone.\n   b. Obtain image embedding:\n      - Either use backbone logits/features directly, or remove classifier head and pool to a fixed vector.\n   c. Tabular encoder: small MLP(tab_tensor) -> tab_embedding.\n   d. Fuse: fused = concat(image_embedding, tab_embedding).\n   e. Head: linear/MLP(fused) -> output logits.\n\n4. Train with cross-validation\n   For each fold:\n     a. Initialize a fresh model; optimizer (e.g., Adam/AdamW); loss (binary or multiclass); scheduler (optional).\n     b. For each epoch:\n        - Train loop: forward(image, tab) -> logits; compute loss; backprop; step optimizer.\n        - Validation loop: compute probabilities; evaluate metric (e.g., AUC).\n        - Early stop on metric plateau; save best checkpoint.\n\n5. Inference\n   a. Load best checkpoint per fold.\n   b. Predict on validation for out-of-fold estimates.\n   c. Predict on test; optionally average across TTA and/or folds.\n\n6. Postprocess\n   - Aggregate fold predictions (mean), calibrate/threshold if needed, and export final predictions.",
+    "key_parameters": {
+      "image_backbone": "Choice of pretrained encoder (e.g., ResNet/EfficientNet/ViT). Larger models can improve quality but increase memory/compute; pick based on dataset size and hardware.",
+      "freeze_backbone": "Whether to freeze image encoder initially. True can help with small datasets; common approach: freeze for a few epochs then unfreeze.",
+      "image_embedding_dim": "Dimension of image feature vector used for fusion. Depends on backbone; ensure fusion head matches this size.",
+      "tabular_preprocessing": "Imputation strategy (median/constant), categorical encoding (one-hot/ordinal/embeddings), and scaling (standardize/normalize). Keep consistent across folds to prevent leakage.",
+      "tab_mlp_hidden_dims": "Width/depth of tabular MLP (e.g., 64–512 units, 1–3 layers). Larger increases capacity but risks overfitting.",
+      "tab_dropout": "Regularization for tabular branch (typical 0.1–0.5).",
+      "fusion_method": "Usually concatenation for late fusion; alternatives include gated fusion or attention if interactions are complex.",
+      "head_hidden_dims": "Optional additional layers after concatenation (0–2 layers). Use if modalities need interaction modeling.",
+      "loss_function": "Binary: BCEWithLogits; Multiclass: CrossEntropy. Consider class weights/focal loss for imbalance.",
+      "metric_for_selection": "AUC/PR-AUC/logloss depending on objective; use threshold-free metrics for imbalanced classification.",
+      "optimizer": "Adam/AdamW commonly; learning rate often 1e-5 to 1e-3 depending on whether backbone is finetuned.",
+      "batch_size": "Tune to GPU memory; consider smaller batches when finetuning large backbones.",
+      "scheduler": "ReduceLROnPlateau / cosine / one-cycle; plateau schedulers work well when optimizing AUC-like metrics.",
+      "early_stopping_patience": "Epochs to wait for metric improvement (commonly 2–5).",
+      "cross_validation": "Stratified K-fold for imbalance; Group K-fold when multiple samples per entity to avoid leakage.",
+      "tta_rounds": "Number of augmented inference passes (e.g., 2–8). More reduces variance but increases latency."
+    },
+    "when_to_use": "Use when you have images plus structured metadata/features and expect each modality to add complementary signal (e.g., acquisition context, demographics, sensor settings). Especially effective with limited labeled data because pretrained image encoders provide strong priors, while a small tabular MLP can capture systematic biases and covariates. Also useful under class imbalance when AUC/PR-AUC is the key metric and you want robust, threshold-free improvement.",
+    "when_not_to_use": "Avoid when tabular features are noisy proxies that encode leakage (e.g., post-outcome information) or when tabular features are redundant with the image content and increase overfitting. Late fusion may underperform if the task requires early cross-modal interactions (e.g., text describing specific regions that must align with pixels), in which case attention-based fusion can be better. Also avoid heavy finetuning of large backbones if the dataset is extremely small and you cannot regularize adequately.",
+    "example_impact": "Source notebook reports leaderboard performance around LB ≈ 0.91 (AUC). It also shows an out-of-fold ROC ≈ 0.986 for a trained fold ensemble (OOF ROC printed as 0.986)."
+  },
+  "source": {
+    "notebook_id": "10014309",
+    "notebook_title": "Melanoma Competiton: Aug + ResNet/EffNet (LB 0.91)",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/andradaolteanu_melanoma-competiton-aug-resnet-effnet-lb-0-91/melanoma-competiton-aug-resnet-effnet-lb-0-91.ipynb",
+    "competition": "SIIM-ISIC Melanoma Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:10:56.061821",
+  "version": "3.0"
+}

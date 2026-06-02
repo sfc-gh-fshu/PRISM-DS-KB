@@ -1,0 +1,109 @@
+{
+  "id": "3404296eedf8c8c8",
+  "meta_tags": [
+    "transfer_learning",
+    "weight_inflation",
+    "3d_cnn"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Low_Resource",
+    "solution_family": "Neural_Network",
+    "path": "CV/Segmentation/Low_Resource/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "2D-to-3D weight inflation (pretrained initialization for volumetric models)",
+    "problem_type": "Limited labeled data for 3D segmentation and/or difficulty training 3D CNNs from scratch",
+    "applicability": "Works well when strong 2D pretrained backbones exist (ImageNet/self-supervised) and the 3D data has similar low-level statistics (edges/textures) across slices; especially useful for medical/industrial volumetric imaging",
+    "risk_warning": "Inflation can introduce anisotropy issues if slice spacing differs greatly; naive kernel repetition may underperform vs. anisotropic kernels; ensure correct handling of 'same' padding equivalents and normalization conversion",
+    "expected_improvement": "2-10% Dice/IoU vs. random init, especially in low-data regimes",
+    "conditions": {
+      "max_samples": 200000,
+      "min_samples": 20,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "resnet_3d",
+        "3d_unet_with_2d_encoder",
+        "inflated_cnn"
+      ],
+      "incompatible_models": [
+        "pure_2d_models_without_depth"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Convert Conv2d/BatchNorm2d/Pool2d to their 3D equivalents and initialize Conv3d weights by repeating (or otherwise projecting) the 2D kernels along the depth axis."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "dice",
+        "iou"
+      ],
+      "secondary_metrics": [
+        "convergence_speed"
+      ],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "Slightly more engineering complexity; may increase model size/compute vs. 2D.",
+      "expected_improvement": "Often 2-10% Dice/IoU and faster convergence in early epochs"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "transfer_learning",
+      "low_data",
+      "high_impact"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "timm",
+      "segmentation-models-pytorch (optional for decoders)",
+      "numpy"
+    ],
+    "code_snippet": "import torch\nimport torch.nn as nn\n\ndef inflate_conv2d_to_3d(conv2d: nn.Conv2d, kD=3, mode='repeat'):\n    conv3d = nn.Conv3d(conv2d.in_channels, conv2d.out_channels,\n                       kernel_size=(conv2d.kernel_size[0], conv2d.kernel_size[1], kD),\n                       stride=(conv2d.stride[0], conv2d.stride[1], 1),\n                       padding=(conv2d.padding[0], conv2d.padding[1], kD//2),\n                       dilation=(conv2d.dilation[0], conv2d.dilation[1], 1),\n                       groups=conv2d.groups, bias=(conv2d.bias is not None))\n    W2 = conv2d.weight.data  # [out,in,kh,kw]\n    W3 = W2.unsqueeze(-1).repeat(1, 1, 1, 1, kD)  # [out,in,kh,kw,kD]\n    if mode == 'average':\n        W3 = W3 / kD\n    conv3d.weight = nn.Parameter(W3)\n    if conv2d.bias is not None:\n        conv3d.bias.data.copy_(conv2d.bias.data)\n    return conv3d\n\ndef convert_module_to_3d(m: nn.Module, kD=3):\n    if isinstance(m, nn.BatchNorm2d):\n        b = nn.BatchNorm3d(m.num_features, m.eps, m.momentum, m.affine, m.track_running_stats)\n        if m.affine:\n            b.weight.data.copy_(m.weight.data); b.bias.data.copy_(m.bias.data)\n        b.running_mean.data.copy_(m.running_mean.data)\n        b.running_var.data.copy_(m.running_var.data)\n        return b\n    if isinstance(m, nn.Conv2d):\n        return inflate_conv2d_to_3d(m, kD=kD, mode='repeat')\n    if isinstance(m, nn.MaxPool2d):\n        return nn.MaxPool3d(kernel_size=m.kernel_size, stride=m.stride, padding=m.padding, dilation=m.dilation, ceil_mode=m.ceil_mode)\n    if isinstance(m, nn.AvgPool2d):\n        return nn.AvgPool3d(kernel_size=m.kernel_size, stride=m.stride, padding=m.padding, ceil_mode=m.ceil_mode)\n    for name, child in list(m.named_children()):\n        setattr(m, name, convert_module_to_3d(child, kD=kD))\n    return m\n",
+    "usage_example": "model_3d = convert_module_to_3d(model_2d, kD=3)",
+    "integration_notes": "Apply after defining/loading the 2D pretrained model (model_definition stage) and before moving the model to device/starting optimization. Training loop remains largely unchanged except inputs must be 5D tensors and augmentations/metrics should support 3D volumes.",
+    "strategy_description": "This strategy adapts strong 2D pretrained CNN backbones to 3D vision tasks (e.g., volumetric segmentation) by programmatically converting 2D layers to 3D equivalents. Convolution kernels are “inflated” along the depth axis (e.g., repeating 2D weights to form 3D kernels), while 2D normalization and pooling layers are replaced with their 3D counterparts and their parameters/states are transferred. It works because it preserves the representational prior learned from large-scale 2D pretraining while enabling volumetric context modeling with minimal extra engineering and reduced need for expensive 3D pretraining.",
+    "pseudocode": "1. Build a 2D model architecture using a pretrained 2D backbone (encoder) and a decoder/head appropriate for the task.\n2. Define a recursive function convert_to_3d(module):\n   a. If module is Conv2D (or Conv2D-Same):\n      - Create a corresponding Conv3D with matching in/out channels, stride/padding/dilation.\n      - Inflate weights: W3d = repeat_or_center_init(W2d, depth_kernel=kD).\n   b. If module is BatchNorm2D:\n      - Replace with BatchNorm3D and copy affine params and running stats.\n   c. If module is MaxPool2D/AvgPool2D:\n      - Replace with MaxPool3D/AvgPool3D using analogous hyperparameters.\n   d. For each child submodule:\n      - Recursively convert child and reattach to the parent.\n   e. Return converted module.\n3. Apply convert_to_3d() to the full network.\n4. Update the forward pass to accept 5D tensors: (batch, channels, height, width, depth).\n5. Train normally on 3D inputs using an appropriate loss (e.g., BCE+Dice for segmentation) and mixed precision if desired.\n6. Validate and save best checkpoints based on a task-relevant metric (e.g., Dice).",
+    "key_parameters": {
+      "inflate_mode": "How to initialize the added depth dimension for Conv3D weights. Common: 'repeat' (tile 2D kernel across depth), 'center' (place 2D kernel in center slice, zeros elsewhere), or 'average' (tile then divide by depth). Typical default: repeat or average.",
+      "depth_kernel_size (kD)": "Depth size for inflated convolutions. Common choices: 1 (lightweight, quasi-2.5D), 3, 5. Larger increases compute/memory and may overfit on small data.",
+      "copy_batchnorm_stats": "Whether to copy running_mean/running_var from BatchNorm2D to BatchNorm3D. Usually True to preserve pretrained behavior.",
+      "keep_stride_padding_dilation": "Ensure Conv3D uses consistent spatial stride/padding/dilation with the 2D layer; decide how stride/padding apply in depth (often set depth stride=spatial stride or 1 depending on design).",
+      "pretrained_backbone": "Use 2D pretrained weights (e.g., ImageNet) before inflation. Typically True unless you have large-scale 3D pretraining.",
+      "input_channels_mapping": "How to adapt input channels (e.g., grayscale volumes to 3-channel by repeating vs. modifying first conv). Options: repeat channels, learn a 1->3 stem, or re-init first layer.",
+      "decoder_dim/n_blocks": "Decoder depth/width for segmentation heads; controls capacity and memory. Tune to fit GPU constraints."
+    },
+    "when_to_use": "Use when you have a 3D task (volumetric segmentation/detection/classification) but limited 3D labeled data and/or no suitable 3D pretrained backbone. Especially effective when 2D pretrained encoders are available and you need faster convergence, stronger generalization, or a solid baseline without training a full 3D model from scratch.",
+    "when_not_to_use": "Avoid when your task’s key signal is strongly anisotropic or requires specialized depth handling (e.g., very different spacing along depth) and naive kernel inflation could harm performance. Also less beneficial if you already have strong domain-matched 3D pretraining, or if compute/memory constraints make 3D models infeasible (inflation increases parameters/activations).",
+    "example_impact": "Not reported numerically in the source notebook (no before/after metric comparison provided)."
+  },
+  "source": {
+    "notebook_id": "31788937",
+    "notebook_title": "RSNA-2022-1st-Place-Solution-Train-Stage1",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/haqishen_rsna-2022-1st-place-solution-train-stage1/rsna-2022-1st-place-solution-train-stage1.ipynb",
+    "competition": "RSNA 2022 Cervical Spine Fracture Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Low_Resource",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:14:21.822026",
+  "version": "3.0"
+}

@@ -1,0 +1,113 @@
+{
+  "id": "aa59bc0881870b05",
+  "meta_tags": [
+    "time-series-aggregation",
+    "autoencoder",
+    "entity-level-features"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Classification",
+    "challenge": "High_Dimensionality",
+    "solution_family": "Aggregation",
+    "path": "Multimodal/Classification/High_Dimensionality/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Time-series-to-tabular aggregation + unsupervised compression",
+    "problem_type": "Long multivariate time series per entity that must be fused with tabular features under limited training samples",
+    "applicability": "Works well when each row/entity has an associated sequence (sensor/usage logs/clickstream) and classical tabular models are strong, but raw sequences are too large/noisy to model end-to-end",
+    "risk_warning": "Unsupervised embeddings can overfit if fitted separately on train/test or with leakage; summary stats may discard predictive temporal patterns; autoencoders add training instability and compute",
+    "expected_improvement": "1-5% relative improvement on leaderboard metrics (often larger when time series carry unique signal)",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 500,
+      "max_features": 50000,
+      "min_features": 20,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost",
+        "catboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Summarize each sequence into distributional descriptors (mean/std/min/max/quantiles, counts of missing/non-wear, etc.), then optionally learn a low-dimensional embedding (AE/PCA) on the summary-stat matrix and merge to the main table by entity id."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "If summaries are noisy, can introduce variance and slightly reduce precision on dominant classes",
+      "expected_improvement": "Often improves overall discrimination; can boost minority-class recall if sequence features capture behavior differences"
+    },
+    "code_stages": [
+      "data_loading",
+      "feature_engineering",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "multimodal_fusion",
+      "feature_compression"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "scikit-learn",
+      "pyarrow (if reading parquet)",
+      "torch (optional, for autoencoder)",
+      "tqdm (optional, for progress)",
+      "concurrent.futures (optional, for parallel file processing)"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.impute import SimpleImputer\nfrom sklearn.preprocessing import StandardScaler\nfrom sklearn.decomposition import PCA\n\ndef summarize_ts(df_ts, value_cols):\n    feats = {}\n    for c in value_cols:\n        x = df_ts[c]\n        feats[f\"{c}_count\"] = x.count()\n        feats[f\"{c}_mean\"] = x.mean()\n        feats[f\"{c}_std\"] = x.std()\n        feats[f\"{c}_min\"] = x.min()\n        feats[f\"{c}_p25\"] = x.quantile(0.25)\n        feats[f\"{c}_median\"] = x.median()\n        feats[f\"{c}_p75\"] = x.quantile(0.75)\n        feats[f\"{c}_max\"] = x.max()\n        feats[f\"{c}_miss\"] = x.isna().mean()\n    return pd.Series(feats)\n\ndef build_ts_features(entity_ids, ts_loader, value_cols):\n    rows = []\n    for eid in entity_ids:\n        df_ts = ts_loader(eid)          # returns a DataFrame for this entity\n        s = summarize_ts(df_ts, value_cols)\n        s[\"entity_id\"] = eid\n        rows.append(s)\n    return pd.DataFrame(rows)\n\ndef embed_features(train_mat, test_mat, k=64):\n    imp = SimpleImputer(strategy=\"median\")\n    sc = StandardScaler()\n    pca = PCA(n_components=k, random_state=0)\n    Ztr = pca.fit_transform(sc.fit_transform(imp.fit_transform(train_mat)))\n    Zte = pca.transform(sc.transform(imp.transform(test_mat)))\n    return Ztr, Zte",
+    "usage_example": "X_train = X_train.merge(ts_features_train, on='entity_id', how='left')",
+    "integration_notes": "Fit/compute time-series summaries before model training; join to entity-level table prior to imputation/encoding so missingness can be handled consistently. If using CV, compute summaries per entity once (safe), but fit scalers/embeddings inside each training fold (or fit on training split only) to prevent leakage. This technique sits in feature_engineering, followed by data_preprocessing (impute/encode/scale) and then model training.",
+    "strategy_description": "Convert irregular or very long multivariate time series per entity into a fixed-length representation by aggregating each channel into robust summary statistics (e.g., median, IQR, percentiles, missingness). This reduces sequence length and noise while retaining distributional/behavioral signatures that are predictive in downstream tabular models. Optionally, compress the high-dimensional summary-stat vector with an unsupervised embedding (e.g., PCA/autoencoder) to reduce redundancy and improve generalization, then join the resulting features back to the entity-level tabular dataset.",
+    "pseudocode": "1. Load entity-level tabular data: tab_df with key column entity_id and target y (train only).\n2. Load time-series storage location containing per-entity files (or a single table with entity_id + timestamp).\n3. Define time-series numeric channels to use and rows to exclude (e.g., non-wear, corrupt intervals) if applicable.\n4. For each entity_id:\n   a. Read that entity's time-series df_ts.\n   b. (Optional) Filter/clean df_ts (drop constant cols, remove invalid intervals, handle duplicate timestamps).\n   c. For each numeric channel c in df_ts:\n       i. Compute robust summaries: count, mean, std, min, max, median, Q1, Q3, IQR, p5/p95, skew/kurtosis (optional), missing ratio.\n   d. Concatenate all summaries into one vector s(entity_id).\n5. Stack vectors into a matrix S_train (entities x ts_summary_dim) and S_test similarly.\n6. (Optional compression) Fit unsupervised embedding on S_train only:\n   a. Standardize S_train -> Z_train; apply same transform to S_test -> Z_test.\n   b. Fit PCA/Autoencoder on Z_train.\n   c. Transform Z_train/Z_test into embeddings E_train/E_test with dimension k.\n   d. Use E_* as time-series features (or concatenate with raw summaries).\n7. Join time-series features back to tab_df by entity_id for train and test.\n8. Impute remaining missing values, encode categoricals, scale if needed.\n9. Train any tabular model on the merged features (optionally within CV; ensure embedding/scaler fit only on train folds to avoid leakage).",
+    "key_parameters": {
+      "summary_statistics_set": "Which aggregations to compute per channel; typical: [count, mean, std, min, max, median, q1, q3, iqr, p05, p95, missing_ratio]. Use more robust stats when outliers/non-stationarity are expected.",
+      "channel_selection": "Which time-series columns to summarize. Prefer sensor-derived numeric channels; drop IDs/timestamps and non-informative constants.",
+      "windowing": "Whether to summarize entire series or per-window (e.g., daily) and then re-aggregate; use per-window when behaviors vary over time. Common windows: 1 day, 6 hours; keep dimensionality manageable.",
+      "outlier_handling": "Winsorization/clip quantiles before computing stats (e.g., 0.5–99.5%) to stabilize mean/std in noisy sensors.",
+      "embedding_method": "None vs PCA vs autoencoder. PCA is fast/baseline; autoencoder can capture non-linear structure but needs tuning and compute.",
+      "embedding_dim": "Latent size k; typical 16–128 depending on sample size and summary dimension. Start with 32–64 for medium-sized datasets.",
+      "standardization": "Whether to standardize summaries before embedding; recommended: yes for PCA/autoencoder (z-score).",
+      "autoencoder_epochs": "Training epochs for AE; typical 30–200 with early stopping on reconstruction loss.",
+      "autoencoder_batch_size": "Typical 128–2048 depending on memory; larger batches stabilize training on standardized summaries.",
+      "imputation_strategy": "Median/KNN imputation for numeric features after joining; choose KNN when feature correlations are strong and data is not huge.",
+      "parallel_io_workers": "Thread/process count for reading per-entity files; tune to storage bandwidth (e.g., 4–32)."
+    },
+    "when_to_use": "Use when you have per-entity long or irregular multivariate time series but the final model expects fixed-size inputs (tree/linear/tabular deep nets), and when labels are at the entity level (not per-timestep). Especially effective with limited training data relative to sequence length, noisy sensors, missing intervals, or when you need a strong baseline without sequence models.",
+    "when_not_to_use": "Avoid when the target depends on precise temporal order or short-lived motifs (e.g., specific event patterns) that aggregations destroy, or when you have ample data and can train sequence models (Transformers/CNN-RNN) that exploit temporal dynamics. Also avoid fitting the unsupervised embedding on full data outside CV when doing model selection, as it can introduce leakage.",
+    "example_impact": "Not explicitly quantified in the notebook beyond reporting an LB score of approximately 0.494 using this style of time-series aggregation plus an autoencoder embedding joined to tabular features."
+  },
+  "source": {
+    "notebook_id": "68139721",
+    "notebook_title": "LB0.494 with TabNet",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/ichigoe_lb0-494-with-tabnet/lb0-494-with-tabnet.ipynb",
+    "competition": "Child Mind Institute — Problematic Internet Use",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "High_Dimensionality",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:01:07.644860",
+  "version": "3.0"
+}

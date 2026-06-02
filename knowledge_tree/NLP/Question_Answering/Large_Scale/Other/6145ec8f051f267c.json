@@ -1,0 +1,111 @@
+{
+  "id": "6145ec8f051f267c",
+  "meta_tags": [
+    "vllm",
+    "batching",
+    "adaptive_budgeting",
+    "tensor_parallel"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "NLP/Question_Answering/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Batched LLM serving with adaptive token/sequence budgets",
+    "problem_type": "High-throughput, time-limited inference where you must maximize solved queries per wall-clock time and GPU memory",
+    "applicability": "Works well when serving/iterating over many prompts, especially on multi-GPU setups; particularly useful when evaluation imposes strict runtime limits and long-context models are expensive",
+    "risk_warning": "Aggressively shrinking max_tokens or batch size near deadline can harm answer quality; requires careful memory utilization settings to avoid OOM; parallelism settings are hardware-dependent",
+    "expected_improvement": "2-10x throughput improvement vs naive HF generation; higher completion rate under deadlines",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when you can batch many prompts, use tensor parallelism, and dynamically adjust decoding length/batch size as remaining time decreases."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "If budgets are reduced too much, output quality drops; improvements depend on whether the evaluation penalizes missing/timeout predictions.",
+      "expected_improvement": "Indirect metric gain via higher coverage (fewer timeouts) and enabling self-consistency sampling within the same time budget"
+    },
+    "code_stages": [
+      "model_definition",
+      "inference"
+    ],
+    "quick_tags": [
+      "scalable",
+      "gpu",
+      "latency_aware"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "vllm",
+      "torch",
+      "numpy",
+      "regex (re)"
+    ],
+    "code_snippet": "def batched_llm_infer_vllm(llm, tokenizer, queries, time_budget_s, cfg):\n    start = time.time()\n    deadline = start + time_budget_s - cfg.get('deadline_buffer_s', 60)\n\n    def adaptive(now):\n        frac = (deadline - now) / max(1e-6, (deadline - start))\n        if frac > 0.5:\n            return cfg['num_seqs_hi'], cfg['max_tokens_hi']\n        if frac > 0.2:\n            return cfg['num_seqs_mid'], cfg['max_tokens_mid']\n        return cfg['num_seqs_lo'], cfg['max_tokens_lo']\n\n    results = []\n    for q in queries:\n        if time.time() > deadline:\n            results.append(cfg.get('fallback', None))\n            continue\n        n, max_toks = adaptive(time.time())\n        prompts = [tokenizer.apply_chat_template(q, tokenize=False, add_generation_prompt=True)\n                   for _ in range(n)]\n        sp = vllm.SamplingParams(\n            temperature=cfg.get('temperature', 1.0),\n            top_p=cfg.get('top_p', 0.9),\n            max_tokens=max_toks,\n            stop=cfg.get('stop', [])\n        )\n        outs = llm.generate(prompts, sp)\n        answers = [cfg['extract'](o.outputs[0].text) for o in outs]\n        results.append(cfg['aggregate']([a for a in answers if a]))\n    return results",
+    "usage_example": "preds = batched_llm_infer_vllm(llm, tokenizer, query_messages, time_budget_s=3600, cfg=cfg)",
+    "integration_notes": "Use at inference/serving time after model loading. Place adaptive budget checks inside the per-request (or per-batch) handler, and prefer generating many candidates per query in a single vLLM call to leverage continuous batching. Follow generation with lightweight parsing and vote-based aggregation; optionally re-batch only unfinished prompts for a second short pass if time allows.",
+    "strategy_description": "Run LLM inference under a strict wall-clock budget by maximizing GPU throughput with vLLM batched generation, while adaptively shrinking decoding budgets (e.g., max tokens, number of parallel sequences) as the deadline approaches. The approach works because vLLM efficiently schedules many prompts concurrently (continuous batching/paged attention), and dynamic budget control prevents timeouts by trading off reasoning depth for guaranteed completion. Aggregating multiple sampled generations per query (self-consistency) improves answer reliability without sacrificing latency when batched.",
+    "pseudocode": "1. Initialize global timer:\n   - start_time = now()\n   - hard_deadline = start_time + time_budget_seconds\n   - create a schedule of intermediate check_times approaching the deadline\n\n2. Load LLM with vLLM for throughput:\n   - configure tensor parallelism, dtype/quantization, max_num_seqs, max_model_len, GPU memory utilization\n   - get tokenizer/chat template helper\n\n3. Define answer extraction and aggregation:\n   - extract_final(text): parse final answer marker (e.g., boxed/JSON/regex)\n   - aggregate(answers): choose most frequent valid answer; fallback if none\n\n4. Define adaptive decoding policy:\n   - if now() is far from deadline: use larger max_tokens and larger batch size (num_seqs)\n   - if now() is close to deadline: reduce max_tokens and/or num_seqs; optionally lower sampling randomness\n   - optionally reduce reasoning by adding stronger stop sequences or shorter context\n\n5. Inference per query:\n   a. If now() > hard_deadline: return fallback/default answer\n   b. Build N prompt variants/messages for the same query (self-consistency) up to num_seqs\n   c. Convert messages to text prompts via chat template\n   d. Call vLLM.generate(prompts, sampling_params)\n   e. Extract answers from generated texts\n   f. If some prompts did not yield a valid answer and time remains:\n      - re-batch only the unfinished prompts and generate again (optional iterative refinement)\n   g. Return aggregate(extracted_answers)\n\n6. After each query, advance the schedule (pop next check_time) so later queries become more conservative.\n\n7. Serve predictions via the required interface (batch or streaming), ensuring the time checks happen inside the per-query handler.",
+    "key_parameters": {
+      "time_budget_seconds": "Total allowed wall-clock time for the whole run; must include model load + inference. Set from platform constraints.",
+      "hard_deadline_buffer_seconds": "Safety margin before the real deadline to avoid overruns (e.g., 30–120s).",
+      "max_num_seqs": "Max concurrent sequences per decoding step (batch size). Typical 8–64 depending on GPU memory and prompt length; increase for throughput until OOM or latency spikes.",
+      "tensor_parallel_size": "Number of GPUs for tensor parallelism. Use all available identical GPUs; ensure model fits and communication overhead is acceptable.",
+      "gpu_memory_utilization": "Fraction of GPU VRAM to reserve for vLLM KV cache and weights (commonly 0.85–0.98). Too high risks OOM; too low reduces throughput.",
+      "max_model_len": "Context length limit. Set to cover typical prompt+generation; overly large values reduce KV cache headroom.",
+      "dtype_or_quantization": "Use fp16/bf16 or quantized weights (AWQ/GPTQ) to fit larger models and increase throughput; validate quality impact.",
+      "sampling_temperature": "Controls randomness. For self-consistency, ~0.7–1.2; reduce near deadline for more deterministic shorter completions.",
+      "top_p / min_p": "Nucleus/threshold sampling. Common top_p 0.8–0.95; min_p can reduce low-probability tail tokens and stabilize outputs.",
+      "max_tokens": "Primary decoding budget per sequence. Start high for reasoning-heavy tasks; reduce progressively as deadline approaches (e.g., 100% -> 66% -> 33%).",
+      "stop_sequences": "Strings that terminate generation early (e.g., end-of-thought markers). Strongly affects runtime and helps enforce concise outputs.",
+      "num_rounds": "How many iterative re-generation rounds to run for unfinished prompts. Usually 1–3; reduce to 1 under tight budgets.",
+      "answer_parser_regex": "Pattern used to extract final answers. Must match the task’s required output schema.",
+      "self_consistency_votes": "Number of sampled generations per query. More votes improves robustness but costs time; typical 4–32 depending on budget."
+    },
+    "when_to_use": "When serving LLM inference under a strict runtime limit, especially with multiple GPUs and many independent queries (or the ability to sample multiple candidates per query). Most effective for long-form reasoning tasks where some generations may be slow/verbose, and where batched decoding plus early stopping can dramatically improve throughput and deadline reliability.",
+    "when_not_to_use": "Avoid when the workload is a single or very small number of queries (batching gains are minimal), when deterministic exact decoding is required (no sampling/voting), when outputs must be fully faithful to long chains of reasoning (aggressive token limits may truncate), or when hardware lacks sufficient VRAM/GPUs to benefit from vLLM batching.",
+    "example_impact": "Not reported in the source notebook (no quantitative before/after metric; the notebook focuses on meeting a hard time limit via adaptive max_tokens/num_seqs and vLLM batching)."
+  },
+  "source": {
+    "notebook_id": "72077300",
+    "notebook_title": "Deepseek-r1-distill-qwen-7b",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/itahiro_deepseek-r1-distill-qwen-7b/deepseek-r1-distill-qwen-7b.ipynb",
+    "competition": "AI Mathematical Olympiad - Progress Prize 2",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:05:43.482603",
+  "version": "3.0"
+}

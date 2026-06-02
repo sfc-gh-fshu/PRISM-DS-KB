@@ -1,0 +1,109 @@
+{
+  "id": "ac3abe05d21b7529",
+  "meta_tags": [
+    "2.5d",
+    "slice_stacking",
+    "volumetric_context"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "High_Dimensionality",
+    "solution_family": "Neural_Network",
+    "path": "CV/Segmentation/High_Dimensionality/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "2.5D Slice Stacking for Context-Aware Segmentation",
+    "problem_type": "Segmentation where each 2D sample is part of an ordered stack (video frames or volumetric slices) and single-slice models miss important context",
+    "applicability": "Works well when samples have a meaningful neighborhood along one axis (time/depth) and you want some 3D context without full 3D models; especially helpful with thin/ambiguous structures that benefit from adjacent-frame cues",
+    "risk_warning": "Can introduce leakage if neighbors cross split boundaries; increases I/O and memory; if spacing between slices/frames varies a lot, naive stacking can hurt; edge slices need padding/handling",
+    "expected_improvement": "1-5% Dice/IoU improvement versus single-slice 2D baselines (often larger on small/ambiguous targets)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 200,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "unet",
+        "fpn",
+        "deeplabv3+",
+        "unet++"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when you have ordered neighbors (t-1,t,t+1) or (z-2,z,z+2) and can treat them as input channels to a 2D CNN."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "dice",
+        "iou"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency",
+        "memory"
+      ],
+      "trade_off_description": "Typically increases training/inference memory and slightly slows throughput.",
+      "expected_improvement": "1-5% absolute Dice/IoU uplift on context-dependent classes"
+    },
+    "code_stages": [
+      "data_loading",
+      "feature_engineering",
+      "model_definition"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "gpu",
+      "context_aware"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "torchvision (optional)",
+      "albumentations (optional for augmentations)",
+      "segmentation-models-pytorch (optional for common architectures)"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\n\nclass StackContextDataset(torch.utils.data.Dataset):\n    def __init__(self, slice_paths, mask_paths=None, k=3, stride=1, boundary='clamp', transform=None):\n        assert k % 2 == 1\n        self.slice_paths, self.mask_paths = slice_paths, mask_paths\n        self.k, self.stride, self.boundary, self.transform = k, stride, boundary, transform\n\n    def _get_idx(self, t, dt, n):\n        j = t + dt\n        if self.boundary == 'clamp':\n            return max(0, min(n - 1, j))\n        raise NotImplementedError\n\n    def __len__(self):\n        return len(self.slice_paths)\n\n    def __getitem__(self, t):\n        n = len(self.slice_paths)\n        offsets = [(i - self.k // 2) * self.stride for i in range(self.k)]\n        slices = [np.load(self.slice_paths[self._get_idx(t, dt, n)]).astype(np.float32) for dt in offsets]\n        x = np.stack(slices, axis=0)  # (K,H,W)\n        y = None if self.mask_paths is None else np.load(self.mask_paths[t]).astype(np.float32)\n        if self.transform is not None:\n            out = self.transform(image=np.moveaxis(x, 0, -1), mask=y) if y is not None else self.transform(image=np.moveaxis(x, 0, -1))\n            x = np.moveaxis(out['image'], -1, 0)\n            y = out.get('mask', None)\n        return torch.from_numpy(x), (None if y is None else torch.from_numpy(y))\n",
+    "usage_example": "train_ds = StackContextDataset(slice_paths=X_paths, mask_paths=y_paths, k=5, stride=2, transform=train_tfms)",
+    "integration_notes": "Fits in data_loading/feature_engineering: construct multi-channel inputs from ordered 2D slices/frames before batching and augmentations. In model_definition, set the segmentation network's input channels to match the stacked context (K). The rest of the training loop, loss, and metrics remain the same as standard 2D segmentation (typically supervise the center slice only).",
+    "strategy_description": "Pseudo-3D (\"2.5D\") segmentation augments each 2D slice/frame by stacking neighboring slices/frames as additional input channels, then trains a standard 2D segmentation network on these multi-channel inputs. This injects local depth/temporal context (anatomical continuity or motion cues) without the memory and complexity cost of full 3D models. It often improves boundary consistency and reduces slice-wise flicker because the model can condition predictions on adjacent context.",
+    "pseudocode": "1. Choose a context window size K (odd, e.g., 3/5/7) and a stride S between neighbors.\n2. For each sample index t in a volume/sequence:\n   a. Collect indices: t + i*S for i in [-K//2, ..., +K//2].\n   b. For out-of-range indices, apply boundary handling (clamp to [0, T-1] or pad with zeros).\n   c. Load each 2D slice/frame x_{t+i} (H x W).\n   d. Stack along channel dimension: X_t = concat([x_{t-K//2}, ..., x_t, ..., x_{t+K//2}], axis=channel) -> shape (H, W, K).\n   e. Load/construct label y_t for the center slice (H x W x C for multilabel or H x W for multiclass).\n3. (Optional) Normalize per-slice or per-stack; ensure consistent dtype and scaling.\n4. Apply paired augmentations to (X_t, y_t) (same spatial transforms to both).\n5. Train a 2D segmentation model configured with in_channels=K (or K*modalities).\n6. At inference:\n   a. Build the same stacked input for each t.\n   b. Predict mask for center slice.\n   c. Aggregate predictions per-slice back into volume/sequence; optionally apply smoothing/post-processing.",
+    "key_parameters": {
+      "num_slices (K)": "Number of adjacent slices/frames stacked as channels (must be odd). Typical values: 3, 5, 7. Larger K adds context but increases memory and may blur fine details if anatomy changes quickly.",
+      "stride (S)": "Spacing between neighbors in index units. Typical: 1–3. Larger stride captures broader context but risks misalignment across rapidly changing structures.",
+      "boundary_mode": "How to handle first/last slices when neighbors are missing: 'clamp/replicate' (common), 'reflect', or 'zero_pad'. Clamp is simple and stable.",
+      "center_label_only": "Whether to supervise only the center slice (standard) vs. multi-slice supervision. Center-only keeps labels and loss unchanged.",
+      "input_normalization": "Per-slice min-max / z-score, or per-stack normalization. Keep consistent between train/infer; medical images often benefit from robust normalization (e.g., percentile clipping + scaling).",
+      "model_in_channels": "Must match K (or K*modalities). If using pretrained RGB encoders, either set in_channels=K and let the first conv adapt, or initialize first-layer weights by repeating/averaging RGB weights.",
+      "augmentation_consistency": "All geometric transforms must be applied identically to every channel slice and the mask (stack-first then augment)."
+    },
+    "when_to_use": "Use when the data is naturally ordered along a third axis (z-slices in volumes, time in video, sequential frames) and target structures benefit from local continuity. Especially helpful when full 3D training is too memory-intensive, labels exist per-slice/frame, and the appearance of a structure in one slice/frame is ambiguous without neighbor context.",
+    "when_not_to_use": "Avoid when slices/frames are not spatially/temporally aligned (variable pose, large motion, inconsistent spacing) or when the third axis ordering is unreliable. Also less useful if you already train efficient true-3D models, or if the task is inherently single-image with no meaningful adjacent context.",
+    "example_impact": "Not reported in the source notebook (no before/after metric comparison provided)."
+  },
+  "source": {
+    "notebook_id": "26746199",
+    "notebook_title": "UWMGI: 2.5D [Train] [PyTorch]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/awsaf49_uwmgi-2-5d-train-pytorch/uwmgi-2-5d-train-pytorch.ipynb",
+    "competition": "UW-Madison GI Tract Image Segmentation",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "High_Dimensionality",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:59:02.681535",
+  "version": "3.0"
+}

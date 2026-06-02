@@ -1,0 +1,109 @@
+{
+  "id": "945f9c1a4995e04f",
+  "meta_tags": [
+    "oof",
+    "stacking",
+    "distillation"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Ranking",
+    "challenge": "Cross_Validation",
+    "solution_family": "Stacking",
+    "path": "Tabular/Ranking/Cross_Validation/Stacking"
+  },
+  "preview_card": {
+    "method_name": "OOF meta-target stacking (leakage-safe distillation)",
+    "problem_type": "Hard-to-optimize objectives (e.g., ranking/concordance, censored outcomes, or non-differentiable metrics) where you can build a strong auxiliary signal",
+    "applicability": "Works well when (1) the evaluation metric depends mainly on ordering, (2) you can fit an auxiliary model that captures domain structure (e.g., survival estimators, calibrated probability models), and (3) you want to transfer that structure into flexible learners like GBDTs without leaking label information",
+    "risk_warning": "If meta-targets are generated in-sample (not OOF), downstream models will overfit and leaderboard performance will collapse. Also, weak/noisy auxiliary models can add variance; validate each meta-target’s standalone utility.",
+    "expected_improvement": "1-5% improvement in rank-based metrics (often larger when the native target is noisy/censored)",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": 10,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost",
+        "catboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Create OOF predictions from an auxiliary model as a training target/feature, then fit a second-stage model; use OOF only to avoid leakage."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Extra compute and pipeline complexity due to nested CV-style generation",
+      "expected_improvement": "More stable generalization and better ordering; typical 1-5% lift in rank-based metrics"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "training_loop",
+      "validation"
+    ],
+    "quick_tags": [
+      "leakage_safe",
+      "stacking",
+      "metric_aligned"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "lifelines",
+      "lightgbm",
+      "catboost",
+      "scipy"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.model_selection import KFold\n\ndef make_oof_meta_target(X, t, e, aux_fit_predict, n_splits=5, seed=42):\n    kf = KFold(n_splits=n_splits, shuffle=True, random_state=seed)\n    oof = np.zeros(len(X), dtype=float)\n    for tr, va in kf.split(X):\n        oof[va] = aux_fit_predict(X[tr], t[tr], e[tr], X[va], t[va])\n    return oof\n\ndef train_oof_regressor(X, y, reg_fit_predict, n_splits=5, seed=42):\n    kf = KFold(n_splits=n_splits, shuffle=True, random_state=seed)\n    oof = np.zeros(len(X), dtype=float)\n    models = []\n    for tr, va in kf.split(X, y):\n        model = reg_fit_predict(X[tr], y[tr], X[va], y[va])\n        oof[va] = model.predict(X[va])\n        models.append(model)\n    return models, oof\n\ndef rank_ensemble(pred_list, weights=None):\n    from scipy.stats import rankdata\n    R = np.vstack([rankdata(p) for p in pred_list])\n    w = np.ones(R.shape[0]) if weights is None else np.asarray(weights)\n    return (w[:, None] * R).sum(axis=0)",
+    "usage_example": "meta = make_oof_meta_target(X, t, e, aux_fit_predict=cox_or_km_predict_fn, n_splits=5)",
+    "integration_notes": "Fits after basic preprocessing/feature engineering and before final model training. First, create leakage-safe OOF meta-target columns using only training folds; second, train standard ML regressors on these meta-targets with their own CV; finally, optionally stack/ensemble using OOF predictions and apply the same combination at inference.",
+    "strategy_description": "Train one or more auxiliary models that map (features, time-to-event, censoring) into continuous risk/probability targets, but generate these targets in a leakage-safe way using out-of-fold (OOF) predictions. Then train standard tabular ML models (e.g., GBDTs) to predict these OOF-derived meta-targets, optionally stacking/ensembling multiple meta-targets and model families. This works because the auxiliary survival estimators inject inductive bias about censoring/time-to-event while OOF construction prevents the downstream learner from seeing targets computed using its own row (avoiding label leakage).",
+    "pseudocode": "1. Inputs: features X, event indicator e (1=event, 0=censored), time-to-event t, optional group column g for stratified evaluation\n2. Define K-fold splitter (KFold/StratifiedKFold/GroupKFold) producing (train_idx, valid_idx)\n3. Define a set of auxiliary survival/target-generators (e.g., Cox PH risk, KM survival prob at t, Nelson-Aalen cumulative hazard at t, signed time)\n4. For each auxiliary generator j:\n   a. Initialize meta_target_j = zeros(n_samples)\n   b. For each fold (train_idx, valid_idx):\n      i. Fit auxiliary model on (X[train_idx], e[train_idx], t[train_idx])\n      ii. Predict generator output on validation fold rows using their own times t[valid_idx] when needed\n      iii. Store into meta_target_j[valid_idx]\n   c. Optionally evaluate meta_target_j via your ranking/concordance metric using (e, t) and predictions meta_target_j\n   d. Append meta_target_j to training table as new column\n5. Train downstream tabular models to predict each meta_target_j:\n   a. For each meta_target_j and each model family m (e.g., LightGBM/CatBoost/XGBoost):\n      i. Run K-fold CV on (X, meta_target_j) to get OOF predictions oof_mj and fitted fold models\n      ii. Keep fold models for test inference and oof_mj for stacking/ensembling diagnostics\n6. (Optional) Ensemble/stack:\n   a. Convert each model’s predictions to ranks if the evaluation cares only about ordering\n   b. Combine via weighted sum (or train a meta-learner on OOF predictions)\n7. Inference:\n   a. For each trained fold-model set, average predictions across folds on X_test\n   b. Apply same ensembling (and optional ranking) to produce final predictions",
+    "key_parameters": {
+      "n_splits": "Number of CV folds for OOF target generation and downstream training; typical 5-10. More folds reduce bias but increase compute.",
+      "cv_splitter_type": "KFold vs StratifiedKFold vs GroupKFold; use stratified/grouped variants when outcome distribution or grouping must be preserved to avoid optimistic leakage.",
+      "aux_models": "Choice of auxiliary survival estimators (e.g., Cox PH, Kaplan-Meier, Nelson-Aalen, parametric survival). Use 2-4 diverse generators for robustness.",
+      "aux_model_regularization": "Regularization/penalization for auxiliary models (e.g., Cox penalizer); small positive values often stabilize fits (e.g., 1e-4 to 1e-1).",
+      "meta_target_definition": "What the auxiliary output represents (risk score, survival probability at t, -cumhaz at t, signed time). Pick targets aligned with the competition/metric (ranking vs calibration).",
+      "downstream_model_family": "GBDTs (LightGBM/XGBoost/CatBoost) are strong defaults for tabular; pick models that handle mixed types well.",
+      "early_stopping_rounds": "Controls overfitting during downstream CV training; typical 50-500 depending on max trees and learning rate.",
+      "prediction_postprocess": "Ranking (rank transform) before ensembling is recommended when metric depends only on ordering; otherwise keep raw scale.",
+      "ensemble_weights": "Relative weights per model/target in weighted rank-sum; tune via CV or simple heuristics. Weights need not sum to 1 when using rank-sums.",
+      "categorical_handling": "One-hot encoding for aux models that need numeric matrices; native categorical handling for downstream models (e.g., CatBoost) to reduce leakage from global encodings."
+    },
+    "when_to_use": "Use when the task is time-to-event/survival (with censoring) but you want to leverage standard tabular ML models, or when the evaluation metric is concordance/ranking and survival structure matters. Especially effective with heterogeneous features (mixed numeric/categorical), moderate-to-large sample sizes, and when direct survival GBDT objectives are unstable or hard to tune. Also useful when you want model diversity: different auxiliary targets capture complementary signals (risk, survival probability, hazard).",
+    "when_not_to_use": "Avoid when there is no censoring/time-to-event structure (plain regression/classification) unless the auxiliary targets are meaningful. Avoid if folds are incorrectly constructed (e.g., leakage across patients/time/groups), since OOF targets can still leak. Less beneficial on very small datasets where OOF targets become too noisy, or when you already have a well-tuned end-to-end survival model that directly optimizes the evaluation objective.",
+    "example_impact": "Not reported numerically in the source notebook (no before/after metric deltas were provided)."
+  },
+  "source": {
+    "notebook_id": "74088489",
+    "notebook_title": "CIBMTR | EDA & Ensemble Model - Recalculate HLA",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/albansteff_cibmtr-eda-ensemble-model-recalculate-hla/cibmtr-eda-ensemble-model-recalculate-hla.ipynb",
+    "competition": "CIBMTR - Equity in post-HCT Survival Predictions",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:05:17.581223",
+  "version": "3.0"
+}

@@ -1,0 +1,108 @@
+{
+  "id": "42e7b93914029fa1",
+  "meta_tags": [
+    "sequence_to_tabular",
+    "multi_scale_lags",
+    "robust_statistics"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Regression",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Aggregation",
+    "path": "Time_Series/Regression/Feature_Engineering/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Multi-scale log-to-tabular aggregation",
+    "problem_type": "Predicting a target from per-entity event sequences where models expect fixed-length inputs",
+    "applicability": "Works well when each sample contains a variable-length sequence of events (timestamps, categorical event types, counters/positions) and the downstream model is a tree/linear/MLP that benefits from summarized statistics",
+    "risk_warning": "Easy to leak future information if sequences have a natural forecasting cutoff; heavy feature generation can create multicollinearity and overfit; groupby-aggregation can be slow/memory-heavy on very large logs",
+    "expected_improvement": "1-5% RMSE/MAE reduction versus basic aggregates",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 500,
+      "max_features": 5000,
+      "min_features": 5,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.5,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Generate per-entity features by combining (a) global stats (mean/std/min/max/quantiles/skew/kurtosis/sum), (b) lag-gap deltas/abs-deltas at multiple gaps, and (c) derived ratios (rate-like features)."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "mae"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time",
+        "model_stability"
+      ],
+      "trade_off_description": "More features increases training time and can destabilize CV if not regularized/validated carefully",
+      "expected_improvement": "Often 1-5% RMSE reduction when raw sequences are otherwise discarded"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing",
+      "validation"
+    ],
+    "quick_tags": [
+      "scalable",
+      "high_signal",
+      "works_with_gbdt"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "scipy (optional for skew/kurtosis)",
+      "scikit-learn (for CV/imputation if needed)"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef build_entity_agg_features(log_df, entity_col, time_col, num_cols, cat_cols=None,\n                              gaps=(1,2,5,10), agg_funcs=None):\n    if agg_funcs is None:\n        agg_funcs = [\"count\",\"mean\",\"std\",\"min\",\"max\",\"median\",\"sum\"]\n    df = log_df.sort_values([entity_col, time_col]).copy()\n\n    # lag/delta features at multiple scales\n    for g in gaps:\n        for c in num_cols:\n            lag = df.groupby(entity_col)[c].shift(g)\n            df[f\"{c}_delta_g{g}\"] = df[c] - lag\n            df[f\"{c}_absdelta_g{g}\"] = (df[c] - lag).abs()\n\n    # base + derived numeric aggregations\n    derived_num = [c for c in df.columns if any(c.startswith(f\"{n}_\") for n in num_cols)]\n    all_num = list(dict.fromkeys(num_cols + derived_num))\n    feats = df.groupby(entity_col)[all_num].agg(agg_funcs)\n    feats.columns = [f\"{a}__{b}\" for a,b in feats.columns]\n\n    # categorical summarizations\n    if cat_cols:\n        nunique = df.groupby(entity_col)[cat_cols].nunique().add_prefix(\"nunique__\")\n        feats = feats.join(nunique, how=\"left\")\n\n    return feats.reset_index()\n",
+    "usage_example": "entity_features = build_entity_agg_features(log_df, entity_col='entity_id', time_col='timestamp', num_cols=num_cols, cat_cols=cat_cols, gaps=(1,2,3,5,10))",
+    "integration_notes": "Use during feature_engineering after basic cleaning and sorting of logs, producing one row per entity. Then join with any other entity-level metadata, apply missing-value handling/scaling if needed, and proceed to validation/training. If leakage is a concern, compute any target-dependent encodings strictly within CV folds; pure log-to-entity aggregations are typically safe when logs are fully observed at inference.",
+    "strategy_description": "Convert per-entity sequential event logs into a single tabular row by computing multi-scale aggregate statistics over raw signals and over lag/shift-derived deltas at multiple window gaps. This works because many sequence modeling signals (pace, volatility, bursts, pauses, revisions) can be summarized by robust distributional descriptors (quantiles, skew/kurtosis, sums, counts) that tree models and MLPs learn well from. Adding multiple gaps (short/medium/long) captures both local micro-behavior and longer-range trends without training an explicit sequence model.",
+    "pseudocode": "1. Inputs: event_log_df with columns [entity_id, time, ...numeric signals..., ...categoricals...]\n2. Sort event_log_df by [entity_id, time]\n3. Define gap_list = [g1, g2, ...]  (multiple scales)\n4. For each gap g in gap_list:\n   a. For each numeric signal s in numeric_signals:\n      i. Create lag feature: s_lag_g = groupby(entity_id).shift(s, g)\n      ii. Create delta: s_delta_g = s - s_lag_g\n      iii. Create abs delta: s_abs_delta_g = abs(s_delta_g)\n   b. Optionally: create inter-event time gaps using lagged timestamps\n5. Define aggregation_functions = {count, mean, std, min, max, median, q1, q3, sum, skew, kurtosis, first, last, sem}\n6. For each entity_id:\n   a. Aggregate base numeric signals with aggregation_functions\n   b. Aggregate each derived delta/abs_delta/time_gap feature with aggregation_functions\n   c. Aggregate categorical signals:\n      i. nunique counts per categorical field\n      ii. frequency counts (optionally TF-IDF-like reweighting) across categories\n7. Add handcrafted ratios from aggregated totals (e.g., rate features = total_amount / total_time)\n8. Merge all per-entity feature blocks into a single table keyed by entity_id\n9. Handle missing values created by shifting/aggregation (drop features with too many NaNs or impute)\n10. Use the resulting feature table for downstream regression/classification with standard CV; ensure aggregation uses only training data when leakage is possible.",
+    "key_parameters": {
+      "gap_list": "List of shift distances (multi-scale context). Typical: [1,2,3,5,10,20,50,100] or logarithmic spacing; tune based on median sequence length (ensure gaps are < typical events per entity).",
+      "numeric_signals": "Which continuous/integer per-event fields to summarize (e.g., times, positions, counters). Include signals with meaningful dynamics; exclude IDs or near-constant fields.",
+      "aggregation_functions": "Controls robustness and expressiveness. Recommended core: count/mean/std/min/max/median/q1/q3/sum; add skew/kurtosis/sem/first/last if stable.",
+      "use_abs_deltas": "Whether to include abs(delta) to capture magnitude independent of direction. Usually true for behavioral logs.",
+      "categorical_encoding": "How to summarize high-cardinality categorical events: {nunique, counts, normalized counts, TF-IDF-like}. TF-IDF-like helps emphasize rare-but-informative actions.",
+      "time_gap_definition": "Inter-event gap construction (e.g., current_time - previous_time). Choose units and whether to clamp/abs; include thresholds for pause counts if useful.",
+      "missing_value_policy": "Drop columns with NaN rate above threshold (e.g., >0.3) or impute (median/mode). Shifts create NaNs for early events.",
+      "feature_pruning": "Optional removal of highly correlated or low-variance aggregates; can reduce overfitting and speed up training.",
+      "cv_strategy": "KFold/GroupKFold/TimeSeriesSplit. If entities are independent, KFold on entities; if temporal leakage exists across entities, prefer grouped/time-aware splits."
+    },
+    "when_to_use": "When you have many-to-one data (multiple timestamped events per entity) but the model you plan to use expects fixed-length vectors (GBDT/linear/MLP). Especially effective with moderate-to-large entity counts, variable sequence lengths, noisy event streams, and when important signal lies in distributional behavior (speed, pauses, volatility, revision intensity) rather than exact order.",
+    "when_not_to_use": "Avoid if the target depends strongly on exact event order/patterns that cannot be summarized (e.g., precise motifs), or when sequences are extremely short (few events per entity) making higher-gap features mostly missing. Also avoid leakage-prone aggregations that use information not available at prediction time (e.g., using future events relative to a decision timestamp).",
+    "example_impact": "Not explicitly quantified as a standalone ablation in the source notebook; the notebook reports blended model OOF RMSE values after feature engineering but does not isolate the aggregation technique’s incremental gain."
+  },
+  "source": {
+    "notebook_id": "46715167",
+    "notebook_title": "LGBM (X2) + NN",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/cody11null_lgbm-x2-nn/lgbm-x2-nn.ipynb",
+    "competition": "Linking Writing Processes to Writing Quality",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:55:27.941606",
+  "version": "3.0"
+}

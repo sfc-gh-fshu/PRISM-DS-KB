@@ -1,0 +1,106 @@
+{
+  "id": "682daedfb8a9f825",
+  "meta_tags": [
+    "parquet",
+    "downcasting",
+    "lazy_loading"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Tabular/Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Scalable columnar ETL with aggressive dtype optimization",
+    "problem_type": "Training/inference on wide or large tabular datasets that are slow to load and exceed RAM limits",
+    "applicability": "Works well when data is stored in columnar formats (e.g., Parquet), has many numeric columns that can be safely downcast, and includes some high-cardinality categoricals that can be removed or simplified",
+    "risk_warning": "Over-aggressive downcasting can introduce precision loss; dropping high-cardinality categoricals may remove signal; converting between dataframe libraries can create hidden copies and memory spikes",
+    "expected_improvement": "1.2-3x faster end-to-end pipeline and 20-60% lower peak memory; indirect metric gains via enabling larger CV/ensembles",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 50000,
+      "max_features": 20000,
+      "min_features": 50,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.6,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use lazy scans to avoid loading unused columns, cast to smaller numeric dtypes, standardize inf->nan handling, and proactively drop features that are impractical to encode/model (e.g., extremely high cardinality) to keep training feasible."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "If informative high-cardinality features are dropped, recall/precision can both decrease; mitigate via alternative encodings when feasible.",
+      "expected_improvement": "Typically 0-1% direct AUC lift; larger gains come from being able to run more folds/models under the same compute budget"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_cleaning",
+      "feature_selection",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "scalable",
+      "fast"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "polars",
+      "numpy",
+      "pandas"
+    ],
+    "code_snippet": "import numpy as np\nimport polars as pl\n\ndef load_optimized(base_path, aux_paths, key_col, drop_cols=None, drop_dates=True,\n                   high_card_thresh=10000):\n    df = pl.scan_parquet(base_path)\n    for p in aux_paths:\n        aux = pl.scan_parquet(p)\n        df = df.join(aux, on=key_col, how=\"left\")\n\n    # optional: drop datetime columns early\n    if drop_dates:\n        date_cols = [c for c, t in df.schema.items() if t in (pl.Date, pl.Datetime)]\n        df = df.drop(date_cols)\n\n    # optional: drop explicit columns\n    if drop_cols:\n        df = df.drop(drop_cols)\n\n    out = df.collect()\n\n    # drop high-cardinality categoricals after collect (cardinality needs materialization)\n    cat_cols = [c for c, t in out.schema.items() if t in (pl.Utf8, pl.Categorical)]\n    hi_cat = [c for c in cat_cols if out[c].n_unique() > high_card_thresh]\n    out = out.drop(hi_cat)\n\n    # downcast numerics\n    for c, t in out.schema.items():\n        if t in (pl.Int64, pl.Int32):\n            mn, mx = out[c].min(), out[c].max()\n            if mn is not None and mx is not None and mn >= np.iinfo(np.int16).min and mx <= np.iinfo(np.int16).max:\n                out = out.with_columns(pl.col(c).cast(pl.Int16))\n        if t == pl.Float64:\n            out = out.with_columns(pl.col(c).cast(pl.Float32))\n\n    return out.to_pandas()\n",
+    "usage_example": "X_train = load_optimized(base_path, aux_paths, key_col='id')",
+    "integration_notes": "Use at the very start of the pipeline (data_loading + data_cleaning), before feature engineering and model training. Feature dropping should happen as early as possible (ideally before materializing data) to reduce peak memory and speed up joins. Keep a consistent feature list between train and inference by saving trained feature names and selecting/ordering columns accordingly.",
+    "strategy_description": "Build a memory- and speed-efficient tabular pipeline by reading data lazily in a columnar engine, performing early type optimization (downcasting numeric types and using categorical encodings), and dropping expensive/high-cardinality or unneeded columns before materializing into an in-memory training format. This works because it minimizes I/O, reduces RAM pressure, and avoids expensive processing on columns that provide low signal-to-cost ratio, enabling larger joins/merges and faster model iteration on large tabular datasets.",
+    "pseudocode": "1. Define paths/sources for multiple tabular files/partitions (train/test or multiple feature tables).\n2. For each split (train/test):\n   a. Lazily scan base table using a columnar engine (do not load into memory yet).\n   b. Lazily scan auxiliary tables/partitions and union/concatenate them.\n   c. Apply schema fixes lazily:\n      - Parse date-like strings to date/datetime (or keep as string if not needed).\n      - Cast low-information string columns to categorical (optional).\n   d. Join auxiliary tables to base on a unique key using lazy joins.\n   e. Early feature pruning (before collect/materialize):\n      - Drop date/datetime columns if the model/pipeline will not use them.\n      - Drop very high-cardinality categorical/text columns beyond a threshold.\n      - Drop known leakage/unneeded ID-like columns (except join key).\n   f. Downcast numeric columns:\n      - For integer columns, cast to the smallest int type that fits min/max.\n      - For float columns, cast float64 -> float32 when safe.\n   g. Materialize the lazy frame (collect) only after pruning and downcasting.\n   h. Replace inf with NaN; ensure consistent missing-value conventions.\n   i. Convert to the training library’s expected format (e.g., pandas/NumPy) and set index to the unique key.\n3. Train model(s) on the optimized dataset.\n4. At inference, repeat the same optimized loading/pruning/downcasting steps and align feature columns to the trained model’s feature list.",
+    "key_parameters": {
+      "lazy_backend": "Columnar engine for lazy scanning/joins (e.g., Polars LazyFrame, DuckDB). Use when data is large or split across many files.",
+      "high_cardinality_threshold": "Max allowed unique categories before dropping or special-encoding. Typical: 1e3–1e5 depending on memory/model; start with 1e4 for tree models without native text handling.",
+      "drop_datetime": "Whether to drop date/datetime columns entirely. Use true if you cannot/won’t engineer time features; false if you will extract parts (year/month/age/deltas).",
+      "float_downcast": "Cast float64 to float32 when within float32 range. Default: true; disable if numerical precision is critical (e.g., financial sums needing exactness).",
+      "int_downcast_policy": "Strategy to choose smallest int subtype by min/max. Default: enabled; ensure no missing values that would require nullable integer types.",
+      "collect_batching": "If supported, collect in streaming/batches to reduce peak memory. Default: enable streaming/low_memory mode when available.",
+      "join_type": "Left join vs inner join across feature tables. Default: left join on base keys to preserve all base rows.",
+      "categorical_casting": "Cast selected string columns to categorical to reduce memory. Default: for low/medium cardinality columns (<= threshold)."
+    },
+    "when_to_use": "Use when tabular classification/regression data is large (many rows/columns), stored in partitioned columnar files (e.g., Parquet), or requires merging multiple feature tables. Especially helpful when RAM is limited, when repeated training/inference runs are needed, or when high-cardinality categorical/text fields inflate memory and slow joins/modeling.",
+    "when_not_to_use": "Avoid when the dataset is small enough that eager loading is simpler and fast, or when downstream modeling relies heavily on high-cardinality features (e.g., using specialized encoders/embeddings) and dropping them would remove signal. Also avoid aggressive downcasting when exact numeric precision is required or when your pipeline cannot handle nullable types safely.",
+    "example_impact": "Not reported in the source notebook (no before/after memory or metric deltas were quantified)."
+  },
+  "source": {
+    "notebook_id": "51023490",
+    "notebook_title": "[Home]AfterSubmissionsOpen 3/11/2024[LB.567]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/hideyukizushi_home-aftersubmissionsopen-3-11-2024-lb-567/home-aftersubmissionsopen-3-11-2024-lb-567.ipynb",
+    "competition": "Home Credit - Credit Risk Model Stability",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "High_Cardinality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:01:18.423750",
+  "version": "3.0"
+}

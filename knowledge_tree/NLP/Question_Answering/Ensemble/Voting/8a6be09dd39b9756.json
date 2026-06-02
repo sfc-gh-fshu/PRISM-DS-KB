@@ -1,0 +1,105 @@
+{
+  "id": "8a6be09dd39b9756",
+  "meta_tags": [
+    "cv",
+    "test_time_ensemble",
+    "logit_averaging"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Ensemble",
+    "solution_family": "Voting",
+    "path": "NLP/Question_Answering/Ensemble/Voting"
+  },
+  "preview_card": {
+    "method_name": "Cross-fold logit averaging (test-time ensemble)",
+    "problem_type": "High-variance neural QA predictions where single checkpoints are unstable and sensitive to train/seed effects",
+    "applicability": "Works well when you can train K folds (or K seeds) of the same architecture and want a robust final predictor; especially helpful in multilingual/low-resource or noisy settings where leaderboard shakeups occur",
+    "risk_warning": "Linear increase in inference cost (Kx); can hide systematic bias if all folds share the same failure mode; requires careful alignment so logits correspond to the same tokenization/features",
+    "expected_improvement": "0.5-3% relative improvement on span-level F1/EM (often larger on noisy or small datasets)",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 200,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 5.0,
+      "compatible_models": [
+        "transformer_qa_heads",
+        "bert",
+        "roberta",
+        "xlm-roberta",
+        "deberta"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Ensemble multiple independently trained QA models by averaging start/end logits before decoding spans; improves robustness without changing the decoding logic."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1",
+        "exact_match"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Inference latency increases roughly linearly with the number of folds/models",
+      "expected_improvement": "Typically 0.5-3% relative gain on F1/EM"
+    },
+    "code_stages": [
+      "inference",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "robust",
+      "low_risk",
+      "compute_heavy"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "transformers"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\n\n@torch.no_grad()\ndef predict_logits(model, dataloader, device):\n    model.eval().to(device)\n    all_logits = []\n    for batch in dataloader:\n        batch = {k: v.to(device) for k, v in batch.items() if torch.is_tensor(v)}\n        logits = model(**batch)  # returns logits or tuple of logits\n        logits = logits if isinstance(logits, (tuple, list)) else (logits,)\n        all_logits.append([x.detach().cpu().numpy() for x in logits])\n    # stack per output head\n    stacked = [np.concatenate([b[i] for b in all_logits], axis=0) for i in range(len(all_logits[0]))]\n    return stacked\n\ndef ensemble_logits(list_of_logits, weights=None):\n    k = len(list_of_logits)\n    w = np.ones(k) / k if weights is None else np.asarray(weights) / np.sum(weights)\n    out = []\n    for head_idx in range(len(list_of_logits[0])):\n        out.append(sum(w[i] * list_of_logits[i][head_idx] for i in range(k)))\n    return out\n",
+    "usage_example": "avg_logits = ensemble_logits([predict_logits(m, dl, device) for m in fold_models])",
+    "integration_notes": "Fits in the inference + ensembling stages after you have trained and checkpointed K fold models. Ensure the inference featurization produces identical feature ordering and shapes across all folds, then ensemble raw logits and run a single decoding/postprocessing step to produce final predictions.",
+    "strategy_description": "Train the same model architecture across K cross-validation folds and ensemble them at inference time by averaging the per-token (or per-class) logits before decoding/prediction. Averaging logits reduces variance from fold-to-fold randomness and data partitioning, typically improving robustness and leaderboard stability. For structured outputs (e.g., extractive QA spans), ensembling at the logit level preserves uncertainty and allows a single, consistent decoding step.",
+    "pseudocode": "1. Choose a CV scheme (e.g., K-Fold or Stratified K-Fold) and train K models with identical preprocessing and hyperparameters.\n2. Save the best checkpoint from each fold.\n3. Build an inference dataset that matches training-time tokenization/featurization.\n4. For each fold checkpoint i in {1..K}:\n   a. Load model_i\n   b. Run inference to obtain raw logits_i (e.g., start_logits_i and end_logits_i) for every token position in every feature window\n   c. Store logits_i aligned by the same feature ordering\n5. Ensemble logits:\n   a. avg_logits = (1/K) * sum_i logits_i  (optionally weighted)\n6. Decode predictions once using avg_logits:\n   a. Apply task-specific decoding (e.g., argmax, n-best search, span selection under constraints)\n   b. Map token predictions back to original text/labels\n7. (Optional) Apply light, task-agnostic output sanitation (e.g., trim whitespace) and write final predictions.",
+    "key_parameters": {
+      "num_folds": "Number of CV folds/models to ensemble. Common: 3-10. More folds reduce variance but increase compute linearly.",
+      "ensemble_method": "How to combine fold outputs. Typical: mean(logits). Alternatives: weighted mean (by fold validation score), median(logits) for robustness, or mean(probabilities) if logits are poorly calibrated.",
+      "fold_weights": "Weights per fold for weighted averaging. Default uniform. Consider proportional to validation metric or inverse of validation loss; keep normalized to sum to 1.",
+      "logit_temperature": "Optional scaling applied to logits before averaging/decoding to adjust sharpness (e.g., 0.7–2.0). Useful if folds have different calibration.",
+      "decoding_constraints": "Task-specific constraints applied after ensembling (e.g., max span length, valid label transitions). Keep identical across folds and final decode.",
+      "inference_batch_size": "Controls throughput and memory. Increase until GPU memory limit; ensure deterministic feature ordering across folds."
+    },
+    "when_to_use": "Use when you can afford multiple models at inference time and your model shows noticeable fold-to-fold variance (common in NLP with limited data, long-context tasks, or noisy labels). Especially effective for tasks where outputs are derived from logits over many positions/classes (token classification, extractive QA, sequence labeling), because logit averaging smooths spiky errors from any single fold.",
+    "when_not_to_use": "Avoid when inference latency/compute budget is strict (mobile/real-time), when you only have a single trained model, or when training folds are not comparable (different preprocessing/tokenization/label schemas), which breaks logit alignment. Also less helpful when the model is already extremely stable (large data, low variance) or when logits cannot be aligned across models (e.g., different vocab/tokenization or different feature windowing).",
+    "example_impact": "Notebook reports a public score around 0.792 after using 5-fold logit averaging at inference (exact single-fold baseline not provided)."
+  },
+  "source": {
+    "notebook_id": "20728654",
+    "notebook_title": "Reproduction of 0.792 notebook",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/tkm2261_reproduction-of-0-792-notebook/reproduction-of-0-792-notebook.ipynb",
+    "competition": "chaii - Hindi and Tamil Question Answering",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:08:53.319939",
+  "version": "3.0"
+}

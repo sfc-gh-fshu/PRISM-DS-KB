@@ -1,0 +1,106 @@
+{
+  "id": "f30df33ec7cfcb39",
+  "meta_tags": [
+    "multi_head",
+    "confidence_weighting",
+    "multi_instance_learning"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Neural_Network",
+    "path": "CV/Image_Classification/Noisy_Labels/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Multi-head model for label + presence (gating) with confidence-weighted pooling",
+    "problem_type": "Instance-level predictions must be aggregated to a group-level label, but many instances are irrelevant/ambiguous, causing noisy gradients and noisy aggregation",
+    "applicability": "Works well when labels are defined at a higher level (group/bag) than the input instances (frames, slices, tiles), and when many instances do not contain the target structure/object; especially helpful in multi-label settings",
+    "risk_warning": "If the auxiliary 'presence/visibility' target is weak or mislabeled, the weighting can suppress true positives; model calibration matters because weights and probabilities interact; adds output heads and potential need for loss balancing",
+    "expected_improvement": "1-5% AUC/logloss improvement from cleaner pooling and reduced false positives",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "pytorch",
+        "timm",
+        "torchvision"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a shared backbone with separate heads: one for the main label(s), one for an auxiliary confidence/presence signal. During aggregation, weight main predictions by the auxiliary confidence to reduce contribution from irrelevant instances."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "logloss"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "recall"
+      ],
+      "trade_off_description": "May reduce recall if the confidence head underestimates presence; requires monitoring calibration/thresholds.",
+      "expected_improvement": "Often reduces false positives and improves group-level logloss by stabilizing pooling"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "robust",
+      "bag-level",
+      "multi-task"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "torchvision",
+      "numpy"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\nimport torch.nn as nn\n\nclass MultiTaskNet(nn.Module):\n    def __init__(self, backbone, feat_dim, n_labels):\n        super().__init__()\n        self.backbone = backbone\n        self.head_p = nn.Linear(feat_dim, n_labels)\n        self.head_c = nn.Linear(feat_dim, n_labels)\n\n    def forward(self, x):\n        z = self.backbone(x)\n        return self.head_p(z), self.head_c(z)\n\ndef aggregate_group(p_inst, c_inst, eps=1e-6):\n    w = np.clip(c_inst, 0.0, 1.0)\n    wsum = w.sum(axis=0, keepdims=True) + eps\n    p_group = (p_inst * w).sum(axis=0, keepdims=True) / wsum\n    p_group = p_group.squeeze(0)\n    p_any = 1.0 - np.prod(1.0 - p_group)\n    return p_group, p_any\n",
+    "usage_example": "p_group, p_any = aggregate_group(p_inst=instance_primary_probs, c_inst=instance_confidence_probs)",
+    "integration_notes": "Model definition: add an auxiliary confidence/visibility head alongside the primary head. Training loop: compute primary loss plus auxiliary loss (optionally weighting/masking the primary loss by confidence labels). Inference: produce both outputs per instance, optionally ensemble-average them. Post-processing: perform confidence-weighted pooling over instances to obtain group-level predictions; optionally derive an any-positive group label using a probabilistic formula.",
+    "strategy_description": "Train a multi-task model that outputs (1) the primary label probability for each instance and (2) an auxiliary “visibility/quality/confidence” probability indicating whether that instance should influence the final decision. At inference, aggregate many instance-level primary predictions into a group-level prediction using confidence-weighted averaging, so uncertain/irrelevant instances contribute less. This works well when labels are noisy at the instance level or only some instances truly contain the signal, because the auxiliary head learns to gate aggregation without requiring explicit hard rules.",
+    "pseudocode": "1. Define problem as group-level prediction from multiple instances per group (e.g., frames per video, slices per scan, tiles per WSI).\n2. Build dataset that yields (x_instance, y_primary, y_aux) for training:\n   a. y_primary: multi-label or binary target for the main task\n   b. y_aux: probability/label that the instance is relevant/visible/usable for the main target (can be annotated, heuristically derived, or weakly supervised)\n   c. Optionally mask y_primary by y_aux so primary loss only applies when instance is relevant.\n3. Define a shared backbone encoder f(.) and two heads:\n   a. primary_head: outputs logits for primary targets\n   b. aux_head: outputs logits for confidence/visibility targets\n4. Training loop:\n   For each batch:\n     - p_logits, c_logits = model(x)\n     - p = sigmoid(p_logits); c = sigmoid(c_logits)\n     - primary_loss = BCE(p_logits, y_primary * y_aux) or BCE(p_logits, y_primary) with mask weights from y_aux\n     - aux_loss = BCE(c_logits, y_aux)\n     - total_loss = primary_loss + lambda_aux * aux_loss\n     - backprop + optimizer step\n5. Inference (instance-level):\n   For each group:\n     - compute p_i (primary probs) and c_i (confidence probs) for each instance i\n6. Post-processing aggregation (group-level):\n   a. For each label k:\n        group_p_k = weighted_average(p_i[k], weights=c_i[k] or c_i_scalar)\n   b. If a group-level “any-positive” label is needed:\n        group_any = 1 - product_over_k(1 - group_p_k)   # independence assumption\n7. (Optional) If using ensembles:\n   - average model outputs p_i and c_i across models before aggregation, or aggregate per-model then average group outputs.",
+    "key_parameters": {
+      "lambda_aux": "Weight for auxiliary (confidence/visibility) loss. Typical range 0.1–1.0; start at 1.0 if auxiliary labels are reliable, lower if noisy.",
+      "confidence_definition": "What the auxiliary head predicts (visibility, quality, relevance, presence of object, etc.). Should correlate with whether the primary prediction is meaningful.",
+      "masking_strategy": "How y_aux affects primary loss: (a) hard mask (multiply targets/weights by y_aux>threshold), (b) soft mask (use y_aux as continuous weight), or (c) no mask (use c only at aggregation). Soft mask is usually most stable.",
+      "aggregation_function": "Weighted mean is default; alternatives include weighted max, logit-space pooling, attention pooling, or top-k weighted mean. Choose based on whether evidence is sparse (max/top-k) or spread (mean).",
+      "weight_normalization": "Normalize weights per label (sum to 1) vs. leave unnormalized (risk scale drift). Usually normalize with epsilon to avoid division by zero.",
+      "epsilon": "Small constant to avoid divide-by-zero in weighted averages, e.g., 1e-6.",
+      "any_positive_formula": "Using 1-∏(1-p_k) assumes conditional independence; if labels are correlated, consider a learned combiner or calibrated formula.",
+      "ensemble_size": "Number of independently trained models for averaging. Typical 3–10 depending on compute; diminishing returns beyond ~5."
+    },
+    "when_to_use": "Use when each training example is a group of multiple instances and only some instances contain the target signal (or instance labels are noisy/weak). Especially effective in medical imaging, video, and tiling pipelines where per-instance predictions must be pooled to a group-level output, and where “presence/visibility/quality” varies strongly across instances. Helpful when you want a simple, non-learned aggregation that still accounts for uncertainty.",
+    "when_not_to_use": "Avoid when there is only a single instance per sample (no aggregation needed), or when you cannot define/learn a meaningful auxiliary confidence signal (the weights may become arbitrary and harm pooling). Also less useful if group-level labels require modeling strong inter-label dependence that violates the independence-style any-positive formula, unless you replace it with a learned combiner.",
+    "example_impact": "Reported leaderboard performance: single-model score ~0.49; 5-model ensemble score ~0.47 (lower is better for the competition metric)."
+  },
+  "source": {
+    "notebook_id": "29918858",
+    "notebook_title": "[infer] PyTorch-EffNetV2 single-model LB:0.49",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/vslaykovsky_infer-pytorch-effnetv2-single-model-lb-0-49/infer-pytorch-effnetv2-single-model-lb-0-49.ipynb",
+    "competition": "RSNA 2022 Cervical Spine Fracture Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:55:23.560252",
+  "version": "3.0"
+}

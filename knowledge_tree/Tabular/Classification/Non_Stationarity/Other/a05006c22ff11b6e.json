@@ -1,0 +1,106 @@
+{
+  "id": "a05006c22ff11b6e",
+  "meta_tags": [
+    "online-learning",
+    "feature-store",
+    "stateful-inference"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Non_Stationarity",
+    "solution_family": "Other",
+    "path": "Tabular/Classification/Non_Stationarity/Other"
+  },
+  "preview_card": {
+    "method_name": "Stateful (online) feature store during inference",
+    "problem_type": "Predictions must be made sequentially while new labels/feedback arrive in batches, and user/entity behavior drifts over time",
+    "applicability": "Works well when data has repeated entities (e.g., users, devices, accounts) and the evaluation/inference loop provides delayed outcomes that can be used to update entity statistics before future predictions",
+    "risk_warning": "Easy to introduce leakage if future outcomes are used too early; state can grow large for high-cardinality entities; needs careful default handling for unseen entities and missing feedback batches",
+    "expected_improvement": "1-5% AUC improvement",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 100000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a mutable per-entity state (dict/hash map) updated after each inference batch using newly revealed labels, and derive features (counts, running means, attempt numbers) from that state for subsequent predictions."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "If state is noisy for low-history entities, may increase variance and slightly reduce precision on cold-start cases",
+      "expected_improvement": "Better ranking/consistency under drift; typically 1-5% AUC depending on how informative entity history is"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "inference"
+    ],
+    "quick_tags": [
+      "scalable",
+      "streaming",
+      "low_latency"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn (optional for metrics)",
+      "lightgbm (or any model supporting tabular features)"
+    ],
+    "code_snippet": "def init_state(history_df, entity_col, y_col, prior_mean):\n    grp = history_df.groupby(entity_col)[y_col]\n    state = {\n        k: {\"sum\": float(v.sum()), \"cnt\": int(v.count()), \"mean\": float(v.mean()), \"attempts\": {}}\n        for k, v in grp\n    }\n    return state\n\ndef ensure_entity(state, entity_id, prior_mean):\n    if entity_id not in state:\n        state[entity_id] = {\"sum\": prior_mean, \"cnt\": 1, \"mean\": prior_mean, \"attempts\": {}}\n\ndef featurize_batch(df, state, entity_col, item_col=None, attempt_cap=5):\n    mean_feat, cnt_feat, att_feat = [], [], []\n    for row in df.itertuples(index=False):\n        entity_id = getattr(row, entity_col)\n        ensure_entity(state, entity_id, prior_mean=0.5)\n        mean_feat.append(state[entity_id][\"mean\"])\n        cnt_feat.append(state[entity_id][\"cnt\"])\n        if item_col is not None:\n            item_id = getattr(row, item_col)\n            a = state[entity_id][\"attempts\"].get(item_id, 0)\n            state[entity_id][\"attempts\"][item_id] = min(attempt_cap, a + 1)\n            att_feat.append(a)\n    df = df.copy()\n    df[\"entity_mean\"] = mean_feat\n    df[\"entity_count\"] = cnt_feat\n    if item_col is not None:\n        df[\"entity_item_attempt\"] = att_feat\n    return df\n\ndef update_state_from_labels(prev_df, state, entity_col, y_col):\n    for entity_id, y in prev_df[[entity_col, y_col]].itertuples(index=False):\n        ensure_entity(state, entity_id, prior_mean=0.5)\n        state[entity_id][\"sum\"] += float(y)\n        state[entity_id][\"cnt\"] += 1\n        state[entity_id][\"mean\"] = state[entity_id][\"sum\"] / state[entity_id][\"cnt\"]\n",
+    "usage_example": "X_batch = featurize_batch(X_batch, state, entity_col='entity_id', item_col='item_id'); preds = model.predict_proba(X_batch[feature_cols])[:,1]",
+    "integration_notes": "Fits in feature_engineering (online feature derivation) and inference (batch scoring) stages. Train-time: ensure the same state-derived features can be generated from historical logs without leakage (e.g., use time-ordered simulation or group-aware splits). Serve-time: in each iteration, first ingest delayed labels to update state, then featurize the new batch from the updated state, then predict and cache the batch for the next update step.",
+    "strategy_description": "Maintain a mutable per-entity \"state\" (e.g., per user, device, account) during streaming or iterative inference, and update it online as new outcomes become available. For each incoming batch, derive features from the current state (counts, rates, recency, attempts), score the batch, then incorporate the revealed labels from the previous batch to update the state. This works because it adapts features to non-stationary behavior and captures within-entity learning/temporal dynamics that static offline features miss.",
+    "pseudocode": "1. Offline prep (train time):\n   a. Choose an entity key (entity_id) and optional secondary key (item_id).\n   b. Compute initial aggregates from historical data (e.g., entity_correct_sum, entity_total_count, entity_rate).\n   c. (Optional) Build nested state for entity-item interactions (e.g., attempts per item).\n   d. Train a model using features that can be reproduced online from state.\n\n2. Initialize state:\n   a. state = {entity_id: {agg_fields..., nested_maps...}} for known entities\n   b. Define defaults for unseen entities and unseen entity-item pairs.\n\n3. Streaming / iterative inference loop over batches:\n   For each batch t containing rows with entity_id and item_id:\n   a. If t > 0 and labels for batch t-1 are now available:\n        i. For each row in previous_batch with revealed label y:\n             - Update state[entity_id] aggregates (e.g., correct_sum += y, total += 1, rate = correct_sum/total)\n             - (Optional) Update other online stats (EMA, recency, streaks)\n   b. For each row in current batch:\n        i. Ensure state exists for entity_id; if not, create with defaults.\n       ii. Compute state-derived features:\n             - entity_rate, entity_total, entity_correct_sum, etc.\n             - (Optional) entity-item attempt count: attempts = state[entity_id].attempts_map.get(item_id, 0)\n             - (Optional) Update attempt counter for this (entity_id, item_id) for use in current features\n      iii. Join/lookup any static item metadata features (precomputed table keyed by item_id).\n   c. Assemble model features and predict probabilities/scores for current batch.\n   d. Store a copy of current batch identifiers to become previous_batch in next iteration.\n\n4. Output predictions in required format; continue until stream ends.",
+    "key_parameters": {
+      "entity_key": "Primary identifier for state (e.g., user/account/device). Must be stable over time; required.",
+      "secondary_key": "Optional identifier for nested interaction state (e.g., item/product/content). Use when repeat interactions matter.",
+      "state_fields": "Which online aggregates to maintain (counts, sums, mean rate, EMA, recency, streaks). Start with count+sum+mean; add complexity if it helps.",
+      "default_entity_prior": "Prior mean/rate for unseen entities; typically global target mean or a smoothed prior (e.g., 0.5–global_mean depending on imbalance).",
+      "smoothing_strength": "How strongly to shrink entity rates to global mean; e.g., Bayesian smoothing with m in [10, 1000] depending on data volume per entity.",
+      "attempt_cap": "Maximum value for attempt/repeat counters to limit feature scale and memory (e.g., 3–10).",
+      "update_timing": "When labels become available relative to predictions (e.g., one-batch delayed). Must match the serving protocol.",
+      "memory_policy": "Eviction/TTL for stale entities, and whether to store nested maps; important when entity cardinality is very large.",
+      "dtype_and_storage": "Use compact types (int32/float32) and hash maps; consider arrays if entity ids are dense and bounded."
+    },
+    "when_to_use": "Use when inference is sequential/streaming (or can be simulated in batches) and entity behavior changes over time, with repeated observations per entity. Especially effective for tabular classification/regression with high-cardinality entity IDs and strong within-entity patterns (learning effects, fatigue, preference shifts). Also useful when label feedback arrives with a known delay and you can update features online.",
+    "when_not_to_use": "Avoid when inference is strictly one-shot with no label feedback, when entities rarely repeat (near-zero history per entity), or when deployment cannot maintain state (stateless serving). Also risky if the entity key is unstable, if delayed labels are missing/unreliable, or if strict leakage constraints make online updates invalid for your evaluation protocol.",
+    "example_impact": "Not reported quantitatively in the source notebook (no before/after metric numbers provided)."
+  },
+  "source": {
+    "notebook_id": "12917326",
+    "notebook_title": "Riiid! Training and Prediction using a state",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/markwijkhuizen_riiid-training-and-prediction-using-a-state/riiid-training-and-prediction-using-a-state.ipynb",
+    "competition": "Riiid Answer Correctness Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Non_Stationarity",
+    "High_Cardinality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:00:51.378197",
+  "version": "3.0"
+}

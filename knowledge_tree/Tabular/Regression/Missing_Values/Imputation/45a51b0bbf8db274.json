@@ -1,0 +1,110 @@
+{
+  "id": "45a51b0bbf8db274",
+  "meta_tags": [
+    "train_serving_skew",
+    "saved_statistics",
+    "unknown_category_bucket"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Missing_Values",
+    "solution_family": "Imputation",
+    "path": "Tabular/Regression/Missing_Values/Imputation"
+  },
+  "preview_card": {
+    "method_name": "Train–inference preprocessing parity",
+    "problem_type": "Performance degradation due to train/serving skew (different scaling, missing-value behavior, or unseen categories at inference)",
+    "applicability": "Critical when deploying models in streaming/real-time inference or when test-time distributions differ slightly. Save training means/stds, apply the same standardization at inference, encode categoricals deterministically, and define a safe rule for unseen categories.",
+    "risk_warning": "If stats are computed with leakage (using future/validation/test), it will inflate validation and fail in production. Over-aggressive imputation can erase informative missingness; consider adding missing indicators if appropriate.",
+    "expected_improvement": "Prevents 5-50% of potential performance loss due to preprocessing drift; sometimes yields 1-5% direct improvement",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm",
+        "catboost",
+        "sklearn",
+        "pytorch"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use when any preprocessing (scaling, encoding, imputation) is required; especially important in online/iterative inference settings."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "r2",
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Slightly more engineering and compute per batch due to preprocessing steps.",
+      "expected_improvement": "Mainly reduces generalization gap; improvements are often indirect but can be large in serving settings"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "deployment_safe",
+      "drift_robust",
+      "reproducible"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "joblib (or pickle)",
+      "scikit-learn (optional, for Pipeline utilities)"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\nclass Preprocessor:\n    def __init__(self, numeric_cols, categorical_cols, eps=1e-8):\n        self.numeric_cols = list(numeric_cols)\n        self.categorical_cols = list(categorical_cols)\n        self.eps = eps\n        self.means, self.stds, self.maps = {}, {}, {}\n        self.unk_index, self.miss_index = {}, {}\n\n    def fit(self, X: pd.DataFrame):\n        for c in self.numeric_cols:\n            self.means[c] = float(X[c].mean())\n            self.stds[c] = float(X[c].std(ddof=0) or 1.0)\n        for c in self.categorical_cols:\n            vals = pd.Series(X[c].dropna().unique()).tolist()\n            self.maps[c] = {v: i for i, v in enumerate(vals)}\n            self.unk_index[c] = len(self.maps[c])\n            self.miss_index[c] = len(self.maps[c]) + 1\n        return self\n\n    def transform(self, X: pd.DataFrame) -> pd.DataFrame:\n        X = X.copy()\n        for c in self.numeric_cols:\n            X[c] = X[c].ffill().fillna(0.0)\n            X[c] = (X[c] - self.means[c]) / (self.stds[c] + self.eps)\n        for c in self.categorical_cols:\n            def enc(v):\n                if pd.isna(v):\n                    return self.miss_index[c]\n                return self.maps[c].get(v, self.unk_index[c])\n            X[c] = X[c].map(enc).astype(np.int64)\n        return X\n\n# usage: pre = Preprocessor(num_cols, cat_cols).fit(X_train); X_inf = pre.transform(X_inf)",
+    "usage_example": "X_test_processed = preprocessor.transform(X_test)",
+    "integration_notes": "Fit and serialize preprocessing artifacts after initial data cleaning and before model training. At inference, load artifacts first, enforce schema/feature order, apply identical imputation→encoding→scaling, then run the model and apply any output post-processing (e.g., clipping/calibration) required by the task.",
+    "strategy_description": "Implement a single, reproducible preprocessing pipeline that is identical in training and inference by persisting all learned artifacts (e.g., normalization statistics and categorical encoders) and applying a deterministic missing-value policy. This prevents train–serve skew, stabilizes model outputs under distribution shift, and makes ensembles consistent when multiple models expect the same feature transformations. The core idea is: fit preprocessing only on training data, serialize the artifacts, and reuse them verbatim at inference with explicit handling for unknown categories and missing values.",
+    "pseudocode": "1. Split columns into: numeric_cols, categorical_cols (optional), passthrough_cols (IDs/time keys).\n2. FIT PREPROCESSOR ON TRAIN:\n   a. For each col in numeric_cols:\n      - compute mean[col], std[col] on training data (optionally robust: median/IQR).\n      - store stats in a dict stats.\n   b. For each col in categorical_cols:\n      - build mapping dict: category -> integer index.\n      - reserve one index for UNKNOWN (and optionally one for MISSING).\n      - store mapping in encoders.\n   c. Define missing-value policy:\n      - numeric: choose one of {constant, median, forward-fill within group} and store parameters.\n      - categorical: map null -> MISSING index.\n   d. Serialize {stats, encoders, missing_policy, feature_order} to disk.\n\n3. TRANSFORM FUNCTION (used for both train/valid and inference):\n   a. Ensure all expected columns exist; create missing columns as null.\n   b. Apply missing-value policy:\n      - numeric: impute per policy (e.g., ffill within group, then fill remaining with constant).\n      - categorical: replace null with MISSING token.\n   c. Encode categoricals:\n      - x_cat[col] = encoders[col].get(value, UNKNOWN_INDEX)\n   d. Standardize numerics:\n      - x_num[col] = (x_num[col] - mean[col]) / (std[col] + eps)\n   e. Output arrays/tensors in fixed feature_order.\n\n4. TRAINING:\n   - Fit model(s) using transformed training data.\n\n5. INFERENCE:\n   - Load preprocessing artifacts.\n   - Transform incoming batch with the same transform.\n   - Predict.\n\n6. POST-PROCESSING (optional):\n   - Clip predictions to expected range.\n   - Ensure output schema matches serving contract.",
+    "key_parameters": {
+      "numeric_imputation_strategy": "How to fill missing numeric values. Common choices: 'median' (robust default), 'mean', 'constant', or 'ffill_then_constant' for time-ordered/grouped data.",
+      "categorical_unknown_policy": "How to handle unseen categories at inference. Recommended: map to dedicated UNKNOWN index (e.g., max_index+1) rather than erroring.",
+      "categorical_missing_policy": "How to handle null categories. Recommended: separate MISSING index (or reuse UNKNOWN if simplicity is preferred).",
+      "scaling_method": "Standardization approach: 'zscore' (mean/std, common), or 'robust' (median/IQR) when heavy tails/outliers dominate.",
+      "eps": "Small constant to avoid division by zero during scaling; typical 1e-8 to 1e-6.",
+      "feature_order_lock": "Whether to enforce a fixed column order/schema between train and inference; strongly recommended true.",
+      "serialization_format": "Artifact persistence mechanism (e.g., joblib/pickle/JSON). Use joblib/pickle for Python dicts; JSON if language-agnostic is needed.",
+      "group_keys_for_ffill": "If using forward-fill, which keys define independent sequences (e.g., entity_id) and the ordering column (e.g., timestamp)."
+    },
+    "when_to_use": "Use when deploying tabular regression/classification models where inference happens on streaming or batch data that may contain missing values or novel categories, or when multiple models in an ensemble must consume identically processed features. Especially valuable when train and inference pipelines are separated (different scripts/services), when time-ordered data benefits from forward-fill, and when categorical levels can evolve over time.",
+    "when_not_to_use": "Avoid if your model natively handles missing values and categoricals end-to-end (and you can guarantee identical feature schemas), or if preprocessing must be learned online (true concept drift adaptation) rather than frozen. Also be cautious with forward-fill if records are not reliably ordered or if grouping keys are ambiguous—incorrect ffill can introduce leakage or spurious correlations.",
+    "example_impact": "Not explicitly quantified in the source notebook; the notebook uses persisted normalization stats, explicit unknown-safe categorical encoding, and deterministic imputation to ensure consistent inference behavior across an ensemble."
+  },
+  "source": {
+    "notebook_id": "73514680",
+    "notebook_title": "[0.008] JS-RMF: Ensemble (XGB+NN+TabM+Ridge)",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/yongsukprasertsuk_0-008-js-rmf-ensemble-xgb-nn-tabm-ridge/0-008-js-rmf-ensemble-xgb-nn-tabm-ridge.ipynb",
+    "competition": "Jane Street Real-Time Market Data Forecasting",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Missing_Values",
+    "High_Cardinality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:15:25.038711",
+  "version": "3.0"
+}

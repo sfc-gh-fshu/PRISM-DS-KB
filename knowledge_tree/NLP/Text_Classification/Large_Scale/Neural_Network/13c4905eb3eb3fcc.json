@@ -1,0 +1,104 @@
+{
+  "id": "13c4905eb3eb3fcc",
+  "meta_tags": [
+    "xla",
+    "distributed_sampler",
+    "metric_reduction"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Neural_Network",
+    "path": "NLP/Text_Classification/Large_Scale/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Correct multi-core TPU training with PyTorch XLA",
+    "problem_type": "Training large neural models efficiently when compute is distributed across multiple accelerators/cores",
+    "applicability": "Works when using TPUs (or analogous multi-device setups) and you need near-linear speedups while keeping training numerically consistent; especially relevant for large transformer fine-tuning",
+    "risk_warning": "Misconfigured samplers/loaders can silently duplicate/skip data; forgetting XLA-specific optimizer step can stall execution; evaluation/metrics must be reduced across devices; debugging is harder than single-device training",
+    "expected_improvement": "3-8x throughput vs single-core (depending on input pipeline), enabling more epochs/sweeps for the same wall time",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 50000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.2,
+      "compatible_models": [
+        "pytorch",
+        "transformers"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use DistributedSampler with world_size/rank, feed via XLA ParallelLoader, reduce losses/metrics across cores, and step optimizers via XLA APIs."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "No guaranteed direct metric lift; primary value is compute scaling and stability.",
+      "expected_improvement": "Indirect: more training/validation iterations within time limits can yield 1-5% relative metric improvements"
+    },
+    "code_stages": [
+      "training_loop",
+      "validation"
+    ],
+    "quick_tags": [
+      "scalable",
+      "distributed",
+      "tpu"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "torch_xla",
+      "numpy"
+    ],
+    "code_snippet": "import torch\nfrom torch.utils.data import DataLoader, distributed\nimport torch_xla.core.xla_model as xm\nimport torch_xla.distributed.parallel_loader as pl\nimport torch_xla.distributed.xla_multiprocessing as xmp\n\n\ndef _reduce_mean(vals):\n    return sum(vals) / len(vals)\n\n\ndef _worker_fn(index, cfg):\n    device = xm.xla_device()\n    model = cfg['model_fn']().to(device)\n\n    train_sampler = distributed.DistributedSampler(\n        cfg['train_ds'], num_replicas=xm.xrt_world_size(), rank=xm.get_ordinal(), shuffle=True\n    )\n    train_loader = DataLoader(cfg['train_ds'], batch_size=cfg['bs'], sampler=train_sampler, drop_last=True, num_workers=0)\n\n    optim = cfg['optim_fn'](model.parameters(), lr=cfg['lr'] * xm.xrt_world_size())\n\n    for epoch in range(cfg['epochs']):\n        train_sampler.set_epoch(epoch)\n        para = pl.ParallelLoader(train_loader, [device])\n        model.train()\n        for step, batch in enumerate(para.per_device_loader(device)):\n            x, y = (t.to(device) for t in batch)\n            optim.zero_grad()\n            pred = model(x)\n            loss = cfg['loss_fn'](pred, y)\n            if step % cfg.get('log_every', 50) == 0:\n                xm.master_print(xm.mesh_reduce('loss', loss, _reduce_mean))\n            loss.backward()\n            xm.optimizer_step(optim)\n\n\ndef train_tpu(cfg, nprocs=8):\n    xmp.spawn(_worker_fn, args=(cfg,), nprocs=nprocs, start_method='fork')",
+    "usage_example": "train_tpu({'model_fn': model_fn, 'optim_fn': optim_fn, 'loss_fn': loss_fn, 'train_ds': train_dataset, 'bs': 16, 'lr': 1e-4, 'epochs': 3})",
+    "integration_notes": "Fits in the training_loop and validation stages for TPU execution: after tokenization/feature creation and Dataset construction, replace standard DataLoader usage with DistributedSampler + ParallelLoader inside an xmp.spawn worker. During training, use xm.optimizer_step for stepping and xm.mesh_reduce (plus xm.master_print) for correct cross-core logging/metrics; save checkpoints with xm.save at the end of training.",
+    "strategy_description": "This strategy enables reliable data-parallel training on TPU/XLA by spawning one process per TPU core, sharding the dataset with a distributed sampler, feeding each core with a per-device loader, and using XLA-aware optimizer stepping. It works because each core computes gradients on a unique data shard, while XLA synchronizes updates efficiently when stepping the optimizer, and cross-core reductions are used to log/aggregate metrics correctly. The result is scalable throughput with correct convergence semantics that match standard distributed training expectations.",
+    "pseudocode": "1. Define model_fn() that constructs the model (or safely reuses a shared/global model if memory-constrained).\n2. Define loss_fn(pred, y) for the task.\n3. Define reduce_fn(values) to aggregate scalars across cores (e.g., mean).\n\n4. Define train_one_epoch(per_device_loader, model, optimizer, device, scheduler=None):\n   a. model.train()\n   b. For each batch in per_device_loader:\n      i. Move batch tensors to device (XLA device)\n      ii. optimizer.zero_grad()\n      iii. pred = model(inputs)\n      iv. loss = loss_fn(pred, y)\n      v. Optionally: loss_avg = xm.mesh_reduce('loss', loss, reduce_fn) and master_print(loss_avg)\n      vi. loss.backward()\n      vii. xm.optimizer_step(optimizer)   # XLA-aware step + synchronization\n      viii. If scheduler: scheduler.step()\n\n5. Define evaluate(per_device_loader, model, device):\n   a. model.eval()\n   b. Disable grad\n   c. Collect predictions and targets on CPU for metric computation\n   d. Compute metric locally\n   e. metric_avg = xm.mesh_reduce('metric', metric, reduce_fn)\n   f. master_print(metric_avg)\n\n6. Define run_worker(index):\n   a. device = xm.xla_device()\n   b. model = model_fn().to(device)\n   c. Create DistributedSampler for train_dataset:\n      - num_replicas = xm.xrt_world_size()\n      - rank = xm.get_ordinal()\n      - shuffle = True\n   d. train_loader = DataLoader(train_dataset, batch_size=per_core_batch, sampler=train_sampler, drop_last=True, num_workers=0)\n   e. Create DistributedSampler for valid_dataset similarly (shuffle=False)\n   f. valid_loader = DataLoader(valid_dataset, batch_size=per_core_batch, sampler=valid_sampler, drop_last=False, num_workers=0)\n   g. optimizer = make_optimizer(model.parameters(), lr=base_lr * xm.xrt_world_size())\n   h. scheduler = make_scheduler(optimizer, total_steps=...)\n   i. For epoch in range(num_epochs):\n      - (optional but recommended) train_sampler.set_epoch(epoch)\n      - train_pl = ParallelLoader(train_loader, [device])\n      - train_one_epoch(train_pl.per_device_loader(device), model, optimizer, device, scheduler)\n      - valid_pl = ParallelLoader(valid_loader, [device])\n      - evaluate(valid_pl.per_device_loader(device), model, device)\n   j. Save only once (or via xm.save which is safe): xm.save(model.state_dict(), 'model.bin')\n\n7. Launch multi-process execution:\n   - xmp.spawn(run_worker, nprocs=NUM_CORES)\n\n8. (Optional inference) Use DistributedSampler + ParallelLoader per core, save per-core outputs, then merge on host.",
+    "key_parameters": {
+      "nprocs": "Number of XLA processes/cores to use (typically 8 on a single TPU device).",
+      "per_core_batch_size": "Batch size per TPU core; global_batch = per_core_batch_size * world_size. Tune to fit per-core HBM; common range 4–64 depending on model/sequence length.",
+      "drop_last": "Use True for training to keep per-core batch shapes consistent (often improves XLA compilation stability). False for evaluation/inference.",
+      "num_workers": "DataLoader workers per process. For low host RAM, use 0; otherwise 1–8 can improve input throughput.",
+      "learning_rate_scaling": "Scale base LR by world_size (linear scaling rule) when global batch increases; start with lr = base_lr * world_size and validate.",
+      "xm.optimizer_step": "Must be used instead of optimizer.step() for correct XLA stepping/synchronization.",
+      "ParallelLoader": "Wrap host DataLoader to create per-device iterators and overlap input transfer; required for good TPU performance.",
+      "mesh_reduce_frequency": "How often to cross-core reduce/log (e.g., every N steps). Too frequent reductions can slow training; typical N=20–200.",
+      "sampler_shuffle": "Training True, evaluation False. Also call sampler.set_epoch(epoch) for proper reshuffling each epoch.",
+      "precision_mode": "Optional BF16/FP32 control via environment flags; BF16 often speeds up training with minimal accuracy loss."
+    },
+    "when_to_use": "Use when training PyTorch models on TPUs via torch_xla with multiple cores and you need correct, scalable data-parallel behavior (large models, long sequences, or expensive batches). Especially useful when dataset size is large enough to benefit from parallelism, and when you need reproducible sharding and correct metric reporting across devices.",
+    "when_not_to_use": "Avoid when running on CPU/GPU without XLA, when the model/batch is so small that multi-process overhead dominates, or when your input pipeline cannot keep up (severe host I/O bottlenecks). Also avoid mixing standard optimizer.step() with XLA devices, and avoid computing global metrics without cross-core aggregation if you need true global validation reporting.",
+    "example_impact": "Not reported quantitatively in the source notebook (no before/after metric comparison provided)."
+  },
+  "source": {
+    "notebook_id": "9166087",
+    "notebook_title": "The Ultimate PyTorch+TPU Tutorial (Jigsaw XLM-R)🔥",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/tanlikesmath_the-ultimate-pytorch-tpu-tutorial-jigsaw-xlm-r/the-ultimate-pytorch-tpu-tutorial-jigsaw-xlm-r.ipynb",
+    "competition": "Jigsaw Multilingual Toxic Comment Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Hyperparameter_Tuning"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:10:28.868225",
+  "version": "3.0"
+}

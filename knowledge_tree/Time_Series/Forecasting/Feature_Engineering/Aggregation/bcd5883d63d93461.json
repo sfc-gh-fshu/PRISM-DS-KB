@@ -1,0 +1,104 @@
+{
+  "id": "bcd5883d63d93461",
+  "meta_tags": [
+    "lags",
+    "rolling_stats",
+    "exponential_decay"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Aggregation",
+    "path": "Time_Series/Forecasting/Feature_Engineering/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Multi-horizon lag aggregates + exponential decay + weekday-seasonal means",
+    "problem_type": "Forecasting with trend/seasonality where raw lag features are too noisy and sparse",
+    "applicability": "Works well for time series (single or panel) when you can compute lagged windows and the target has weekly patterns; especially useful when many series are intermittent and benefit from smoothed statistics.",
+    "risk_warning": "High feature count and wide pivot tables can be memory-heavy; leakage risk if windows accidentally include future dates; decay parameters and window sizes may need tuning per dataset.",
+    "expected_improvement": "2-10% improvement on RMSLE/WRMSLE-style metrics vs. simple lag-only baselines",
+    "conditions": {
+      "max_samples": 50000000,
+      "min_samples": 10000,
+      "max_features": 5000,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Create robust summary signals from recent history using multiple lookback windows (mean/median/min/max/std), add exponentially-decayed sums/means, and include weekday-aligned rolling means to capture weekly seasonality."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Feature computation can increase training time and memory footprint substantially.",
+      "expected_improvement": "2-10% lower error on log-scaled regression metrics"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "seasonality",
+      "memory_heavy"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef add_lag_agg_features(df, id_cols, time_col, target_col, anchor_col,\n                         windows=(7, 28), decay=0.9, seasonal_period=7, k_season=4):\n    df = df.sort_values(id_cols + [time_col]).copy()\n    out = []\n    for w in windows:\n        g = df.groupby(id_cols, sort=False)\n        lag = g[target_col].shift(1)\n        roll = lag.groupby(df[id_cols].apply(tuple, axis=1), sort=False).rolling(w)\n        df[f\"mean_{w}\"] = roll.mean().reset_index(level=0, drop=True)\n        df[f\"std_{w}\"]  = roll.std().reset_index(level=0, drop=True)\n        # simple decay-weighted rolling mean via dot on last w values (approx; use faster impl in prod)\n        weights = decay ** np.arange(w)[::-1]\n        def wmean(x):\n            x = x.to_numpy()\n            return np.dot(x, weights[-len(x):]) / weights[-len(x):].sum()\n        df[f\"dmean_{w}\"] = roll.apply(wmean, raw=False).reset_index(level=0, drop=True)\n    # seasonality-aware mean: same phase of seasonal_period for last k occurrences\n    for offset in range(seasonal_period):\n        phase = (df[time_col].dt.dayofweek if seasonal_period == 7 else (df[time_col].view('int64') % seasonal_period))\n        m = phase == offset\n        df.loc[m, f\"season_mean_{offset}\"] = (\n            df.loc[m].groupby(id_cols)[target_col].shift(1).groupby(df.loc[m, id_cols].apply(tuple, axis=1))\n              .rolling(k_season).mean().reset_index(level=0, drop=True)\n        )\n    return df",
+    "usage_example": "features_df = add_lag_agg_features(raw_df, id_cols=['entity_id'], time_col='timestamp', target_col='y', anchor_col='timestamp')",
+    "integration_notes": "Compute these features during feature engineering after sorting/cleaning timestamps and before model training. In cross-validation or backtesting, generate features in a strictly time-aware manner (walk-forward anchors) so each training/validation row only uses past data; then feed the engineered table into a standard supervised learner (often one model per horizon step).",
+    "strategy_description": "Create time-series features by aggregating the target over multiple trailing windows (short to long horizons) and summarizing them with statistics (mean/median/min/max/std), optionally applying exponential decay to emphasize recent observations. Add seasonality-aware rolling features by computing the same aggregates on aligned seasonal slices (e.g., same day-of-week across prior weeks) to capture weekly patterns. Optionally condition aggregates on binary events (e.g., promotion/holiday) to separate behavior under different regimes, improving a model’s ability to learn nonstationary and event-driven dynamics.",
+    "pseudocode": "1. Reshape data to a wide or grouped format so each entity has an ordered time index (e.g., per (entity_id, date)).\n2. Define a feature function build_features(target_matrix, event_matrix, anchor_date):\n   a. For each window_size in WINDOW_SIZES:\n      i. window_vals = slice target_matrix over [anchor_date - window_size, ..., anchor_date - 1]\n      ii. Add summary stats: mean/median/min/max/std\n      iii. Add trend proxy: mean of day-to-day diffs in the window\n      iv. Add decay-weighted sum/mean: sum(window_vals * decay^(reversed_age))\n      v. If event_matrix is available:\n         - event_mask = slice event_matrix over same window\n         - Compute stats on target where event_mask==1 and where event_mask==0 (ignore empty via NaN)\n         - Optionally decay-weight those conditional aggregates too\n   b. For each seasonal_period (e.g., 7 for weekly):\n      i. For each season_offset in [0..seasonal_period-1]:\n         - seasonal_slice = take values at dates {anchor_date - (k*seasonal_period + season_offset)} for k=1..K\n         - Add seasonal mean over K lags (short K and long K)\n   c. Add recent-lag features: for lag in 1..H, add target at (anchor_date - lag)\n   d. Add event lead/lag counts if future event schedule is known: counts in next N days and previous N days\n   e. Return feature table aligned to entities\n3. Build training examples using rolling anchors (walk-forward):\n   a. For each anchor_date in TRAIN_ANCHORS:\n      - X_anchor = build_features(..., anchor_date)\n      - y_anchor = targets for forecast horizon [anchor_date .. anchor_date+H-1]\n      - Append to training set\n4. Build validation/test features using their anchor_date(s) with the same function.\n5. Train either:\n   a. Multi-output model, or\n   b. One model per horizon step (direct multi-step) using the same feature set.\n6. Ensure no leakage: feature windows must only use dates strictly before anchor_date (unless future events are truly known).",
+    "key_parameters": {
+      "window_sizes": "List of trailing horizons (e.g., [3, 7, 14, 30, 60, 140]). Use shorter windows for responsiveness and longer windows for baseline level; choose based on signal half-life and data length.",
+      "summary_stats": "Which aggregations to compute (mean, median, min, max, std, diff-mean). Start with mean/median/std; add min/max if spikes/stockouts matter.",
+      "decay_factor": "Exponential recency weight (e.g., 0.85–0.99). Lower emphasizes recent days more; tune per domain volatility.",
+      "seasonal_period": "Season length in steps (e.g., 7 for weekly seasonality, 24 for hourly daily seasonality).",
+      "seasonal_k_short": "Number of seasonal repeats for short-term seasonal mean (e.g., 4 weeks).",
+      "seasonal_k_long": "Number of seasonal repeats for long-term seasonal mean (e.g., 20 weeks), requires enough history.",
+      "horizon": "Forecast length H (number of future steps). For direct strategy, train H separate models or one multi-output model.",
+      "conditional_event_features": "Whether to compute aggregates conditioned on event==1 vs event==0; useful when events change level/shape strongly.",
+      "nan_handling": "How to handle empty conditional windows (use NaN then model can learn missingness; or fill with global/entity mean).",
+      "anchor_schedule": "How many rolling anchors to sample for training (e.g., weekly anchors) to balance size vs compute."
+    },
+    "when_to_use": "Use for forecasting with tabular ML models (GBDT/linear/NN) when you have repeated measurements over time per entity and expect multi-scale dynamics (recent momentum + long-run baseline) and seasonality (weekly/daily). Especially effective with sparse or intermittent demand and when exogenous binary events materially affect the target.",
+    "when_not_to_use": "Avoid when history is too short to support long windows/seasonal repeats, when timestamps are highly irregular without meaningful alignment, or when future event indicators are unknown but you would be tempted to use them (leakage). Also less useful if a dedicated time-series model already captures multi-seasonality and interactions well and you cannot afford the compute/memory of wide rollups.",
+    "example_impact": "Leaderboard performance reported in the source notebook: public score 0.506 and private score 0.511 (metric unspecified in the notebook header)."
+  },
+  "source": {
+    "notebook_id": "540956",
+    "notebook_title": "1st Place LGB Model(public:0.506, private:0.511)",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/shixw125_1st-place-lgb-model-public-0-506-private-0-511/1st-place-lgb-model-public-0-506-private-0-511.py",
+    "competition": "Corporación Favorita Grocery Sales Forecasting",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Trend_Seasonality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:18:00.636031",
+  "version": "3.0"
+}

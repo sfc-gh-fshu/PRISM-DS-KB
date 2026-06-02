@@ -1,0 +1,112 @@
+{
+  "id": "a341b460c2781949",
+  "meta_tags": [
+    "log_odds",
+    "naive_bayes_style",
+    "feature_compression"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Aggregation",
+    "path": "Tabular/Classification/Feature_Engineering/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Log-odds evidence aggregation (naive Bayes feature compression)",
+    "problem_type": "Small/medium tabular classification where many raw features are noisy, weak, or correlated and can cause overfitting",
+    "applicability": "Works well when you can estimate class-conditional rates for categorical bins or groups and want a robust 1D summary feature; especially useful when train size is limited and model variance is high",
+    "risk_warning": "Assumes conditional independence; correlated signals can be double-counted; rare categories can cause extreme log-odds unless smoothed/clipped; must avoid target leakage by computing rates in an out-of-fold manner",
+    "expected_improvement": "1-5% accuracy/AUC lift vs using many raw features on small datasets, and often improved CV-to-public consistency",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 300,
+      "max_features": null,
+      "min_features": 5,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost",
+        "catboost",
+        "glm",
+        "logistic_regression",
+        "knn",
+        "random_forest"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Compute per-signal log-odds of the positive class (with smoothing/clipping), sum them into an evidence score, then fit a simple classifier on this compressed representation."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "accuracy"
+      ],
+      "secondary_metrics": [
+        "logloss"
+      ],
+      "trade_off_metrics": [
+        "calibration"
+      ],
+      "trade_off_description": "Without careful smoothing and OOF computation, calibration can worsen and leakage can inflate CV.",
+      "expected_improvement": "1-5% relative improvement in AUC/accuracy; logloss may improve if smoothing is well-tuned"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "model_definition",
+      "validation"
+    ],
+    "quick_tags": [
+      "overfitting_reduction",
+      "interpretable",
+      "small_data_friendly"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.model_selection import StratifiedKFold\nfrom sklearn.linear_model import LogisticRegression\n\ndef _logit(p):\n    p = np.clip(p, 1e-4, 1-1e-4)\n    return np.log(p/(1-p))\n\ndef fit_evidence_score_model(X, y, feature_cols, alpha=20, n_splits=5, random_state=0):\n    X = X[feature_cols].copy()\n    y = pd.Series(y).astype(int).reset_index(drop=True)\n    X = X.reset_index(drop=True).fillna('MISSING')\n\n    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)\n    oof_score = np.zeros(len(X))\n\n    for tr, va in skf.split(X, y):\n        p0 = y.iloc[tr].mean()\n        base = _logit(p0)\n        contrib = {}\n        for c in feature_cols:\n            g = pd.DataFrame({'x': X.loc[tr, c], 'y': y.iloc[tr]}).groupby('x')['y']\n            cnt, pos = g.size(), g.sum()\n            p = (pos + alpha * p0) / (cnt + alpha)\n            contrib[c] = (_logit(p) - base).to_dict()\n        for i in va:\n            oof_score[i] = sum(contrib[c].get(X.at[i, c], 0.0) for c in feature_cols)\n\n    clf = LogisticRegression().fit(oof_score.reshape(-1, 1), y)\n    return clf, oof_score\n",
+    "usage_example": "clf, evidence_score_train = fit_evidence_score_model(X_train, y_train, feature_cols)",
+    "integration_notes": "Use after basic preprocessing (type casting, missing-value handling, optional binning) and before final model training. During validation, compute evidence scores out-of-fold to avoid leakage; at inference, recompute contributions on full training data and score the test set, then feed the single score into a simple downstream classifier.",
+    "strategy_description": "Create a single scalar “evidence score” by summing per-feature log-odds contributions estimated from the training labels (naive Bayes style). This compresses many heterogeneous predictors into one monotonic signal where larger values imply higher probability of the positive class, often reducing overfitting and making the final decision boundary easy for a simple classifier to learn. To avoid target leakage, compute all per-feature probabilities out-of-fold (or with strong smoothing), then train a lightweight downstream model (e.g., logistic regression or KNN) using only the aggregated score.",
+    "pseudocode": "Inputs: X_train, y_train (binary), X_test, feature_specs\nOutput: fitted_model, evidence_score_train, evidence_score_test\n\n1. Preprocess features\n   a. Decide feature transformations per column type:\n      - numeric -> bin into quantiles or monotonic bins\n      - categorical -> use categories; optionally group rare levels into 'OTHER'\n      - optional: engineered group/interaction keys -> treat as categorical\n   b. Handle missing values (explicit 'MISSING' category or separate bin)\n\n2. Define helper: log_odds(p) = log(p / (1 - p))\n\n3. Out-of-fold estimation of per-feature contributions\n   a. Split training into K folds\n   b. Initialize evidence_score_train as zeros\n   c. For each fold k:\n        i.  fit_data = all folds except k\n        ii. Compute global prior p0 = mean(y in fit_data)\n        iii.For each transformed feature f:\n              - For each level/bin v in fit_data:\n                    count_v = number of rows with f==v\n                    pos_v   = number of positives among those rows\n                    smoothed_p_v = (pos_v + alpha * p0) / (count_v + alpha)\n                    contrib_f[v] = log_odds(smoothed_p_v) - log_odds(p0)\n              - Store fallback contribution for unseen levels: 0 (or log_odds(p0)-log_odds(p0)=0)\n        iv. For each row i in validation fold k:\n              evidence_score_train[i] = sum_over_features( contrib_f[ X_train[i,f] ] )\n\n4. Fit final contribution tables on full training (for test scoring)\n   a. Compute p0_full = mean(y_train)\n   b. For each feature f and each level/bin v in full training:\n        smoothed_p_v = (pos_v + alpha * p0_full) / (count_v + alpha)\n        contrib_full_f[v] = log_odds(smoothed_p_v) - log_odds(p0_full)\n\n5. Compute evidence_score_test\n   For each test row j:\n      evidence_score_test[j] = sum_over_features( contrib_full_f[ X_test[j,f] ] )\n      (use 0 contribution for unseen levels/bins)\n\n6. Train downstream classifier on the single feature\n   a. Fit a simple model: y_train ~ evidence_score_train\n   b. Tune minimal hyperparameters with CV (optional)\n\n7. Predict\n   a. y_pred_test = model.predict(evidence_score_test)\n\nNotes:\n- If you have domain monotonic rules, apply them as additive offsets to the score (still treat score as the single model input), but validate carefully to avoid instability.\n- Always compute contributions out-of-fold when evaluating to prevent optimistic CV from target leakage.",
+    "key_parameters": {
+      "K_folds": "Number of folds for out-of-fold contribution estimation; typical 5-10. More folds reduce bias but increase variance/compute.",
+      "alpha": "Smoothing (pseudo-count) strength to prevent extreme probabilities for rare bins/levels; typical 5-100. Larger alpha shrinks contributions toward 0.",
+      "binning_strategy": "How numeric features are discretized (e.g., quantile bins, fixed-width, monotonic/decision-tree bins); common: 5-20 bins. Too many bins overfits; too few loses signal.",
+      "min_count_per_level": "Rare-level threshold for categorical features; levels below this are grouped into 'OTHER' (e.g., 5-50 depending on data size).",
+      "unseen_level_policy": "Contribution for unseen categories/bins at inference; recommended: 0 (i.e., use prior odds only).",
+      "downstream_model": "Classifier on 1D score (logistic regression recommended; KNN with k in 5-50 can work; simple tree also works).",
+      "score_centering": "Subtract global prior log-odds so the score is centered at 0; recommended true for interpretability and stability."
+    },
+    "when_to_use": "Binary tabular classification where many features are categorical or can be discretized, sample size is moderate/small, and you want a robust, low-variance model. Works well when individual feature effects are mostly monotonic and approximately independent (or when you prefer a conservative aggregation that avoids complex interactions). Especially useful as a strong baseline or as a meta-feature for stacking.",
+    "when_not_to_use": "Problems dominated by high-order feature interactions (e.g., XOR-like patterns) where independence assumptions fail strongly and a 1D score is too lossy. Also avoid if you cannot safely compute contributions out-of-fold (risk of leakage), or for extremely high-dimensional sparse text/image embeddings where discretization is inappropriate.",
+    "example_impact": "Achieved cross-validated accuracy ≈ 0.826 and public evaluation accuracy ≈ 0.82296 using a single aggregated log-odds score with a simple downstream classifier."
+  },
+  "source": {
+    "notebook_id": "275383",
+    "notebook_title": "Divide and Conquer [0.82296]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/pliptor_divide-and-conquer-0-82296/divide-and-conquer-0-82296.py",
+    "competition": "Titanic - Machine Learning from Disaster",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Overfitting",
+    "Feature_Engineering",
+    "Small_Dataset"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:17:53.663962",
+  "version": "3.0"
+}

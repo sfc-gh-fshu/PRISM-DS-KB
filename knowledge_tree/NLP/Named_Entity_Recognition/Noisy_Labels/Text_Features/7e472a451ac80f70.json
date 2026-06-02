@@ -1,0 +1,106 @@
+{
+  "id": "7e472a451ac80f70",
+  "meta_tags": [
+    "offset_mapping",
+    "tokenization",
+    "sequence_labeling"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Named_Entity_Recognition",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Text_Features",
+    "path": "NLP/Named_Entity_Recognition/Noisy_Labels/Text_Features"
+  },
+  "preview_card": {
+    "method_name": "Character-offset-based label alignment for subword tokenization",
+    "problem_type": "Sequence labeling where gold labels are defined on a different tokenization/granularity than the model tokenizer (e.g., word-level labels vs subword tokens)",
+    "applicability": "Works well when inputs are pre-tokenized or have whitespace/punctuation quirks, and the model uses BPE/WordPiece tokenization; especially important when label boundaries can be broken across subwords",
+    "risk_warning": "Easy to introduce subtle off-by-one errors around whitespace/newlines/special tokens; truncation can silently drop labeled spans; offset mappings differ across tokenizers—verify alignment with spot checks",
+    "expected_improvement": "10-40% absolute F1 in severe misalignment cases; often 2-10% when alignment is already close",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 50,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "bert",
+        "roberta",
+        "deberta",
+        "electra",
+        "xlm-roberta"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use tokenizer offset_mapping to map each model token back to a character span, then assign the correct label based on the originating character/word token."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "No inherent metric trade-off; main cost is implementation complexity and slightly more preprocessing time",
+      "expected_improvement": "Large gains in entity-level F1 when alignment was previously wrong"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "training_loop",
+      "inference"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "alignment",
+      "subword_aware"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "transformers",
+      "numpy",
+      "datasets",
+      "accelerate",
+      "torch"
+    ],
+    "code_snippet": "def align_labels_with_offsets(tokens, token_labels, token_whitespace, tokenizer, label2id):\n    # Build raw text + per-character labels and char->orig_token map\n    text_parts, char_labs, char2tok = [], [], []\n    for i, (tok, lab, ws) in enumerate(zip(tokens, token_labels, token_whitespace)):\n        text_parts.append(tok)\n        for _ in tok:\n            char_labs.append(lab)\n            char2tok.append(i)\n        if ws:\n            text_parts.append(' ')\n            char_labs.append('O')\n            char2tok.append(-1)\n    raw_text = ''.join(text_parts)\n\n    enc = tokenizer(raw_text, return_offsets_mapping=True, truncation=False)\n    aligned = []\n    for (s, e) in enc['offset_mapping']:\n        if s == 0 and e == 0:\n            aligned.append(label2id['O'])\n            continue\n        while s < len(raw_text) and raw_text[s].isspace():\n            s += 1\n        s = min(s, len(char_labs) - 1)\n        aligned.append(label2id[char_labs[s]])\n    return enc, aligned, char2tok",
+    "usage_example": "encodings, y_aligned, char2tok = align_labels_with_offsets(X_tokens, y_word, X_ws, tokenizer, label2id)",
+    "integration_notes": "Use in data_preprocessing to create training labels aligned to subword tokens (before batching/collation). Reuse the same offset-based mapping in inference to project subword predictions back to original token indices (after model forward pass, before post-processing/output formatting).",
+    "strategy_description": "Convert word-level NER annotations into character-level labels, then align model subword tokens to labels using the tokenizer’s offset mappings. This makes training robust to subword splits, punctuation, and whitespace because each model token is labeled by the character span it covers rather than assuming a 1:1 match with original words. At inference, use offset mappings plus a character-to-original-token map to reliably project subword predictions back to the original token indices for submission or downstream use.",
+    "pseudocode": "1. Build label vocabulary: label2id, id2label from all training labels.\n2. For each training example:\n   a. Reconstruct raw_text by concatenating original tokens and their exact whitespace.\n   b. Build char_labels array aligned to raw_text:\n      - For each original token with label L, assign L to each character position inside that token.\n      - For whitespace characters between tokens, assign label 'O'.\n   c. Tokenize raw_text with return_offsets_mapping=True, truncation=False (or handle chunking separately).\n   d. For each token offset (start, end):\n      - If (start,end) corresponds to special token (e.g., 0,0), assign 'O'.\n      - If raw_text[start] is whitespace, advance start until non-whitespace (within bounds).\n      - Clamp start to valid char index if needed.\n      - Assign token_label = char_labels[start] (or majority vote over [start:end) if desired).\n   e. Store input_ids, attention_mask, offsets, token_labels.\n3. Train NER model using token_labels (ignore indices for padded positions).\n4. For inference on each example:\n   a. Tokenize raw_text with return_offsets_mapping=True.\n   b. Run model to get per-subword predictions.\n   c. Create char_to_orig_token map while constructing raw_text:\n      - For each character position, store which original token index it came from; use -1 for whitespace.\n   d. For each predicted token with offset (start,end):\n      - Skip special tokens.\n      - If char_to_orig_token[start] == -1, advance start until mapped to a token or end.\n      - orig_token_id = char_to_orig_token[start]; skip if invalid.\n      - If predicted label != 'O', record (orig_token_id, predicted label) with per-document de-dup.\n   e. Output unique token-level entities in required format.",
+    "key_parameters": {
+      "labeling_rule_for_subword": "How to assign a label to a subword span. Common: use label at first non-whitespace character (fast, stable) or majority vote over covered characters (more robust).",
+      "handle_whitespace": "Whether to explicitly label whitespace characters as 'O' and to skip whitespace when aligning offsets. Recommended: always do both.",
+      "return_offsets_mapping": "Tokenizer option required for alignment. Must be True for both training and inference alignment.",
+      "max_length": "Tokenizer/model maximum sequence length. If texts are long, prefer sliding-window/chunking with stride to avoid truncation of entities; typical values 256–2048 depending on model/task.",
+      "dedup_scope": "Where to deduplicate repeated (label, token_id, surface) predictions. Recommended: deduplicate per-document/example to avoid cross-document collisions.",
+      "special_token_policy": "How to label special tokens ([CLS]/[SEP]/padding). Recommended: always 'O' (or ignore_index for loss).",
+      "ignore_index": "Loss ignore index for padding tokens (e.g., -100). Ensure labels are masked where attention_mask==0."
+    },
+    "when_to_use": "When NER labels are provided at word/token level but the model uses subword tokenization (BPE/WordPiece/SentencePiece), especially with noisy boundaries (punctuation, variable whitespace, OCR artifacts) or when you must map predictions back to original tokens. Also effective when exact whitespace matters and naive word-to-subword replication causes misalignment.",
+    "when_not_to_use": "When annotations are already aligned to the same tokenization used by the model (true subword-level labels), or when you only have span-level annotations without a reliable way to reconstruct the exact raw text/whitespace. Avoid if you cannot obtain trustworthy character offsets (e.g., heavily normalized text where offsets no longer match).",
+    "example_impact": "Leaderboard score improved from 0.569 to 0.854 after switching to a character-offset/token_map-based alignment, and further to 0.881 after fixing per-document de-duplication scope."
+  },
+  "source": {
+    "notebook_id": "49592539",
+    "notebook_title": "transformer ner baseline [lb 0.881]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/nbroad_transformer-ner-baseline-lb-0-881/transformer-ner-baseline-lb-0-881.ipynb",
+    "competition": "The Learning Agency Lab - PII Data Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels",
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:55:21.243834",
+  "version": "3.0"
+}

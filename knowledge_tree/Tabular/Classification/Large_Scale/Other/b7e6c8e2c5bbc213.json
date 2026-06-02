@@ -1,0 +1,99 @@
+{
+  "id": "b7e6c8e2c5bbc213",
+  "meta_tags": [
+    "streaming_inference",
+    "state_management",
+    "api_evaluation"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Tabular/Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Batch generator + mandatory prediction handshake",
+    "problem_type": "Online/streaming evaluation where test data arrives in batches and predictions must be submitted sequentially without leaking future information",
+    "applicability": "When the competition/platform provides an iterator/generator over test batches and requires calling a predict/submit method each step; common in time-ordered or session-based tasks",
+    "risk_warning": "Breaking the iterator protocol (skipping predict, wrong schema, predicting on excluded rows) can hard-fail submissions; careful state management is required for feature updates across batches",
+    "expected_improvement": "Varies widely; prevents submission failure and enables proper online feature updates (often 1-5% metric lift once stateful features are added)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Design inference as a strict loop over test batches: read batch, build features using only allowed information, write predictions in the exact required schema, submit, then proceed."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Adds engineering complexity and more failure modes if schema/state is mishandled.",
+      "expected_improvement": "0% by itself; unlocks correct evaluation and future gains from online/stateful features"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "submission_safe",
+      "online"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy"
+    ],
+    "code_snippet": "def streaming_infer(make_env, model, build_features, update_state, select_rows, default_prior=0.5):\n    env = make_env()\n    state = {}\n    for batch_df, template_df in env.iter_test():\n        state = update_state(state, batch_df)  # uses only revealed feedback\n        pred_rows = select_rows(batch_df)\n        X_batch = build_features(pred_rows, state)\n        if len(X_batch) == 0:\n            pred_df = template_df\n        else:\n            scores = model.predict_proba(X_batch)[:, 1]\n            scores = scores.clip(0.0, 1.0)\n            pred_df = template_df.copy()\n            # align by identifier to avoid order bugs\n            id_to_score = dict(zip(pred_rows[\"id\"].values, scores))\n            pred_df[\"prediction\"] = pred_df[\"id\"].map(id_to_score).fillna(default_prior).astype(\"float32\")\n        env.predict(pred_df)\n    return True",
+    "usage_example": "streaming_infer(make_env, model, build_features, update_state, select_rows)",
+    "integration_notes": "Fits in the inference and post-processing stages: after training/calibration, wrap the trained model with an online loop that (1) updates state from revealed feedback, (2) builds batch features, (3) generates predictions, (4) enforces output schema, and (5) submits immediately. Add schema checks and safe defaults in post-processing to prevent runtime failures mid-stream.",
+    "strategy_description": "Design an inference loop around an API-provided streaming test generator where predictions must be submitted batch-by-batch, often with state carried across batches. This strategy enforces correct generator usage (single-pass iteration, mandatory predict call per batch), separates feature updates from prediction to avoid leakage, and ensures output schema compliance and robustness to missing/novel values. It works by treating inference as an online process: consume a batch, update any state from revealed labels/history, produce predictions only for required rows, and immediately submit in the required format.",
+    "pseudocode": "1. env = make_streaming_env()  # can be called once per session\n2. model = load_or_train_model(X_train, y_train)\n3. state = init_state()  # user/item stats, caches, last-batch history, etc.\n4. iterator = env.iter_test()  # single-pass generator\n5. for batch_features, batch_template in iterator:\n6.     assert batch_template has required prediction schema\n7.     # (A) Update state using feedback included in current batch (info about previous batch)\n8.     feedback = extract_feedback(batch_features)\n9.     state = update_state(state, feedback)\n10.    # (B) Build features for rows that require prediction (filter out non-target rows)\n11.    pred_rows = select_rows_requiring_prediction(batch_features)\n12.    X_batch = build_features(pred_rows, state)\n13.    # (C) Predict with safe fallbacks\n14.    y_hat = model.predict_proba_or_score(X_batch)\n15.    y_hat = clip_to_valid_range(y_hat)\n16.    y_hat = handle_missing_or_novel_cases(y_hat, default=global_prior)\n17.    # (D) Construct submission frame matching the template exactly\n18.    pred_df = batch_template.copy()\n19.    pred_df = fill_predictions(pred_df, pred_rows.identifiers, y_hat)\n20.    pred_df = enforce_schema(pred_df, batch_template)  # columns, dtypes, order, length\n21.    # (E) Submit predictions BEFORE moving to next batch\n22.    env.predict(pred_df)\n23. endfor\n24. finalize_and_log_metrics_if_any()",
+    "key_parameters": {
+      "state_definition": "What online features you maintain across batches (e.g., per-entity counts/means, recency, rolling windows). Keep minimal but sufficient; memory grows with number of unique entities.",
+      "default_prediction": "Fallback score when features are missing/novel or model cannot score. Common choices: global prior, 0.5 for balanced binary, or calibrated base rate; range [0,1] for probabilistic outputs.",
+      "rows_to_score_filter": "Rule selecting which rows require predictions vs. rows that should be ignored. Must match evaluation protocol; typically a boolean filter derived from batch metadata.",
+      "batch_feature_builder": "Function turning batch rows + state into model features. Must be deterministic and avoid using information from the current batch that would not be available at prediction time.",
+      "output_schema_enforcement": "How strictly to match template (column names/order/dtypes, row alignment by identifier). Recommended: always base predictions_df on template and fill only prediction column(s).",
+      "prediction_clipping": "Bounds to keep outputs valid (e.g., probabilities in [0,1]). Use small eps (1e-6) if downstream code dislikes exact 0/1.",
+      "latency_budget_ms": "Maximum time per batch allowed by the platform; optimize feature building and state updates accordingly (vectorize, preallocate, avoid expensive joins)."
+    },
+    "when_to_use": "Use when evaluation is API-driven and stateful: test data arrives in sequential batches; you must submit predictions per batch; and future information is intentionally withheld to prevent leakage. Especially effective for large-scale tabular classification with temporal/user/item interactions where online feature updates from revealed feedback improve accuracy.",
+    "when_not_to_use": "Avoid when you have full offline access to the entire test set (standard batch inference) or when the evaluation does not require strict per-batch predict calls. Also not helpful if the task is i.i.d. with no meaningful state to carry across time, or if platform constraints prohibit maintaining any cross-batch memory.",
+    "example_impact": "Not reported in the source notebook (the notebook demonstrates API usage with a constant dummy prediction rather than measuring metric improvements)."
+  },
+  "source": {
+    "notebook_id": "12112161",
+    "notebook_title": "Competition API Detailed Introduction",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/sohier_competition-api-detailed-introduction/competition-api-detailed-introduction.ipynb",
+    "competition": "Riiid Answer Correctness Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:16:18.983292",
+  "version": "3.0"
+}

@@ -1,0 +1,108 @@
+{
+  "id": "8486ac8976b1386f",
+  "meta_tags": [
+    "probability_calibration",
+    "post_processing",
+    "validation_search"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Threshold_Tuning",
+    "solution_family": "Threshold_Tuning",
+    "path": "CV/Segmentation/Threshold_Tuning/Threshold_Tuning"
+  },
+  "preview_card": {
+    "method_name": "Validation-tuned threshold + connected-component/area filtering",
+    "problem_type": "Probabilistic segmentation outputs where the optimal decision threshold differs from 0.5 and predictions contain small false-positive blobs",
+    "applicability": "Effective for binary segmentation (or per-class in multiclass) when evaluation is IoU/Dice-like and predictions are calibrated imperfectly; also useful when targets are sparse and false positives are costly.",
+    "risk_warning": "Thresholds can overfit to a single split; area thresholds depend on image resolution and should be scaled accordingly; overly aggressive filtering can reduce recall on small true objects.",
+    "expected_improvement": "1-10% relative improvement in IoU/Dice depending on calibration and sparsity; often large gains when positives are rare.",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 200,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.05,
+      "compatible_models": [
+        "unet",
+        "deeplabv3+",
+        "any_probabilistic_segmenter"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": 0.01,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when you can compute metrics over a validation set and when outputs are continuous probabilities that need discretization."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "iou",
+        "dice",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "recall"
+      ],
+      "trade_off_description": "Filtering and higher thresholds can reduce recall for small objects.",
+      "expected_improvement": "Often improves IoU by selecting a threshold that balances FP/FN; cleanup reduces FP-driven IoU penalties"
+    },
+    "code_stages": [
+      "validation",
+      "post_processing",
+      "inference"
+    ],
+    "quick_tags": [
+      "easy_win",
+      "metric_driven",
+      "no_retraining"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scikit-learn",
+      "opencv-python or scikit-image (for connected components)",
+      "a deep learning framework (e.g., tensorflow/keras or pytorch)"
+    ],
+    "code_snippet": "import numpy as np\n\ndef remove_small_components(mask, min_area=0):\n    # mask: bool array (H,W)\n    if min_area <= 0:\n        return mask\n    try:\n        import cv2\n        num, labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)\n        keep = np.zeros_like(mask, dtype=bool)\n        for k in range(1, num):\n            if stats[k, cv2.CC_STAT_AREA] >= min_area:\n                keep |= (labels == k)\n        return keep\n    except Exception:\n        return mask\n\ndef tune_threshold(probs_val, y_val, metric_fn, thresholds, min_area=0, min_pixels=0):\n    best_t, best_s = None, -1e18\n    for t in thresholds:\n        preds = probs_val > t\n        if min_area or min_pixels:\n            cleaned = []\n            for m in preds:\n                m2 = remove_small_components(m, min_area=min_area)\n                if min_pixels and m2.sum() < min_pixels:\n                    m2[:] = False\n                cleaned.append(m2)\n            preds = np.stack(cleaned)\n        s = metric_fn(y_val, preds)\n        if s > best_s:\n            best_t, best_s = t, s\n    return best_t, best_s\n\ndef apply_threshold_and_cleanup(probs, t_best, min_area=0, min_pixels=0):\n    masks = probs > t_best\n    out = []\n    for m in masks:\n        m2 = remove_small_components(m, min_area=min_area)\n        if min_pixels and m2.sum() < min_pixels:\n            m2[:] = False\n        out.append(m2)\n    return np.stack(out)\n",
+    "usage_example": "t_best, _ = tune_threshold(P_val, y_val, metric_fn=iou_fn, thresholds=np.linspace(0.2, 0.9, 31), min_area=500); M_test = apply_threshold_and_cleanup(P_test, t_best, min_area=500)",
+    "integration_notes": "Fit the model normally, then run threshold tuning on a held-out validation split using the same metric used for evaluation. Lock the chosen threshold and post-processing parameters, and apply them consistently during inference/export. If you use any post-processing, include it inside the threshold-search loop so that the selected threshold is optimal for the post-processed masks (not raw probabilities).",
+    "strategy_description": "This strategy treats binarization and simple post-processing as part of the overall segmentation system by (1) selecting an optimal probability threshold on a validation set and (2) applying lightweight cleanup rules (e.g., removing very small predicted regions). It works because segmentation models often output well-calibrated relative probabilities but the best decision boundary depends on class imbalance, loss/metric mismatch, and label noise. Small-region cleanup reduces false positives caused by speckle noise without retraining the model, improving metric-aligned performance and submission stability.",
+    "pseudocode": "1. Train a probabilistic segmentation model that outputs per-pixel probabilities in [0, 1].\n2. Generate validation predictions: P_val = model.predict(X_val)  # shape (N, H, W)\n3. Define a candidate threshold grid T = linspace(t_min, t_max, num_steps).\n4. For each threshold t in T:\n   a. Convert to binary masks: M_val_t = (P_val > t)\n   b. Optionally apply cleanup to each mask in M_val_t:\n      - remove_connected_components_smaller_than(min_area)\n      - or if total_positive_pixels < min_pixels: set mask to all-zero\n   c. Compute validation score using the target metric (e.g., IoU/Dice/AP): score[t] = metric(y_val, M_val_t)\n5. Select best threshold: t_best = argmax_t score[t].\n6. In inference:\n   a. P_test = model.predict(X_test)\n   b. M_test = (P_test > t_best)\n   c. Apply the same cleanup rules used in validation.\n   d. Export masks in required output format (binary mask, polygons, RLE, etc.).",
+    "key_parameters": {
+      "threshold_grid_min": "Lower bound for threshold search; typical 0.05–0.4 depending on class imbalance and calibration.",
+      "threshold_grid_max": "Upper bound for threshold search; typical 0.6–0.95 (avoid extremes unless model is very confident).",
+      "threshold_grid_steps": "Number of thresholds to evaluate; typical 20–100 (more steps for smoother tuning, fewer for speed).",
+      "selection_metric": "Metric used to choose threshold (must match evaluation goal); common: IoU/Dice/F-beta or challenge-style AP over IoU thresholds.",
+      "min_component_area": "Minimum connected-component size to keep (in pixels or % of image area); typical 0.05%–1% of image pixels, tune on validation.",
+      "min_total_positive_pixels": "If predicted mask has fewer than this many positives, set to empty; typical 0.05%–0.5% of image pixels, tune on validation.",
+      "connectivity": "Connected-component connectivity (4 or 8); 8-connectivity often better for diagonal continuity.",
+      "postprocess_on_validation": "Boolean; if true, include post-processing inside the threshold search to avoid train/val mismatch."
+    },
+    "when_to_use": "Use for probabilistic binary (or one-vs-rest) segmentation when the final output must be discrete masks and the model’s probability calibration or class imbalance makes 0.5 suboptimal. Especially effective when false positives appear as tiny speckles/isolated blobs, when the evaluation metric is thresholded (IoU/Dice/AP), or when there is a mismatch between training loss and evaluation metric.",
+    "when_not_to_use": "Avoid if the task requires soft probabilities downstream (e.g., uncertainty estimation, continuous-valued targets) or if post-processing rules could remove clinically/semantically valid small structures (true positives that are naturally small). Also less helpful when outputs are already post-processed by architecture (e.g., CRF/graph-based refinements) or when validation set is too small/unrepresentative to tune thresholds reliably (high overfitting risk).",
+    "example_impact": "Not reported numerically in the source notebook; the notebook performs threshold-vs-IoU tuning and selects an empirically best threshold, but does not state before/after scores as a single number."
+  },
+  "source": {
+    "notebook_id": "4798230",
+    "notebook_title": "Unet with EfficientNet Encoder in Keras",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/meaninglesslives_unet-with-efficientnet-encoder-in-keras/unet-with-efficientnet-encoder-in-keras.ipynb",
+    "competition": "SIIM-ACR Pneumothorax Segmentation",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Threshold_Tuning",
+    "Imbalanced_Data"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:15:35.840771",
+  "version": "3.0"
+}

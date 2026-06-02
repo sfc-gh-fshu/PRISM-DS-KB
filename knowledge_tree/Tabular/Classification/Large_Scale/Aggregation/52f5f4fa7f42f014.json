@@ -1,0 +1,105 @@
+{
+  "id": "52f5f4fa7f42f014",
+  "meta_tags": [
+    "aggregations",
+    "interaction-features",
+    "leakage-aware"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Aggregation",
+    "path": "Tabular/Classification/Large_Scale/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Fast entity aggregation + interaction history features",
+    "problem_type": "Large-scale tabular data with repeated entities where historical performance and entity-item interaction history are predictive",
+    "applicability": "Works when there are stable entity IDs (user/customer/device) and optionally item/context IDs, enabling features like running accuracy/mean target, total counts, and interaction repetition/attempt count",
+    "risk_warning": "Naive aggregations can leak target if computed using future data; interaction dictionaries can become very large (entity×item); may require capping, pruning, or hashing to control memory",
+    "expected_improvement": "2-10% AUC improvement",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 1000000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.3,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Compute per-entity aggregates (counts, sum/mean of target) and per-entity-per-item interaction signals (e.g., repeat attempt index), implemented with hash maps for speed; cap counts/attempts to reduce overfitting and memory."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May overfit frequent entities/items unless smoothed/capped; can reduce precision on rare entities if defaults are poorly chosen",
+      "expected_improvement": "Often yields 2-10% AUC by capturing personalization and familiarity effects"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "fast",
+      "memory_aware",
+      "high_cardinality"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas"
+    ],
+    "code_snippet": "def add_history_features(events, state=None, prior=0.5, cap=5, smooth=10):\n    # events: DataFrame with columns ['entity_id','item_id','y'] where y may be NaN for inference\n    if state is None:\n        state = {}\n    feats = []\n    for eid, iid, y in events[['entity_id','item_id','y']].itertuples(index=False, name=None):\n        s = state.get(eid)\n        if s is None:\n            s = {'cnt': 0, 'pos': 0, 'attempts': {}}\n            state[eid] = s\n        att = s['attempts'].get(iid, -1)\n        att = min(cap, att + 1)\n        s['attempts'][iid] = att\n        cnt, pos = s['cnt'], s['pos']\n        mean = (pos + smooth * prior) / (cnt + smooth) if cnt > 0 else prior\n        feats.append((cnt, pos, mean, att))\n        if y == y:  # label available (not NaN)\n            s['cnt'] = cnt + 1\n            s['pos'] = pos + int(y)\n    return feats, state",
+    "usage_example": "history_feats, state = add_history_features(batch_df, state=state, prior=global_mean)",
+    "integration_notes": "Fits in feature_engineering and data_preprocessing: generate history features after establishing a valid event order (time/sort key) and before model training. For online inference, integrate into the scoring loop with two-phase updates: (1) update state with delayed labels from the previous batch, then (2) compute features and score the current batch.",
+    "strategy_description": "Maintain a lightweight, dictionary-backed per-entity “state” to generate history-based features (e.g., cumulative counts, running accuracy/mean, and repeat-interaction indicators) in both training and online/streaming inference. This works because many tabular classification problems have strong temporal/entity effects, and incremental aggregations capture user/item proficiency, exposure, and familiarity without expensive joins or full-table groupbys at prediction time. Using dictionaries (hash maps) enables O(1) average-time updates per event and prevents recomputing aggregations over large datasets.",
+    "pseudocode": "1. Define entity keys (e.g., entity_id) and optional interaction keys (e.g., (entity_id, item_id)).\n2. Initialize state as a hash map: state[entity_id] holds cumulative statistics.\n3. (Training feature engineering)\n   a. Sort events by time/order if applicable.\n   b. For each event in order:\n      i. Read current stats from state for this entity and interaction.\n      ii. Emit features such as:\n          - entity_total_count\n          - entity_positive_count\n          - entity_running_mean = positive_count / max(1,total_count)\n          - interaction_attempts (repeat count, capped)\n          - optional blended/harmonic combinations of entity and item priors\n      iii. Update state with the event outcome (increment counts, update means, update interaction attempts).\n   c. Save final state (optional) for warm-starting inference.\n4. (Inference / streaming)\n   a. Before scoring a batch, if outcomes from the previous batch are now available, update the state with those outcomes.\n   b. For each new event to score:\n      i. Fetch entity stats from state; if missing, create with priors/defaults.\n      ii. Fetch interaction attempt count; if missing, initialize.\n      iii. Emit history features for the model input.\n      iv. Update only non-label-dependent parts immediately if needed (e.g., attempt increments upon exposure), and update label-dependent parts when labels arrive.\n5. Train a model using these generated features; ensure no target leakage by only using past information for each event.",
+    "key_parameters": {
+      "entity_key": "Primary grouping key for history (e.g., user/customer/device). Choose the dimension with repeated observations; must be stable over time.",
+      "interaction_key": "Optional secondary key for repeat indicators (e.g., (entity_id, item_id)). Use when repeated interactions with the same item are meaningful.",
+      "default_prior_mean": "Fallback running mean for unseen entities (e.g., global target mean). Typical: global_mean or class prior.",
+      "attempt_cap": "Maximum repeat-attempt value to clip to reduce outlier effects and feature range. Typical: 3–10.",
+      "min_count_for_mean": "Optional threshold before trusting running means; below this, back off to prior. Typical: 1–20.",
+      "smoothing_strength": "Optional Bayesian smoothing weight for running means: (pos + s*prior)/(cnt + s). Typical: 1–100 depending on sparsity.",
+      "update_timing": "Whether to update interaction attempts on exposure vs on label availability. Exposure-update is useful for ‘nth attempt’ modeling; label-update avoids leakage when exposure is label-dependent.",
+      "state_retention_policy": "Memory control policy (e.g., keep all, TTL/decay, LRU eviction). Needed for very high-cardinality streams.",
+      "dtype_and_storage": "Use compact numeric types (uint16/uint32/float32) and nested dict vs flat dict for speed/memory tradeoffs."
+    },
+    "when_to_use": "Use when data has repeated events per entity (sessions, customers, devices, accounts) and outcomes depend on historical behavior; when training size is large and you need fast feature computation; and especially when inference is streaming/online and you must update features incrementally as new outcomes arrive. Works well with gradient-boosted trees or linear models on engineered aggregates.",
+    "when_not_to_use": "Avoid when rows are i.i.d. with minimal repetition per entity, or when temporal order is unreliable (cannot prevent leakage). Also avoid if strict memory limits prevent storing state for high-cardinality entities without an eviction/decay strategy, or if the label is not available with a delay and you cannot safely update state without leakage.",
+    "example_impact": "Not quantified in the source notebook; author states the attempt-tracking state “boosted my score significantly” but no before/after metric was reported."
+  },
+  "source": {
+    "notebook_id": "12917326",
+    "notebook_title": "Riiid! Training and Prediction using a state",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/markwijkhuizen_riiid-training-and-prediction-using-a-state/riiid-training-and-prediction-using-a-state.ipynb",
+    "competition": "Riiid Answer Correctness Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "High_Cardinality",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:01:19.982579",
+  "version": "3.0"
+}

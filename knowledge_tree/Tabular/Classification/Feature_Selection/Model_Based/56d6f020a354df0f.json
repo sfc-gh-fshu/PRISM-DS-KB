@@ -1,0 +1,104 @@
+{
+  "id": "56d6f020a354df0f",
+  "meta_tags": [
+    "confounding",
+    "subgroup-eda",
+    "spurious-correlation"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Feature_Selection",
+    "solution_family": "Model_Based",
+    "path": "Tabular/Classification/Feature_Selection/Model_Based"
+  },
+  "preview_card": {
+    "method_name": "Confounding-aware feature vetting via subgroup analysis",
+    "problem_type": "Tabular prediction where a strong covariate (e.g., age/time/segment) drives both features and target, creating misleading global associations",
+    "applicability": "Works well when you have clear stratifiers (demographics, time buckets, cohorts, acquisition settings) and suspect that correlations may be proxying these variables rather than the target mechanism",
+    "risk_warning": "Subgroup slicing can be noisy with small groups; avoid over-interpreting patterns without sufficient samples and consider hierarchical/regularized modeling",
+    "expected_improvement": "Indirect but meaningful: reduces overfitting and feature bloat; often 1-4% CV lift by avoiding misleading features and guiding interaction features",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": 10,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.3,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use subgroup correlation/plots to validate whether features retain signal beyond confounders; informs feature selection and interaction terms."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "May reduce training score while improving validation/generalization.",
+      "expected_improvement": "Improves generalization and reduces fold variance by removing confounded features"
+    },
+    "code_stages": [
+      "eda",
+      "feature_selection",
+      "feature_engineering"
+    ],
+    "quick_tags": [
+      "anti-leakage",
+      "generalization",
+      "interpretability"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "scipy",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.feature_selection import mutual_info_classif\n\ndef stratified_association_report(X, y, subgroup, min_group_size=50, n_bins=4, random_state=0):\n    # Bin subgroup if continuous\n    s = subgroup.copy()\n    if pd.api.types.is_numeric_dtype(s):\n        s = pd.qcut(s, q=n_bins, duplicates='drop')\n\n    # Global association (MI works for mixed types after basic prep)\n    X_num = X.copy()\n    for c in X_num.columns:\n        if X_num[c].dtype == 'object' or str(X_num[c].dtype).startswith('category'):\n            X_num[c] = X_num[c].astype('category').cat.codes\n    X_num = X_num.fillna(-999)\n    mi_global = mutual_info_classif(X_num.values, y, random_state=random_state)\n    mi_global = pd.Series(mi_global, index=X.columns, name='mi_global')\n\n    rows = []\n    for level, idx in s.groupby(s).groups.items():\n        if len(idx) < min_group_size:\n            continue\n        mi = mutual_info_classif(X_num.loc[idx].values, y.loc[idx], random_state=random_state)\n        rows.append(pd.Series(mi, index=X.columns, name=str(level)))\n\n    mi_by_group = pd.DataFrame(rows) if rows else pd.DataFrame(columns=X.columns)\n    summary = pd.DataFrame({\n        'mi_global': mi_global,\n        'mi_group_mean': mi_by_group.mean(axis=0),\n        'mi_group_std': mi_by_group.std(axis=0),\n        'groups_used': mi_by_group.shape[0]\n    }).sort_values('mi_global', ascending=False)\n\n    # Simple instability flag\n    summary['unstable'] = summary['mi_group_std'] > 0.5 * (summary['mi_global'].abs() + 1e-9)\n    return summary, mi_by_group",
+    "usage_example": "summary, per_group = stratified_association_report(X_train, y_train, subgroup=X_train['confounder_col'])",
+    "integration_notes": "Fits in EDA before feature selection and again after initial feature engineering. Use it to (1) choose safer features, (2) decide whether to add subgroup interactions, and (3) decide on stratified/group-aware validation splits; then proceed to model-based feature selection using the curated set.",
+    "strategy_description": "Stratified EDA checks whether apparent feature–target relationships persist after conditioning on key subgroups (potential confounders such as demographics, collection site/time, or measurement availability). By comparing global associations to within-subgroup associations, you can detect Simpson’s paradox, spurious correlations driven by mix-shifts, and features that only look predictive because they proxy subgroup membership. This reduces the risk of selecting misleading features and guides safer feature engineering and model design.",
+    "pseudocode": "Inputs: dataframe df with features X, target y, candidate_features, subgroup_cols\n\n1) Global scan\n   a. For each feature f in candidate_features:\n      - compute global association A_global(f, y) using an appropriate metric\n        (e.g., Pearson/Spearman for numeric-numeric, ANOVA/eta^2 for numeric-categorical,\n         Cramér’s V for categorical-categorical, MI for mixed)\n\n2) Choose stratification variables (potential confounders)\n   a. Start with domain-known confounders and high-leakage proxies (e.g., age, sex, site/time, acquisition batch)\n   b. Optionally add variables strongly associated with y or with many features\n\n3) Within-subgroup association\n   For each subgroup column s in subgroup_cols:\n     a. Define strata levels (bin continuous s; keep top-K categories; merge rare as 'Other')\n     b. For each level g in strata(s):\n        - subset df_g = df where s == g\n        - for each feature f:\n            compute A_g(f, y) on df_g (skip if sample too small)\n\n4) Diagnose confounding / Simpson’s paradox\n   For each feature f and subgroup s:\n     a. Compare sign/magnitude consistency across strata:\n        - sign_flip if sign(A_global) differs from majority sign(A_g)\n        - instability if std(|A_g|) is large or many strata have near-zero association\n     b. Quantify heterogeneity (e.g., I^2-like ratio, or max(|A_g|)-min(|A_g|))\n\n5) Validate with simple adjusted models\n   For top suspicious features:\n     a. Fit baseline model: y ~ f\n     b. Fit adjusted model: y ~ f + s (and optionally interactions f*s)\n     c. If coefficient/importance for f collapses after adjustment, flag as confounded\n\n6) Feature selection / engineering actions\n   - Drop/penalize features flagged as confounded-only proxies\n   - Prefer features with stable within-strata signal\n   - Add interaction terms (f*s) if effects are subgroup-specific and stable\n   - Consider stratified CV or group-aware splitting aligned with s\n\nOutputs: report with (A_global, per-stratum A_g stats, confounding flags), and a curated feature list",
+    "key_parameters": {
+      "subgroup_cols": "Columns used to stratify (potential confounders). Start with 2–6 strong candidates (demographics, site/batch, time/season, measurement protocol).",
+      "association_metric": "How to quantify feature–target association. Use Spearman for monotonic numeric, Pearson for linear numeric, Cramér’s V for categorical, mutual information for mixed; keep consistent across global and strata.",
+      "min_group_size": "Minimum samples per stratum to compute reliable statistics; commonly 30–100 depending on noise and class imbalance.",
+      "binning_strategy": "How to discretize continuous subgroup variables: quantile bins (e.g., 3–6) or domain bins; avoid too many bins that create tiny groups.",
+      "rare_category_threshold": "Merge categories with frequency below this into 'Other' (e.g., <1–5% of data) to stabilize per-stratum estimates.",
+      "heterogeneity_threshold": "Rule for flagging instability (e.g., sign flip in ≥30% strata, or std(|A_g|) > 0.5 * |A_global|).",
+      "adjusted_model_type": "Simple model for adjustment checks: linear/logistic/ordinal regression for interpretability, or shallow tree; include subgroup main effects and optional interactions.",
+      "multiple_testing_control": "If testing many features, control false discoveries (e.g., Benjamini–Hochberg q<0.1) or focus on effect sizes over p-values."
+    },
+    "when_to_use": "Use when you suspect confounding due to heterogeneous populations, demographic gradients, site/batch effects, seasonal/time effects, or missing-not-at-random measurement patterns. Especially helpful in tabular problems with mixed feature types, where global correlations are used for feature selection, and when the target prevalence differs across subgroups (class imbalance varying by strata).",
+    "when_not_to_use": "Avoid as a primary method when data is extremely small (most strata fall below minimum size), when subgroup variables are unavailable/unreliable, or when the task is inherently non-tabular (e.g., raw images) and correlation-style EDA is not meaningful. Also avoid over-stratifying (too many bins/categories), which can create false instability due to sampling noise.",
+    "example_impact": "Not reported quantitatively in the source notebook (no model-metric before/after feature selection was provided)."
+  },
+  "source": {
+    "notebook_id": "66150984",
+    "notebook_title": "CMI-PIU: Features EDA",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/antoninadolgorukova_cmi-piu-features-eda/cmi-piu-features-eda.ipynb",
+    "competition": "Child Mind Institute — Problematic Internet Use",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Selection",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:56:50.971664",
+  "version": "3.0"
+}

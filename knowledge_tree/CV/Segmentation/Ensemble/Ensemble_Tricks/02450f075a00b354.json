@@ -1,0 +1,108 @@
+{
+  "id": "02450f075a00b354",
+  "meta_tags": [
+    "checkpoint-ensembling",
+    "post-processing",
+    "geometry-consistency"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Ensemble",
+    "solution_family": "Ensemble_Tricks",
+    "path": "CV/Segmentation/Ensemble/Ensemble_Tricks"
+  },
+  "preview_card": {
+    "method_name": "Inference-Time Ensembling with Efficient Post-Processing",
+    "problem_type": "Segmentation inference where small accuracy gains matter and output format requires heavy post-processing (e.g., RLE/polygons), risking runtime bottlenecks",
+    "applicability": "Average probabilistic outputs from multiple checkpoints/folds to reduce variance; optimize post-processing (vectorized/GPU-accelerated where possible) and ensure you invert any padding/resize to original geometry before encoding",
+    "risk_warning": "Naively loading models inside the batch loop can be slow; ensembling increases compute; aggressive thresholding can hurt calibration; geometry inversion bugs (padding/cropping) can destroy scores",
+    "expected_improvement": "0.5-3% Dice/IoU from simple checkpoint/fold averaging; large runtime reductions (2-10x) from optimized encoding in output-heavy tasks",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "any-neural-segmentation-model",
+        "unet",
+        "transformer-segmentation"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use probability averaging across multiple trained checkpoints; ensure output masks are mapped back to the original image shape before encoding; accelerate encoding if it dominates runtime."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "dice",
+        "iou"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Higher compute from ensembling; must manage memory carefully",
+      "expected_improvement": "Small but consistent segmentation metric gains; significant inference-time savings if post-processing is optimized"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "inference",
+      "ensemble",
+      "runtime-optimized"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "tqdm"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\n\n@torch.no_grad()\ndef ensemble_infer_to_rle(loader, model_fns, threshold=0.5, invert_fn=None, rle_fn=None, device=\"cuda\"):\n    results = []\n    models = [fn().to(device).eval() for fn in model_fns]\n    for batch in loader:\n        x, sample_ids, meta = batch  # meta must include original geometry + inversion info\n        x = x.to(device, dtype=torch.float32)\n        prob = None\n        for m in models:\n            p = torch.sigmoid(m(x))  # swap for softmax/argmax if multiclass\n            prob = p if prob is None else (prob + p)\n        prob = prob / len(models)\n        masks = (prob > threshold).to(torch.uint8).cpu().numpy()  # [B,C,H,W]\n        for i, sid in enumerate(sample_ids):\n            m = masks[i].transpose(1, 2, 0)  # [H,W,C]\n            if invert_fn is not None:\n                m = invert_fn(m, meta[i])\n            for c in range(m.shape[-1]):\n                results.append({\"id\": sid, \"class\": c, \"rle\": rle_fn(m[..., c])})\n    return results\n",
+    "usage_example": "pred_rows = ensemble_infer_to_rle(infer_loader, model_fns=checkpoint_builders, threshold=0.4, invert_fn=invert_preprocess, rle_fn=mask_to_rle)",
+    "integration_notes": "Fits in the inference stage after model training/checkpointing. Requires the preprocessing pipeline to record enough metadata to invert geometry (padding/resize/crop) during post-processing. The ensemble happens before thresholding/argmax; geometry inversion and RLE conversion happen after obtaining final binary masks (or after per-class probabilities if doing per-class thresholds).",
+    "strategy_description": "This strategy makes segmentation inference more deployment-friendly by (1) ensembling multiple checkpoints at prediction time to reduce variance and improve robustness, and (2) converting predicted masks into compact run-length encodings (RLE) efficiently while correctly reversing any preprocessing geometry (padding/resize) back to the original image size. It works because averaging probabilities across independently trained checkpoints stabilizes predictions, and because correct spatial inversion prevents systematic boundary/shape errors that would otherwise degrade metrics and downstream use. GPU-accelerated mask-to-RLE further reduces end-to-end latency for large inference batches.",
+    "pseudocode": "1. Prepare inference dataset/loader that returns: input_tensor, sample_id, original_height, original_width, and any preprocessing metadata needed to invert transforms.\n2. Collect checkpoint_paths = list of model weight files to ensemble.\n3. For each batch in inference_loader:\n   a. Move inputs to device.\n   b. Initialize prob_sum = zeros([B, C, H_pre, W_pre]).\n   c. For each ckpt in checkpoint_paths:\n      i. Load model weights (preferably reuse cached models rather than reloading every batch).\n      ii. Run model in eval mode with no_grad (optionally mixed precision).\n      iii. Apply sigmoid/softmax to get probabilities.\n      iv. prob_sum += probs\n   d. prob_avg = prob_sum / num_checkpoints\n   e. Convert to binary masks using thresholding (or argmax for multiclass).\n   f. For each sample in batch:\n      i. Invert preprocessing to match original geometry (e.g., remove padding, undo resize/crop) using stored metadata.\n      ii. For each class channel:\n          - Convert binary mask to RLE string (optimized CPU or GPU).\n          - Store (sample_id, class_name/index, rle_string).\n4. Aggregate all predictions into submission/output table.\n5. (Optional) If using TTA, treat each TTA transform as another ensemble member: invert TTA transform before averaging and proceed similarly.",
+    "key_parameters": {
+      "checkpoint_paths": "List of checkpoints to ensemble. Typical: 3–10 diverse checkpoints (different folds/epochs/seeds). More improves stability but increases latency.",
+      "ensemble_method": "How to combine predictions: mean of probabilities (default), weighted mean (if some checkpoints are better), or majority vote on binary masks (less preferred).",
+      "checkpoint_weights": "Optional per-checkpoint weights (sum to 1). Use when you have validation scores to guide weighting; otherwise uniform.",
+      "activation": "sigmoid for multilabel; softmax for mutually-exclusive multiclass. Must match training loss/labels.",
+      "threshold": "Binary cutoff for multilabel segmentation; typical 0.3–0.6. Tune on validation; can be per-class.",
+      "batch_size": "Inference batch size; maximize until GPU memory limits. Larger batches improve throughput but may reduce flexibility.",
+      "use_amp": "Enable mixed precision during inference for speed/memory; generally True on modern GPUs unless numerical issues occur.",
+      "preprocess_inversion_metadata": "Parameters needed to reverse preprocessing (e.g., original (H,W), padding (top,bottom,left,right), resize scale). Must be computed during preprocessing and carried through the dataloader.",
+      "rle_backend": "CPU numpy vs GPU array library. GPU RLE helps when masks are large and throughput is critical; CPU may be simpler and sufficient for small volumes.",
+      "mask_dtype": "Use uint8/bool for masks to reduce memory and speed up RLE conversion."
+    },
+    "when_to_use": "Use when deploying or submitting segmentation models where small accuracy gains matter and you have multiple good checkpoints (e.g., from CV folds, different epochs, or seeds). Especially effective for noisy/ambiguous boundaries, class imbalance, or when single-checkpoint predictions are unstable. Also useful when preprocessing uses padding/resize/crops and you must precisely map predictions back to original resolution for scoring or downstream use.",
+    "when_not_to_use": "Avoid when latency/compute budget is extremely tight (real-time constraints) and ensembling is too expensive, or when only one reliable checkpoint exists. Also avoid GPU-based RLE if your environment lacks GPU array support or if data transfer overhead dominates (e.g., tiny masks). If preprocessing inversion metadata is unavailable or inconsistent, do not attempt geometry reversal—fix the preprocessing pipeline first.",
+    "example_impact": "Not reported in the source notebook (no quantitative metric comparison provided)."
+  },
+  "source": {
+    "notebook_id": "26745076",
+    "notebook_title": "UWMGI: 2.5D [Infer] [PyTorch]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/awsaf49_uwmgi-2-5d-infer-pytorch/uwmgi-2-5d-infer-pytorch.ipynb",
+    "competition": "UW-Madison GI Tract Image Segmentation",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:15:08.496260",
+  "version": "3.0"
+}

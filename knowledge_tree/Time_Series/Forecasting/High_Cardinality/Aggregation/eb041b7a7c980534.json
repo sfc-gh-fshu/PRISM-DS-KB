@@ -1,0 +1,114 @@
+{
+  "id": "eb041b7a7c980534",
+  "meta_tags": [
+    "wide_vs_long",
+    "multioutput",
+    "panel_forecasting"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "High_Cardinality",
+    "solution_family": "Aggregation",
+    "path": "Time_Series/Forecasting/High_Cardinality/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Panel reshaping strategy (wide/long formats by model class)",
+    "problem_type": "Forecasting with many related series identified by categorical keys (high-cardinality panel time series)",
+    "applicability": "When you have multiple categorical identifiers (e.g., product/store/user) producing thousands of parallel series; effective when linear/time-deterministic components can be fit in multi-output form, but tree/GBDT models are better trained on long-form data with series identifiers as features",
+    "risk_warning": "Incorrect reshaping can silently misalign targets/features; memory can explode in naive wide representations; must enforce consistent indexing and sorting to avoid leakage and label mixing",
+    "expected_improvement": "Enables modeling approaches that would otherwise be infeasible; typical 0-10% accuracy lift plus major runtime/memory benefits compared to naive per-series loops",
+    "conditions": {
+      "max_samples": 50000000,
+      "min_samples": 500,
+      "max_features": 20000,
+      "min_features": 3,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Choose data shape based on model: multi-output linear models operate naturally on wide matrices; per-row learners (GBDT) scale better on long data with encoded identifiers."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "rmsle",
+        "mae"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "memory",
+        "training_time"
+      ],
+      "trade_off_description": "Requires careful engineering to keep indices aligned and to avoid accidental leakage.",
+      "expected_improvement": "Often improves score indirectly by enabling richer features/models without running out of memory; sometimes yields modest direct gains (1-5%) from better inductive bias"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "feature_engineering",
+      "model_definition",
+      "inference"
+    ],
+    "quick_tags": [
+      "scalable",
+      "memory_aware",
+      "panel_ts"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "scikit-learn",
+      "xgboost (or lightgbm/catboost as alternative)"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.linear_model import LinearRegression\n\nclass WideLongHybrid:\n    def __init__(self, linear_model=None, nonlinear_model=None):\n        self.lin = linear_model or LinearRegression(fit_intercept=False)\n        self.gbm = nonlinear_model\n        self.y_cols_ = None\n\n    def fit(self, X_time, Y_wide, X_long, series_levels=(0, 1)):\n        self.y_cols_ = Y_wide.columns\n        self.lin.fit(X_time, Y_wide)\n        y_lin = pd.DataFrame(self.lin.predict(X_time), index=X_time.index, columns=self.y_cols_)\n        resid_long = (Y_wide - y_lin).stack(list(series_levels))\n        self.gbm.fit(X_long, resid_long)\n        return self\n\n    def predict(self, X_time_future, X_long_future, series_levels=(0, 1)):\n        y_lin = pd.DataFrame(self.lin.predict(X_time_future), index=X_time_future.index, columns=self.y_cols_)\n        r_hat = pd.Series(self.gbm.predict(X_long_future), index=X_long_future.index)\n        r_wide = r_hat.unstack(list(series_levels)).reindex(columns=self.y_cols_)\n        return (y_lin + r_wide).stack(list(series_levels))\n",
+    "usage_example": "yhat_long = WideLongHybrid(lin_model, gbm_model).fit(X_time_tr, Y_wide_tr, X_long_tr).predict(X_time_te, X_long_te)",
+    "integration_notes": "Data preprocessing: enforce unique (time, series_key) rows; sort by time; build consistent time index. Feature engineering: create deterministic time features for wide stage; create per-row covariates, lags, rolling stats, and series ID encodings for long stage. Model definition: multi-output linear model on wide matrix, nonlinear model on long residuals or stacked targets. Inference: generate future time features (wide), generate horizon covariates/lags (long), predict both components, reshape and combine, then format outputs.",
+    "strategy_description": "This strategy scales forecasting across many related time series by reshaping panel data between wide (matrix) and long (tidy) formats depending on the model class. Use wide format to fit multi-output linear models on shared deterministic components (trend/seasonality/holiday terms) efficiently across all series at once, then switch to long format to train per-series nonlinear models (e.g., tree boosting) on residuals or augmented features. It works because linear components are largely shared and can be estimated jointly, while nonlinear effects often vary by series and are better captured with series identifiers and local features in a long table.",
+    "pseudocode": "1. Input panel data df with index/time column t, series keys k1..km, target y, and optional covariates X_raw.\n2. Create a complete time index T and ensure each (t, k) is uniquely identified.\n\n# A) Wide path: shared linear components\n3. Pivot target to wide matrix:\n   Y_wide[t, series_id] = pivot(df, index=t, columns=[k1..km], values=y)\n4. Build deterministic time features (same for all series):\n   X_time[t, :] = make_time_features(T, options={trend_degree, seasonal_dummies, fourier_terms, special_dates})\n5. Fit multi-output linear model on wide matrix:\n   lin.fit(X_time_train, Y_wide_train)\n6. Predict linear component for train/test horizons:\n   Y_lin_train = lin.predict(X_time_train)\n   Y_lin_test  = lin.predict(X_time_test)\n7. Compute residuals in wide form:\n   R_wide_train = Y_wide_train - Y_lin_train\n\n# B) Long path: per-series nonlinear modeling\n8. Convert residuals to long format:\n   r_long = stack(R_wide_train)  # yields rows (t, k1..km, r)\n9. Build long-format features for nonlinear model:\n   a) Merge row-wise covariates at (t, k) granularity (e.g., promotions, prices, events).\n   b) Add series identity features (label-encoded IDs or embeddings): series_id = encode([k1..km]).\n   c) (Optional) Add lag/rolling features computed within each series group.\n10. Fit nonlinear model on long residuals:\n    gbm.fit(X_long_train, r_long)\n11. Prepare long-format features for forecast horizon (X_long_test) with same encoding.\n12. Predict residuals for horizon:\n    r_hat_test_long = gbm.predict(X_long_test)\n13. Combine linear + residual predictions:\n    a) Convert r_hat_test_long to wide residual matrix aligned to Y_lin_test.\n    b) Y_hat_test = Y_lin_test + R_hat_test\n14. Output predictions in required shape (wide or long), ensuring non-negativity/constraints if needed.\n\n# Notes\n- If using a stacked hybrid instead of residual boosting: include Y_lin (or Y_hat) as a feature in X_long and fit gbm directly to y_long.\n- Keep all reshaping operations strictly aligned on the same time index and series keys to avoid leakage/misalignment.",
+    "key_parameters": {
+      "time_index_frequency": "Granularity of the time index (e.g., daily/weekly). Must be consistent across train/test; affects feature engineering and lag definitions.",
+      "series_key_columns": "Set of categorical identifiers defining a single series (1..N keys). Higher cardinality increases benefit of wide linear stage.",
+      "trend_degree": "Polynomial degree for deterministic trend in the linear stage. Typical: 0–3 (start with 1). Higher values risk overfitting.",
+      "seasonality_mode": "How seasonality is represented in wide linear stage: {day-of-week/month dummies, Fourier terms}. Fourier order typically 1–10 depending on season complexity.",
+      "fourier_order": "Number of sine/cosine pairs per seasonal period for Fourier features. Typical 2–10; increase until validation stops improving.",
+      "special_date_features": "Binary or one-hot indicators for known events/holidays. Use sparingly; ensure availability for forecast horizon.",
+      "nonlinear_model_type": "Tree boosting (e.g., XGBoost/LightGBM/CatBoost) for long stage. Choose based on data size and categorical support.",
+      "series_id_encoding": "How series identity is provided to nonlinear model: {label encoding, one-hot (small N), target encoding (careful), learned embeddings (deep)}.",
+      "residual_vs_stacked_hybrid": "Residual (boosted hybrid) models nonlinear residuals; stacked hybrid uses linear predictions as a feature. Residual often stabilizes training and reduces target scale.",
+      "lag_set": "List of lag steps used for long-stage features; pick based on autocorrelation and forecast horizon. Typical: 1–28 depending on frequency.",
+      "rolling_windows": "Windows for rolling stats (mean/std/ewm). Typical: 7/14/28 (daily) or 4/8/12 (weekly). Always compute on lagged target to prevent leakage.",
+      "validation_scheme": "Time-based split (no shuffling). Use rolling/expanding CV for robust evaluation on nonstationary series.",
+      "nonlinear_regularization": "Controls overfitting in long-stage model (depth, min_child_weight/min_data_in_leaf, subsampling, L2). Increase when residual fit is too perfect on train."
+    },
+    "when_to_use": "Use when you have many related time series (high-cardinality panel) with shared global patterns (trend/seasonality) plus series-specific nonlinear effects. Especially effective when a multi-output linear model can capture a large fraction of variance cheaply, and a second-stage nonlinear model can use covariates/lags with series identifiers to model remaining structure. Works well when training a separate nonlinear model per series would be computationally expensive or unstable due to limited per-series history.",
+    "when_not_to_use": "Avoid when there are only a few series (no scaling need), when series are largely unrelated (shared linear component is weak), or when you cannot reliably construct test-time long features (e.g., lags beyond available history for the forecast horizon). Also avoid wide multi-output approaches if the number of series is so large that the wide matrix becomes memory-bound, or if many series have excessive missingness causing unstable alignment.",
+    "example_impact": "Best public score reported improved RMSLE from 0.59435 (trend-only baseline) to 0.5607 (hybrid with reshaping and nonlinear residual modeling)."
+  },
+  "source": {
+    "notebook_id": "45105451",
+    "notebook_title": "🕒Time Series Course: A Practical Guide",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/ivanlydkin_time-series-course-a-practical-guide/time-series-course-a-practical-guide.ipynb",
+    "competition": "Store Sales - Time Series Forecasting",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "High_Cardinality",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:14:17.904915",
+  "version": "3.0"
+}

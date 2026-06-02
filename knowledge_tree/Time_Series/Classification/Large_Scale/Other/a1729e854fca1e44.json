@@ -1,0 +1,108 @@
+{
+  "id": "a1729e854fca1e44",
+  "meta_tags": [
+    "caching",
+    "windowing",
+    "reuse_raw_decode"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Time_Series/Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Single-load, multi-window feature extraction",
+    "problem_type": "Excessive I/O and preprocessing overhead when multiple predictions are needed per large input (e.g., sliding windows, segments, crops)",
+    "applicability": "Works when each test item contains many sub-queries (time windows, patches, spans) and the expensive step is decoding/loading the raw item; applicable to audio, video, long documents, or large images tiled into patches",
+    "risk_warning": "Memory usage increases because you keep the full decoded sample in RAM; ensure consistent window alignment and edge handling; verify that windowing matches evaluation protocol",
+    "expected_improvement": "1.2-5x speedup depending on how many windows per item and I/O costs",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 10,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.6,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow",
+        "onnxruntime"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when one raw item is reused for many sub-inferences and decoding dominates runtime."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "memory"
+      ],
+      "trade_off_description": "Higher RAM usage due to caching decoded inputs",
+      "expected_improvement": "0% metric change; improves throughput and reduces risk of timeout"
+    },
+    "code_stages": [
+      "data_loading",
+      "feature_engineering",
+      "inference"
+    ],
+    "quick_tags": [
+      "fast",
+      "io_efficient",
+      "throughput"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "torch",
+      "torch.utils.data",
+      "joblib or concurrent.futures (optional for parallelism)",
+      "domain decoder/loader (e.g., librosa/soundfile/opencv) depending on modality"
+    ],
+    "code_snippet": "def predict_file(model, file_path, window_ends, window_len, sr):\n    raw = load_raw(file_path, sr=sr)  # decode/resample once\n    meta = [{\"row_id\": make_id(file_path, t), \"start\": t-window_len, \"end\": t}\n            for t in window_ends]\n\n    class WindowDS(torch.utils.data.Dataset):\n        def __init__(self, meta, raw):\n            self.meta, self.raw = meta, raw\n        def __len__(self):\n            return len(self.meta)\n        def __getitem__(self, i):\n            m = self.meta[i]\n            segment = self.raw[int(m[\"start\"]*sr):int(m[\"end\"]*sr)]\n            feat = featurize(segment)          # e.g., spectrogram/features\n            feat = normalize(feat)             # model-specific\n            return feat, m[\"row_id\"]\n\n    ds = WindowDS(meta, raw)\n    dl = torch.utils.data.DataLoader(ds, batch_size=32, num_workers=4)\n\n    out = {}\n    model.eval()\n    with torch.no_grad():\n        for feats, row_ids in dl:\n            preds = model(feats)               # shape: [B, C]\n            for rid, p in zip(row_ids, preds):\n                out[str(rid)] = p.cpu().numpy()\n    return out",
+    "usage_example": "preds = predict_file(model, file_path, window_ends, window_len=5.0, sr=32000)",
+    "integration_notes": "Fits in inference: after defining windowing policy and loading the trained model, but before batched forward passes. The core change is in data_loading (cache raw once) and feature_engineering (compute features per sliced window), feeding into the normal inference loop and optional ensemble aggregation.",
+    "strategy_description": "Load each large raw time-series sample (e.g., an audio/video/telemetry file) exactly once, keep it in memory, and generate multiple prediction windows by slicing the cached signal on-demand. This avoids repeated disk I/O and repeated decoding/resampling work when you need predictions at many timestamps per file. It works because window extraction and featurization are much cheaper than re-loading the same raw sample repeatedly, so total inference time drops substantially.",
+    "pseudocode": "1. Define a function load_raw(path) -> raw_signal (decoded/resampled once)\n2. Define window_specs = list of (start_time, end_time) or end_time with fixed window_length\n3. For each file_path in test_files:\n   a. raw = load_raw(file_path)  # only once\n   b. Build a lightweight index/table windows_df with one row per window and its metadata (row_id, start, end)\n   c. Create Dataset that:\n      - receives raw (cached) + windows_df\n      - on __getitem__(i): slice raw[start:end], featurize (e.g., spectrogram), normalize, return tensor + row_id\n   d. Run DataLoader over the dataset to batch windows\n   e. For each batch:\n      - forward pass model(s)\n      - store predictions keyed by row_id\n4. Aggregate predictions if using ensembles / multiple models\n5. Write final prediction table",
+    "key_parameters": {
+      "window_length_seconds": "Duration of each prediction window. Choose based on model training context; common values: 1–10s for audio/events, or domain-specific for other signals.",
+      "window_hop_seconds": "Stride between consecutive windows. Smaller hop increases temporal resolution but increases compute; typical: 10–50% of window_length.",
+      "sample_rate": "Resampling rate used for slicing. Must match model/feature extractor expectations; typical audio: 16k–48k Hz; other signals: native rate or a fixed standardized rate.",
+      "cache_scope": "What to cache: decoded waveform/frames, resampled signal, or partially computed features. Start with caching decoded+resampled raw; consider caching features only if slicing is expensive.",
+      "batch_size": "Number of windows per batch. Increase until GPU/CPU memory limits; typical: 4–128 depending on feature size and model.",
+      "num_workers": "DataLoader workers for parallel featurization. Typical: 2–16; tune to CPU cores and avoid oversubscription.",
+      "prefetch_factor/pin_memory": "Throughput optimizations. Enable pin_memory for GPU inference; tune prefetch_factor to keep workers busy.",
+      "aggregation_method": "How to combine multiple model outputs per window (mean, median, weighted mean). Use mean as default; weights if models have known performance differences."
+    },
+    "when_to_use": "Use when each raw sample is large and you need many overlapping or repeated inference windows from the same sample (e.g., dense timestamp predictions). Especially effective when decoding/resampling is costly relative to slicing/featurizing, and when disk I/O is a bottleneck (network storage, compressed media).",
+    "when_not_to_use": "Avoid if you only need a single window per file (no redundancy), if raw samples are too large to fit in memory even one at a time, or if your pipeline already operates on pre-segmented files/windows. Also less helpful when feature computation dominates runtime (then you should cache features or optimize the feature extractor instead).",
+    "example_impact": "Time cost reduced by switching from a regular loop to a concurrent ThreadPoolExecutor for processing a fixed number of samples (reported as reduced runtime, exact seconds not specified)."
+  },
+  "source": {
+    "notebook_id": "37229707",
+    "notebook_title": "Faster eb0_SED model inference",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/leonshangguan_faster-eb0-sed-model-inference/faster-eb0-sed-model-inference.ipynb",
+    "competition": "BirdCLEF 2023",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:10:24.082030",
+  "version": "3.0"
+}

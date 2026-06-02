@@ -1,0 +1,111 @@
+{
+  "id": "285fd1d3bb55eb69",
+  "meta_tags": [
+    "optuna",
+    "ridge",
+    "regularization"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Hyperparameter_Tuning",
+    "solution_family": "Linear_Model",
+    "path": "Tabular/Regression/Hyperparameter_Tuning/Linear_Model"
+  },
+  "preview_card": {
+    "method_name": "Bayesian tuning of stacker (Ridge) and key knobs",
+    "problem_type": "Extracting additional performance from an ensemble by calibrating regularization/constraints without destabilizing training",
+    "applicability": "Most useful when you already have strong base models and want the meta-model to generalize (Ridge/ElasticNet/LogisticRegression). Tuning a small parameter set (regularization strength, intercept, positivity constraints) is efficient and often improves stability.",
+    "risk_warning": "Hyperparameter search can overfit to CV if you run too many trials without nested validation; mitigate by limiting search space, using robust folds, and preferring simpler meta-models.",
+    "expected_improvement": "0.2-1.5% improvement over untuned stacking weights (sometimes more if base predictions are on different scales or have collinearity)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 2000,
+      "max_features": 200,
+      "min_features": 2,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "sklearn",
+        "optuna"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": false,
+      "description": "Tune meta-learner regularization and constraints using Bayesian optimization on OOF features; keep search compact to avoid CV-overfitting."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "mae",
+        "auc",
+        "pearson"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "compute_cost"
+      ],
+      "trade_off_description": "Extra compute from trials; usually modest since the stacker is cheap to fit.",
+      "expected_improvement": "Small but consistent gains (often 0.2-1.0%) when base models are already strong"
+    },
+    "code_stages": [
+      "hyperparameter_tuning",
+      "ensemble",
+      "validation"
+    ],
+    "quick_tags": [
+      "efficient",
+      "low_dim_search",
+      "regularization"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "optuna"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.model_selection import KFold\nfrom sklearn.linear_model import Ridge\nimport optuna\n\ndef make_oof_preds(model, X, y, X_test, cv):\n    oof = np.zeros(len(X))\n    test_folds = []\n    for tr, va in cv.split(X, y):\n        m = model.__class__(**model.get_params())\n        m.fit(X[tr], y[tr])\n        oof[va] = m.predict(X[va])\n        test_folds.append(m.predict(X_test))\n    return oof, np.mean(test_folds, axis=0)\n\ndef tune_ridge(X_meta, y, cv, n_trials=100, seed=42):\n    def obj(trial):\n        params = {\n            \"alpha\": trial.suggest_float(\"alpha\", 1e-4, 1e2, log=True),\n            \"tol\": trial.suggest_float(\"tol\", 1e-6, 1e-2, log=True),\n            \"fit_intercept\": trial.suggest_categorical(\"fit_intercept\", [True, False]),\n            \"positive\": trial.suggest_categorical(\"positive\", [True, False]),\n            \"random_state\": seed,\n        }\n        oof, _ = make_oof_preds(Ridge(**params), X_meta, y, X_meta[:1], cv)\n        return np.corrcoef(oof, y)[0, 1]\n    study = optuna.create_study(direction=\"maximize\", sampler=optuna.samplers.TPESampler(seed=seed))\n    study.optimize(obj, n_trials=n_trials)\n    return study.best_params",
+    "usage_example": "best_params = tune_ridge(X_meta_train, y_train, KFold(n_splits=5, shuffle=True, random_state=42), n_trials=200)",
+    "integration_notes": "Use after you have trained (or at least cross-validated) base models and can produce leakage-safe OOF predictions. The tuning happens at the meta-learning stage (and optionally for 1–2 most important base models), before final refit/prediction. Ensure the meta-learner CV uses only OOF features (never in-fold predictions) and uses a split strategy consistent with the problem’s leakage constraints.",
+    "strategy_description": "Train several diverse base regressors with leakage-safe cross-validation, collect their out-of-fold (OOF) predictions, and use those OOF predictions as features for a simple meta-learner (often Ridge). Instead of tuning every parameter, run Bayesian optimization (e.g., TPE) only on a few high-leverage meta-learner (and/or key model) hyperparameters to efficiently improve ensemble performance. The key is that the meta-learner must be trained on OOF predictions generated without using each sample’s target during its own prediction, preserving a true stacked-generalization setup.",
+    "pseudocode": "1. Choose CV splitter (e.g., KFold with fixed seed) and a primary metric (e.g., correlation, RMSE).\n2. Define a set of base models (diverse inductive biases).\n3. For each base model:\n   a. For each fold:\n      i. Fit model on (X_train_fold, y_train_fold)\n      ii. Predict on X_valid_fold -> store OOF_pred[valid_idx]\n      iii. Predict on X_test (optional) -> store test_pred_fold\n   b. Aggregate test predictions across folds (mean/median).\n   c. Save OOF and test predictions for this model.\n4. Build stacked datasets:\n   a. X_meta_train = column_stack(all_base_OOF_predictions)\n   b. X_meta_test  = column_stack(all_base_test_predictions)\n5. Hyperparameter tuning (Bayesian) for meta-learner:\n   a. Define objective(trial):\n      i. Sample only a few high-leverage meta params (e.g., Ridge alpha, tol, intercept, positivity)\n      ii. CV-fit meta-learner on (X_meta_train, y) using same splitter\n      iii. Return CV metric on meta OOF predictions\n   b. Run Optuna/BO for N trials; select best_params.\n6. Refit meta-learner with best_params using CV to get final meta OOF score and final test predictions.\n7. (Optional) Inspect meta coefficients/feature importances to understand base-model contribution.\n8. Produce final predictions = meta_predict(X_meta_test).",
+    "key_parameters": {
+      "cv_strategy": "How OOF predictions are generated. Use KFold/GroupKFold/TimeSeriesSplit depending on leakage risk; keep splits consistent across base and meta stages.",
+      "n_folds": "Bias/variance tradeoff for OOF stacking. Typical 5–10; fewer folds is faster, more folds reduces OOF noise.",
+      "base_model_diversity": "Include models with different biases (e.g., tree boosting + linear + others). Diversity often matters more than adding many similar models.",
+      "meta_learner": "Usually a linear model (Ridge/Lasso/ElasticNet) for stability on small meta feature sets; can use non-linear but higher leakage/overfit risk.",
+      "ridge_alpha": "Regularization strength; tune on log scale typically (e.g., 1e-4 to 1e2). If only linear blending is needed, alpha is the highest-leverage knob.",
+      "ridge_fit_intercept": "Whether to fit intercept; try {True, False}. Helpful when base predictions are not centered.",
+      "ridge_positive": "Constrain weights to be non-negative; try {True, False}. Useful when you want convex-like blending and more stable ensembles.",
+      "optuna_trials": "Search budget (e.g., 50–500). Because tuning space is small, moderate trials often suffice.",
+      "sampler": "TPE (Bayesian) works well for low-dimensional spaces; set seed for reproducibility; consider startup trials ~10% of total.",
+      "objective_metric": "Must match leaderboard/business metric. Use fold-level metric and optimize mean/overall OOF metric."
+    },
+    "when_to_use": "When you have multiple reasonably strong base regressors and want a robust performance lift via stacking without heavy tuning cost. Especially effective when base models are diverse and the meta feature dimension is small (number of models), making a regularized linear meta-learner a strong, low-variance choice. Works well in tabular regression where leakage-safe CV is feasible and the target metric is smooth and optimizable via CV.",
+    "when_not_to_use": "Avoid when you cannot define a leakage-safe split (e.g., strong temporal dependence but using random KFold), or when OOF predictions are not available (e.g., only single fit per model). Also less helpful if all base models are highly correlated and similarly biased (stacking adds little), or if the dataset is extremely small such that OOF predictions are too noisy and the meta-learner overfits.",
+    "example_impact": "In the source notebook, a Ridge meta-learner was tuned with Optuna (500 trials) and evaluated using Pearson correlation; the final ensemble score is recorded in the generated filename as sub_ridge_{score:.6f}.csv (exact numeric value depends on the run output)."
+  },
+  "source": {
+    "notebook_id": "83564667",
+    "notebook_title": "DRW Crypto Market Prediction | Ensemble",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/ravaghi_drw-crypto-market-prediction-ensemble/drw-crypto-market-prediction-ensemble.ipynb",
+    "competition": "DRW - Crypto Market Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Hyperparameter_Tuning",
+    "Ensemble",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:11:39.184185",
+  "version": "3.0"
+}

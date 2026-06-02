@@ -1,0 +1,108 @@
+{
+  "id": "ae5638b38914766b",
+  "meta_tags": [
+    "caching",
+    "quantization",
+    "profiling"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Ranking",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Multimodal/Ranking/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Inference-time caching + acceleration for search/rerank pipelines",
+    "problem_type": "Workloads that repeatedly call expensive models during inference (scorers, rerankers, simulation) and need to scale to many inputs",
+    "applicability": "Applies when evaluation involves heavyweight models; cache model instances, reuse preprocessors, quantize/half-precision where safe, and disable non-essential components to reduce per-sample overhead; measure per-stage latency to choose N and settings",
+    "risk_warning": "Aggressive quantization/precision changes can shift scores; multi-GPU/device placement adds complexity; disabling checks may introduce unsafe/invalid outputs if not validated elsewhere",
+    "expected_improvement": "2-5x throughput improvement (enables higher N or more inputs under same time budget)",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 100,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Any inference pipeline with repeated scoring/model calls where initialization and per-call overhead dominate runtime."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Potential slight quality regression if acceleration changes numerics; added systems complexity",
+      "expected_improvement": "Indirect metric gains by allowing more candidate exploration or stronger models within the same runtime budget"
+    },
+    "code_stages": [
+      "inference",
+      "data_loading",
+      "validation"
+    ],
+    "quick_tags": [
+      "latency",
+      "scaling",
+      "systems"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "transformers",
+      "bitsandbytes",
+      "numpy",
+      "Pillow"
+    ],
+    "code_snippet": "class EvaluatorCache:\n    _evaluator = None\n\n    @classmethod\n    def get(cls):\n        if cls._evaluator is None:\n            cls._evaluator = load_heavy_evaluator(precision=\"int4_or_fp16\", device=\"cuda\")\n        return cls._evaluator\n\n\ndef best_of_n_generate_and_score(prompt, n, time_budget_s):\n    evaluator = EvaluatorCache.get()\n    start = now()\n\n    best_out = make_fallback_output()\n    best_score = evaluator.score(best_out, prompt)\n\n    for _ in range(n):\n        if now() - start > time_budget_s:\n            break\n        out = fast_generate(prompt, steps=15, precision=\"fp16\", disable_extras=True)\n        out = postprocess_and_validate(out)  # raise/return None if invalid\n        if out is None:\n            continue\n        s = evaluator.score(out, prompt)\n        if s > best_score:\n            best_out, best_score = out, s\n    return best_out",
+    "usage_example": "output = best_of_n_generate_and_score(prompt_text, n=3, time_budget_s=8.0)",
+    "integration_notes": "Fits in inference-time pipelines for generative systems: after loading models (data_loading/init), run iterative candidate generation (inference), then scoring-based selection (validation/ranking) before final output serialization. Add caching during initialization, and add lightweight timing/early-stop guards to guarantee latency constraints.",
+    "strategy_description": "This strategy builds an iterative generate→score→select loop while keeping inference within strict time/compute budgets by caching heavyweight evaluators (e.g., large multimodal scorers) and applying cheap runtime optimizations (precision, schedulers, device placement, reduced steps). It works because the loop can explore multiple candidate outputs and select the best one according to the true (or closest available) evaluation metric, but only if the expensive parts (model loading, preprocessing, repeated scoring) are amortized and the per-iteration cost is minimized.",
+    "pseudocode": "1. Define a heavy scoring function score_fn(output, target_text) that uses one or more large evaluators.\n2. Implement an EvaluatorCache singleton:\n   a. On first call, load heavy models once (quantized / half precision as allowed).\n   b. Keep them in memory on the appropriate device(s).\n3. Implement cheap generation function generate_candidate(conditioning, fast_settings):\n   a. Use runtime optimizations (reduced steps, fp16/bf16, faster scheduler, disabled non-essential modules).\n4. (Optional) Implement a cheap converter/postprocessor to map generator outputs into the required format.\n5. For each input prompt/instance:\n   a. Initialize best_candidate = fallback_candidate; best_score = score_fn(best_candidate).\n   b. For attempt in 1..N:\n      i. candidate = generate_candidate(prompt, fast_settings)\n      ii. candidate = postprocess(candidate)  # ensure constraints/format\n      iii. If constraints fail: continue (or repair)\n      iv. s = score_fn(candidate, prompt)\n      v. If s > best_score: best_candidate, best_score = candidate, s\n      vi. If time_budget nearly exhausted: break\n   c. Return best_candidate.\n6. Track per-stage timing (generation vs postprocess vs scoring) to tune N and fast_settings to fit the budget.",
+    "key_parameters": {
+      "num_attempts_per_input": "How many candidates to generate and re-rank; typical 1–5 under tight budgets, higher if scoring is cheap or batchable.",
+      "evaluator_cache_scope": "Where caching lives (global/module singleton vs per-worker process); prefer per-process caching to avoid repeated loads.",
+      "evaluator_precision": "Quantization/precision for evaluators (e.g., 4-bit/8-bit, fp16/bf16); lower precision speeds up and reduces memory but can change scores slightly.",
+      "generator_num_steps": "Iterations/steps for the generator; reduce to meet latency (e.g., 10–30) with quality tradeoff.",
+      "generator_guidance_strength": "How strongly the generator follows conditioning; moderate values often best, tune for fidelity vs artifacts (task-dependent).",
+      "fast_scheduler_or_sampler": "Choose faster sampling/scheduling algorithms when applicable; can reduce steps needed for similar quality.",
+      "device_placement": "Map components to devices (e.g., generator on one GPU, scorer on another) to reduce contention; depends on hardware.",
+      "batch_scoring": "Score multiple candidates at once if the evaluator supports batching; improves throughput for N>1.",
+      "early_stopping_rule": "Stop attempts when score surpasses a threshold or remaining time is low; prevents overruns.",
+      "fallback_candidate": "A known-valid baseline output used if generation/scoring fails; ensures robustness under constraint violations."
+    },
+    "when_to_use": "Use when you have (1) an expensive but informative evaluator or metric proxy, (2) the ability to generate multiple candidate outputs per input, and (3) a strict latency/compute budget where repeated model initialization would dominate runtime. Especially effective for multimodal generation/ranking, prompt-based systems, or any setting where output quality varies significantly across random seeds/attempts and selecting the best-of-N improves expected performance.",
+    "when_not_to_use": "Avoid when scoring is unavailable or extremely noisy (best-of-N becomes random), when you cannot afford more than one attempt per input, when evaluators cannot be cached (e.g., stateless serverless cold starts every call), or when memory limits prevent keeping heavy models resident. Also avoid if the generator is already deterministic and stable (best-of-N yields minimal gains).",
+    "example_impact": "Leaderboard score reported as 0.694 in the source notebook title (baseline/previous metric mentioned as 'Old Metric')."
+  },
+  "source": {
+    "notebook_id": "78659098",
+    "notebook_title": "[Old Metric | LB 0.694]SD Boost via My Default svg",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/taikimori_old-metric-lb-0-694-sd-boost-via-my-default-svg/old-metric-lb-0-694-sd-boost-via-my-default-svg.ipynb",
+    "competition": "Drawing with LLMs",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:00:18.907700",
+  "version": "3.0"
+}

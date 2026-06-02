@@ -1,0 +1,109 @@
+{
+  "id": "82203c642d6c229a",
+  "meta_tags": [
+    "ordinal_targets",
+    "metric_optimization",
+    "oof_calibration"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Threshold_Tuning",
+    "path": "Tabular/Classification/Feature_Engineering/Threshold_Tuning"
+  },
+  "preview_card": {
+    "method_name": "Ordinal regression with post-hoc threshold optimization",
+    "problem_type": "Ordinal multi-class prediction where evaluation rewards near-misses (e.g., quadratic-weighted kappa) and class boundaries are ambiguous",
+    "applicability": "Works well when classes have a natural order (0<1<2<3...), models can output a continuous severity score, and the leaderboard metric is sensitive to ordinal distance",
+    "risk_warning": "Thresholds can overfit if tuned on in-fold predictions; use out-of-fold predictions only. If the true relationship is non-ordinal or classes overlap heavily, gains may be limited.",
+    "expected_improvement": "1-6% relative improvement on ordinal metrics (often larger than typical hyperparameter tweaks)",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": 5,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost",
+        "catboost",
+        "random_forest",
+        "tabnet"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Train a regressor on the ordinal labels, generate OOF continuous predictions, then optimize monotonic thresholds to map scores to classes for the target metric."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "qwk",
+        "kappa"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "accuracy"
+      ],
+      "trade_off_description": "Can slightly reduce raw accuracy while improving ordinal agreement; improvements concentrate on reducing large-magnitude misclassifications.",
+      "expected_improvement": "Often +0.01 to +0.05 absolute QWK depending on baseline strength"
+    },
+    "code_stages": [
+      "validation",
+      "post_processing",
+      "inference"
+    ],
+    "quick_tags": [
+      "metric_aligned",
+      "low_cost",
+      "high_leverage"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scikit-learn",
+      "scipy"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.model_selection import StratifiedKFold\nfrom scipy.optimize import minimize\n\ndef apply_thresholds(scores, t):\n    t = np.sort(np.asarray(t))\n    return np.digitize(scores, t, right=False)\n\ndef tune_thresholds(y_true, oof_scores, metric_fn, t0):\n    def obj(t):\n        return -metric_fn(y_true, apply_thresholds(oof_scores, t))\n    res = minimize(obj, x0=np.asarray(t0), method=\"Nelder-Mead\")\n    t_best = np.sort(res.x)\n    return t_best\n\ndef fit_regress_then_threshold(model, X, y, X_test, metric_fn, n_splits=5, seed=42):\n    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)\n    oof = np.zeros(len(y), float)\n    test_folds = []\n    for tr, va in skf.split(X, y):\n        m = model.__class__(**model.get_params())\n        m.fit(X[tr], y[tr])\n        oof[va] = m.predict(X[va])\n        test_folds.append(m.predict(X_test))\n    K = int(np.max(y)) + 1\n    t0 = [i + 0.5 for i in range(K - 1)]\n    t_best = tune_thresholds(y, oof, metric_fn, t0)\n    test_scores = np.mean(np.vstack(test_folds), axis=0)\n    return apply_thresholds(test_scores, t_best), t_best",
+    "usage_example": "y_test_pred, thresholds = fit_regress_then_threshold(regressor, X_train, y_train, X_test, metric_fn=qwk, n_splits=5)",
+    "integration_notes": "Fits during validation/modeling: train the regressor with cross-validation to generate OOF continuous predictions. Post-processing: tune thresholds on OOF predictions using the final evaluation metric. Inference: average fold test predictions (continuous) then apply the learned thresholds to obtain final ordinal classes. This should be applied after feature preprocessing/encoding and before writing final predictions.",
+    "strategy_description": "Train a regression model to predict a continuous latent score for an ordinal target, then convert these continuous predictions into discrete ordered classes by learning optimal decision thresholds on out-of-fold (OOF) predictions to maximize the task metric (e.g., Quadratic Weighted Kappa). This works because regressors often learn smooth monotonic structure between adjacent ordinal classes, and threshold tuning directly optimizes the final discrete mapping for the evaluation metric, correcting systematic bias in the regressor’s calibration.",
+    "pseudocode": "1. Inputs: features X, ordinal labels y in {0..K-1}, base_regressor, CV splitter (prefer stratified), metric_fn (e.g., QWK).\n2. Initialize oof_pred_continuous = zeros(n_samples), test_pred_continuous_folds = zeros(n_test, n_folds).\n3. For each fold (train_idx, valid_idx) in CV:\n   a. Fit regressor on (X[train_idx], y[train_idx]).\n   b. Predict continuous scores on X[valid_idx] -> p_valid.\n   c. Store p_valid into oof_pred_continuous[valid_idx].\n   d. Predict continuous scores on X_test -> p_test_fold; store into test_pred_continuous_folds[:, fold].\n   e. (Optional) Track fold metric using naive rounding for monitoring.\n4. Define thresholding function:\n   - Given thresholds t of length K-1 (strictly increasing), map score s to class c:\n     c = 0 if s < t[0]\n     c = 1 if t[0] <= s < t[1]\n     ...\n     c = K-1 otherwise\n5. Optimize thresholds on OOF predictions:\n   a. Objective(t) = -metric_fn(y, apply_thresholds(oof_pred_continuous, t)).\n   b. Initialize t0 (e.g., [0.5, 1.5, ..., K-1.5] or quantiles of oof_pred_continuous).\n   c. Run derivative-free optimizer (e.g., Nelder-Mead) with a constraint/repair step to keep thresholds sorted.\n6. Create final OOF classes: oof_pred_class = apply_thresholds(oof_pred_continuous, t_best) and report metric_fn(y, oof_pred_class).\n7. Aggregate test continuous predictions: test_pred_continuous = mean(test_pred_continuous_folds, axis=1).\n8. Convert to final test classes: test_pred_class = apply_thresholds(test_pred_continuous, t_best).\n9. Output: tuned thresholds, OOF metric, and final discrete predictions.",
+    "key_parameters": {
+      "n_classes": "Number of ordered classes K. Threshold vector has length K-1.",
+      "cv_strategy": "Use StratifiedKFold (or repeated stratified) to preserve class ratios; typical folds: 5–10 depending on data size.",
+      "base_regressor": "Any strong tabular regressor (GBDTs like LightGBM/XGBoost/CatBoost, neural tabular models). Prefer models producing smooth continuous outputs.",
+      "threshold_init": "Starting point for thresholds. Common: evenly spaced midpoints (0.5,1.5,...) for labels 0..K-1, or OOF prediction quantiles to match class frequencies.",
+      "optimizer": "Derivative-free methods work well (Nelder-Mead, Powell). If enforcing monotonic thresholds is hard, optimize unconstrained deltas and cum-sum to guarantee ordering.",
+      "metric_fn": "Metric defined on discrete classes (e.g., Quadratic Weighted Kappa). Optimize exactly the leaderboard/validation metric if possible.",
+      "regularization_on_thresholds": "Optional: add penalty to discourage extreme thresholds (e.g., L2 on threshold deltas) when OOF is noisy; small weight like 1e-3–1e-1.",
+      "test_aggregation": "Mean across folds is standard; median can be more robust to outlier folds.",
+      "prediction_clipping": "Optional: clip continuous predictions to a reasonable range before thresholding to stabilize mapping (e.g., [-1, K])."
+    },
+    "when_to_use": "Use when the target is ordinal (ordered categories) and the evaluation metric rewards near-misses more than far-misses (QWK, weighted accuracy/cost, ordinal loss). Especially effective on tabular data where regressors capture monotonic relationships and class boundaries are not well-separated. Also useful when class imbalance makes direct multiclass classification poorly calibrated, and you can benefit from learning boundaries post-hoc.",
+    "when_not_to_use": "Avoid when classes are nominal (no ordering), when the metric is probability-based (log loss) requiring calibrated class probabilities, or when you need well-calibrated per-class probabilities for downstream decisions. Also less helpful if labels are extremely noisy/non-ordinal, or if you cannot get reliable OOF predictions (very small datasets without robust CV).",
+    "example_impact": "In the source notebook, mean CV QWK using naive rounding was ~0.4735 and improved to ~0.533 after threshold optimization (optimized QWK +0.0595)."
+  },
+  "source": {
+    "notebook_id": "70057072",
+    "notebook_title": "CMI | Reproducible results |FixSeed,LGB-CPU|LB.492",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/hideyukizushi_cmi-reproducible-results-fixseed-lgb-cpu-lb-492/cmi-reproducible-results-fixseed-lgb-cpu-lb-492.ipynb",
+    "competition": "Child Mind Institute — Problematic Internet Use",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:16:26.066435",
+  "version": "3.0"
+}

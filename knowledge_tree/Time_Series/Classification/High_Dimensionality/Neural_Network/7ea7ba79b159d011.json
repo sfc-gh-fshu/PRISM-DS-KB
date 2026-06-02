@@ -1,0 +1,110 @@
+{
+  "id": "7ea7ba79b159d011",
+  "meta_tags": [
+    "conv1d",
+    "transformer",
+    "dilations",
+    "attention"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "High_Dimensionality",
+    "solution_family": "Neural_Network",
+    "path": "Time_Series/Classification/High_Dimensionality/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Conv-Transformer hybrid for sequences",
+    "problem_type": "High-dimensional multivariate sequences where both local patterns and long-range context matter",
+    "applicability": "Useful when local temporal motifs are important (benefiting from convolutions) but global ordering/context also matters (benefiting from attention); effective for medium-length sequences where pure Transformer may be expensive and pure CNN may miss global structure",
+    "risk_warning": "More components increase tuning surface; attention layers can be memory-heavy; causal/dilated settings can underfit if receptive field mismatched to sequence length",
+    "expected_improvement": "2-8% relative improvement vs. single-family backbones (CNN-only or Transformer-only)",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 5000,
+      "max_features": 20000,
+      "min_features": 20,
+      "requires_gpu": true,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Use efficient 1D conv blocks (often depthwise + dilation) to learn local/scale-aware features, then add Transformer blocks to capture global dependencies; optionally add lightweight channel attention to reweight informative channels."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May increase false positives if attention overfits spurious long-range correlations",
+      "expected_improvement": "Improves overall sequence discrimination, especially on longer sequences or when context disambiguates similar local patterns"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "strong_baseline",
+      "scales_to_longer_sequences",
+      "state_of_the_art_pattern"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "tensorflow",
+      "tensorflow-addons",
+      "numpy"
+    ],
+    "code_snippet": "import tensorflow as tf\n\ndef build_hybrid_model(T, F, num_classes, d=256, heads=4):\n    inp = tf.keras.Input((T, F))\n    x = tf.keras.layers.Masking(0.0)(inp)\n    x = tf.keras.layers.Dense(d, use_bias=False)(x)\n    x = x + positional_encoding(T, d)\n\n    for _ in range(3):\n        for k in (11, 5, 3):\n            x0 = x\n            x = tf.keras.layers.Dense(d*2, activation='swish')(x)\n            x = causal_depthwise_conv1d(x, kernel_size=k, dilation=1)\n            x = tf.keras.layers.BatchNormalization(momentum=0.95)(x)\n            x = eca_attention(x, ksize=5)\n            x = tf.keras.layers.Dense(d)(x)\n            x = tf.keras.layers.Dropout(0.2, noise_shape=(None, 1, 1))(x)\n            x = tf.keras.layers.Add()([x0, x])\n\n        x0 = x\n        x = tf.keras.layers.LayerNormalization(1e-6)(x)\n        x = tf.keras.layers.MultiHeadAttention(heads, d//heads)(x, x)\n        x = tf.keras.layers.Dropout(0.2, noise_shape=(None, 1, 1))(x)\n        x = tf.keras.layers.Add()([x0, x])\n\n    x = tf.keras.layers.Dense(d*2, activation='relu')(x)\n    x = tf.keras.layers.Dropout(0.4)(x)\n    out = tf.keras.layers.Dense(num_classes)(x)\n    return tf.keras.Model(inp, out)\n",
+    "usage_example": "model = build_hybrid_model(T=seq_len, F=num_features, num_classes=num_labels, d=256, heads=4)",
+    "integration_notes": "Use after standard sequence preprocessing (padding/resize, normalization, missing-value handling) and before the task-specific decoding layer (e.g., greedy/beam decoding for CTC or argmax for per-timestep classification). In training, ensure masking is enabled so attention ignores padded timesteps; pair with an LR warmup+decay schedule and stable optimizers (Adam/RAdam) for best convergence.",
+    "strategy_description": "Build a hybrid temporal model that combines efficient causal/dilated depthwise Conv1D blocks (for strong local pattern extraction and multi-scale receptive fields) with lightweight channel attention (to reweight informative channels) and intermittent Transformer blocks (to model long-range temporal dependencies). This architecture works well for high-dimensional sequential inputs because convolutions provide compute-efficient locality and robustness to noise, while attention layers capture global context that convolutions alone may miss. The hybrid design often improves accuracy/latency tradeoffs versus pure Transformers on medium-length sequences and versus pure CNN/TCN on tasks requiring long-range reasoning.",
+    "pseudocode": "1. Prepare data\n   a. Input sequences X: shape (N, T, F); pad/resize each sequence to a fixed T (or use ragged + masking).\n   b. Normalize features (per-feature mean/std) and replace missing values with 0; create a boolean mask for valid timesteps.\n   c. If doing sequence labeling (e.g., CTC), pad labels y to max_label_len with a special pad/blank id.\n\n2. Define model (hybrid temporal backbone)\n   a. Input -> Masking(mask_value=0)\n   b. Project features: Dense(model_dim) + positional encoding\n   c. Repeat for S stages:\n      i. Apply several Conv1D blocks with different kernel sizes and/or dilation rates:\n         - Expand channels (pointwise Dense)\n         - Causal + dilated depthwise Conv1D (efficient temporal filtering)\n         - BatchNorm/LayerNorm\n         - Lightweight channel attention (ECA or SE)\n         - Project back to model_dim\n         - Optional dropout + residual connection\n      ii. Apply a Transformer block:\n         - Pre-norm -> Multi-head self-attention (use mask) -> residual\n         - Pre-norm -> FFN (expand then project) -> residual\n   d. Head:\n      - Dense(hidden_dim) + dropout\n      - Output logits per timestep: Dense(num_classes)\n\n3. Loss and optimization\n   a. For sequence labeling: compute CTC loss with logit_length = T and label_length from non-pad tokens.\n   b. Use Adam/RAdam (+ optional Lookahead), gradient clipping, and a warmup + cosine decay learning-rate schedule.\n   c. Optionally tie weight decay to learning rate (wd = lr * ratio).\n\n4. Training loop\n   a. Fit with mini-batches; ensure masks propagate to attention.\n   b. Monitor validation metric; decode predictions (e.g., greedy CTC collapse) for sanity checks.\n   c. Save best weights; export inference graph with preprocessing + decoding if needed.",
+    "key_parameters": {
+      "model_dim": "Embedding/hidden width for the temporal backbone. Typical 128–512; increase for more capacity but higher compute.",
+      "num_stages": "How many (Conv stack + Transformer) groups. Typical 2–6; more stages improve receptive field and global reasoning.",
+      "conv_kernel_sizes": "Temporal kernel sizes per stage (e.g., [11, 5, 3]) to capture multi-scale patterns; choose based on sampling rate and local pattern length.",
+      "dilation_schedule": "Dilation rates to expand receptive field (e.g., 1, 2, 4, 8). Use when long contexts matter without many layers.",
+      "expand_ratio": "Channel expansion inside Conv block (inverted bottleneck). Typical 2–4; higher increases nonlinearity/capacity.",
+      "attention_type": "Lightweight channel attention (ECA kernel 3–9 or SE ratio 0.1–0.5). ECA is cheaper and often sufficient.",
+      "num_heads": "Transformer attention heads. Typical 2–8; ensure model_dim % num_heads == 0.",
+      "ffn_expand": "Transformer FFN expansion factor. Typical 2–4; controls capacity of per-timestep mixing.",
+      "dropout_rates": "Dropout for conv blocks / transformer / head. Typical 0.1–0.5; increase when overfitting.",
+      "causal": "Whether to use causal convolutions (no future leakage). Use true for streaming/online inference; false for offline if future context is allowed.",
+      "lr_max": "Peak learning rate. Typical 1e-4 to 3e-3 depending on batch size and optimizer.",
+      "warmup_epochs_or_steps": "Warmup duration. Typical 5–15% of total steps to stabilize early training.",
+      "weight_decay_ratio": "If decoupled WD tied to LR: wd = lr * ratio, ratio ~ 0.01–0.1.",
+      "gradient_clip_norm": "Clip norm to stabilize (e.g., 1.0–5.0), especially with CTC/attention."
+    },
+    "when_to_use": "Use for high-dimensional time-series or sequence inputs where (1) local temporal patterns are important (gestures, sensor micro-patterns, phoneme-like events) and (2) longer-range dependencies also matter (context across many timesteps). Effective when sequence lengths are moderate to long and pure CNNs underfit global context or pure Transformers are too slow/overfit/noisy without strong inductive bias.",
+    "when_not_to_use": "Avoid if sequences are extremely short (global attention unnecessary), if the task is purely static/tabular, or if strict interpretability is required. Also avoid overly deep hybrids on very small datasets without strong regularization, as Transformers can overfit and the hybrid may be unnecessarily complex.",
+    "example_impact": "Not reported in the source notebook (no before/after metric deltas provided)."
+  },
+  "source": {
+    "notebook_id": "40404310",
+    "notebook_title": "ASLFR CTC based on prev comp 1st place",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/irohith_aslfr-ctc-based-on-prev-comp-1st-place/aslfr-ctc-based-on-prev-comp-1st-place.ipynb",
+    "competition": "Google - American Sign Language Fingerspelling Recognition",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "High_Dimensionality",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:10:04.187330",
+  "version": "3.0"
+}

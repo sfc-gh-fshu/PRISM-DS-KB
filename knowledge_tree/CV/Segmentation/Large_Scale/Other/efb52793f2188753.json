@@ -1,0 +1,108 @@
+{
+  "id": "efb52793f2188753",
+  "meta_tags": [
+    "oom_avoidance",
+    "chunked_processing",
+    "gc"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Segmentation/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Stream fragments/chunks sequentially + free intermediates",
+    "problem_type": "Training/inference on datasets where individual samples (or groups of samples) are too large to keep all in RAM/VRAM",
+    "applicability": "Useful when data naturally decomposes into large independent units (tiles, scenes, volumes, patients, videos) and you can process one unit at a time; common in medical imaging, remote sensing, video, and 3D data",
+    "risk_warning": "Repeated disk I/O can bottleneck; needs careful lifecycle management to avoid leaks; may complicate multi-worker dataloading if each worker tries to load huge arrays",
+    "expected_improvement": "Primarily improves stability (prevents OOM) and throughput consistency; indirectly enables larger models/batches for 0-5% metric gains",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "unet",
+        "cnn",
+        "3d_cnn",
+        "transformer"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Load one large unit at a time, run batched inference/training on derived samples, then explicitly delete references and trigger GC before loading the next unit."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1",
+        "iou"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "wall_clock_time"
+      ],
+      "trade_off_description": "May increase runtime if data loading is not optimized/cached",
+      "expected_improvement": "Usually 0-3% metric change directly; enables configurations that can yield 1-5% gains (larger context/batch/model)"
+    },
+    "code_stages": [
+      "data_loading",
+      "training_loop",
+      "inference"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "robust",
+      "practical"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "torchvision (optional)",
+      "Pillow or imageio (for image loading)",
+      "gc (Python stdlib)"
+    ],
+    "code_snippet": "import gc\nimport torch\nfrom torch.utils.data import DataLoader\n\n@torch.no_grad()\ndef predict_by_shard(model, shard_paths, dataset_fn, batch_size=8, device=\"cuda\"):\n    model.eval()\n    all_outputs = []\n    for shard_path in shard_paths:\n        ds = dataset_fn(shard_path)          # loads only this shard\n        dl = DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=0)\n        shard_out = []\n        for x in dl:\n            x = x.to(device, non_blocking=True)\n            shard_out.append(model(x).detach().cpu())\n        all_outputs.append(torch.cat(shard_out, dim=0))\n        del dl, ds, shard_out\n        gc.collect()\n        if torch.cuda.is_available():\n            torch.cuda.empty_cache()\n    return all_outputs\n",
+    "usage_example": "outputs = predict_by_shard(model, shard_paths, dataset_fn, batch_size=16, device=device)",
+    "integration_notes": "Fits primarily in data_loading (design dataset around shard-wise loading), training_loop (limit active shards and keep batches small), and inference (loop over shards, reconstruct outputs per shard, free memory between iterations). Apply explicit cleanup at phase boundaries (after training before evaluation) and after each shard to keep peak memory bounded.",
+    "strategy_description": "Load and process multi-GB computer-vision data sequentially (one shard/scene/volume at a time) instead of keeping the full dataset in memory, and explicitly free references plus run garbage collection between phases (train→eval, or shard→shard). This works by bounding peak RAM/VRAM usage to the size of the current working set (current fragment + current batch), preventing OOM crashes and reducing memory fragmentation. It is especially effective when datasets are naturally partitionable (by file, tile, patient, scene, time chunk) and when each partition can be independently iterated for training or inference.",
+    "pseudocode": "1. Partition data sources into independent shards (e.g., list of folders/files/volumes).\n2. Define a Dataset that:\n   a. Loads only the shard(s) assigned to it (ideally 1 shard for inference).\n   b. Stores large arrays in the most compact workable dtype.\n   c. Generates training samples (patches/voxels/tiles) on-the-fly from the loaded shard.\n3. Training phase:\n   a. Create dataset/dataloader for a limited number of shards (or stream shards sequentially).\n   b. Run training loop.\n4. Before switching phases (e.g., train→eval) or before loading next shard:\n   a. Remove references to large tensors/arrays (set to None / del variables).\n   b. Delete dataloader and dataset objects.\n   c. Call garbage collection.\n   d. (Optional) Clear GPU cache if using CUDA.\n5. Inference phase (recommended pattern):\n   For each shard in shard_list:\n     a. Instantiate dataset for only this shard.\n     b. Create dataloader.\n     c. Run model in no_grad mode, collect predictions for this shard.\n     d. Reconstruct output for the shard.\n     e. Free dataset/dataloader/pred buffers and run GC.\n6. Write outputs incrementally (per-shard) to avoid holding all predictions in memory.",
+    "key_parameters": {
+      "shard_size": "How much data is loaded at once (commonly 1 shard for inference; 1–N shards for training). Smaller reduces peak RAM but may reduce throughput due to repeated I/O.",
+      "batch_size": "Controls GPU/CPU memory during iteration. Tune to the largest stable value; reduce if OOM.",
+      "num_workers": "DataLoader worker count. Higher can increase RAM due to prefetching; start with 0–2 for very large samples.",
+      "prefetch_factor": "Prefetching per worker increases memory. Use low values (e.g., 1–2) or disable by using fewer workers.",
+      "pin_memory": "If using GPU, can improve transfer speed but increases page-locked RAM usage; disable if host RAM is tight.",
+      "dtype_policy": "Use compact dtypes for storage (e.g., uint8/uint16) and convert to float only for the current batch; reduces RAM footprint.",
+      "gc_frequency": "When to run gc.collect() (e.g., after each shard, after each epoch, and before phase changes). More frequent GC can reduce fragmentation but adds overhead.",
+      "gpu_cache_clear": "Whether to call torch.cuda.empty_cache() after deleting GPU tensors; useful when VRAM fragmentation occurs."
+    },
+    "when_to_use": "Use when raw CV inputs are too large to fit in RAM/VRAM at once (multi-GB volumes, many high-res images, 3D stacks), when data can be processed shard-by-shard, and when you need stable execution in constrained environments (notebooks, shared servers, limited-memory GPUs). Particularly helpful for patch-based segmentation/detection where samples are derived from a large backing array.",
+    "when_not_to_use": "Avoid if the entire dataset easily fits in memory and I/O becomes the bottleneck (sequential re-loading may slow training/inference). Also less helpful if the task requires global context across shards in a single forward pass or if you cannot reconstruct outputs incrementally.",
+    "example_impact": "Not quantitatively reported in the source notebook; used to prevent out-of-memory by loading only one large shard at a time and explicitly garbage-collecting between training and per-shard inference."
+  },
+  "source": {
+    "notebook_id": "35450127",
+    "notebook_title": "Vesuvius Challenge: Example submission",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/danielhavir_vesuvius-challenge-example-submission/vesuvius-challenge-example-submission.ipynb",
+    "competition": "Vesuvius Challenge - Ink Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:16:29.717600",
+  "version": "3.0"
+}

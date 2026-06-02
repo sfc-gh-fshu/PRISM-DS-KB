@@ -1,0 +1,111 @@
+{
+  "id": "28337aca635d5f7f",
+  "meta_tags": [
+    "correlation_matrix",
+    "diversity_selection",
+    "error_complementarity"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Ensemble",
+    "solution_family": "Ensemble_Tricks",
+    "path": "NLP/Text_Classification/Ensemble/Ensemble_Tricks"
+  },
+  "preview_card": {
+    "method_name": "Correlation-aware ensemble construction",
+    "problem_type": "Ensembles stagnate because candidate models make highly similar errors",
+    "applicability": "Useful when you have many candidate models/checkpoints/seeds; compute correlations on validation probabilities/logits to identify redundant models and prioritize low-correlation additions",
+    "risk_warning": "Correlation depends on the chosen representation (logits vs probs) and validation distribution; low correlation alone doesn’t guarantee better performance if the model is weak. Can be misleading with very small validation sets.",
+    "expected_improvement": "0.2-2% relative improvement by avoiding redundant ensemble members",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 300,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.05,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm",
+        "catboost",
+        "transformers",
+        "sklearn_linear_models"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Compute pairwise correlation (or disagreement) of model predictions on validation; keep a set that balances strength and diversity before weight optimization."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "accuracy",
+        "logloss",
+        "map@k"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "compute_cost"
+      ],
+      "trade_off_description": "May require running and storing many prediction files for analysis.",
+      "expected_improvement": "Most noticeable when many models are near-duplicates; prevents diminishing returns in ensembles"
+    },
+    "code_stages": [
+      "validation",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "diagnostic",
+      "diversity",
+      "model_selection"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scipy",
+      "pandas",
+      "matplotlib",
+      "seaborn"
+    ],
+    "code_snippet": "import numpy as np\nfrom scipy.optimize import minimize\n\ndef fit_diversity_aware_blend(P_list_val, y_val, alpha=0.0):\n    # P_list_val: list of (n_samples, n_classes) arrays\n    P = np.stack(P_list_val, axis=0)  # (M,N,C)\n    M = P.shape[0]\n    V = P.reshape(M, -1)\n    C = np.corrcoef(V)\n    Y = np.eye(P.shape[-1])[y_val]\n\n    def logloss(p):\n        p = np.clip(p, 1e-15, 1-1e-15)\n        return (-Y * np.log(p)).sum(axis=1).mean()\n\n    def obj(w):\n        blend = np.tensordot(w, P, axes=(0, 0))\n        corr_reg = alpha * sum(w[i]*w[j]*C[i, j] for i in range(M) for j in range(i+1, M))\n        return logloss(blend) + corr_reg\n\n    x0 = np.full(M, 1.0 / M)\n    bnds = [(0.0, 1.0)] * M\n    cons = ({'type': 'eq', 'fun': lambda w: np.sum(w) - 1.0},)\n    res = minimize(obj, x0, method='SLSQP', bounds=bnds, constraints=cons)\n    return res.x\n",
+    "usage_example": "weights = fit_diversity_aware_blend(P_list_val, y_val, alpha=0.2)",
+    "integration_notes": "Use after you have produced comparable validation probability predictions for multiple candidate models (ideally out-of-fold). Compute correlation/diversity, select a subset if needed, then optimize blend weights on validation, and finally apply the learned weights to test-time probabilities. This fits in the validation → ensemble stage; it is model-agnostic and does not require retraining base models.",
+    "strategy_description": "Build an ensemble by explicitly rewarding model diversity: instead of choosing or weighting members only by their standalone validation score, also measure how correlated their predictions are. Low-correlation (i.e., complementary error patterns) models often add more marginal ensemble gain than another highly similar high-scoring model. Use prediction-correlation as a selection signal and/or as a regularizer/constraint when optimizing blending weights on a validation set.",
+    "pseudocode": "1. Collect candidate models and generate validation predicted probabilities:\n   - For each model m in candidate_models:\n       P_val[m] = predict_proba(model=m, X_val)  # shape (n_samples, n_classes)\n       s[m] = metric(P_val[m], y_val)            # optional, e.g., logloss or MAP@k\n\n2. Compute diversity matrix from predictions:\n   - For each model m:\n       v[m] = flatten(P_val[m])                  # shape (n_samples*n_classes,)\n   - C = corrcoef({v[m]})                        # model-model correlation matrix\n\n3A. Diversity-aware model selection (greedy):\n   - Start with best model by score (or a small seed set).\n   - While ensemble_size < K:\n       For each remaining model r:\n           gain_score = expected_gain(ensemble_preds + P_val[r])  # estimated on val\n           diversity_penalty = mean_corr(r, selected_models)\n           objective = gain_score - lambda * diversity_penalty\n       Add model with best objective.\n\n3B. Diversity-aware weighting (optimization):\n   - Define blended prediction: P_blend(w) = sum_m w[m] * P_val[m]\n   - Optimize weights under constraints:\n       minimize  loss(P_blend(w), y_val)\n       subject to w[m] >= 0 and sum_m w[m] = 1\n     Optionally add correlation regularization:\n       minimize loss(...) + alpha * sum_{i<j} w[i]*w[j]*C[i,j]\n\n4. Validate final ensemble:\n   - Report validation metric for equal-weight vs optimized-weight blends.\n   - Inspect correlation heatmap to ensure selected members are not redundant.\n\n5. Inference:\n   - For each model m, compute P_test[m] = predict_proba(model=m, X_test)\n   - P_test_blend = sum_m w[m] * P_test[m]\n   - Convert P_test_blend to required prediction format.",
+    "key_parameters": {
+      "correlation_method": "How to measure similarity between model predictions. Common: Pearson correlation on flattened probabilities; alternatives: Spearman, cosine similarity. Start with Pearson.",
+      "flattening_scheme": "How to turn (n_samples, n_classes) into a vector for correlation. Typical: flatten all probabilities; alternatives: correlate per-class then average, or correlate logits.",
+      "ensemble_size_K": "Number of ensemble members to keep when doing selection. Typical 3–10; larger if models are cheap and genuinely diverse.",
+      "lambda_diversity": "Strength of diversity penalty during greedy selection. Typical 0.1–2.0 depending on metric scale; tune on validation.",
+      "weight_constraints": "Usually nonnegative weights summing to 1 for stability. Allowing negative weights can overfit and destabilize probabilities.",
+      "optimization_objective": "Loss to optimize weights on validation (e.g., log loss / cross-entropy; or task metric proxy). Prefer proper scoring rules (log loss, Brier) for probability blends.",
+      "alpha_corr_regularizer": "Optional regularization coefficient for correlation-aware weighting. Typical 0.0–1.0; increase if optimizer collapses weight onto highly correlated models.",
+      "validation_split_type": "Use out-of-fold predictions when possible. If only a single validation set exists, ensure it is representative to avoid overfitting weights."
+    },
+    "when_to_use": "When you have multiple trained models (different architectures, data augmentations, objectives, seeds, or feature representations) and their errors are not identical. Especially effective when top models are clustered (highly correlated) and you need incremental gains, and when you have enough validation/OOD data to estimate correlation and optimize weights reliably.",
+    "when_not_to_use": "Avoid when you only have 1–2 very similar models, when the validation set is too small/noisy to estimate correlations and weights (high risk of overfitting), or when probability calibration is extremely poor and inconsistent across models (may require calibration first). Also less useful if all candidates are already near-perfectly correlated (no diversity to exploit).",
+    "example_impact": "Not quantified in the notebook (no before/after metric deltas were reported; the notebook prints initial vs optimized validation loss/MAP@3 but does not provide fixed numeric results in the shared text)."
+  },
+  "source": {
+    "notebook_id": "43144036",
+    "notebook_title": "LLM-SciEx Optimise Ensemble Weights(better models)",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/jasonzhang2022_llm-sciex-optimise-ensemble-weights-better-models/llm-sciex-optimise-ensemble-weights-better-models.ipynb",
+    "competition": "Kaggle - LLM Science Exam",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:03:21.009386",
+  "version": "3.0"
+}

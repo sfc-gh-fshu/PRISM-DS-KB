@@ -1,0 +1,106 @@
+{
+  "id": "bb8341fd1332b41c",
+  "meta_tags": [
+    "metadata_features",
+    "leakage_risk",
+    "caching"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Object_Detection",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Indicator_Features",
+    "path": "Multimodal/Object_Detection/Feature_Engineering/Indicator_Features"
+  },
+  "preview_card": {
+    "method_name": "Metadata enrichment + cached, canonical training manifest",
+    "problem_type": "Underutilized auxiliary metadata and slow/fragile training pipelines due to repeated parsing of raw files",
+    "applicability": "Datasets where each sample has associated headers/EXIF/logs or side-channel fields (capture settings, device info, demographics, acquisition parameters). Particularly helpful when metadata correlates with label distribution or image appearance",
+    "risk_warning": "Metadata can introduce leakage (site/device/patient proxies); must validate with group-aware splits and leakage checks. Also handle missing/dirty metadata carefully",
+    "expected_improvement": "0.5-3% metric improvement when metadata is predictive; plus large iteration-speed gains (often 2-10× faster data loading)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 200,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.8,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Extract a curated list of stable metadata fields, normalize types, and join them into a single manifest keyed by sample ID/path with labels and annotations. Cache to disk to avoid repeated raw parsing and to standardize downstream training/validation."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "If metadata encodes spurious correlations, may inflate validation and hurt true generalization",
+      "expected_improvement": "Up to 1-3% AUC/F1 when metadata adds signal; larger gains in iteration speed and reproducibility"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing",
+      "data_loading"
+    ],
+    "quick_tags": [
+      "pipeline",
+      "reproducible",
+      "speedup"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "glob",
+      "os",
+      "pyarrow (optional for Parquet)",
+      "a file header reader appropriate to the modality (e.g., pydicom for DICOM)"
+    ],
+    "code_snippet": "import os, glob\nimport pandas as pd\n\ndef build_model_table(label_df, object_df, data_dir, id_from_path_fn, tag_reader_fn, tag_fields):\n    # file index\n    paths = glob.glob(os.path.join(data_dir, \"*\"))\n    file_df = pd.DataFrame({\"path\": paths})\n    file_df[\"sample_id\"] = file_df[\"path\"].map(id_from_path_fn)\n\n    # propagate sample-level labels to object rows (one-to-many)\n    obj = object_df.merge(label_df, on=\"sample_id\", how=\"left\")\n\n    # simple indicator features per sample\n    agg = (obj.groupby(\"sample_id\")\n             .size().reset_index(name=\"object_count\"))\n    agg[\"has_object\"] = (agg[\"object_count\"] > 0).astype(int)\n\n    # lightweight metadata extraction\n    def _read_tags(p):\n        tags = tag_reader_fn(p, tag_fields)  # returns dict\n        tags[\"path\"] = p\n        return tags\n    meta_df = pd.DataFrame([_read_tags(p) for p in file_df[\"path\"].tolist()])\n\n    # final merge\n    out = (obj.merge(agg, on=\"sample_id\", how=\"left\")\n             .merge(file_df, on=\"sample_id\", how=\"left\")\n             .merge(meta_df, on=\"path\", how=\"left\"))\n    return out\n",
+    "usage_example": "model_df = build_model_table(label_df, object_df, data_dir, id_from_path_fn, tag_reader_fn, tag_fields)",
+    "integration_notes": "Fits in feature_engineering/data_preprocessing before data_loading for model training. Run once to create a persisted, versioned artifact; then training/validation scripts should read only this artifact to assemble batches, compute targets, and locate raw files consistently.",
+    "strategy_description": "Create a single consolidated, model-ready table by joining core annotations/labels with file paths and lightweight auxiliary metadata that can be extracted cheaply (e.g., header fields). This reduces training-time I/O, prevents repeated parsing work, and enables simple indicator features (counts, presence flags, categorical tags) that often correlate with acquisition conditions or patient context. The result is a persisted artifact (CSV/Parquet) that downstream training code can load directly and consistently across experiments.",
+    "pseudocode": "1. Load primary supervision tables (e.g., image-level labels, object-level annotations) into dataframes.\n2. Validate entity keys:\n   a. Ensure each table has a common unique key (e.g., sample_id).\n   b. Check for duplicates and expected cardinalities (one-to-one vs one-to-many).\n3. Combine supervision sources carefully:\n   a. If one table is per-sample and another is per-object, propagate per-sample fields to each object row.\n   b. Create per-sample aggregates (e.g., num_objects) and merge back as indicator features.\n4. Build file index:\n   a. Scan data directory for files.\n   b. Derive sample_id from file names or sidecar index.\n   c. Assert alignment between indexed files and supervision keys.\n5. Extract auxiliary metadata from files (cheap header-only parse where possible):\n   a. Define a list of metadata fields to extract.\n   b. For each file, read header and collect selected fields.\n   c. Cast types, handle missing values, and normalize categories.\n6. Merge all components into a single table:\n   a. object_table + sample_aggregates + file_index + metadata_table.\n   b. Sort/group as needed for deterministic ordering.\n7. Persist the consolidated table to disk (prefer Parquet for speed/types).\n8. Downstream: training pipeline loads this single table and uses it to locate files, build targets, and assemble features.",
+    "key_parameters": {
+      "join_key": "Unique identifier used to align labels/annotations, file paths, and metadata. Must be stable and consistent across sources.",
+      "supervision_granularity": "Whether the final table is per-sample or per-object (e.g., per image vs per bounding box). Choose based on model input/target format.",
+      "aggregate_features": "Which indicator features to compute (e.g., object_count, has_object, multi_object_flag). Typical: counts, booleans, simple stats; keep lightweight.",
+      "metadata_fields": "List of auxiliary header fields to extract. Keep small and high-signal; prefer low-cardinality categoricals and simple numerics.",
+      "missing_value_policy": "How to represent missing tags/fields (empty string, NA, sentinel). Recommended: NA + explicit 'is_missing' indicator for important fields.",
+      "output_format": "CSV (portable) vs Parquet (faster, preserves types). Recommended: Parquet for training pipelines; CSV for sharing/debugging.",
+      "validation_checks": "Assertions to prevent silent mis-joins (key coverage, expected row counts, no orphan files/labels). Recommended: strict in preprocessing; configurable to warn in production."
+    },
+    "when_to_use": "Use when you have multiple supervision sources (sample-level labels plus object-level annotations) and/or raw files with extractable metadata, and training repeatedly re-reads or re-parses the same information. Especially effective when file parsing is expensive (medical imaging, large multimedia headers), when you need indicator/count features, or when you want reproducible, deterministic data loading across experiments.",
+    "when_not_to_use": "Avoid if auxiliary metadata is unavailable/unreliable, if header parsing is too slow to do even once at scale without parallelization, or if the task requires heavy per-sample feature extraction that cannot be represented as lightweight tabular fields (in that case, persist embeddings/features instead). Also be cautious when metadata may leak target information through acquisition artifacts; require leakage checks.",
+    "example_impact": "Not quantified in the source notebook (no before/after metric reported); the notebook demonstrates creating and saving a consolidated model-ready table for easier downstream training."
+  },
+  "source": {
+    "notebook_id": "1526992",
+    "notebook_title": "Lung Opacity Overview",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/kmader_lung-opacity-overview/lung-opacity-overview.ipynb",
+    "competition": "RSNA Pneumonia Detection Challenge",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:00:21.993088",
+  "version": "3.0"
+}

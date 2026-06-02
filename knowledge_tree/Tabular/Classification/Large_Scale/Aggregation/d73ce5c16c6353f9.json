@@ -1,0 +1,104 @@
+{
+  "id": "d73ce5c16c6353f9",
+  "meta_tags": [
+    "entity_aggregation",
+    "panel_to_tabular",
+    "memory_optimization"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Aggregation",
+    "path": "Tabular/Classification/Large_Scale/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Compact aggregation of repeated records into fixed-length features",
+    "problem_type": "Many rows per entity (panel/transaction logs) requiring conversion to one row per entity under tight memory constraints",
+    "applicability": "Works when each sample/entity has multiple time-ordered or repeated measurements and the downstream model expects a fixed-length vector (e.g., tree boosting). Particularly helpful when raw data is too large to groupby-aggregate naively in memory.",
+    "risk_warning": "Can lose temporal information if only using simple statistics; be careful about leakage if aggregating across future periods relative to the label time. Poorly chosen aggregations can add noise or wash out signal.",
+    "expected_improvement": "Often 1-5% relative metric lift versus using only last record; sometimes larger when history is highly predictive.",
+    "conditions": {
+      "max_samples": 50000000,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Aggregate per-entity history into summary stats (e.g., mean/min/max) plus last-observation features using memory-aware indexing/chunking to scale."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "If aggregations overfit, minority-class precision may drop slightly due to noisier features.",
+      "expected_improvement": "1-4% AUC improvement when historical behavior matters"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing",
+      "data_loading"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "scalable",
+      "feature_engineering"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "gc"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef aggregate_by_entity(df, entity_col, time_col, avg_cols, min_cols, max_cols, last_cols):\n    sort_cols = [entity_col] + ([time_col] if time_col is not None else [])\n    df = df.sort_values(sort_cols, kind=\"mergesort\").reset_index(drop=True)\n\n    ent = df[entity_col].to_numpy()\n    starts = np.r_[0, np.flatnonzero(ent[1:] != ent[:-1]) + 1]\n    ends = np.r_[starts[1:], len(df)]\n    n = len(starts)\n\n    def _block(cols, func):\n        if not cols: return None\n        idx = [df.columns.get_loc(c) for c in cols]\n        out = np.empty((n, len(cols)), dtype=np.float32)\n        for i, (s, e) in enumerate(zip(starts, ends)):\n            out[i] = func(df.iloc[s:e, idx].to_numpy())\n        return pd.DataFrame(out, columns=[f\"{c}__{func.__name__}\" for c in cols])\n\n    mean_df = _block(avg_cols, lambda a: np.nanmean(a, axis=0))\n    min_df  = _block(min_cols, lambda a: np.nanmin(a, axis=0))\n    max_df  = _block(max_cols, lambda a: np.nanmax(a, axis=0))\n\n    last_df = None\n    if last_cols:\n        last_vals = df.loc[ends - 1, last_cols].reset_index(drop=True)\n        last_vals.columns = [f\"{c}__last\" for c in last_cols]\n        last_df = last_vals\n\n    out = pd.concat([x for x in [mean_df, min_df, max_df, last_df] if x is not None], axis=1)\n    out.insert(0, entity_col, df.loc[starts, entity_col].to_numpy())\n    return out",
+    "usage_example": "X_entity = aggregate_by_entity(df, entity_col='entity_id', time_col='time', avg_cols=num_cols, min_cols=min_cols, max_cols=max_cols, last_cols=last_cols)",
+    "integration_notes": "Use during feature_engineering after basic cleaning/type-casting, and before model training. Apply the same aggregation recipe to train and inference data; then merge aggregated features to entity-level labels/splits. If you do CV, create splits at the entity level (not row level) to prevent leakage across an entity’s records.",
+    "strategy_description": "Convert panel/transaction-level tables (many rows per entity) into a single, fixed-length feature vector per entity by computing aggregations (e.g., mean/min/max/last) over time. The memory-efficient variant avoids materializing large intermediate groupby objects by sorting by entity (and optionally time), then using integer index boundaries and slice-based reductions. This works well because it preserves most signal from repeated measurements while drastically reducing row count and enabling fast training with tree-based models.",
+    "pseudocode": "1. Input: df with columns [entity_id, optional time_order, feature_cols], and labels y_entity at entity level.\n2. Ensure df is sorted by entity_id (and time_order if available).\n3. Build an index map of entity boundaries:\n   a. entity_values = df[entity_id].to_numpy()\n   b. start_idx = positions where entity changes (including 0)\n   c. end_idx = next start_idx (including len(df))\n4. Select aggregation sets:\n   a. avg_cols: numeric columns to average\n   b. min_cols/max_cols: numeric columns where extremes matter\n   c. last_cols: columns to take from the most recent record (requires time_order sort)\n5. Preallocate output arrays sized [n_entities, n_features_out] with a compact dtype (float32 where possible).\n6. For each entity k with slice [s:e]:\n   a. For avg_cols: out_mean[k] = nanmean(df.iloc[s:e, avg_col_indices], axis=0)\n   b. For min_cols: out_min[k] = nanmin(...)\n   c. For max_cols: out_max[k] = nanmax(...)\n   d. For last_cols: out_last[k] = df.iloc[e-1, last_col_indices]\n7. Concatenate all aggregated blocks into X_entity and attach entity_id index.\n8. Join/align X_entity with y_entity (and with test entities similarly).\n9. Proceed to model training (e.g., LightGBM) using the aggregated entity-level matrices.\n10. For very large data: process df in chunks by contiguous entity ranges; write intermediate results to disk; garbage-collect between steps.",
+    "key_parameters": {
+      "aggregation_functions": "Which summaries to compute per entity. Common: mean, std, min, max, last, count, nunique. Start with [mean, min/max, last]; add std/count if you have enough rows per entity.",
+      "feature_sets_per_aggregation": "Which columns receive which aggregation. Typically: continuous -> mean/min/max/std; binary -> mean/last; categorical codes -> last or nunique (if numeric-coded).",
+      "requires_time_order_for_last": "If using 'last' features, you must sort within entity by a time/sequence key. If unavailable, 'last' becomes arbitrary and should be avoided.",
+      "dtype_downcasting": "Controls memory footprint. Recommended: float32 for aggregates, int32/int16 for codes, avoid float64 unless needed.",
+      "missing_value_policy": "How to handle NaNs during aggregation. Recommended: nanmean/nanmin/nanmax so missing values don’t dominate; optionally add missing-count features.",
+      "chunk_size_entities": "Number of entities per processing chunk when data is too large for RAM. Tune to fit memory; typical range: 10k–200k entities per chunk depending on feature width.",
+      "entity_boundary_method": "How to compute entity slices. Recommended: sort + diff-based boundary detection for speed; avoid heavy groupby apply when memory constrained."
+    },
+    "when_to_use": "Use when you have multiple records per entity (panel/transactions/logs), the target is at entity level, and you need a compact tabular representation for models like GBDTs. Especially effective when raw row count is large (millions+) and groupby-based feature engineering causes memory pressure. Works well when temporal dynamics can be approximated with summary statistics (level, extremes, recency).",
+    "when_not_to_use": "Avoid when fine-grained sequence order is crucial (e.g., patterns across events) and simple summaries lose key information—consider sequence models or time-aware feature extraction instead. Also avoid when each entity has very few records (aggregations add little) or when the label is at the transaction level (you’d be collapsing away supervision).",
+    "example_impact": "Not reported numerically in the source notebook; the notebook emphasizes reduced RAM usage and faster feature engineering via slice-based indexing instead of groupby."
+  },
+  "source": {
+    "notebook_id": "27397033",
+    "notebook_title": "AMEX LightGBM Quickstart",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/ambrosm_amex-lightgbm-quickstart/amex-lightgbm-quickstart.ipynb",
+    "competition": "American Express - Default Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:15:27.255618",
+  "version": "3.0"
+}

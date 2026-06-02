@@ -1,0 +1,92 @@
+{
+  "id": "75eb8a01689e4edd",
+  "meta_tags": [
+    "data_fusion",
+    "groupby_aggregation",
+    "time_alignment"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Classification",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Aggregation",
+    "path": "Multimodal/Classification/Feature_Engineering/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Aggregate-to-entity-time fusion",
+    "problem_type": "Multiple rows per entity and auxiliary event streams need to be merged into a single training table",
+    "applicability": "Works when you have a primary entity-time table (observations to predict) and an auxiliary table of events/text/metadata with one-to-many relationships; especially when raw auxiliary data is too large to model directly",
+    "risk_warning": "High leakage risk if aggregation window includes information after the prediction timestamp; joins can silently drop rows (inner joins) or create missingness (left joins) that must be handled; aggregation choices can wash out signal",
+    "expected_improvement": "1-6% AUC improvement",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 100000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Reduce auxiliary tables via groupby aggregations (mean/count/std/ratios) over entity and a time bucket; then merge into the primary table using a time-respecting key."
+    },
+    "metric_impact": {
+      "primary_metrics": [],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "",
+      "expected_improvement": ""
+    },
+    "code_stages": [],
+    "quick_tags": []
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef fuse_with_aggregates(primary_df, secondary_df, entity_key, primary_time, secondary_time):\n    p = primary_df.copy()\n    s = secondary_df.copy()\n\n    # 1) time alignment (example: daily buckets)\n    p[\"aligned_time\"] = pd.to_datetime(p[primary_time]).dt.floor(\"D\")\n    s[\"aligned_time\"] = pd.to_datetime(s[secondary_time]).dt.floor(\"D\")\n\n    # 2) lightweight derived features (examples)\n    if \"text\" in s.columns:\n        s[\"text_len\"] = s[\"text\"].astype(str).str.len()\n\n    # 3) aggregate to one row per (time, entity)\n    num_cols = s.select_dtypes(include=[np.number]).columns.tolist()\n    group_cols = [\"aligned_time\", entity_key]\n    agg = s.groupby(group_cols)[num_cols].agg([\"mean\", \"std\", \"min\", \"max\", \"count\"])\n    agg.columns = [f\"{c}_{a}\" for c, a in agg.columns]\n    agg = agg.reset_index()\n\n    # 4) left join onto primary\n    merged = p.merge(agg, on=group_cols, how=\"left\")\n\n    # 5) missing handling\n    new_cols = [c for c in merged.columns if c not in primary_df.columns]\n    merged[new_cols] = merged[new_cols].fillna(0)\n\n    return merged\n",
+    "usage_example": "merged_df = fuse_with_aggregates(primary_df, secondary_df, entity_key='entity_id', primary_time='t_main', secondary_time='t_aux')",
+    "integration_notes": "Place after basic cleaning of both tables (timestamp parsing, key normalization) and before train/validation splitting if the aggregation is leakage-safe by construction; otherwise compute aggregates within each training split/fold using only past/available auxiliary records. After fusion, proceed with feature selection, optional scaling, and model training. Ensure the exact same alignment, encoding, aggregation schema, and fill rules are reused at inference.",
+    "strategy_description": "Fuse heterogeneous tables (e.g., event/text logs + periodic numeric observations) by (1) aggregating the high-volume table into compact, group-level features and (2) joining those aggregates to the primary table using a shared entity key and a time-aligned key. This works because it converts many-to-one relationships into fixed-width numerical summaries that most tabular models can consume, while time alignment reduces leakage and preserves causal ordering. It is especially effective under memory/compute constraints because it avoids keeping or modeling the full raw secondary table at training time.",
+    "pseudocode": "1. Inputs: primary_df (entity-time rows), secondary_df (multiple rows per entity-time), entity_key, primary_time, secondary_time, label_col\n2. Define time alignment rule:\n   a. Convert timestamps to a common granularity (e.g., date, hour, or fixed window)\n   b. Optionally shift/clip secondary_time to enforce 'only information available before primary_time'\n3. Feature engineering (secondary_df):\n   a. Create cheap derived features (lengths, ratios, counts, flags) from secondary columns\n   b. Encode high-cardinality categoricals with lightweight mappings (label encoding) if needed\n4. Aggregate secondary_df to one row per (aligned_time, entity_key):\n   a. Choose aggregation functions per feature type (mean/sum/min/max/std/count/nunique)\n   b. Optionally compute grouped counts across (entity_key, category) then re-aggregate to scalars\n5. Join: merged_df = left_join(primary_df, secondary_agg_df, on=[aligned_time, entity_key])\n6. Handle missing aggregates:\n   a. Fill missing numeric aggregates with 0 or global priors\n   b. Add a missing-indicator feature if helpful\n7. Build model matrix:\n   a. Select feature_cols excluding identifiers, raw text, and post-target/leaky columns\n   b. Scale/normalize numeric features if model benefits (optional)\n8. Train model on merged_df[feature_cols] -> y\n9. Inference pipeline must reuse the same: time alignment, encoders, aggregation schema, and scaling stats.",
+    "key_parameters": {
+      "time_granularity": "Defines alignment resolution between tables (e.g., 'day', 'hour', '15min'). Choose based on how quickly secondary information should influence the primary target; common values: day/hour.",
+      "time_alignment_rule": "How to prevent leakage (e.g., floor to window, shift secondary to publication/availability time, require secondary_time <= primary_time). Use strict causal alignment when predicting future outcomes.",
+      "group_keys": "Keys used for aggregation and joining, typically [aligned_time, entity_key]. Add more keys (e.g., region/type) only if stable and not too sparse.",
+      "aggregation_functions": "Which summaries to compute per secondary feature: numeric -> [mean, std, min, max]; counts -> [count, nunique]; booleans -> [mean]; text-derived -> [mean, max]. Keep small to control feature explosion.",
+      "categorical_encoding": "Method for secondary categoricals before aggregation: label encoding for speed; hashing if unseen categories expected; avoid one-hot if high-cardinality under memory constraints.",
+      "missing_value_policy": "How to fill when no secondary records exist for a primary row: 0, global mean, or sentinel + missing indicator. Recommended: 0 + indicator for count-like aggregates.",
+      "feature_budget": "Cap number of aggregate features (e.g., 50–500) to fit memory/latency constraints; prune low-variance or highly correlated aggregates.",
+      "scaling": "Optional normalization (min-max or standard) for mixed-scale features; typically unnecessary for tree models but useful for linear models/NNs."
+    },
+    "when_to_use": "Use when you have a primary supervised table (entity-time observations) and one or more auxiliary tables with multiple records per entity and time (events, logs, transactions, messages, documents) that cannot be modeled in raw form due to volume, sparsity, or memory constraints. Works well when the auxiliary signal is intermittent and needs summarization (counts, sentiment-like scores, intensity, novelty) and when a consistent time alignment can be defined. Particularly effective for tabular classification/regression with tree-based models.",
+    "when_not_to_use": "Avoid when (a) strict time ordering cannot be established (high leakage risk), (b) the auxiliary table’s predictive content depends on sequence/structure that aggregation destroys (e.g., long temporal patterns better handled by sequence models), (c) the join keys are unreliable or extremely sparse so most rows get missing aggregates, or (d) the feature space would explode (e.g., many categorical dimensions requiring pivoting) beyond resource limits.",
+    "example_impact": "Not reported in the source notebook (no before/after metric comparing aggregation+join vs baseline)."
+  },
+  "source": {
+    "notebook_id": "1737995",
+    "notebook_title": "EDA, feature engineering and everything",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/artgor_eda-feature-engineering-and-everything/eda-feature-engineering-and-everything.ipynb",
+    "competition": "Two Sigma: Using News to Predict Stock Movements",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:01:54.780721",
+  "version": "3.0"
+}

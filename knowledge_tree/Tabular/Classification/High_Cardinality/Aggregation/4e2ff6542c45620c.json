@@ -1,0 +1,102 @@
+{
+  "id": "4e2ff6542c45620c",
+  "meta_tags": [
+    "value_counts",
+    "proportions",
+    "categorical_aggregation"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "High_Cardinality",
+    "solution_family": "Aggregation",
+    "path": "Tabular/Classification/High_Cardinality/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Categorical value-count and normalized-count aggregations",
+    "problem_type": "Capturing distributional patterns of categorical event attributes across repeated observations per entity",
+    "applicability": "Useful when categorical fields repeat many times per entity (event type, status, channel). Normalized counts (proportions) often generalize better than raw counts across entities with different activity volumes.",
+    "risk_warning": "One-hot expansion over high-cardinality categoricals can create extremely wide feature sets; rare categories may add noise; train/test category drift can create mismatched columns if not aligned.",
+    "expected_improvement": "1-6% AUC improvement",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 5000,
+      "max_features": 50000,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Create per-entity categorical distribution features (counts and proportions) and merge with numeric aggregates; align train/test columns after encoding to avoid schema mismatch."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Can reduce precision if rare-category noise dominates; mitigate via rare-category grouping, regularization, or feature selection.",
+      "expected_improvement": "Often improves recall for entities characterized by rare-but-informative categorical patterns"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "high_cardinality",
+      "distribution_features",
+      "gbdt_friendly"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy"
+    ],
+    "code_snippet": "import pandas as pd\nimport numpy as np\n\ndef agg_numeric(child_df, group_key, prefix, stats=(\"count\",\"mean\",\"max\",\"min\",\"sum\")):\n    num = child_df.select_dtypes(include=[\"number\"]).copy()\n    num[group_key] = child_df[group_key].values\n    out = num.groupby(group_key).agg(list(stats))\n    out.columns = [f\"{prefix}__{c}__{s}\" for c, s in out.columns]\n    out = out.loc[:, ~out.T.duplicated()]\n    return out\n\ndef agg_categorical(child_df, group_key, prefix, stats=(\"sum\",\"count\",\"mean\"), top_k=None):\n    cat = child_df.select_dtypes(include=[\"category\",\"object\"]).copy()\n    if cat.shape[1] == 0:\n        return pd.DataFrame(index=child_df[group_key].unique())\n    if top_k is not None:\n        for col in cat.columns:\n            vc = cat[col].value_counts().nlargest(top_k).index\n            cat[col] = cat[col].where(cat[col].isin(vc), other=\"OTHER\")\n    d = pd.get_dummies(cat, dummy_na=False)\n    d[group_key] = child_df[group_key].values\n    out = d.groupby(group_key).agg(list(stats))\n    out.columns = [f\"{prefix}__{c}__{s}\" for c, s in out.columns]\n    out = out.loc[:, ~out.T.duplicated()]\n    return out\n\ndef add_child_aggregates(parent_df, child_df, parent_key, prefix, top_k_cats=50):\n    f_num = agg_numeric(child_df, parent_key, prefix)\n    f_cat = agg_categorical(child_df, parent_key, prefix, top_k=top_k_cats)\n    feats = f_num.join(f_cat, how=\"outer\")\n    return parent_df.merge(feats, on=parent_key, how=\"left\")\n",
+    "usage_example": "X_train_fe = add_child_aggregates(X_train, child_table, parent_key=\"entity_id\", prefix=\"child\", top_k_cats=50)",
+    "integration_notes": "Use during feature_engineering after loading raw relational tables and basic cleaning/type conversion. Perform aggregation before global encoding/scaling, then merge engineered features into the parent train/test tables. After merges, apply missing-value pruning and (optionally) additional feature selection before model training.",
+    "strategy_description": "This strategy creates entity-level features by aggregating information from one or more related “child” tables into a single “parent” table used for modeling. It combines numeric summary statistics (e.g., mean, max, sum) with categorical frequency/ratio features (via one-hot counts and normalized rates) computed per parent entity. It works because many tabular problems contain repeated events per entity; aggregation compresses event histories into stable, model-friendly signals while preserving distributional and behavioral patterns.",
+    "pseudocode": "1. Inputs: parent_table, child_tables[], parent_key, (optional) intermediate_key per child, numeric_stats, cat_stats\n2. For each child_table in child_tables:\n   a. Clean types:\n      - cast ID columns to integers\n      - cast low/medium-cardinality text columns to categorical\n      - downcast numeric dtypes to reduce memory\n   b. If child_table has an intermediate key (event/transaction id) AND multiple rows per intermediate:\n      i. loan_level_numeric = aggregate_numeric(child_table, group_by=intermediate_key, stats=numeric_stats)\n      ii. loan_level_cat = aggregate_categorical(child_table, group_by=intermediate_key, stats=cat_stats)\n      iii. loan_level = join(loan_level_numeric, loan_level_cat, on=intermediate_key)\n      iv. loan_level = join(loan_level, child_table[[intermediate_key, parent_key]].drop_duplicates(), on=intermediate_key)\n      v. client_level = aggregate_numeric(loan_level.drop(intermediate_key), group_by=parent_key, stats=numeric_stats)\n   c. Else (child rows directly keyed by parent_key):\n      i. client_num = aggregate_numeric(child_table, group_by=parent_key, stats=numeric_stats)\n      ii. client_cat = aggregate_categorical(child_table, group_by=parent_key, stats=cat_stats)\n      iii. client_level = join(client_num, client_cat, on=parent_key)\n   d. Optionally remove redundant columns (identical values across all parents) and prune very sparse features.\n   e. Merge client_level features into parent_table on parent_key with left join.\n   f. Free memory for large intermediates.\n3. After all merges:\n   a. Drop features with missing-rate above a threshold (computed jointly on train/test to keep column sets consistent).\n   b. Proceed with global encoding/imputation/model training.",
+    "key_parameters": {
+      "numeric_stats": "Which numeric aggregations to compute per group (common: ['count','mean','max','min','sum']; add 'std','median','nunique' if useful). More stats increases feature count and risk of noise; start with 4–6 stats.",
+      "cat_stats": "Which categorical aggregations to compute after one-hot (common: ['sum','mean','count']; here, 'sum' acts as frequency, 'mean' as rate/ratio, 'count' as denominator).",
+      "one_hot_min_frequency / top_k_categories": "Controls feature explosion from high-cardinality categoricals. Use top-k (e.g., 20–200) or min frequency (e.g., >=0.1% of rows) and group the rest as 'OTHER'.",
+      "missing_rate_threshold": "Drop columns with excessive missingness after merges (typical 70–95%; choose higher when many optional child tables).",
+      "deduplicate_columns": "Whether to remove perfectly redundant aggregated columns (True/False). Useful when multiple stats collapse to constants.",
+      "two_stage_aggregation": "Whether to aggregate intermediate_key -> parent_key for multi-row events (True when child has monthly/transactional rows per event).",
+      "dtype_downcasting": "Enable memory optimization via int32/float32/category (recommended True for large relational tables)."
+    },
+    "when_to_use": "Use when you have a main entity table (one row per entity) and one or more related child/event tables with multiple rows per entity, especially in risk scoring, churn, propensity, or any tabular classification/regression where behavior/history matters. Particularly effective with medium-to-large sample sizes where aggregated rates and counts stabilize (e.g., tens of thousands of entities and up) and when child tables contain informative numeric measures and/or categorical statuses.",
+    "when_not_to_use": "Avoid when child tables are tiny/noisy, when relationships are weak or keys are unreliable (many-to-many with duplicates you cannot resolve), or when the downstream model/pipeline cannot handle large sparse feature sets (e.g., strict memory/latency constraints). Also be cautious with extremely high-cardinality categoricals without pruning, as one-hot aggregation can create an unmanageable number of features and overfit.",
+    "example_impact": "Not explicitly quantified in the notebook; author reports performance increases after adding these aggregated child-table features, but notes a major increase in feature dimensionality."
+  },
+  "source": {
+    "notebook_id": "1080455",
+    "notebook_title": "Introduction to Manual Feature Engineering P2",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/willkoehrsen_introduction-to-manual-feature-engineering-p2/introduction-to-manual-feature-engineering-p2.ipynb",
+    "competition": "Home Credit Default Risk",
+    "medal": "silver",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "High_Cardinality",
+    "High_Dimensionality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:00:07.275246",
+  "version": "3.0"
+}

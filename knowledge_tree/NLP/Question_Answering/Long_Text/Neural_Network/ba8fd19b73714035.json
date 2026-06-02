@@ -1,0 +1,109 @@
+{
+  "id": "ba8fd19b73714035",
+  "meta_tags": [
+    "sliding_window",
+    "doc_stride",
+    "overflow_mapping",
+    "extractive_qa"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Long_Text",
+    "solution_family": "Neural_Network",
+    "path": "NLP/Question_Answering/Long_Text/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Sliding-window QA chunking with doc stride",
+    "problem_type": "Extractive question answering where the context often exceeds transformer maximum sequence length",
+    "applicability": "Works well when answers are spans inside long documents; especially when contexts can be thousands of characters/tokens and models have fixed max_length constraints",
+    "risk_warning": "Too-small stride can miss answers at chunk boundaries; too-large stride increases compute and may overweight duplicated evidence; must maintain correct offset mappings to recover exact text spans",
+    "expected_improvement": "5-25% relative improvement vs naive truncation (varies widely with context length distribution)",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "bert",
+        "roberta",
+        "xlm-roberta",
+        "deberta",
+        "electra"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use tokenizer overflow with a stride so each training/inference example yields multiple overlapping features; track feature-to-example mapping to aggregate predictions back to the original example."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [
+        "exact_match"
+      ],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Increases inference/training time proportional to the number of windows per example.",
+      "expected_improvement": "Often large gains when truncation would remove gold spans; otherwise modest"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "training_loop",
+      "inference"
+    ],
+    "quick_tags": [
+      "robust",
+      "widely_applicable",
+      "compute_heavier"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "transformers",
+      "datasets",
+      "numpy"
+    ],
+    "code_snippet": "def make_eval_features(examples, tokenizer, max_seq_len=384, doc_stride=128):\n    questions = [q.lstrip() for q in examples[\"question\"]]\n    tok = tokenizer(\n        questions,\n        examples[\"context\"],\n        max_length=max_seq_len,\n        truncation=\"only_second\",\n        stride=doc_stride,\n        return_overflowing_tokens=True,\n        return_offsets_mapping=True,\n        padding=\"max_length\",\n    )\n    sample_map = tok.pop(\"overflow_to_sample_mapping\")\n    tok[\"example_id\"] = []\n    for i in range(len(tok[\"input_ids\"])):\n        seq_ids = tok.sequence_ids(i)\n        tok[\"example_id\"].append(examples[\"id\"][sample_map[i]])\n        tok[\"offset_mapping\"][i] = [\n            (o if seq_ids[k] == 1 else None) for k, o in enumerate(tok[\"offset_mapping\"][i])\n        ]\n    return tok\n\ndef best_span_for_example(context, offsets, start_logits, end_logits, n_best=20, max_len=30):\n    import numpy as np\n    starts = np.argsort(start_logits)[-n_best:][::-1]\n    ends = np.argsort(end_logits)[-n_best:][::-1]\n    best = (\"\", -1e9)\n    for s in starts:\n        for e in ends:\n            if e < s or e - s + 1 > max_len: continue\n            if s >= len(offsets) or e >= len(offsets): continue\n            if offsets[s] is None or offsets[e] is None: continue\n            text = context[offsets[s][0]:offsets[e][1]]\n            score = float(start_logits[s] + end_logits[e])\n            if score > best[1]: best = (text, score)\n    return best[0]\n",
+    "usage_example": "tokenized_features = dataset.map(lambda b: make_eval_features(b, tokenizer), batched=True)",
+    "integration_notes": "Data preprocessing: apply sliding-window tokenization with overflow mapping and offsets; training_loop: train on windowed features with start/end labels per window; inference: predict logits for all windows, then post-process by grouping windows per example and selecting the best valid span using offset mappings to recover original text.",
+    "strategy_description": "This strategy enables extractive question answering over contexts longer than a model’s maximum input length by splitting each (question, context) pair into overlapping token windows (sliding window). Each window is treated as a separate feature for training/inference, and an overflow-to-sample mapping links windows back to the original example. During training, character-to-token offset mappings are used to label start/end token positions for the answer span within each window (or CLS/null if the answer is not contained), and during inference predictions across all windows are merged by selecting the highest-scoring valid span mapped back to original text.",
+    "pseudocode": "1. Initialize tokenizer and QA model; set max_seq_len and doc_stride.\n2. Define preprocess_train(batch):\n   a. Strip leading whitespace from questions.\n   b. Tokenize (question, context) with:\n      - truncation on context only\n      - max_length=max_seq_len\n      - stride=doc_stride\n      - return_overflowing_tokens=True\n      - return_offsets_mapping=True\n      - padding='max_length'\n   c. Read overflow_to_sample_mapping to map each tokenized window -> original example index.\n   d. For each window i:\n      - get sequence_ids to identify which tokens belong to context vs question/special\n      - compute cls_index\n      - get gold answer char_start,char_end for the corresponding original example\n      - find token_start/token_end boundaries of the context portion\n      - if answer span is not fully inside offsets[token_start..token_end]:\n           label start_positions=end_positions=cls_index\n        else:\n           convert char span to token span using offsets; label start_positions,end_positions\n   e. Return tokenized features with start_positions,end_positions.\n3. Define preprocess_eval(batch):\n   a. Same tokenization as train (overflow + offsets).\n   b. Store example_id per window using overflow_to_sample_mapping.\n   c. Set offsets for non-context tokens to None (so they are ignored later).\n   d. Return tokenized features with example_id and offset_mapping.\n4. Training:\n   a. Map preprocess_train over training examples to produce windowed features.\n   b. Train QA model on these features.\n5. Inference/post-processing:\n   a. Map preprocess_eval over evaluation/test examples to produce windowed features.\n   b. Run model to obtain start_logits,end_logits for each window.\n   c. Group windows by example_id.\n   d. For each example:\n      - collect candidate spans from each window by taking top-k start/end indices\n      - filter spans where offsets are None, end<start, or length > max_answer_len\n      - map token spans back to text using offset_mapping (char slices of original context)\n      - score each span by start_logit+end_logit\n      - select best-scoring span across all windows (optionally compare to CLS/null)\n   e. Output final text prediction per example.",
+    "key_parameters": {
+      "max_seq_len": "Maximum total tokens (question + context + specials). Typical 256–512; 384 is a common default. Larger captures more context but increases memory/latency.",
+      "doc_stride": "Overlap (in tokens) between consecutive context windows. Typical 64–256; must be < (max_seq_len - question_tokens - specials). Higher reduces missed answers at boundaries but increases compute.",
+      "truncation_side": "Truncate only the context (not the question) to preserve the question. Usually truncation='only_second' when tokenizer pads on the right; otherwise 'only_first'.",
+      "return_overflowing_tokens": "Must be True to create multiple windows per long context.",
+      "return_offsets_mapping": "Must be True to map token indices back to character spans for labeling and text extraction.",
+      "n_best_size": "How many top start/end indices to consider per window when forming candidate spans. Typical 10–50; 20 is common.",
+      "max_answer_len": "Maximum allowed answer span length in tokens. Typical 15–50; 30 is common.",
+      "null_answer_handling": "Optional: treat CLS as 'no-answer' and compare best span score vs CLS score with a threshold. Use when dataset contains unanswerable questions."
+    },
+    "when_to_use": "Use for extractive QA when contexts frequently exceed the model’s max input length and answers can appear anywhere in the long passage. Particularly effective when you need exact span extraction (start/end) and must preserve answer text verbatim from the context.",
+    "when_not_to_use": "Avoid when contexts are always short enough to fit in one sequence (adds unnecessary compute), or when the task is abstractive/generative QA (answer not guaranteed to be a contiguous span). Also be cautious if extreme context lengths make windowing explode feature count (compute/memory) without additional retrieval/reranking.",
+    "example_impact": "Achieved ~0.47 mean Jaccard score on a small validation split in the source notebook using this baseline approach."
+  },
+  "source": {
+    "notebook_id": "19532119",
+    "notebook_title": "ChAII - EDA & Baseline",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/thedrcat_chaii-eda-baseline/chaii-eda-baseline.ipynb",
+    "competition": "chaii - Hindi and Tamil Question Answering",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:10:17.870783",
+  "version": "3.0"
+}

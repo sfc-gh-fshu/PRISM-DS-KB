@@ -1,0 +1,104 @@
+{
+  "id": "22819b0ef9a1732d",
+  "meta_tags": [
+    "gpu_scheduling",
+    "memory_budgeting",
+    "parallel_inference"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Question_Answering",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Multimodal/Question_Answering/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Memory-budgeted job scheduling for parallel inference",
+    "problem_type": "Running many independent, variable-cost inference/search jobs under strict GPU memory limits",
+    "applicability": "Works well when you have many independent tasks (e.g., per-sample search/optimization/decoding) whose GPU memory footprints differ significantly, and you want to maximize throughput on multi-GPU machines",
+    "risk_warning": "Memory measurements can be noisy (caching, fragmentation); greedy packing can still OOM if peak memory differs from warm-up; requires robust error handling and conservative safety margins",
+    "expected_improvement": "1.5-4x throughput increase (more steps/decodes per wall-clock hour) versus serial or naive parallel runs",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 10,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.4,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Most useful for compute-bound inference pipelines where each item triggers a heavy GPU workload with heterogeneous memory usage."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "No direct metric trade-off; risk is instability from OOM/restarts if not managed carefully.",
+      "expected_improvement": "Indirect: enables 1.5-4x more candidates/steps evaluated within the same time budget"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "throughput",
+      "multi_gpu"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "python>=3.9",
+      "multiprocessing (stdlib)",
+      "time (stdlib)",
+      "queue/manager primitives (stdlib)",
+      "torch (for CUDA memory queries and GPU inference)"
+    ],
+    "code_snippet": "def run_memory_aware_parallel(jobs, run_job_fn, probe_fn, get_free_mem_fn, num_gpus, num_cpus,\n                            probe_steps=2, steps=100, safety_margin=4<<30):\n    job_mem = {j: probe_fn(j, probe_steps) for j in jobs}\n    jobs_sorted = sorted(jobs, key=lambda j: job_mem[j], reverse=True)\n    quota = [get_free_mem_fn(g) - safety_margin for g in range(num_gpus)]\n\n    import multiprocessing as mp, time\n    mgr = mp.Manager(); outputs = mgr.dict(); errors = mgr.Queue()\n    running = {}  # job -> (proc, gpu)\n    started = set(); finished = set()\n\n    def spawn(job, gpu):\n        p = mp.Process(target=run_job_fn, args=(job, steps, gpu, outputs, errors))\n        p.start(); return p\n\n    while len(finished) < len(jobs_sorted):\n        if not errors.empty(): raise RuntimeError(errors.get())\n        for job, (p, gpu) in list(running.items()):\n            p.join(timeout=0)\n            if not p.is_alive():\n                finished.add(job); running.pop(job)\n                quota[gpu] += job_mem[job]\n        active = len(running)\n        for gpu in range(num_gpus):\n            for job in jobs_sorted:\n                if job in started: continue\n                if active >= num_cpus: break\n                if job_mem[job] <= quota[gpu]:\n                    quota[gpu] -= job_mem[job]\n                    running[job] = (spawn(job, gpu), gpu)\n                    started.add(job); active += 1\n        time.sleep(0.5)\n    return dict(outputs)",
+    "usage_example": "results = run_memory_aware_parallel(job_list, run_job_fn, probe_fn, get_free_mem_fn, num_gpus, num_cpus)",
+    "integration_notes": "Fits in the inference stage when you can split work into independent jobs (per input, per task, per sample batch, or per hyperparameter attempt). Run the probe pass after model/assets are available but before the full inference run; run calibration before committing to a fixed iteration/beam/attempt count; apply post-processing after aggregating per-job outputs.",
+    "strategy_description": "This strategy maximizes multi-GPU throughput by running many independent inference jobs in parallel while respecting per-GPU memory limits. It first measures each job’s peak GPU memory usage using short probe runs, then schedules jobs greedily onto GPUs using a dynamic “memory quota” so each GPU stays close to full utilization without out-of-memory crashes. It also estimates time-per-step from a brief timed run to choose how many iterations to run within a fixed wall-clock budget.",
+    "pseudocode": "1. Discover workload\n   a. Build a list of independent inference jobs: jobs = [job_1, ..., job_N]\n   b. Detect resources: num_gpus, num_cpus\n   c. For each GPU, read free_memory_bytes[gpu]\n\n2. Probe memory usage per job\n   a. Define probe_steps (small, e.g., 1-5 iterations)\n   b. Run all jobs with conservative parallelism (or serialized) and record peak memory per job:\n      - Each worker reports peak_allocated_bytes to a shared store\n   c. Collect job_memory[job] = measured_peak_bytes\n   d. Sort jobs by descending job_memory\n\n3. Calibrate throughput (optional but recommended)\n   a. Define calibration_steps (moderate, e.g., 10-50)\n   b. Run the full scheduler for calibration_steps and measure total_time\n   c. Estimate time_per_step = total_time / calibration_steps\n\n4. Compute run budget\n   a. Determine wall_clock_deadline (or remaining_time)\n   b. Choose total_steps = floor(remaining_time / time_per_step)\n\n5. Memory-aware greedy scheduler\n   a. Set safety_margin_bytes per GPU to avoid fragmentation/spikes\n   b. Set gpu_quota[gpu] = free_memory_bytes[gpu] - safety_margin_bytes\n   c. Track job_state: not_started / running / finished\n   d. While not all jobs finished:\n      - For each running job that completed:\n          * mark finished\n          * gpu_quota[gpu] += job_memory[job]\n      - For each GPU:\n          * While exists not_started job with job_memory[job] <= gpu_quota[gpu] AND active_processes < num_cpus:\n               + pick next job (e.g., first-fit in sorted list)\n               + gpu_quota[gpu] -= job_memory[job]\n               + spawn process with env CUDA_VISIBLE_DEVICES=gpu and args (job, total_steps)\n               + mark running\n      - If any worker reports error -> terminate and propagate\n      - Sleep briefly to reduce scheduler overhead\n\n6. Aggregate outputs\n   a. Collect per-job predictions/solutions from shared store\n   b. Apply any post-processing/formatting\n   c. Write final results",
+    "key_parameters": {
+      "probe_steps": "Number of warmup/probe iterations used to measure peak memory. Small values reduce overhead but may under-estimate spikes (recommend 1–5, increase if memory varies by step).",
+      "calibration_steps": "Iterations used to estimate time-per-step. Larger gives stabler estimate but costs time (recommend 10–50).",
+      "safety_margin_bytes": "Reserved GPU memory to prevent OOM from fragmentation, caching, or transient peaks (recommend 5–20% of free memory, or a fixed 2–8 GB depending on GPU size).",
+      "scheduling_policy": "How to pick next job for a GPU. Common choices: first-fit decreasing (sort by memory desc), best-fit, or priority-based (e.g., shortest expected runtime first).",
+      "max_cpu_workers": "Upper bound on concurrent processes to avoid CPU oversubscription (recommend <= logical CPU cores, often 0.5–1.0× cores depending on workload).",
+      "poll_interval_sec": "How often the scheduler checks for completion (recommend 0.2–2.0s; lower improves responsiveness but increases overhead).",
+      "memory_measurement_method": "What metric workers report (e.g., peak allocated, peak reserved, max CUDA memory stats). Prefer peak reserved if allocator caching causes underestimation.",
+      "error_handling_mode": "Fail-fast vs. retry with reduced quota/extra margin. Retry can salvage runs when memory measurement is noisy.",
+      "deadline_buffer_sec": "Time reserved for final aggregation and I/O (recommend 60–600s depending on output size)."
+    },
+    "when_to_use": "Use when you have many independent inference tasks (or per-input jobs) that can run in separate processes, GPU memory is the primary bottleneck, and job memory usage varies significantly across inputs/models/configurations. Especially effective when single-job inference underutilizes GPU memory/compute and you need to meet a fixed wall-clock budget.",
+    "when_not_to_use": "Avoid when jobs are not independent (need shared state/communication), when GPU compute (not memory) is saturated by a single job, or when per-job memory usage is highly non-stationary and cannot be probed reliably (leading to frequent OOM). Also less useful if the environment restricts multiprocessing/spawning or if model initialization dominates runtime and cannot be amortized.",
+    "example_impact": "Not quantitatively reported in the source notebook; described effect is improved hardware utilization vs. serial execution and a reported ~5–10% speedup from an unrelated kernel optimization."
+  },
+  "source": {
+    "notebook_id": "79386721",
+    "notebook_title": "ARC-AGI Without Pretraining",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/iliao2345_arc-agi-without-pretraining/arc-agi-without-pretraining.ipynb",
+    "competition": "ARC Prize 2025",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:57:19.219712",
+  "version": "3.0"
+}

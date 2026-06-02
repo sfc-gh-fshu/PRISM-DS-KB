@@ -1,0 +1,110 @@
+{
+  "id": "ba20a92f581afcda",
+  "meta_tags": [
+    "interactions",
+    "row_aggregations",
+    "compiled_speedups"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Interaction",
+    "path": "Tabular/Regression/Feature_Engineering/Interaction"
+  },
+  "preview_card": {
+    "method_name": "Interaction + row-wise aggregation feature blocks (optimized)",
+    "problem_type": "Strong nonlinear relationships not captured by raw features in tabular regression/forecasting",
+    "applicability": "Works well when you have multiple correlated numeric signals where relative relationships matter (ratios, spreads, normalized differences) and when adding cross-feature interactions can improve tree/GBM performance.",
+    "risk_warning": "Feature explosion can cause overfitting and slow training; interactions must be pruned/validated. Compiled acceleration (Numba/Cython) adds complexity and can be sensitive to platform constraints.",
+    "expected_improvement": "1-6% improvement in MAE/RMSE for GBMs when baseline features are mostly raw measurements",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": 5,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Create robust numeric interactions (normalized differences/ratios, spreads), row-wise summary stats (mean/std/skew/kurt across related columns), and accelerate expensive higher-order interactions with compiled code if needed."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "mae",
+        "rmse"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "More features increase training/inference cost and may require stronger regularization/early stopping.",
+      "expected_improvement": "Often 1-6% error reduction; can be higher when relative relationships dominate"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "scalable",
+      "gbm_friendly"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "numba",
+      "scipy (optional for skew/kurt)",
+      "scikit-learn",
+      "lightgbm (or another tabular regressor/classifier)"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom itertools import combinations\nfrom numba import njit, prange\n\n@njit(parallel=True)\ndef triplet_stat_kernel(X, triplets, eps=1e-6):\n    n, m = X.shape[0], len(triplets)\n    out = np.empty((n, m), dtype=np.float32)\n    for i in prange(m):\n        a, b, c = triplets[i]\n        for r in range(n):\n            x1, x2, x3 = X[r, a], X[r, b], X[r, c]\n            mx = max(x1, x2, x3); mn = min(x1, x2, x3)\n            mid = x1 + x2 + x3 - mx - mn\n            den = (mid - mn)\n            out[r, i] = np.nan if abs(den) < eps else (mx - mid) / den\n    return out\n\ndef add_interactions(df, value_cols, group_key=None, time_col=None, lag_windows=(1,2,3)):\n    eps = 1e-6\n    for a, b in combinations(value_cols, 2):\n        df[f\"nd_{a}_{b}\"] = (df[a] - df[b]) / (df[a].abs() + df[b].abs() + eps)\n    df[\"row_mean\"] = df[value_cols].mean(axis=1)\n    df[\"row_std\"] = df[value_cols].std(axis=1)\n    if group_key and time_col:\n        df = df.sort_values([group_key, time_col])\n        for c in value_cols:\n            for w in lag_windows:\n                df[f\"{c}_lag{w}\"] = df.groupby(group_key)[c].shift(w)\n                df[f\"{c}_diff{w}\"] = df.groupby(group_key)[c].diff(w)\n    return df",
+    "usage_example": "X_fe = add_interactions(X.copy(), value_cols=feature_cols, group_key='entity_id', time_col='time')",
+    "integration_notes": "Apply after basic cleaning (type casting, missing-value strategy) and before model training. If using time-aware validation, compute any group/time-derived statistics (lags, rolling features) using only past data within each split to avoid leakage. For expensive higher-order interactions, preselect a small set of important columns (via domain knowledge or feature importance from a baseline model), then generate compiled triplet features and concatenate to the main feature matrix.",
+    "strategy_description": "Create scalable interaction features by combining numeric columns into informative ratios, differences, normalized spreads, and row-wise aggregate statistics. These engineered interactions often capture relative relationships (scale-invariant effects, imbalance, dispersion, momentum) that tree models and linear models may not learn efficiently from raw values alone. When interaction space becomes expensive (e.g., higher-order combinations), use compiled/parallel computation to generate a targeted set of high-signal interactions without blowing up runtime. Add time-aware group lag/return/diff features if the data has repeated entities over time to capture short-horizon dynamics.",
+    "pseudocode": "1. Identify numeric feature groups:\n   a. value_cols = continuous measures (prices/scores/signals)\n   b. size_cols = magnitude/volume/count-like measures\n   c. entity_id (optional) and time index (optional)\n\n2. Base interactions (pairwise, cheap):\n   For each (col_i, col_j) in combinations(value_cols, 2):\n      add normalized_diff = (col_i - col_j) / (abs(col_i) + abs(col_j) + eps)\n      (optionally also add ratio = col_i / (col_j + eps))\n\n3. Higher-order interactions (expensive → compiled):\n   Choose a small subset S of important numeric columns.\n   For each triplet (a,b,c) in combinations(S, 3):\n      compute a robust imbalance/shape statistic per row (e.g., based on min/mid/max)\n   Implement this loop in a compiled kernel (Numba/Cython) and return a dense feature matrix.\n\n4. Row-wise aggregate statistics:\n   For each function f in {mean, std, skew, kurtosis}:\n      add f(value_cols) computed across columns per row\n      add f(size_cols) computed across columns per row\n\n5. Time/entity dynamics (if panel/time series):\n   For each col in selected_cols:\n      For each window in lag_windows:\n         add lag(entity_id, col, window)\n         add pct_change(entity_id, col, window)\n         add diff(entity_id, col, window)\n\n6. Clean-up:\n   Replace inf with NaN/0, optionally clip extreme values.\n   Optionally downcast dtypes to reduce memory.\n\n7. Model training:\n   Fit a strong tabular model (e.g., GBDT) using the engineered feature set; validate with time-aware CV if temporal ordering matters.",
+    "key_parameters": {
+      "pairwise_interactions": "Which operators to create for pairs (e.g., normalized difference, ratio, product). Start with normalized difference; add ratio if denominators are stable.",
+      "eps": "Small constant to prevent division by zero in ratios/normalizations (e.g., 1e-6 to 1e-3 depending on feature scale).",
+      "triplet_feature_set_size": "How many columns to include in expensive triplet interactions. Keep small (e.g., 4–10) to control O(k^3) growth.",
+      "triplet_statistic": "Definition of the triplet interaction (e.g., (max-mid)/(mid-min), triangle area proxies, rank-based spreads). Choose a stable statistic and handle degeneracy.",
+      "degeneracy_handling": "What to do when denominators are near zero or mid==min (e.g., set NaN then impute, or set 0).",
+      "rowwise_aggs": "Which aggregates to compute across column groups (mean/std are default; skew/kurt add nonlinearity but can be noisy).",
+      "lag_windows": "List of lag steps for time/entity features (e.g., [1,2,3,10] or task-dependent). Larger windows add signal but increase missingness and leakage risk.",
+      "group_key": "Entity identifier used for lags/diffs (optional). Required for panel data.",
+      "time_sort_keys": "Columns used to sort within entity before computing lags/diffs to avoid misalignment.",
+      "parallel_compilation": "Whether to enable parallel loops in compiled computation (e.g., numba parallel=True). Use if CPU-bound and environment supports it.",
+      "memory_downcast": "Whether to downcast numeric dtypes after feature creation (often beneficial for large tabular data)."
+    },
+    "when_to_use": "Use when you have mostly numeric tabular features where relative relationships matter (ratios, spreads, imbalances), and especially when models benefit from explicit interactions (GBDTs, linear models, shallow NNs). Particularly effective for panel/time-series tabular data with repeated entities, where lag/return/diff features capture short-term dynamics. Recommended when dataset is large enough that additional features do not overfit immediately (e.g., tens of thousands of rows+) and compute budget allows engineered expansion.",
+    "when_not_to_use": "Avoid when feature count is already extremely high relative to sample size (high overfitting risk), when numeric columns are extremely noisy or poorly scaled (ratios explode), or when the task is dominated by high-cardinality categorical effects better handled by encoders/embeddings. Avoid time/entity lag features if temporal order is unreliable or if cross-validation cannot prevent leakage. Avoid triplet (or higher) interactions if runtime/memory constraints are strict and the added signal is uncertain.",
+    "example_impact": "Not reported in the source notebook (no before/after metric comparisons provided; only fold MAE printing without baseline)."
+  },
+  "source": {
+    "notebook_id": "44076773",
+    "notebook_title": "Optiver| Trading at the close Sub",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/siddhvr_optiver-trading-at-the-close-sub/optiver-trading-at-the-close-sub.ipynb",
+    "competition": "Optiver - Trading at the Close",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:02:10.317977",
+  "version": "3.0"
+}

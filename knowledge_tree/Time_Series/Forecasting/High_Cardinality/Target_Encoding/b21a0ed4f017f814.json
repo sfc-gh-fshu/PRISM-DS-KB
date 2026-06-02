@@ -1,0 +1,103 @@
+{
+  "id": "b21a0ed4f017f814",
+  "meta_tags": [
+    "target_encoding",
+    "hierarchical_aggregation",
+    "groupby_features"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "High_Cardinality",
+    "solution_family": "Target_Encoding",
+    "path": "Time_Series/Forecasting/High_Cardinality/Target_Encoding"
+  },
+  "preview_card": {
+    "method_name": "Hierarchical target encoding (mean encoding) for categorical IDs",
+    "problem_type": "High-cardinality categorical predictors (many entity IDs) where one-hot encoding is too sparse and noisy",
+    "applicability": "Works when categories have repeated observations and stable average effects (e.g., per item/store/user) and especially in panel time series where you can compute encodings on past-only data",
+    "risk_warning": "Severe leakage/overfitting risk if encodings use current/future target; requires time-aware computation (e.g., expanding/rolling or out-of-fold) and often smoothing toward global mean for rare categories",
+    "expected_improvement": "Commonly 1-10% error reduction; larger when ID effects are strong",
+    "conditions": {
+      "max_samples": 200000000,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Replace categorical IDs (and their interactions) with historical mean target values computed in a leakage-safe way; optionally apply smoothing for low-frequency groups."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "mae"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "overfitting_risk"
+      ],
+      "trade_off_description": "If not time-safe/smoothed, can inflate CV and degrade true generalization.",
+      "expected_improvement": "1-10% improvement in RMSE/MAE when group-level effects are strong"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "validation"
+    ],
+    "quick_tags": [
+      "high_cardinality",
+      "compact_features",
+      "strong_baseline"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.model_selection import KFold\n\ndef oof_target_encode(X, y, group_levels, n_splits=5, prior_weight=50, seed=42):\n    X = X.copy()\n    y = pd.Series(y).reset_index(drop=True)\n    global_mean = y.mean()\n    kf = KFold(n_splits=n_splits, shuffle=True, random_state=seed)\n    for G in group_levels:\n        col_name = \"te_\" + \"__\".join(G if isinstance(G, (list, tuple)) else [G])\n        X[col_name] = np.nan\n        for tr_idx, va_idx in kf.split(X):\n            X_tr, y_tr = X.iloc[tr_idx], y.iloc[tr_idx]\n            stats = (pd.concat([X_tr[list(G)] if isinstance(G,(list,tuple)) else X_tr[[G]], y_tr], axis=1)\n                     .groupby(list(G) if isinstance(G,(list,tuple)) else [G])[y_tr.name]\n                     .agg(['count','mean']))\n            enc = (stats['count']*stats['mean'] + prior_weight*global_mean) / (stats['count'] + prior_weight)\n            key = list(G) if isinstance(G,(list,tuple)) else [G]\n            X.iloc[va_idx, X.columns.get_loc(col_name)] = (\n                X.iloc[va_idx].merge(enc.rename('enc'), left_on=key, right_index=True, how='left')['enc']\n                .fillna(global_mean).to_numpy()\n            )\n    return X\n",
+    "usage_example": "X_enc = oof_target_encode(X_train, y_train, group_levels=[('cat1',), ('cat2',), ('cat1','cat2')])",
+    "integration_notes": "Apply after basic cleaning/type casting and before model training. Encodings must be computed inside the validation scheme (out-of-fold) to avoid leakage; for time series, compute using only historical/training windows and transform future windows. Combine with other time-aware features (lags/rolling stats) and then fit the estimator; at inference, refit encoders on all available training data and transform the prediction horizon.",
+    "strategy_description": "Hierarchical target/mean encoding replaces high-cardinality categorical identifiers (and their combinations) with aggregated statistics of the target computed at multiple grouping levels. By summarizing each category’s historical target behavior (optionally across a hierarchy), models gain dense, ordered signals that capture latent structure while avoiding the sparsity of one-hot encoding. When done with proper out-of-fold computation and smoothing, it improves generalization and reduces overfitting to rare categories.",
+    "pseudocode": "1. Identify categorical columns with high cardinality (and any known hierarchy, e.g., level_1 -> level_2 -> level_3).\n2. Define a list of grouping levels to encode (single columns and selected multi-column combos), ordered from coarse to fine.\n3. Choose a validation scheme appropriate for the problem (time-based split for forecasting; K-fold for i.i.d.).\n4. For each fold:\n   a. Split indices into train_idx and valid_idx.\n   b. Compute global_mean = mean(y_train_fold).\n   c. For each grouping level G in group_levels:\n       i. On train fold only: stats = groupby(G) -> {count, mean_target}.\n      ii. Apply smoothing:\n          enc = (count * mean_target + prior_weight * global_mean) / (count + prior_weight)\n     iii. Map enc to valid fold categories; unseen categories -> global_mean.\n      iv. Store as new feature: TE_G.\n   d. (Optional) Add noise to TE features on train fold to regularize.\n5. After OOF encoding is built for training data, refit encoders on full training set (same smoothing) and transform test/future data.\n6. Drop or keep original categorical columns depending on model (tree models can keep both; linear models usually drop originals).",
+    "key_parameters": {
+      "group_levels": "List of categorical groupings to encode (single columns and/or tuples). Start with coarse hierarchy levels, then add finer combinations; avoid too many very-sparse combos.",
+      "prior_weight (smoothing_strength)": "Controls shrinkage toward global mean. Typical 5–200; increase when many rare categories exist or target is noisy.",
+      "min_samples_leaf": "Optional threshold below which categories are heavily shrunk or treated as unknown. Typical 1–50 depending on dataset size.",
+      "cv_strategy": "For time series use rolling/blocked splits to prevent leakage; for i.i.d. use KFold/StratifiedKFold. Folds: 3–10.",
+      "handle_unseen": "Value for categories not present in training fold (global mean or parent-level encoding). Global mean is a safe default.",
+      "noise_std": "Optional Gaussian noise added to training encodings to reduce overfit. Typical 0.0–0.05 (scale depends on target).",
+      "aggregation": "Statistic to encode (mean for regression; class probability/logit for classification; consider median for robustness)."
+    },
+    "when_to_use": "Use when you have one or more categorical features with many unique values (IDs, products, users) and you suspect categories carry signal via their historical target behavior. Especially effective for tree/GBDT models on tabular data, and for forecasting tasks where hierarchical structure exists (multiple aggregation levels) and you can compute encodings strictly from past/training windows.",
+    "when_not_to_use": "Avoid when leakage is likely (e.g., encodings computed using future data or using the same row’s target), when dataset is too small so most categories appear only once, or when categories are purely arbitrary with no relationship to the target. Also avoid naive (non-OOF) encoding in validation as it inflates scores via target leakage.",
+    "example_impact": "Not reported in the source notebook (no before/after metric comparison provided)."
+  },
+  "source": {
+    "notebook_id": "9549303",
+    "notebook_title": "Time Series Forecasting-EDA, FE & Modelling📈",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/anshuls235_time-series-forecasting-eda-fe-modelling/time-series-forecasting-eda-fe-modelling.ipynb",
+    "competition": "M5 Forecasting - Accuracy",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "High_Cardinality",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:55:58.729997",
+  "version": "3.0"
+}

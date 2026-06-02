@@ -1,0 +1,113 @@
+{
+  "id": "86f0e4ef31fe05a4",
+  "meta_tags": [
+    "tiling",
+    "overlap",
+    "stitching"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Segmentation/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Sliding-window tiling with overlap (train + test-time reconstruction)",
+    "problem_type": "Segmentation on images too large to fit into GPU memory or where full-resolution context is required",
+    "applicability": "Works well when source images are very large (WSI, aerial/satellite, gigapixel scans) and the target can be predicted from local neighborhoods; also useful when training labels are sparse and you need many patches per image",
+    "risk_warning": "Naively stitching tiles can create seam artifacts; overlap and/or blending is often needed. Patch sampling can bias training distribution; ensure enough background/negative tiles and avoid leakage when splitting by image.",
+    "expected_improvement": "Often enables feasibility (otherwise OOM); 1-5% IoU/Dice improvement versus non-overlapped tiling due to reduced boundary artifacts",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "unet",
+        "deeplabv3",
+        "fcn",
+        "segformer",
+        "maskrcnn"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a fixed tile size; generate a grid with overlap; train on tiles; at inference, predict per-tile and reconstruct a full mask (optionally with overlap-handling)."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "iou",
+        "dice"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "inference_time"
+      ],
+      "trade_off_description": "Inference becomes slower roughly proportional to number of tiles (often 1.5-4x).",
+      "expected_improvement": "Reduced edge errors can improve IoU/Dice by ~1-5%"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "training_loop",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "memory_safe",
+      "patch_based"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "torchvision",
+      "opencv-python (optional for resizing)",
+      "albumentations (optional for augmentation)",
+      "rasterio (optional for reading large geospatial/tiling-friendly formats)"
+    ],
+    "code_snippet": "def make_tiles(h, w, tile, overlap):\n    stride = tile - overlap\n    xs = list(range(0, max(1, h - tile + 1), stride))\n    ys = list(range(0, max(1, w - tile + 1), stride))\n    if xs[-1] != h - tile: xs.append(h - tile)\n    if ys[-1] != w - tile: ys.append(w - tile)\n    return [(x, x + tile, y, y + tile) for x in xs for y in ys]\n\n@torch.no_grad()\ndef tiled_infer(model, read_crop_fn, H, W, tile=512, overlap=64, device='cuda'):\n    prob = np.zeros((H, W), np.float32)\n    wmap = np.zeros((H, W), np.float32)\n    tiles = make_tiles(H, W, tile, overlap)\n    blend = np.ones((tile, tile), np.float32)  # replace with Hann/Gaussian for smoother seams\n    for x1, x2, y1, y2 in tiles:\n        img = read_crop_fn(x1, x2, y1, y2)          # returns CHW torch tensor, normalized\n        p = torch.sigmoid(model(img[None].to(device))).cpu().numpy()[0, 0]\n        prob[x1:x2, y1:y2] += p * blend\n        wmap[x1:x2, y1:y2] += blend\n    prob = prob / (wmap + 1e-6)\n    return (prob > 0.5).astype(np.uint8)",
+    "usage_example": "mask = tiled_infer(model, read_crop_fn, H=image_h, W=image_w, tile=512, overlap=64)",
+    "integration_notes": "Data_loading: use a reader that can crop windows/regions without loading the full image into RAM. Data_preprocessing: generate tile coordinates, apply augmentations/normalization per tile, optionally filter/sampler-bias tiles by foreground content. Training_loop: train the segmentation model on batches of tiles like standard semantic segmentation. Inference: run sliding-window/tiling prediction over the full image and stitch outputs with averaging/weighted blending in overlaps. Post_processing: threshold probabilities and optionally apply morphological cleanup / connected-component filtering depending on the task.",
+    "strategy_description": "Tile-based training/inference splits very large images into smaller overlapping patches (tiles) that fit into GPU/CPU memory while preserving local spatial detail. During training, tiles are sampled (optionally biased toward regions containing foreground) and augmented like regular images. During inference, the full-resolution prediction is reconstructed by stitching per-tile logits/probabilities, using overlap to reduce seam artifacts; optional blending/averaging in overlaps further improves smoothness.",
+    "pseudocode": "1. Choose tile_size and overlap so each tile fits memory and overlap covers boundary effects.\n2. For each large image:\n   a. Create a grid of tile coordinates covering the image with stride = tile_size - overlap.\n   b. For training: for each tile coordinate:\n      - Read/crop image_tile and (if available) mask_tile.\n      - Optionally keep tile if mask_tile has enough positive pixels (or sample negatives at a lower rate).\n      - Apply augmentations and normalization.\n      - Store tile metadata (image_id, x1,x2,y1,y2) for reproducibility.\n3. Train segmentation model on tiles:\n   a. Forward pass on batch of tiles -> logits.\n   b. Compute loss (e.g., BCE+Dice) on tile masks.\n   c. Backprop + optimizer step.\n4. Inference on a large image:\n   a. Initialize full_prob_map and full_weight_map as zeros (H x W).\n   b. For each tile coordinate:\n      - Read/crop image_tile, preprocess, run model -> tile_logits.\n      - Resize tile_logits to tile_size if model uses different input size.\n      - Convert to probabilities.\n      - Add tile_prob * blend_window into full_prob_map[x1:x2, y1:y2].\n      - Add blend_window into full_weight_map[x1:x2, y1:y2].\n   c. full_prob_map /= (full_weight_map + eps).\n   d. Threshold (and optionally post-process) to get final mask.\n5. (Optional) Encode/store final mask in the required submission/serialization format.",
+    "key_parameters": {
+      "tile_size": "Spatial size of each tile (e.g., 256–2048). Larger tiles capture more context but use more memory.",
+      "overlap": "Shared pixels between adjacent tiles (e.g., 16–25% of tile_size). Higher overlap reduces boundary seams but increases compute.",
+      "stride": "Usually tile_size - overlap. Smaller stride => more tiles and smoother reconstruction.",
+      "foreground_sampling_threshold": "Minimum positive pixels (or ratio) to keep a tile during training; improves efficiency on sparse masks (typical: >0 up to a few thousand pixels depending on resolution).",
+      "negative_tile_keep_prob": "Probability of keeping mostly-background tiles to avoid bias (e.g., 0.05–0.5).",
+      "train_resize_size": "If resizing tiles for training/inference (e.g., 256–1024). Controls speed vs detail.",
+      "blend_mode": "How to combine overlaps: 'overwrite' (fast, can seam), 'average' (recommended), 'gaussian'/'hann' weighted blending (best seams).",
+      "prob_threshold": "Probability cutoff for binarization (often 0.3–0.7; default 0.5).",
+      "padding_policy": "How to handle border tiles if image dims not divisible by stride: shift last tile to align, or pad/reflect."
+    },
+    "when_to_use": "When images are very large (gigapixel/WSI/remote sensing/large microscopy) and cannot fit as a whole into memory; when segmentation targets are local and can be learned from patches; when you need high-resolution output without downscaling the entire image; when border artifacts appear with non-overlapping tiling.",
+    "when_not_to_use": "When full images already fit comfortably in memory; when the task requires global context beyond tile_size (e.g., very large structures) and cannot be captured by patch-wise modeling; when labels are only available at image-level (no pixel supervision) unless using MIL/weak supervision; when compute budget cannot handle the increased number of tiles from overlap.",
+    "example_impact": "Not reported in the source notebook (no before/after metric comparing tiling vs non-tiling)."
+  },
+  "source": {
+    "notebook_id": "13231978",
+    "notebook_title": "Pytorch FCN-Resnet50 in 20 minute",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/finlay_pytorch-fcn-resnet50-in-20-minute/pytorch-fcn-resnet50-in-20-minute.ipynb",
+    "competition": "HuBMAP - Hacking the Kidney",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:58:39.742623",
+  "version": "3.0"
+}

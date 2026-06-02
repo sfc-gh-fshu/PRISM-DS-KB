@@ -1,0 +1,110 @@
+{
+  "id": "a1a5885989a7b76e",
+  "meta_tags": [
+    "cascaded_models",
+    "empty_mask_filtering",
+    "compute_optimization"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Large_Scale",
+    "solution_family": "Model_Based",
+    "path": "CV/Segmentation/Large_Scale/Model_Based"
+  },
+  "preview_card": {
+    "method_name": "Cascaded negative-filter + segmenter",
+    "problem_type": "Segmentation with many empty/negative images where full-resolution inference is expensive",
+    "applicability": "Works well when (a) a large fraction of samples contain no objects/masks, (b) segmentation inference is costly, and (c) a lightweight classifier can reliably detect ‘empty’ cases using downsampled inputs or global features",
+    "risk_warning": "False negatives in stage 1 are catastrophic (you skip segmentation and force empty output). Requires careful thresholding and validation; distribution shift between train/test can break the filter.",
+    "expected_improvement": "20-60% inference time reduction; 0.5-3% metric gain if it reduces false positive masks on negatives",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.7,
+      "compatible_models": [
+        "cnn",
+        "unet",
+        "deeplab",
+        "segformer"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": 2,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a cheap model to identify likely-empty samples and short-circuit downstream heavy segmentation; return empty masks for filtered samples."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [
+        "dice"
+      ],
+      "trade_off_metrics": [
+        "recall"
+      ],
+      "trade_off_description": "May reduce recall if the filter is too aggressive; tune threshold to favor recall.",
+      "expected_improvement": "Often improves precision on empty images; overall +0-3% Dice/F1 if false positives are common"
+    },
+    "code_stages": [
+      "model_definition",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "latency_reduction",
+      "precision_boost"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "opencv-python (or PIL)",
+      "tensorflow/keras (or pytorch)",
+      "tqdm (optional)"
+    ],
+    "code_snippet": "def two_stage_segment(X_test, presence_model, seg_model, gate_threshold=0.3,\n                     seg_threshold=0.5, postprocess_fn=None):\n    # Stage 1: presence gating\n    scores = presence_model.predict(X_test)  # shape: (N,) or (N, C)\n    if scores.ndim > 1:\n        scores = scores.max(axis=1)  # any-class presence\n    keep = scores >= gate_threshold\n\n    # Allocate outputs\n    N = len(X_test)\n    pred_masks = [None] * N\n\n    # Stage 2: segmentation only for likely positives\n    if keep.any():\n        seg_probs = seg_model.predict(X_test[keep])\n        seg_bin = (seg_probs >= seg_threshold).astype('uint8')\n        if postprocess_fn is not None:\n            seg_bin = postprocess_fn(seg_bin)\n        j = 0\n        for i in range(N):\n            if keep[i]:\n                pred_masks[i] = seg_bin[j]\n                j += 1\n            else:\n                pred_masks[i] = 0  # empty mask (broadcast as needed)\n    else:\n        pred_masks = [0] * N\n\n    return pred_masks",
+    "usage_example": "pred_masks = two_stage_segment(X_test, presence_model, segmentation_model, gate_threshold=0.25)",
+    "integration_notes": "Fits in the inference stage of a CV segmentation pipeline. Train presence model and segmentation model separately (or reuse a pre-trained presence model). During prediction, run the presence model first to create a routing mask, then run segmentation only on routed samples, then apply standard segmentation post-processing and output encoding/formatting.",
+    "strategy_description": "Use a two-stage inference pipeline where a lightweight \"presence\" model first predicts whether an image likely contains any target object/region. Only for samples predicted positive (or uncertain) do you run the expensive segmentation model; for predicted negatives you directly emit empty masks. This reduces compute and can improve precision by avoiding spurious masks on true-negative samples, while keeping recall high by setting a conservative gating threshold.",
+    "pseudocode": "1. Train or load a fast presence model (binary or multi-label) that predicts whether any mask/object is present.\n2. Train or load the full segmentation model.\n3. For inference on a large unlabeled set:\n   a. Compute presence_scores = presence_model.predict(X_test)\n   b. Select keep_idx = {i | presence_scores[i] >= gate_threshold}  # run segmentation\n   c. For i not in keep_idx: set predicted_mask[i] = all_zeros; set encoded_output[i] = empty_representation\n   d. Run segmentation_model.predict(X_test[keep_idx])\n   e. Post-process segmentation outputs (thresholding, optional morphology, connected components filtering)\n   f. Merge outputs from (c) and (e) back into original order\n4. Export final predictions in the task’s required format (e.g., masks, polygons, RLE, etc.).",
+    "key_parameters": {
+      "gate_threshold": "Decision threshold for presence model (recommended: tune on validation; common range 0.1–0.7). Use a LOWER threshold to protect recall; use a HIGHER threshold to maximize compute savings/precision.",
+      "presence_model_type": "Architecture/feature extractor for fast gating (e.g., small CNN, MobileNet/EfficientNet-lite). Prefer high recall and low latency.",
+      "presence_target_definition": "What counts as \"present\" (any class present vs per-class gating). Any-class gating is simplest; per-class gating can save more compute but risks class-specific recall loss.",
+      "segmentation_conf_threshold": "Probability cutoff to binarize segmentation outputs (typical 0.3–0.7). May differ per class due to imbalance.",
+      "batch_size_presence": "Batch size for presence inference (as large as memory allows) to maximize throughput.",
+      "batch_size_segmentation": "Batch size for segmentation inference (often smaller due to memory).",
+      "uncertainty_band_optional": "Optionally route only uncertain samples to segmentation (e.g., run segmentation if score in [t_low, t_high]); else hard negative/positive. Helps when presence model is well-calibrated."
+    },
+    "when_to_use": "When segmentation inference is expensive (large images, heavy model, many test samples) and the dataset has many true negatives (high fraction of images with no target). Also useful when false positives from segmentation are common on empty images and you can build a high-recall presence classifier.",
+    "when_not_to_use": "Avoid when nearly all samples contain targets (low negative rate), when segmentation is already cheap, or when you cannot achieve very high recall with the presence model (gating would drop true positives). Also less helpful if downstream metric heavily penalizes missed detections more than false positives and you can’t set a sufficiently conservative threshold.",
+    "example_impact": "Not reported quantitatively in the source notebook; the notebook demonstrates compute reduction by skipping segmentation on samples predicted negative."
+  },
+  "source": {
+    "notebook_id": "5048529",
+    "notebook_title": "Severstal: Simple 2-step pipeline",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/xhlulu_severstal-simple-2-step-pipeline/severstal-simple-2-step-pipeline.ipynb",
+    "competition": "Severstal: Steel Defect Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Imbalanced_Data",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:07:01.735325",
+  "version": "3.0"
+}

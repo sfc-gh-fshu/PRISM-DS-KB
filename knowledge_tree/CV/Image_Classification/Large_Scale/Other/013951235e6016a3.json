@@ -1,0 +1,110 @@
+{
+  "id": "013951235e6016a3",
+  "meta_tags": [
+    "throughput",
+    "io_bound",
+    "hybrid_pipeline"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Image_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Hybrid GPU decoding/resize pipeline with robust CPU fallback",
+    "problem_type": "Inference bottlenecks caused by heavy image decoding and preprocessing at large scale",
+    "applicability": "Works well when test-time preprocessing (decode/resize/normalize) dominates runtime, especially with large numbers of high-resolution images and a GPU available",
+    "risk_warning": "GPU decoding libraries can be brittle across formats; requires careful dtype/range handling and correctness checks vs CPU decode; can hit disk/IO limits if intermediate artifacts are materialized",
+    "expected_improvement": "2-10x faster end-to-end preprocessing/inference wall-clock time (often the difference between timing out vs finishing)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.2,
+      "compatible_models": [
+        "timm",
+        "torchvision",
+        "custom_cnn",
+        "vision_transformer"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use GPU-accelerated decode/resize/normalize where possible, but detect unsupported/edge-case files and fall back to a CPU reader to guarantee full coverage."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Main benefit is runtime/throughput; metric gains come indirectly from being able to use higher resolution or more models/TTAs within time limits.",
+      "expected_improvement": "0-1% (usually indirect); primary gain is enabling larger/cleaner inference runs without timeouts"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "fast",
+      "scalable",
+      "gpu_accelerated"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "opencv-python",
+      "torch",
+      "nvidia-dali (GPU decoding pipeline)",
+      "pydicom (metadata access / container parsing)",
+      "dicomsdl (fast CPU DICOM decode fallback, optional)",
+      "joblib (parallel CPU extraction/fallback, optional)"
+    ],
+    "code_snippet": "def fast_image_infer(image_files, model, target_size, device='cuda'):\n    gpu_files, cpu_files = partition_by_gpu_decodable(image_files)\n    preds = []\n\n    for chunk in make_chunks(image_files, max_items=5000):\n        tmp_files, cpu_chunk = [], []\n        for f in chunk:\n            meta = read_metadata(f)\n            if is_gpu_decodable(f, meta):\n                tmp_files.append(extract_compressed_bitstream(f, tmp_dir()))\n            else:\n                cpu_chunk.append(f)\n\n        if tmp_files:\n            pipe = build_dali_decode_pipeline(tmp_files, batch_size=8, device_id=0)\n            for img_gpu, meta in pipe_iter(pipe):\n                x = preprocess_on_gpu(img_gpu, meta, target_size)  # normalize/resize/invert\n                preds.append(run_model(model, x, device))\n\n        for f in cpu_chunk:\n            img = decode_on_cpu_fast(f)  # specialized reader then fallback\n            x = preprocess_on_cpu(img, read_metadata(f), target_size)\n            preds.append(run_model(model, to_gpu(x, device), device))\n\n        cleanup_tmp_dir()\n\n    return concat_preds(preds)",
+    "usage_example": "predictions = fast_image_infer(image_files, model, target_size=INPUT_RESOLUTION, device='cuda')",
+    "integration_notes": "Fits at data_loading/data_preprocessing for inference-time pipelines. Place before batching and model forward pass; optionally cache preprocessed outputs to disk to simplify the downstream Dataset/DataLoader. Ensure metadata-dependent standardization (e.g., inversion) happens before inference and that dtype/range match the model’s training preprocessing.",
+    "strategy_description": "For large-scale image inference, move the most expensive I/O steps (compressed decoding and resizing) into a GPU-accelerated data pipeline to reduce CPU bottlenecks and increase throughput. Use a GPU decoder (e.g., JPEG2000/PNG/JPEG) and perform normalization, inversion, and resizing on GPU, then only transfer lightweight tensors (or final uint8 images) back to CPU. Add a CPU fallback path for formats not supported by the GPU decoder or for cases where GPU decoding fails, ensuring robustness across mixed encodings.",
+    "pseudocode": "1. Enumerate all image files to be inferred: image_files\n2. Split image_files into chunks sized to fit disk and GPU memory constraints\n3. For each chunk:\n   a. For each file in chunk:\n      - Read metadata needed for post-processing (e.g., photometric interpretation)\n      - If file uses a GPU-decodable compression (e.g., JPEG2000 inside DICOM), extract the compressed bitstream to a temporary GPU-decodable container (e.g., .jp2)\n      - Else: mark file for CPU fallback\n   b. If there are GPU-decodable extracted files:\n      - Build a GPU decoding pipeline (reader -> decoder on mixed/GPU device)\n      - Iterate decoded outputs:\n         i. Convert pipeline output to a GPU tensor\n         ii. Normalize intensities (min-max or modality-appropriate)\n         iii. Resize to model input resolution on GPU\n         iv. Apply optional photometric inversion/standardization on GPU\n         v. (Option A) Keep tensor in GPU memory for direct model inference\n         vi. (Option B) Convert to uint8 and write to disk cache for later loading\n   c. For CPU fallback files:\n      - Decode pixels with a fast CPU reader (prefer specialized libraries; fallback to general-purpose reader)\n      - Normalize, invert if needed, resize on CPU\n      - Cache to disk or feed directly to inference\n   d. Clean up temporary extracted files for this chunk\n4. Run model inference using cached images or direct GPU tensors:\n   a. Create a Dataset/DataLoader over cached paths or in-memory tensors\n   b. For batches:\n      - Move batch to GPU\n      - Forward pass\n      - Apply output activation (sigmoid/softmax)\n      - Collect predictions\n5. Post-process predictions as required by the task and export results",
+    "key_parameters": {
+      "chunk_count_or_chunk_size": "How many images to process per iteration to avoid running out of temporary disk space and to keep pipeline responsive. Typical: 2–16 chunks for very large sets, or a fixed chunk size like 1k–10k images depending on image size.",
+      "gpu_decoder_device": "DALI decoder device setting (e.g., 'mixed' for hybrid CPU/GPU, 'gpu' if supported). Use 'mixed' for best compatibility and throughput in many setups.",
+      "dali_batch_size": "Number of images decoded per pipeline step. Often 1–32 depending on memory and image resolution; increase until GPU memory or latency becomes problematic.",
+      "num_threads": "Threads for the pipeline/CPU stages. Typical: 2–8; tune to avoid oversubscribing CPU when GPU is the bottleneck.",
+      "target_image_size": "Model input resolution for resizing. Choose the model’s expected size; common values: 224–1024+. Larger sizes increase decode/resize cost and GPU memory usage.",
+      "normalization_method": "Intensity scaling strategy (e.g., min-max per image, fixed windowing, dataset/global stats). Min-max is robust for unknown ranges but may lose absolute intensity semantics.",
+      "photometric_standardization": "Whether to invert/standardize based on image metadata (e.g., MONOCHROME1 vs MONOCHROME2). Enable when mixed conventions exist.",
+      "cpu_fallback_reader": "Preferred CPU DICOM/image reader (specialized first, generic fallback). Choose fastest stable option available in the environment.",
+      "cache_policy": "Whether to write preprocessed images to disk (slower first pass, simpler inference) vs keep tensors in memory/stream to model (fastest, more complex).",
+      "precision_and_dtype": "Decoder output dtype (e.g., uint16) and inference precision (fp16/fp32). fp16 can speed up inference; ensure preprocessing maintains needed dynamic range before casting."
+    },
+    "when_to_use": "Use when inference is dominated by image I/O (compressed decoding and resizing) rather than model compute, especially with high-resolution medical/remote-sensing images, uncommon compressions (e.g., JPEG2000), or very large test sets. Particularly effective when you have a GPU available and CPU utilization is saturated or decode time is the main bottleneck.",
+    "when_not_to_use": "Avoid when images are already in a GPU-friendly, quickly decodable format (e.g., small JPEG/PNG) and the model is the bottleneck, when you do not have GPU access, or when the environment cannot install/ship GPU decoding dependencies. Also avoid if preprocessing requires complex CPU-only operations that dominate runtime (e.g., heavy per-image classical CV pipelines) unless those steps can also be ported to GPU.",
+    "example_impact": "Overall runtime reported in the source notebook: ~3h30 for end-to-end inference after GPU-accelerated DICOM preprocessing (no before/after metric provided)."
+  },
+  "source": {
+    "notebook_id": "33230225",
+    "notebook_title": "RSNA Breast Baseline - Faster Inference with Dali",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/theoviel_rsna-breast-baseline-faster-inference-with-dali/rsna-breast-baseline-faster-inference-with-dali.ipynb",
+    "competition": "RSNA Screening Mammography Breast Cancer Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:07:28.637380",
+  "version": "3.0"
+}

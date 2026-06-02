@@ -1,0 +1,105 @@
+{
+  "id": "f40947b3e879c049",
+  "meta_tags": [
+    "rolling_windows",
+    "groupby_stats",
+    "calendar_conditioning"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Aggregation",
+    "path": "Time_Series/Forecasting/Feature_Engineering/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Multi-window leakage-safe lag aggregations",
+    "problem_type": "Forecasting with strong seasonality where raw history must be summarized into predictive signals",
+    "applicability": "Works well when you have repeated observations per entity (e.g., user/product/store/device) over time and need to predict future values; especially effective with weekly seasonality and calendar effects",
+    "risk_warning": "Easy to introduce target leakage if the aggregation window includes the prediction period; can be computationally heavy if many windows/entities; may overfit if you create too many narrowly defined groups with few samples",
+    "expected_improvement": "3-15% error reduction (e.g., RMSE/RMSLE), depending on seasonality strength and history length",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 1000,
+      "max_features": 5000,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 3.0,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Create multiple historical windows (short/medium/long) and compute robust statistics (mean/median/std/skew/count/min/max) for entity-level and calendar-conditioned groups using only data strictly before the forecast start date."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse"
+      ],
+      "secondary_metrics": [
+        "mae"
+      ],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "More features increases compute and may require feature pruning or regularization",
+      "expected_improvement": "Typical 3-15% improvement in RMSE/RMSLE from stronger seasonality capture"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "leakage_safe",
+      "scalable_with_care"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef rolling_agg_features(df, calendar_df, cutoff_date, horizon, windows=(14, 28, 56),\n                         entity_col='entity', date_col='date', y_col='y',\n                         decay=None):\n    df = df.copy()\n    df[date_col] = pd.to_datetime(df[date_col])\n    calendar_df = calendar_df.copy()\n    calendar_df[date_col] = pd.to_datetime(calendar_df[date_col])\n\n    df = df.merge(calendar_df[[date_col, 'is_holiday']], on=date_col, how='left')\n    df['weekday'] = df[date_col].dt.dayofweek\n\n    cutoff_date = pd.to_datetime(cutoff_date)\n    future_dates = pd.date_range(cutoff_date, cutoff_date + pd.Timedelta(days=horizon-1), freq='D')\n    label = pd.DataFrame({date_col: future_dates}).assign(_k=1)\n    entities = df[[entity_col]].drop_duplicates().assign(_k=1)\n    label = entities.merge(label, on='_k').drop(columns=['_k'])\n    label = label.merge(calendar_df[[date_col, 'is_holiday']], on=date_col, how='left')\n    label['weekday'] = pd.to_datetime(label[date_col]).dt.dayofweek\n\n    feats = [label]\n    for w in windows:\n        hist = df[(df[date_col] < cutoff_date) & (df[date_col] >= cutoff_date - pd.Timedelta(days=w))]\n        g1 = hist.groupby(entity_col)[y_col].agg(['mean','std','count']).add_prefix(f'ent_w{w}_').reset_index()\n        g2 = hist.groupby([entity_col,'weekday'])[y_col].agg(['mean','std','count']).add_prefix(f'ent_dow_w{w}_').reset_index()\n        g3 = hist.groupby([entity_col,'is_holiday'])[y_col].agg(['mean','std','count']).add_prefix(f'ent_hol_w{w}_').reset_index()\n        out = label[[entity_col, date_col, 'weekday', 'is_holiday']].merge(g1, on=entity_col, how='left')\n        out = out.merge(g2, on=[entity_col,'weekday'], how='left')\n        out = out.merge(g3, on=[entity_col,'is_holiday'], how='left')\n        feats.append(out.drop(columns=[entity_col, date_col, 'weekday', 'is_holiday']))\n\n    X = pd.concat(feats, axis=1).fillna(0.0)\n    return X\n",
+    "usage_example": "X_feat = rolling_agg_features(df, calendar_df, cutoff_date='2021-06-01', horizon=14, windows=(14,28,56))",
+    "integration_notes": "Use in data_preprocessing/feature_engineering after cleaning timestamps and merging calendar/event metadata, and before model training. For training, generate features via multiple historical cutoff dates (backtest blocks) to mimic inference-time availability; for inference, compute features once using the true prediction cutoff.",
+    "strategy_description": "Create leakage-safe rolling-window aggregation features by computing statistics of the target over multiple historical lookback windows, grouped at different temporal granularities (e.g., entity-level, entity×weekday, entity×holiday). For each prediction date, only data strictly before a cutoff date is used, preventing target leakage while capturing seasonality, weekly patterns, and holiday effects. Multiple window lengths (short/medium/long) provide both recent-trend sensitivity and long-term baselines, which tree models can combine effectively.",
+    "pseudocode": "Inputs: df with columns [entity_id, date, target], calendar_df with [date, is_holiday], list of cutoff_dates (one per training fold or per backtest block), horizon (days to predict), windows = [14, 28, 56, 365, ...]\n\n1) Preprocess\n   a. Ensure df[date] is datetime and sorted.\n   b. Create temporal keys for each row:\n      - weekday = dayofweek(date)\n      - holiday_flag = calendar_df.is_holiday merged on date (or derived)\n\n2) Build training examples using backtesting blocks (recommended)\n   For each cutoff_date in cutoff_dates:\n     a. Define label period: [cutoff_date, cutoff_date + horizon)\n     b. Create label_rows = all (entity_id, date) pairs in label period (or the rows you need to predict)\n     c. For each window in windows:\n         i. Define history interval: (cutoff_date - window, cutoff_date)\n        ii. history = df rows with date in history interval\n       iii. Compute aggregations at multiple granularities:\n            - By entity_id: stats(target) -> [mean, median, min, max, std, count, skew]\n            - By (entity_id, weekday): stats(target) -> same\n            - By (entity_id, holiday_flag): stats(target) -> same\n        iv. Left-join these aggregated tables onto label_rows using the corresponding keys.\n         v. Fill missing aggregates (e.g., unseen groups) with safe defaults (0 or global priors).\n     d. (Optional) Exponentially-decayed aggregates:\n         - For history rows, compute lag_days = (cutoff_date - date).days\n         - weight = decay ** lag_days\n         - weighted_mean = sum(weight * target) / sum(weight) per group\n     e. (Optional) Add recency features per entity:\n         - days_since_first_observed, days_since_last_observed computed from history.\n     f. Append engineered label_rows to the training matrix.\n\n3) Inference\n   a. Set cutoff_date = prediction_start_date.\n   b. Repeat step 2c-2e to create features for the forecast dates.\n\n4) Model training\n   - Train a supervised model (often GBDT) on engineered training matrix; predict on engineered inference matrix.",
+    "key_parameters": {
+      "windows": "Lookback lengths for rolling history. Use a mix of short/medium/long (e.g., 7–21, 28–90, 180–730 days) depending on seasonality and data volume.",
+      "horizon": "Forecast span used to build label blocks (e.g., 7–60 days). Must match evaluation/prediction requirement.",
+      "cutoff_dates / backtest_step": "How you generate multiple training blocks (e.g., weekly cutoffs). More cutoffs increase training size but cost more compute.",
+      "group_granularities": "Which keys to aggregate on: entity; entity×weekday; entity×holiday (or other calendar/event flags). Add only those with enough support.",
+      "agg_functions": "Statistics to compute (mean/median/min/max/std/count/skew). Start with mean/count/std; add others if stable.",
+      "decay": "Exponential decay base (0.90–0.9999). Closer to 1 emphasizes longer history; lower values emphasize recency.",
+      "min_history_count": "Minimum observations required to trust a group statistic (e.g., 3–20). Below this, back off to coarser/global stats.",
+      "missing_value_policy": "How to fill unseen groups (0, global mean, or hierarchical backoff). Prefer hierarchical backoff for robustness.",
+      "leakage_cutoff_strictness": "Use date < cutoff_date (strict) vs <=. Strict is safest when predicting on cutoff_date."
+    },
+    "when_to_use": "When forecasting a numeric target with repeated observations over time for many entities (panels), especially with strong weekly/holiday seasonality and heterogeneous entity behavior. Works well with tree/GBDT models on tabularized time series and when you can define clear cutoffs for leakage-safe historical aggregation. Particularly effective when you have enough history per entity to support multiple windows.",
+    "when_not_to_use": "Avoid if you cannot define a clean time cutoff (risking leakage), if the series is extremely sparse with too few historical points (aggregates become mostly missing/noisy), or if the problem is better handled by sequence models requiring raw temporal order rather than aggregated summaries. Also less useful when the target is dominated by exogenous drivers not represented in the available features.",
+    "example_impact": "Notebook reports leaderboard performance: public score 0.470 and private score 0.502 (metric: RMSE)."
+  },
+  "source": {
+    "notebook_id": "602836",
+    "notebook_title": "1st Place LGB Model(public:0.470, private:0.502)",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/pureheart_1st-place-lgb-model-public-0-470-private-0-502/1st-place-lgb-model-public-0-470-private-0-502.py",
+    "competition": "Recruit Restaurant Visitor Forecasting",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Trend_Seasonality",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:18:14.588921",
+  "version": "3.0"
+}

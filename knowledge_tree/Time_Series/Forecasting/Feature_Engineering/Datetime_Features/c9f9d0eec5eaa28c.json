@@ -1,0 +1,107 @@
+{
+  "id": "c9f9d0eec5eaa28c",
+  "meta_tags": [
+    "lags",
+    "rolling",
+    "no_leakage"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Datetime_Features",
+    "path": "Time_Series/Forecasting/Feature_Engineering/Datetime_Features"
+  },
+  "preview_card": {
+    "method_name": "Leakage-safe temporal feature engineering (lags/leads/rolling)",
+    "problem_type": "Time series forecasting where temporal feature construction can accidentally use future information",
+    "applicability": "Whenever using lags of the target, rolling statistics, or known-in-advance exogenous leads; especially in competitions where test immediately follows train and you need features at the forecast origin",
+    "risk_warning": "Most common failure is lookahead leakage from centered windows, unlagged rolling stats, or computing features separately on train/test causing discontinuities; can also create overly-perfect fits that don’t generalize",
+    "expected_improvement": "Prevents catastrophic CV/leaderboard collapse; when replacing leaky features with correct ones, often yields 5-30% relative improvement in valid metrics",
+    "conditions": {
+      "max_samples": 50000000,
+      "min_samples": 100,
+      "max_features": 10000,
+      "min_features": 1,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Compute rolling stats on lagged target (e.g., shift then rolling with right-aligned windows). For lags/leads, compute per-series groups and create features on a continuous timeline so the forecast-origin row has complete inputs."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "rmsle",
+        "mae"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "Slightly more engineering and compute; may reduce apparent training fit while improving forecast performance.",
+      "expected_improvement": "Avoids invalid gains from leakage and improves true generalization; typical 2-10% improvement once leakage is corrected and features stabilize"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "validation",
+      "inference"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "leakage_prevention",
+      "time_series"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy"
+    ],
+    "code_snippet": "import pandas as pd\n\ndef build_time_features(df_train, df_future, id_cols, time_col, target_col,\n                        lag_list=(1,7,14), rolling_windows=(7,28), base_lag=1):\n    df_all = pd.concat([df_train, df_future], axis=0).sort_values(id_cols + [time_col])\n\n    g = df_all.groupby(id_cols, sort=False)\n\n    # Lags of target\n    for k in lag_list:\n        df_all[f\"{target_col}_lag_{k}\"] = g[target_col].shift(k)\n\n    # Rolling stats on lagged target (anti-leakage)\n    base = g[target_col].shift(base_lag)\n    for w in rolling_windows:\n        df_all[f\"{target_col}_roll_mean_{w}\"] = base.rolling(w, min_periods=1).mean().reset_index(level=id_cols, drop=True)\n        df_all[f\"{target_col}_roll_std_{w}\"]  = base.rolling(w, min_periods=1).std().reset_index(level=id_cols, drop=True)\n\n    feature_cols = [c for c in df_all.columns if c not in id_cols + [time_col, target_col]]\n    X_all = df_all[feature_cols]\n    return X_all.loc[df_train.index], X_all.loc[df_future.index]\n",
+    "usage_example": "X_train_feats, X_forecast_feats = build_time_features(df_train, df_future, id_cols, time_col, target_col)",
+    "integration_notes": "Feature engineering step for time series forecasting pipelines. Run after basic cleaning and time indexing, before time-aware validation splitting and model training. During validation, ensure features for each fold are computed without using information beyond the fold’s cutoff; during inference, compute on concatenated history+future timestamps so forecast-origin rows have complete lag/rolling features.",
+    "strategy_description": "This strategy creates lag, lead, and rolling-window features for time series forecasting while strictly preventing lookahead leakage. It works by (1) building features within each entity’s timeline (e.g., product/store), (2) concatenating historical and future timestamps so features exist at the forecast origin, and (3) ensuring rolling statistics only use past values by applying a lag before any rolling computation. The result is leakage-safe, horizon-ready feature matrices usable consistently in training, validation, and inference.",
+    "pseudocode": "1. Define identifiers id_cols (entity keys) and time_col; ensure data is sorted by [id_cols, time_col].\n2. Create a complete timeline that includes both training and forecast timestamps:\n   a. Build df_all = concat(df_train (with target), df_future (without target))\n   b. Reindex per entity to ensure all desired timestamps exist (optional but recommended).\n3. Create lag features for the target (and/or other past-known signals):\n   For each entity group:\n     For each lag in lag_list:\n       lag_feature = target.shift(lag)\n4. Create lead features ONLY for known-in-advance regressors (exogenous variables):\n   For each entity group:\n     For each lead in lead_list:\n       lead_feature = exog.shift(-lead)\n   (Never create leads from the target during inference.)\n5. Create rolling features with strict anti-leakage alignment:\n   For each entity group:\n     base = target.shift(rolling_base_lag)   # usually 1\n     For each window in rolling_windows:\n       roll_mean = base.rolling(window, center=False, min_periods=min_periods).mean()\n       roll_std  = base.rolling(window, center=False, min_periods=min_periods).std()\n     For each span in ewm_spans:\n       ewm_mean = base.ewm(span=span, adjust=False).mean()\n6. Combine engineered columns into feature table X_all aligned to df_all’s index.\n7. Split features back into:\n   a. X_train = X_all at timestamps where target is known\n   b. X_infer = X_all at forecast timestamps\n8. Validation (time-based):\n   a. Choose cutoff(s) or rolling-origin folds\n   b. For each fold, recompute features using only data up to fold’s train end (or compute once on df_all but mask targets beyond train end so shifts/rolls cannot see them)\n   c. Train model on X_train_fold, evaluate on X_valid_fold\n9. Inference:\n   Train final model on all available history features; predict using X_infer (forecast origin rows).",
+    "key_parameters": {
+      "lag_list": "Which past steps to include as predictors (e.g., [1, 7, 14, 28]). Larger lags help capture weekly/monthly seasonality; too many can overfit.",
+      "lead_list": "Future steps for known-in-advance exogenous variables only (e.g., [1..H]). Set to empty if no reliable future exogenous data exists.",
+      "rolling_windows": "Window sizes for rolling stats (commonly 7, 14, 28, 56). Choose based on dominant seasonality and data frequency.",
+      "rolling_base_lag": "How far to shift the target before rolling (recommend 1 for strict anti-leakage). Must be >= 1.",
+      "min_periods": "Minimum observations required in a window (0–window). Lower values reduce NaNs but may add noise early in series.",
+      "center": "Must be false for causal features. center=true causes leakage by using future values within the window.",
+      "ewm_spans": "Smoothing spans for exponential moving averages (e.g., 3–30). Smaller reacts faster; larger is smoother.",
+      "fill_strategy": "How to handle missing lag/rolling values (e.g., keep NaN and let model handle, or fill with 0/median). Prefer NaN-friendly models or carefully chosen fills.",
+      "time_validation_scheme": "Cutoff date, rolling-origin folds, or expanding window. Must preserve temporal order (no shuffle)."
+    },
+    "when_to_use": "Use for supervised time series forecasting with repeated entities (panel data) where past target behavior is predictive and you need strong, model-agnostic features (tree models, linear models, etc.). Especially effective when you forecast multiple steps ahead from a known cutoff and want features available exactly at the forecast origin without leakage.",
+    "when_not_to_use": "Avoid if you cannot guarantee a correct temporal ordering or if future timestamps/exogenous values are not known at prediction time but you engineer leads anyway. Also less helpful for extremely short histories per entity (lags/rolls mostly missing) or for problems better handled by sequence models that learn temporal dependencies directly without manual feature engineering.",
+    "example_impact": "No explicit before/after metric attribution for this exact technique was reported; the notebook shows a public RMSLE around 0.56976 for a model using rolling statistics (with anti-leakage shifting) and 0.5607 for a more advanced hybrid setup."
+  },
+  "source": {
+    "notebook_id": "45105451",
+    "notebook_title": "🕒Time Series Course: A Practical Guide",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/ivanlydkin_time-series-course-a-practical-guide/time-series-course-a-practical-guide.ipynb",
+    "competition": "Store Sales - Time Series Forecasting",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Cross_Validation",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:14:48.758380",
+  "version": "3.0"
+}

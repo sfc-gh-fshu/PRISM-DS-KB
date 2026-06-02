@@ -1,0 +1,112 @@
+{
+  "id": "2515cf14719e80ec",
+  "meta_tags": [
+    "patching",
+    "reconstruction",
+    "flip_rotate_tta"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Large_Scale",
+    "solution_family": "Neural_Network",
+    "path": "CV/Segmentation/Large_Scale/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Memory-safe tiling + reconstruction for 3D/large images (with TTA)",
+    "problem_type": "Running segmentation on inputs too large to fit in memory/GPU while maintaining consistent global predictions",
+    "applicability": "Works when inputs are very large (high resolution images, 3D volumes) and the model has a fixed receptive field; especially helpful when full-resolution context is needed and downsampling hurts performance",
+    "risk_warning": "Hard seams at patch boundaries if overlap/merging is not handled carefully; TTA increases inference time; caching can blow RAM if patch count is very large",
+    "expected_improvement": "1-6% Dice/IoU improvement from TTA; avoids catastrophic performance loss from downsampling",
+    "conditions": {
+      "max_samples": 100000,
+      "min_samples": 1,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "unet",
+        "deeplab",
+        "fcn",
+        "swin_unet",
+        "monai_unet"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use patch tiling to fit memory limits; reconstruct full masks from patch predictions; optionally average predictions over flips/rotations."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "dice",
+        "iou"
+      ],
+      "secondary_metrics": [
+        "f1"
+      ],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Inference time typically increases 1.5-4x depending on number of TTAs and patch count.",
+      "expected_improvement": "1-6% Dice/IoU from TTA; large gains vs. naive resizing when fine structures matter"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "tiling",
+      "tta"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "monai (optional, for transforms and Dataset utilities)"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\n\ndef minimal_starts(L, P):\n    if L <= P: return [0]\n    n = int(np.ceil(L / P))\n    if n == 1: return [0]\n    ov = (n * P - L) / (n - 1)\n    starts = []\n    for i in range(n):\n        s = int(round(i * (P - ov)))\n        s = min(s, L - P)\n        if s not in starts: starts.append(s)\n    return starts\n\ndef infer_tiled_3d(volume, model, patch_size=96, tta=('flip_d', 'flip_h', 'flip_w'), thr=0.5):\n    D,H,W = volume.shape\n    sd, sh, sw = map(lambda x: minimal_starts(x, patch_size), (D,H,W))\n    A = torch.zeros((model.out_channels, D, H, W), device='cuda')\n    Wt = torch.zeros((1, D, H, W), device='cuda')\n    with torch.no_grad():\n        for d in sd:\n            for h in sh:\n                for w in sw:\n                    x = torch.as_tensor(volume[d:d+patch_size, h:h+patch_size, w:w+patch_size]).float()[None,None].cuda()\n                    probs = []\n                    for t in (None,)+tuple(tta):\n                        xt = x\n                        if t == 'flip_d': xt = torch.flip(xt, (2,))\n                        if t == 'flip_h': xt = torch.flip(xt, (3,))\n                        if t == 'flip_w': xt = torch.flip(xt, (4,))\n                        p = torch.softmax(model(xt)[0], dim=0)\n                        if t == 'flip_d': p = torch.flip(p, (1,))\n                        if t == 'flip_h': p = torch.flip(p, (2,))\n                        if t == 'flip_w': p = torch.flip(p, (3,))\n                        probs.append(p)\n                    p = torch.stack(probs).mean(0)\n                    A[:, d:d+patch_size, h:h+patch_size, w:w+patch_size] += p\n                    Wt[:, d:d+patch_size, h:h+patch_size, w:w+patch_size] += 1\n    full_probs = A / (Wt + 1e-6)\n    return full_probs.argmax(0).cpu().numpy()",
+    "usage_example": "pred_mask = infer_tiled_3d(volume_3d, trained_model, patch_size=96, tta=('flip_d','flip_h','flip_w'))",
+    "integration_notes": "Use during inference after standard volume preprocessing (normalization, channel formatting, orientation). Run tiling+TTA inside the inference stage; run stitching as part of inference/post-processing; then apply optional connected-component cleanup and object extraction in post-processing.",
+    "strategy_description": "Run 3D segmentation inference on large volumes by splitting them into minimally overlapping 3D tiles (patches), applying a lightweight set of test-time augmentations (e.g., axis flips/rotations) per patch, and then stitching the per-patch predictions back into a full-volume mask/probability map. This reduces GPU memory usage and enables inference on arbitrarily large volumes while keeping boundary artifacts low via controlled overlap; TTA improves robustness by averaging predictions across simple geometric transforms.",
+    "pseudocode": "1. Inputs: volume V (D×H×W), trained 3D segmentation model f, patch_size P, optional overlap policy, TTA transforms T, merge_mode.\n2. Preprocess V (normalize/intensity scaling; ensure channel-first; reorient if needed).\n3. Compute patch start indices per axis using a minimal-overlap tiling policy:\n   a. For each axis length L:\n      - Compute n_patches = ceil(L / P)\n      - Compute overlap = (n_patches*P - L)/(n_patches-1)  (if n_patches>1)\n      - Generate starts: s_i = round(i*(P-overlap)), clamp so s_i+P<=L, remove duplicates\n4. For each patch coordinate (sd, sh, sw):\n   a. Extract patch X = V[sd:sd+P, sh:sh+P, sw:sw+P]\n   b. For each transform t in T:\n      i. X_t = apply_transform(X, t)\n      ii. logits_t = f(X_t)\n      iii. probs_t = softmax_or_sigmoid(logits_t)\n      iv. probs_t = invert_transform(probs_t, t)\n   c. probs_patch = average(probs_t over T)\n   d. Store probs_patch (or hard labels) and its coordinate\n5. Reconstruct full-volume prediction:\n   a. Initialize accumulator A and weight map W with zeros (same spatial size as V)\n   b. For each stored probs_patch at (sd,sh,sw):\n      - A[sd:sd+P, sh:sh+P, sw:sw+P] += probs_patch * patch_weight_mask\n      - W[sd:sd+P, sh:sh+P, sw:sw+P] += patch_weight_mask\n   c. probs_full = A / (W + eps)\n   d. pred_full = argmax(probs_full) (multiclass) or probs_full>thr (binary/multilabel)\n6. Optional post-processing:\n   a. Connected components per class; remove small blobs below min_voxels\n   b. Convert components to object-level outputs (centroids/bboxes) if needed\n7. Return pred_full (and/or object-level results).",
+    "key_parameters": {
+      "patch_size": "Edge length of cubic 3D tiles. Typical 64–160 depending on GPU memory and object size; choose >= ~2–4× typical object diameter if possible to preserve context.",
+      "tiling_overlap_policy": "How much overlap to use between neighboring patches. 'Minimal-overlap' reduces compute while still ensuring full coverage; for artifact-prone models consider 10–50% overlap.",
+      "merge_mode": "How to stitch patches: 'average probabilities' (recommended), 'max', or 'overwrite'. Averaging with a weight mask reduces seams.",
+      "patch_weight_mask": "Weighting within each patch (e.g., uniform, cosine/Hann window, center-emphasis). Use windowed weights when overlap>0 to reduce boundary artifacts.",
+      "tta_transforms": "Lightweight geometric transforms: axis flips and 90° rotations. Use 2–8 transforms; more improves stability but increases latency.",
+      "prob_threshold": "Binary/multilabel threshold applied to merged probabilities. Common 0.3–0.7; lower if recall is critical.",
+      "batch_size_patches": "Number of patches per forward pass. Tune to maximize GPU utilization without OOM.",
+      "precision": "Inference dtype (fp16/bf16/fp32). Mixed precision often speeds up with minimal quality loss.",
+      "min_component_size": "Minimum voxel count for connected-component filtering (task-dependent; use validation to set).",
+      "output_type": "Return full mask vs. object-level (centroids) derived from connected components; depends on evaluation metric."
+    },
+    "when_to_use": "When performing 3D (or volumetric) segmentation on large inputs that do not fit into GPU memory, especially when objects appear throughout a big volume and global downsampling would harm accuracy. Works well when the model is fully convolutional and can produce consistent predictions across crops, and when simple geometric invariances (flip/rotate) are valid for the domain.",
+    "when_not_to_use": "Avoid if the task requires strong global context across the entire volume (e.g., topology or long-range dependencies) that patching would break, unless overlap is increased or a context model is added. Also avoid heavy TTA when inference latency is extremely constrained, or when flips/rotations are not label-preserving (anisotropic physics, orientation-specific classes).",
+    "example_impact": "Not reported in the source notebook; only a public leaderboard score was shown (LB ≈ 0.707) without an ablation isolating patch-tiling/TTA impact."
+  },
+  "source": {
+    "notebook_id": "74717976",
+    "notebook_title": "CZII|YOLO11+Unet3D-Monai|LB.707",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/hideyukizushi_czii-yolo11-unet3d-monai-lb-707/czii-yolo11-unet3d-monai-lb-707.ipynb",
+    "competition": "CZII - CryoET Object Identification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "High_Dimensionality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:57:44.650590",
+  "version": "3.0"
+}

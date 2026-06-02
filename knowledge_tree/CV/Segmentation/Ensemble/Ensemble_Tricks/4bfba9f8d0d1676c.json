@@ -1,0 +1,110 @@
+{
+  "id": "4bfba9f8d0d1676c",
+  "meta_tags": [
+    "fold_ensemble",
+    "probability_averaging",
+    "resize_alignment"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Ensemble",
+    "solution_family": "Ensemble_Tricks",
+    "path": "CV/Segmentation/Ensemble/Ensemble_Tricks"
+  },
+  "preview_card": {
+    "method_name": "Multi-checkpoint probability averaging (test-time ensemble)",
+    "problem_type": "High-variance neural predictions and sensitivity to training randomness / fold splits",
+    "applicability": "When you have multiple trained checkpoints (folds, seeds, epochs) and the test metric rewards stability (e.g., Dice/IoU). Works especially well for CNN/Transformer segmentation models.",
+    "risk_warning": "Inference cost scales linearly with number of checkpoints; must ensure consistent preprocessing and output alignment (resize back to original size before encoding/metrics).",
+    "expected_improvement": "0.5-3% Dice/IoU improvement; sometimes more on noisy/low-signal datasets",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "unet",
+        "deeplabv3",
+        "segformer",
+        "hrnet"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when multiple diverse checkpoints exist and inference time budget allows averaging."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "dice",
+        "iou"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Inference latency increases ~N× with number of models; memory pressure can rise if not loading sequentially.",
+      "expected_improvement": "Typically +0.5-2% mean Dice via variance reduction"
+    },
+    "code_stages": [
+      "inference",
+      "ensemble",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "robustness",
+      "variance_reduction",
+      "easy_gain"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "opencv-python (or PIL/skimage for resizing)",
+      "tqdm"
+    ],
+    "code_snippet": "import torch\nimport torch.nn.functional as F\n\n@torch.no_grad()\ndef ensemble_infer(model_fns, ckpt_paths, loader, num_classes, thr=0.5, multilabel=True):\n    device = next(model_fns()[0].parameters()).device if hasattr(model_fns(), 'parameters') else 'cuda'\n    outputs = []\n    models = []\n    for p in ckpt_paths:\n        m = model_fns()\n        m.load_state_dict(torch.load(p, map_location=device))\n        m.eval().to(device)\n        models.append(m)\n\n    for images, sample_ids, orig_h, orig_w in loader:\n        images = images.to(device, dtype=torch.float)\n        prob_sum = torch.zeros((images.size(0), num_classes, images.size(2), images.size(3)), device=device)\n        for m in models:\n            logits = m(images)\n            probs = torch.sigmoid(logits) if multilabel else torch.softmax(logits, dim=1)\n            prob_sum += probs\n        prob_avg = prob_sum / len(models)\n\n        if multilabel:\n            mask = (prob_avg > thr).to(torch.uint8)\n        else:\n            mask = torch.argmax(prob_avg, dim=1, keepdim=True).to(torch.uint8)\n\n        for i in range(mask.size(0)):\n            m = mask[i:i+1].float()\n            m = F.interpolate(m, size=(int(orig_h[i]), int(orig_w[i])), mode='nearest')\n            outputs.append((sample_ids[i], m.squeeze(0).byte().cpu()))\n    return outputs\n",
+    "usage_example": "preds = ensemble_infer(build_model, ckpt_paths, test_loader, num_classes=C, thr=0.5, multilabel=True)",
+    "integration_notes": "Fits in the inference stage after training and checkpoint selection. Run after constructing the inference DataLoader and before final formatting/encoding. Post-processing (resize back to original resolution, morphological cleanup, encoding) happens immediately after probability averaging and thresholding/argmax, and before writing outputs.",
+    "strategy_description": "At inference time, load multiple trained checkpoints (e.g., different CV folds, random seeds, or model variants) and ensemble them by averaging per-pixel class probabilities before thresholding. This reduces variance and improves calibration/robustness versus a single model, especially for segmentation where small boundary errors are common. After ensembling, post-process predictions by efficiently mapping masks back to each image’s original resolution (and then encoding/formatting for submission or downstream use).",
+    "pseudocode": "1. Prepare test/inference dataset that returns: (image_tensor, sample_id, original_height, original_width)\n2. Create a list of checkpoint paths from multiple folds/seeds.\n3. For each inference batch:\n   a. Move batch images to device; optionally enable mixed precision.\n   b. Initialize prob_sum = zeros([B, C, H_infer, W_infer]).\n   c. For each checkpoint in checkpoint_list:\n      i. Load model weights (or reuse cached models).\n      ii. logits = model(images)\n      iii. probs = activation(logits)  # sigmoid for multilabel, softmax for multiclass\n      iv. prob_sum += probs\n   d. prob_avg = prob_sum / num_checkpoints\n   e. If using TTA:\n      i. Repeat steps (c-d) for each augmentation and average across TTAs too.\n   f. Convert to masks:\n      - multilabel: mask = (prob_avg > threshold)\n      - multiclass: mask = argmax(prob_avg, dim=channel)\n   g. For each sample in batch:\n      i. Resize mask from (H_infer, W_infer) back to (original_height, original_width)\n         - use nearest-neighbor for discrete masks\n         - if resizing probabilities, resize prob maps then threshold after\n      ii. Apply optional cleanup (remove small components, fill holes) if beneficial.\n      iii. Convert mask(s) to required output format (e.g., RLE strings).\n4. Aggregate outputs for all samples and write predictions.",
+    "key_parameters": {
+      "checkpoint_list": "Which models to ensemble (folds/seeds/architectures). More diverse checkpoints typically help; 3–10 is common before diminishing returns.",
+      "ensemble_method": "How to combine outputs: mean of probabilities (default), geometric mean, or weighted mean (weights via CV score).",
+      "activation": "Sigmoid for multilabel segmentation; softmax for mutually exclusive classes.",
+      "threshold": "Probability cutoff for multilabel masks; tune on validation (typical 0.3–0.7). For multiclass, usually argmax instead.",
+      "inference_resolution": "Model input size/resolution. Higher improves detail but increases compute; keep consistent with training unless doing multi-scale inference.",
+      "resize_target": "Whether to resize probabilities then threshold (often smoother) vs threshold then resize (faster).",
+      "tta_transforms": "Optional test-time augmentations (flips/rotations/scales). Use a small set (2–8) to balance gains vs latency.",
+      "post_processing": "Connected-component filtering, hole filling, border cleanup; set minimum area thresholds based on validation.",
+      "precision": "fp16/bf16 autocast for speed; ensure numerically stable averaging (accumulate in fp32 if needed).",
+      "batch_size": "Maximizes throughput under GPU memory constraints; ensembling reduces effective throughput."
+    },
+    "when_to_use": "Use when you have multiple reasonably strong checkpoints (from CV folds, seeds, or slight config variations) and want a reliable boost in segmentation quality without retraining. Especially effective on noisy labels, small datasets, high variance training, or when boundary/detail errors are common. Also useful when inference-time compute is acceptable and you must output masks at original image resolution.",
+    "when_not_to_use": "Avoid when only one checkpoint is available, when models are highly correlated and already stable (minimal gain), or when strict latency/compute limits make multi-checkpoint inference infeasible. Also be cautious if resizing/post-processing could introduce artifacts (e.g., anisotropic voxels or tasks requiring sub-pixel precision) unless validated.",
+    "example_impact": "Not reported in the source notebook (no quantitative before/after metric was provided)."
+  },
+  "source": {
+    "notebook_id": "26408762",
+    "notebook_title": "UWMGI: Unet [Infer] [PyTorch]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/awsaf49_uwmgi-unet-infer-pytorch/uwmgi-unet-infer-pytorch.ipynb",
+    "competition": "UW-Madison GI Tract Image Segmentation",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:17:51.814231",
+  "version": "3.0"
+}

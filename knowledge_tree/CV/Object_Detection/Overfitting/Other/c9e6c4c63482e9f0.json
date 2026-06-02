@@ -1,0 +1,108 @@
+{
+  "id": "c9e6c4c63482e9f0",
+  "meta_tags": [
+    "priors",
+    "nms_thresholding",
+    "distribution_monitoring"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Object_Detection",
+    "challenge": "Overfitting",
+    "solution_family": "Other",
+    "path": "CV/Object_Detection/Overfitting/Other"
+  },
+  "preview_card": {
+    "method_name": "Prediction sanity checks using label-derived priors",
+    "problem_type": "Object detection where models can produce degenerate outputs (too many/few boxes, implausible total coverage) despite good training loss",
+    "applicability": "When labels allow computing stable per-image summary statistics (box count distribution, total bbox area %, size/aspect histograms) that should approximately hold at inference time",
+    "risk_warning": "Priors can be violated on genuinely out-of-distribution test sets; use as a diagnostic and post-processing aid, not as a hard constraint unless validated",
+    "expected_improvement": "0-2% mAP via better debugging and tuned post-processing; larger improvement in failure prevention (invalid submissions / severe overprediction)",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 300,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.05,
+      "compatible_models": [
+        "faster_rcnn",
+        "retinanet",
+        "yolox",
+        "yolov5",
+        "efficientdet",
+        "detr"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Compute training-time distributions of per-image box count and total bbox coverage; at validation/inference, monitor predicted distributions and investigate drift (often indicates threshold/NMS issues, domain shift, or augmentation mismatch)."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "recall"
+      ],
+      "trade_off_description": "If used for strict filtering, can reduce recall in images that legitimately deviate from the learned priors.",
+      "expected_improvement": "Helps choose confidence/NMS settings and spot collapse modes; may improve precision by preventing overprediction"
+    },
+    "code_stages": [
+      "eda",
+      "validation",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "debugging",
+      "sanity_check",
+      "low_cost"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "matplotlib"
+    ],
+    "code_snippet": "import numpy as np\n\n\ndef box_area_xywh(box):\n    x, y, w, h = box\n    return max(w, 0) * max(h, 0)\n\n\ndef compute_priors(gt_boxes_by_image, image_area, quantiles=(0.05, 0.5, 0.95)):\n    counts, coverages, areas = [], [], []\n    for _, boxes in gt_boxes_by_image.items():\n        counts.append(len(boxes))\n        a = [box_area_xywh(b) for b in boxes]\n        areas.extend(a)\n        coverages.append((np.sum(a) / image_area) if image_area > 0 else 0.0)\n\n    def qs(arr):\n        arr = np.asarray(arr) if len(arr) else np.asarray([0.0])\n        return {f\"q{int(q*100):02d}\": float(np.quantile(arr, q)) for q in quantiles}\n\n    return {\n        \"count\": qs(counts),\n        \"box_area\": qs(areas),\n        \"coverage\": qs(coverages),\n    }\n\n\ndef sanity_check(pred_boxes_by_image, image_area, priors):\n    pred_counts = [len(b) for b in pred_boxes_by_image.values()]\n    pred_cov = [sum(box_area_xywh(x) for x in b) / image_area for b in pred_boxes_by_image.values()]\n    frac_too_many = np.mean(np.asarray(pred_counts) > priors[\"count\"][\"q95\"])\n    frac_too_little_cov = np.mean(np.asarray(pred_cov) < priors[\"coverage\"][\"q05\"])\n    return {\"frac_count_gt_q95\": float(frac_too_many), \"frac_cov_lt_q05\": float(frac_too_little_cov)}\n",
+    "usage_example": "checks = sanity_check(pred_boxes_by_image, image_area, compute_priors(gt_boxes_by_image, image_area))",
+    "integration_notes": "Compute priors during EDA once labels are parsed and normalized (after dataset loading/label parsing). Run sanity checks during validation after generating predictions (before/after NMS and score thresholding) and again in post-processing when tuning thresholds/filters. Treat the checks as lightweight regression tests to catch distributional failures across model iterations.",
+    "strategy_description": "Compute simple, interpretable priors from the ground-truth labels of an object detection dataset—such as the distribution of objects per image, box sizes, and total object coverage per image—and use them as sanity-check baselines. At validation and post-processing time, compare model predictions against these priors to quickly detect pathologies (e.g., systematic over/under-counting, exploding box sizes, predicting objects everywhere/nowhere) that may not be obvious from aggregate metrics alone. This works because many detection failures shift these global distributions dramatically even when a subset of images looks plausible. The resulting checks are cheap, model-agnostic, and can guide thresholding, filtering, and debugging.",
+    "pseudocode": "EDA / Prior construction (from train labels)\n1. Parse ground-truth boxes into numeric coordinates for each image.\n2. For each image:\n   a. Compute object_count = number of boxes\n   b. Compute box_areas = area(box) for each box\n   c. Compute coverage = sum(box_areas) / image_area (optionally also union-coverage)\n3. Aggregate dataset-level priors:\n   a. Fit histograms/quantiles for object_count\n   b. Fit histograms/quantiles for box_area (and/or width/height/aspect ratio)\n   c. Fit histogram/quantiles for coverage\n4. Store priors as reference stats: {q05, q50, q95, mean, std, histogram bins}.\n\nValidation / Prediction sanity checks\n5. Run inference on a validation split to produce predicted boxes + scores.\n6. Choose a scoring policy (single threshold or per-image top-K).\n7. For each image, compute the same summary stats on predictions:\n   a. pred_count\n   b. pred_box_areas\n   c. pred_coverage\n8. Compare predicted distributions to priors:\n   a. Quantile drift: |pred_q50 - gt_q50|, |pred_q95 - gt_q95|\n   b. Tail mass outside prior range: fraction(pred_count > gt_q95), fraction(coverage < gt_q05), etc.\n   c. Optional distance metrics: KL divergence / Wasserstein distance on histograms.\n9. Flag images/models as suspicious if drift exceeds thresholds; inspect sampled flagged images.\n\nPost-processing using priors\n10. If systematic mismatch is detected:\n   a. Adjust score_threshold upward/downward to align pred_count distribution to prior\n   b. Apply size filters: drop boxes with area outside plausible prior quantiles\n   c. Apply per-image constraints: keep top-K where K is within prior quantile band\n   d. Re-run distribution checks to confirm alignment without harming validation metric.\n11. Log priors and checks as a regression test for future model iterations.",
+    "key_parameters": {
+      "score_threshold": "Confidence cutoff used to form final predicted boxes; tune to match plausible predicted count/coverage. Typical range 0.05–0.7 depending on model calibration.",
+      "top_k_per_image": "Optional cap on number of predicted boxes kept per image; set near prior central tendency (e.g., median) or a high quantile (e.g., 95th percentile). Values: 50–500 depending on density.",
+      "prior_quantiles": "Quantiles used to define 'plausible' ranges (e.g., [0.05, 0.5, 0.95] or [0.01, 0.99]). Wider ranges reduce false alarms; narrower ranges catch more issues.",
+      "box_area_limits_mode": "Whether to filter by absolute area, normalized-by-image area, or by width/height/aspect ratio; normalized is more portable across resolutions.",
+      "coverage_definition": "Use sum of box areas (fast, can exceed 100% with overlaps) vs. union coverage (more accurate, more expensive). Choose based on overlap prevalence and compute budget.",
+      "drift_metric": "How to compare distributions: simple quantile deltas (robust, easy) vs. histogram distance (more sensitive). Recommended: start with quantile deltas.",
+      "alert_thresholds": "Rules for flagging drift (e.g., >X% predictions outside prior [q05,q95], or Wasserstein distance > T). Start loose, tighten as priors stabilize.",
+      "stratification_factors": "Optional grouping (lighting, zoom, scene type) to compute conditional priors; use when the dataset is multi-modal and global priors are too coarse."
+    },
+    "when_to_use": "Use for object detection tasks where label-derived global statistics are stable enough to define plausibility (moderate-to-large labeled set, consistent labeling policy, and roughly consistent image scale). Especially useful when debugging overfitting, poor calibration, domain shift, or post-processing choices (threshold/NMS) and when aggregate metrics do not reveal systematic issues. Works well for dense-object scenarios where count/coverage distributions are informative.",
+    "when_not_to_use": "Avoid relying on this as a hard constraint when the test distribution is expected to differ strongly from training (domain shift, different capture setups, or deliberately different object densities). Also avoid strict priors when labels are highly incomplete/noisy (systematic missing boxes) or when images have widely varying resolutions/scales without proper normalization. Do not use priors to \"force\" predictions to match training statistics if validation metric degrades—treat priors as diagnostics first.",
+    "example_impact": "Not reported in the source notebook (EDA-only; no before/after metric)."
+  },
+  "source": {
+    "notebook_id": "9315028",
+    "notebook_title": "GlobalWheatDetection EDA",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/aleksandradeis_globalwheatdetection-eda/globalwheatdetection-eda.ipynb",
+    "competition": "Global Wheat Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Overfitting",
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:15:40.052244",
+  "version": "3.0"
+}

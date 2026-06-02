@@ -1,0 +1,107 @@
+{
+  "id": "825f563ebaecb1bc",
+  "meta_tags": [
+    "candidate_generation",
+    "cooccurrence_graph",
+    "two_stage_ranking"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Ranking",
+    "challenge": "Large_Scale",
+    "solution_family": "Aggregation",
+    "path": "Tabular/Ranking/Large_Scale/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Two-stage recommender: co-occurrence candidate generation + downstream reranking",
+    "problem_type": "Large-scale ranking/retrieval where scoring all items per query/session is infeasible",
+    "applicability": "Works well when you have interaction logs (user–item or session–item events) and need to retrieve a small candidate set with high recall (e.g., next-item prediction, query–item retrieval, session-based recommendations). Especially effective when item co-occurrence within short windows is predictive.",
+    "risk_warning": "Co-occurrence can over-recommend popular items and may miss long-tail or novel items; requires careful windowing/time decay to avoid noise; storing top-K neighbors per item can be memory-heavy at large item counts.",
+    "expected_improvement": "Often 10-40% relative improvement in Recall@K / MAP@K versus popularity-only candidate sets",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 100000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.7,
+      "compatible_models": [],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best for retrieval/ranking pipelines where you can precompute item–item neighbors (top-K) from logs and use them as candidates for each query/session."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map",
+        "ndcg"
+      ],
+      "secondary_metrics": [
+        "recall"
+      ],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Higher recall candidate sets may reduce precision unless the reranker is strong.",
+      "expected_improvement": "5-25% absolute gain in Recall@20 in sparse settings (varies widely)"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "retrieval",
+      "high_recall"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "collections (Counter)",
+      "optional: polars or dask for scale",
+      "optional: cudf/rapids for GPU acceleration"
+    ],
+    "code_snippet": "from collections import defaultdict\nimport numpy as np\n\ndef build_cooccurrence(log_df, user_col, item_col, time_col, window_k=20, top_m=50):\n    log_df = log_df.sort_values([user_col, time_col])\n    neighbors = defaultdict(lambda: defaultdict(float))\n    for _, g in log_df.groupby(user_col):\n        items = g[item_col].to_list()\n        for i in range(len(items)):\n            a = items[i]\n            for j in range(max(0, i-window_k), i):\n                b = items[j]\n                if a == b: \n                    continue\n                neighbors[a][b] += 1.0\n                neighbors[b][a] += 1.0\n    top_neighbors = {}\n    for a, nbrs in neighbors.items():\n        sorted_b = sorted(nbrs.items(), key=lambda x: x[1], reverse=True)[:top_m]\n        top_neighbors[a] = [b for b, _ in sorted_b]\n    return top_neighbors\n\ndef generate_candidates(history_items, co_mat, popular_items, n=20):\n    seeds = list(dict.fromkeys(history_items[::-1]))\n    cand = seeds[:]\n    pool = []\n    for s in seeds:\n        pool.extend(co_mat.get(s, []))\n    for x in pool:\n        if x not in cand:\n            cand.append(x)\n        if len(cand) >= n:\n            break\n    for x in popular_items:\n        if len(cand) >= n:\n            break\n        if x not in cand:\n            cand.append(x)\n    return cand[:n]\n",
+    "usage_example": "candidates = generate_candidates(user_history, co_matrix, popular_items, n=50)",
+    "integration_notes": "Feature engineering: compute co-occurrence neighbor tables offline from interaction logs (optionally per event-type/time regime). Inference: for each user/session, expand recent items into candidates using neighbor lookups and simple aggregation. Post-processing: apply heuristic reranking and fallback popularity fill; then pass candidates to a learned ranker (e.g., GBDT/NN) or output directly if no ranker.",
+    "strategy_description": "Build a graph-style candidate generator by precomputing item–item co-occurrence (co-visitation) matrices from historical event sequences, then expand each user/session’s recent items into a larger candidate set before ranking. This works because co-occurrence captures strong behavioral association signals (items viewed/bought together) that are cheap to retrieve at inference time and substantially improves recall compared to only using the user’s own history. Multiple co-occurrence matrices (e.g., by event type or time window) can be blended, and simple heuristic weights (recency, event importance) can approximate ranking without a heavy model.",
+    "pseudocode": "1. Inputs: interaction_log with fields (user_id, item_id, event_type, timestamp)\n2. Offline: Build co-occurrence matrices\n   a. For each user_id, sort interactions by timestamp\n   b. For each interaction position i:\n      - Consider a window of neighboring interactions j within max_time_gap or last_k actions\n      - For each pair (item_i, item_j) where item_i != item_j:\n          add weight w(event_type_i, event_type_j, delta_time, recency_position)\n   c. Aggregate weights per (source_item, target_item)\n   d. For each source_item, keep top_M target_items by aggregated weight\n   e. (Optional) Build multiple matrices with different filters:\n      - matrix_all_events, matrix_purchase_only, matrix_recent_clicks, etc.\n3. Inference: Generate candidates per user/session\n   a. Get user_history = most recent interactions for the user/session\n   b. seeds = unique recent item_ids (deduplicate with recency priority)\n   c. candidates = seeds\n   d. If |candidates| < N:\n      - For each seed in seeds:\n          retrieve neighbors from one or more co-occurrence matrices\n          add to candidate_pool\n      - Score candidate_pool by occurrence frequency or summed neighbor weights\n      - Append highest-scoring items not already in candidates until size N\n   e. If still < N: backfill with global popular items\n4. Post-processing / light rerank (optional)\n   a. Compute heuristic score per candidate using:\n      - recency-weighted repeats in user_history\n      - event_type multipliers\n      - co-occurrence-derived weights\n   b. Output top N candidates per user/session\n5. Feed generated candidates into a learned ranker (if available) or submit heuristic-ranked list.",
+    "key_parameters": {
+      "top_M_neighbors_per_item": "How many neighbors to store for each source item in the co-occurrence matrix. Typical 20–200; larger increases recall and memory.",
+      "candidate_list_size_N": "Final number of candidates per user/session to output. Common 20–200 depending on downstream ranker and evaluation.",
+      "history_length_last_k": "Number of most recent interactions used as seeds. Typical 10–50; too large may add noise.",
+      "cooccurrence_window": "How to define co-occurrence: last_k window or max_time_gap in seconds/minutes/hours. Smaller windows capture stronger intent; larger windows capture broader association.",
+      "edge_weighting_scheme": "Weight function combining event-type importance, recency decay, and/or time decay. Start with: weight = event_multiplier * exp(-delta_time / tau) * position_decay.",
+      "event_type_multipliers": "Relative importance per event type (e.g., purchase > cart > click). Tune via validation; keep ratios modest (e.g., 1x–10x).",
+      "deduplication_policy": "How to deduplicate seeds/candidates (keep most recent occurrence vs. most frequent). Usually keep most recent for intent sensitivity.",
+      "backfill_popularity_source": "Global popular items for fallback when candidates are insufficient; can be overall or conditioned by context segment.",
+      "min_edge_count_or_weight": "Pruning threshold for noisy co-occurrence edges. Use to reduce memory and improve precision."
+    },
+    "when_to_use": "Use when you have implicit-feedback sequences (click/view/cart/purchase logs) with many items (high-cardinality) and need high-recall candidate generation for a ranking/recommender pipeline. Especially effective when sessions/users are short, item metadata is sparse, or you need a fast, explainable baseline that scales to large logs via aggregation. Works well as a first-stage retriever feeding a heavier ranker.",
+    "when_not_to_use": "Avoid as the primary method when interactions are extremely sparse (little repeated co-occurrence), when sequences are not meaningful (e.g., randomly ordered events), or when privacy/latency constraints prevent storing large neighbor tables. Also less helpful if the domain has rapid catalog churn with cold-start items unless complemented with content-based or embedding retrieval.",
+    "example_impact": "Leaderboard score reported in source notebook: 0.576."
+  },
+  "source": {
+    "notebook_id": "32689037",
+    "notebook_title": "otto-pipeline2 [LB 0.576]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/tuongkhang_otto-pipeline2-lb-0-576/otto-pipeline2-lb-0-576.ipynb",
+    "competition": "OTTO – Multi-Objective Recommender System",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "High_Cardinality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:14:09.645986",
+  "version": "3.0"
+}

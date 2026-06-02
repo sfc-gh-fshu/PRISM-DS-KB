@@ -1,0 +1,100 @@
+{
+  "id": "f5d3cf1deabbdacc",
+  "meta_tags": [
+    "alignment",
+    "offset_mapping",
+    "windowing"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Long_Text",
+    "solution_family": "Other",
+    "path": "NLP/Question_Answering/Long_Text/Other"
+  },
+  "preview_card": {
+    "method_name": "Token alignment mapping for span validity and detokenization",
+    "problem_type": "Span-based QA where model operates on subword tokens but evaluation requires offsets in original token/character space",
+    "applicability": "Works when using WordPiece/BPE tokenization and sliding windows over long contexts; especially important when some tokens are padding, special tokens, or do not correspond to original text positions",
+    "risk_warning": "Incorrect alignment logic can silently destroy performance (off-by-one, window overlap mistakes). Needs consistent preprocessing between training and inference.",
+    "expected_improvement": "Large variance; often prevents catastrophic errors and can yield 5-20% relative metric gains vs. naive detokenization on long contexts",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "bert",
+        "roberta",
+        "deberta",
+        "electra"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Essential whenever predictions are made in subword space but must be reported in original document coordinates; also useful to mask out non-text tokens."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Minimal trade-off; mostly correctness and robustness",
+      "expected_improvement": "Reduces invalid spans and improves exact boundary matching"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "robust",
+      "scalable"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "a tokenizer library that exposes token-to-original alignment (e.g., Hugging Face tokenizers with offset_mapping or a custom WordPiece/BPE aligner)"
+    ],
+    "code_snippet": "import numpy as np\n\ndef select_best_span(start_logits, end_logits, token_to_doc_map,\n                     top_k=10, max_answer_length=30, cls_index=0):\n    token_to_doc_map = np.asarray(token_to_doc_map)\n    valid = np.where(token_to_doc_map != -1)[0]\n    if valid.size == 0:\n        return None\n\n    def topk_positions(logits):\n        idx = valid[np.argsort(logits[valid])[-top_k:]]\n        return idx\n\n    s_idx = topk_positions(start_logits)\n    e_idx = topk_positions(end_logits)\n\n    best = None\n    cls_score = start_logits[cls_index] + end_logits[cls_index]\n    for s in s_idx:\n        for e in e_idx:\n            if not (s < e and (e - s) <= max_answer_length):\n                continue\n            span_score = start_logits[s] + end_logits[e]\n            score = span_score - cls_score\n            doc_s = int(token_to_doc_map[s])\n            doc_e = int(token_to_doc_map[e]) + 1\n            if doc_s < 0 or doc_e <= doc_s:\n                continue\n            if best is None or score > best[0]:\n                best = (float(score), doc_s, doc_e)\n    return best  # (score, doc_start, doc_end_exclusive)\n",
+    "usage_example": "best = select_best_span(start_logits, end_logits, token_to_doc_map, top_k=20, max_answer_length=40)",
+    "integration_notes": "Data preprocessing: build and persist token_to_doc_map (or offset_mapping) for every model feature/window. Inference: run the model to obtain per-token start/end logits. Post-processing: use the alignment map to mask invalid tokens, generate candidate spans under length/order constraints, score them (optionally against a null/CLS baseline), and convert the winning subword indices back into original document token offsets (or to character offsets) for final outputs.",
+    "strategy_description": "In extractive QA with subword tokenization, model logits are produced over subword positions, but evaluation/output usually expects spans in the original document tokenization (or character offsets). This strategy builds and uses an alignment map from each model token position back to the corresponding original document token (or -1 for non-document tokens) to (1) filter out invalid start/end positions and (2) convert predicted subword indices into valid document-level span offsets. It works because it enforces structural constraints (answer must lie in the context, not in special/question tokens) and provides a deterministic, lossless bridge from subwords back to the original text representation used by downstream consumers.",
+    "pseudocode": "1. During preprocessing for each window/chunk of a long document:\n   a. Tokenize into model tokens: [CLS] question_tokens [SEP] context_subwords [SEP] (plus padding)\n   b. Build token_to_doc_map of length seq_len:\n      - For each position p in model tokens:\n        * If p corresponds to a context subword derived from original document token j: token_to_doc_map[p] = j\n        * Else (special/question/padding): token_to_doc_map[p] = -1\n   c. Store token_to_doc_map with the feature/window id (so it can be retrieved at inference).\n\n2. At inference:\n   a. For each feature/window, obtain start_logits and end_logits over seq_len.\n\n3. Post-processing to form candidate spans:\n   a. Select top-K start positions among positions where token_to_doc_map[p] != -1\n   b. Select top-K end positions among positions where token_to_doc_map[p] != -1\n   c. Form candidate (start_pos, end_pos) pairs and filter:\n      - start_pos < end_pos\n      - (end_pos - start_pos) <= max_answer_length\n      - (optional) token_to_doc_map[start_pos] <= token_to_doc_map[end_pos] (monotonicity)\n   d. Score each candidate span (e.g., start_logit[start_pos] + end_logit[end_pos]) possibly normalized by a null/CLS score.\n\n4. Convert best subword span back to original document token offsets:\n   a. doc_start = token_to_doc_map[start_pos]\n   b. doc_end_exclusive = token_to_doc_map[end_pos] + 1\n   c. Output span as (doc_start, doc_end_exclusive) in document-token space (or convert further to char offsets if needed).\n\n5. If using multiple windows per example:\n   a. Merge all window candidates for the same example and take the best-scoring valid span.",
+    "key_parameters": {
+      "top_k (n_best_size)": "How many start/end positions to consider before pairing; typical 5–50. Larger improves recall but increases O(K^2) pairing cost.",
+      "max_answer_length": "Maximum allowed span length in model-token units; typical 10–50 depending on task and evaluation.",
+      "invalid_token_value": "Sentinel value in the alignment map for non-context tokens (commonly -1).",
+      "null_handling / cls_position": "Which position represents 'no answer' (often index 0 / [CLS]) and how to compare span score vs null score; common to use (span_score - cls_score) as ranking.",
+      "window_stride / doc_stride": "If long contexts are chunked, stride controls overlap; larger overlap increases chance answers are fully contained but increases compute.",
+      "pairing_constraint": "Whether to require start<end, max length, and/or mapping monotonicity; stricter constraints reduce invalid spans but may drop edge cases."
+    },
+    "when_to_use": "Use for extractive QA (or any span prediction) where (a) the model operates on subword tokens, (b) the source text is represented in a different tokenization/offset space for evaluation or downstream consumption, and/or (c) inputs include non-context tokens (question, special tokens, padding) that must be excluded from span selection. Especially helpful for long-text QA that uses sliding windows where many logits correspond to tokens not present in the original context region.",
+    "when_not_to_use": "Avoid if the task is generative QA (no explicit start/end indices), or if the model already predicts spans directly in the same offset space required for output (e.g., character-start/character-end regression). Also less useful if you cannot reliably build alignment between model tokens and original text (e.g., heavy normalization where offsets are ambiguous) without additional bookkeeping.",
+    "example_impact": "Not reported in the source notebook (no before/after metric was shown)."
+  },
+  "source": {
+    "notebook_id": "6657035",
+    "notebook_title": "bert joint baseline notebook",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/prokaj_bert-joint-baseline-notebook/bert-joint-baseline-notebook.ipynb",
+    "competition": "TensorFlow 2.0 Question Answering",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:59:51.989981",
+  "version": "3.0"
+}

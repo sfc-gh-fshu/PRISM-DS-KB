@@ -1,0 +1,108 @@
+{
+  "id": "da6204eaadad6baa",
+  "meta_tags": [
+    "segmented-models",
+    "per-category-models",
+    "heterogeneous-distributions"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Overfitting",
+    "solution_family": "Other",
+    "path": "Tabular/Regression/Overfitting/Other"
+  },
+  "preview_card": {
+    "method_name": "Segmented modeling (mixture-of-experts by category)",
+    "problem_type": "Single dataset contains distinct regimes (subtasks) with different target scales/relationships, causing one global model to underfit minority or high-variance segments",
+    "applicability": "Useful when a categorical feature defines regimes with visibly different target distributions or error profiles (confirmed via per-segment validation); works best when each segment has enough samples and when segments require different function shapes",
+    "risk_warning": "Small segments can overfit or become unstable; requires careful CV inside each segment; predictions must be stitched back correctly. Also increases maintenance and training time.",
+    "expected_improvement": "1-7% error reduction overall; larger gains on worst-performing segments",
+    "conditions": {
+      "max_samples": 20000000,
+      "min_samples": 10000,
+      "max_features": 2000,
+      "min_features": 5,
+      "requires_gpu": false,
+      "estimated_time_factor": 3.0,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "If a category partitions the data into regimes with different target distributions, train one model per regime (or per coarse grouping), validate per regime, and concatenate predictions."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "mae",
+        "rmse"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time",
+        "variance"
+      ],
+      "trade_off_description": "Higher variance on small segments and higher compute; may worsen overall metric if segmentation is noisy.",
+      "expected_improvement": "Typically 1-7% MAE/RMSE improvement; can significantly reduce tail errors"
+    },
+    "code_stages": [
+      "eda",
+      "training_loop",
+      "validation",
+      "inference"
+    ],
+    "quick_tags": [
+      "mixture_of_experts",
+      "regime_shift",
+      "robustness"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "lightgbm (or xgboost/catboost)"
+    ],
+    "code_snippet": "def fit_segment_models(X, y, X_test, segment_key, base_estimator, cv):\n    models = {}\n    oof = np.full(len(X), np.nan)\n    test_pred = np.full(len(X_test), np.nan)\n\n    for g in X[segment_key].unique():\n        tr_idx = X[segment_key].values == g\n        te_idx = X_test[segment_key].values == g\n        Xg, yg = X.loc[tr_idx].drop(columns=[segment_key]), y.loc[tr_idx]\n        Xg_te = X_test.loc[te_idx].drop(columns=[segment_key])\n\n        fold_pred_te = np.zeros(len(Xg_te))\n        for tr, va in cv.split(Xg, yg):\n            m = clone(base_estimator)\n            m.fit(Xg.iloc[tr], yg.iloc[tr])\n            oof[np.where(tr_idx)[0][va]] = m.predict(Xg.iloc[va])\n            fold_pred_te += m.predict(Xg_te)\n        fold_pred_te /= cv.get_n_splits()\n        test_pred[te_idx] = fold_pred_te\n        models[g] = m  # last fold model; store all if you need ensembling\n\n    return models, oof, test_pred",
+    "usage_example": "models, oof_pred, test_pred = fit_segment_models(X_train, y_train, X_test, segment_key='segment', base_estimator=regressor, cv=KFold(n_splits=5, shuffle=True, random_state=42))",
+    "integration_notes": "EDA: quantify per-segment target distribution differences and residual patterns from a global baseline. Training loop: replace single training call with a per-segment loop; keep preprocessing consistent to avoid train/test skew. Validation: compute both overall and per-segment metrics; ensure CV does not leak shared entities. Inference: implement deterministic routing by segment key; include a fallback path for unseen/rare segments and monitor segment-wise drift in production.",
+    "strategy_description": "Partition the training data into meaningful subpopulations (segments) and train a separate regression model per segment, then route each inference row to the corresponding segment model. This reduces underfitting/overfitting caused by forcing one global model to explain multiple conditional target distributions with different scales, noise levels, and feature–target relationships. It often improves accuracy when segments are heterogeneous and a segment identifier is available at train and test time.",
+    "pseudocode": "1. Choose a segmentation key s (categorical or discretized continuous) that is available for both train and test.\n2. Validate heterogeneity:\n   a. For each segment value g in unique(s): compute target summary stats (mean/std/quantiles) and baseline error.\n   b. If conditional target distributions differ strongly across g, proceed.\n3. Build CV that respects leakage constraints:\n   a. Use GroupKFold if rows share entities (e.g., customers) that must not split across folds.\n   b. Otherwise use KFold; optionally stratify by segment for stable folds.\n4. For each segment g:\n   a. Subset: X_g, y_g = rows where s==g.\n   b. If |X_g| < min_samples_per_segment:\n        - merge into an 'other' bucket, or\n        - fall back to a global model, or\n        - use stronger regularization.\n   c. Train model_g with CV on (X_g, y_g).\n   d. Store out-of-fold predictions for diagnostics.\n5. Inference:\n   a. Initialize y_pred_test = zeros.\n   b. For each segment g in test:\n        - predict with model_g on X_test where s==g.\n   c. For unseen segments in test:\n        - use global model or nearest/parent segment model.\n6. Evaluate:\n   a. Compute overall metric; optionally compute per-segment metrics and aggregate.\n   b. Compare against a single global model baseline.",
+    "key_parameters": {
+      "segment_key": "Feature used to define subpopulations (categorical ID or binned continuous). Must be present at inference; choose a key with clear distributional shifts and sufficient samples per segment.",
+      "min_samples_per_segment": "Minimum rows required to train a standalone segment model; common values: 500–5000 depending on feature dimensionality and model capacity. Below this, merge/fallback.",
+      "fallback_strategy": "How to handle small or unseen segments: {'global_model', 'merge_to_other', 'hierarchical_backoff', 'neighbor_segment'}. Default: global_model.",
+      "cv_scheme": "Cross-validation splitter; use GroupKFold when leakage via shared entities is possible; otherwise KFold. Optionally stratify by segment for stability.",
+      "model_type": "Any regressor; tree boosting (LightGBM/XGBoost/CatBoost) is common. If segment sizes are small, prefer simpler/regularized models.",
+      "regularization_strength": "Increase regularization for smaller segments (e.g., higher L2, shallower trees, fewer leaves, larger min_data_in_leaf). Consider per-segment hyperparameters if needed.",
+      "shared_feature_pipeline": "Whether to use the same preprocessing/feature set across segments (recommended) vs per-segment feature selection (riskier, more complex).",
+      "early_stopping": "Use early stopping within each segment to prevent overfitting; patience typically 50–300 depending on learning rate and noise."
+    },
+    "when_to_use": "Use when (1) there is a reliable segment identifier available in both train and test, (2) conditional target distributions and/or feature–target relationships differ substantially across segments, (3) a single model shows systematically different residual patterns by segment, and (4) each segment has enough data (or you have a robust fallback plan). Especially effective in tabular regression with mixed regimes (different physical processes, product categories, geographies, user cohorts).",
+    "when_not_to_use": "Avoid when (1) segment key is not available or is unstable at inference, (2) most segments are tiny leading to high variance and overfitting, (3) differences are mild and a global model with the segment key as a feature (or interaction terms) already captures them, or (4) operational constraints require a single model artifact and routing is hard to maintain.",
+    "example_impact": "Not reported quantitatively in the source notebook (no before/after CV numbers were provided for the per-segment vs global model comparison)."
+  },
+  "source": {
+    "notebook_id": "4134198",
+    "notebook_title": "Brute force feature engineering",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/artgor_brute-force-feature-engineering/brute-force-feature-engineering.ipynb",
+    "competition": "Predicting Molecular Properties",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Overfitting",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:55:50.277753",
+  "version": "3.0"
+}

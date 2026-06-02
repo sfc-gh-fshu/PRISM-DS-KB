@@ -1,0 +1,109 @@
+{
+  "id": "315e104fe9a59c4d",
+  "meta_tags": [
+    "deadline_aware",
+    "adaptive_compute",
+    "fallback"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "NLP/Question_Answering/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Budgeted inference with adaptive sampling",
+    "problem_type": "Online or constrained inference where each query must complete under a fixed time limit",
+    "applicability": "Works well when you can trade off quality vs latency by reducing max tokens, number of sequences, or stopping earlier as deadlines approach",
+    "risk_warning": "Aggressive truncation can harm accuracy; requires careful defaults and fallbacks; avoid dynamic logic that becomes brittle under platform variance",
+    "expected_improvement": "Often enables valid submissions (0%→non-zero) and can preserve 70-95% of full-quality score under constraints",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 1,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.0,
+      "compatible_models": [
+        "any_chat_llm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Track remaining wall-clock budget; adapt generation settings (num_samples, max_tokens) and provide a deterministic fallback answer if near timeout."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy"
+      ],
+      "secondary_metrics": [
+        "throughput"
+      ],
+      "trade_off_metrics": [
+        "accuracy"
+      ],
+      "trade_off_description": "May lower per-item accuracy when operating in degraded mode.",
+      "expected_improvement": "Prevents timeouts; typically +10-100% relative effective score vs unstable runs"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "latency_control",
+      "reliability",
+      "productionizable"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "time",
+      "re",
+      "numpy",
+      "collections",
+      "random",
+      "pandas (optional for logging)",
+      "an LLM inference runtime (e.g., vLLM / Transformers / Text Generation Inference)"
+    ],
+    "code_snippet": "import time, re, random\nfrom collections import Counter\n\nBOX_RE = re.compile(r\"\\\\boxed\\{(.*?)\\}\")\n\ndef extract_answer(text: str) -> str | None:\n    m = BOX_RE.findall(text)\n    return next((x for x in reversed(m) if x.strip()), None)\n\ndef vote_numeric(answers):\n    c = Counter()\n    for a in answers:\n        try:\n            x = float(a)\n            if int(x) == x:\n                c[int(x)] += 1 + random.random() * 1e-3\n        except:\n            pass\n    return None if not c else max(c.items(), key=lambda kv: kv[1])[0]\n\ndef scheduled_infer(llm_generate_batch, prompts, start_t, hard_deadline, tiers, fallback=0):\n    now = time.time()\n    if now >= hard_deadline:\n        return fallback\n    remaining = hard_deadline - now\n    tier = next(t for t in tiers if remaining >= t[\"min_remaining\"])\n    outputs = llm_generate_batch(prompts[:tier[\"n\"],], max_tokens=tier[\"max_tokens\"], temperature=tier[\"temp\"])\n    extracted = [extract_answer(o) for o in outputs]\n    extracted = [x for x in extracted if x is not None]\n    ans = vote_numeric(extracted)\n    return fallback if ans is None else ans\n",
+    "usage_example": "pred = scheduled_infer(llm_generate_batch, prompt_variants, start_time, hard_deadline, tiers, fallback=0)",
+    "integration_notes": "Fits in the inference stage for LLM-based QA/generation systems. Place the scheduler around the generation call, and pair it with post-processing that (1) extracts a structured final answer, (2) filters invalid outputs, and (3) aggregates multiple samples. Add lightweight logging of token counts/latency to tune tier thresholds and safety margins.",
+    "strategy_description": "Dynamically allocate inference compute under a hard latency budget by monitoring wall-clock time and progressively degrading generation cost (e.g., fewer parallel samples, lower max tokens, early stopping, fallback answers). This works because ensemble-style decoding and long generations improve accuracy early, while near-deadline behavior prioritizes returning a valid output over marginal quality gains. The strategy includes graceful degradation and robust output parsing so the system remains responsive even when some generations fail or run long.",
+    "pseudocode": "1. Initialize global_start_time and hard_deadline (global_start_time + total_time_budget)\n2. Precompute a decreasing schedule of per-request soft-deadlines (e.g., using linspace) to tighten constraints over time\n3. For each incoming query:\n   a. If current_time > hard_deadline: return fallback_prediction\n   b. Determine current compute tier based on remaining_time:\n      - Tier A (plenty time): many samples, long max_tokens\n      - Tier B (moderate): fewer samples and/or reduced max_tokens\n      - Tier C (near deadline): minimal samples, short max_tokens, strict early-stop\n   c. Build N prompt variants (or same prompt replicated) to enable self-consistency\n   d. Run batched generation with tier-specific SamplingParams\n   e. Parse each output to extract a structured final answer (e.g., regex for \\boxed{...})\n   f. Filter completed answers; keep unfinished prompts for at most K additional rounds (optional)\n   g. Aggregate extracted answers via voting (e.g., integer-only majority with small tie-break noise)\n   h. If no valid answer extracted: return fallback_prediction\n   i. Update the schedule pointer/state (e.g., pop next soft-deadline) to become more conservative over time\n4. Log token counts / latencies to validate the schedule and adjust tiers",
+    "key_parameters": {
+      "hard_deadline_seconds": "Total wall-clock time allowed for the whole run; must be strictly enforced. Set to platform limit minus safety margin (e.g., 5–10%).",
+      "soft_deadline_schedule": "Sequence of tightening thresholds to trigger degradation (e.g., 20–100 steps). Can be linear or exponential based on observed tail latency.",
+      "max_parallel_sequences (N)": "Number of concurrent generations for self-consistency. Typical 4–32 depending on GPU/throughput; reduce as deadline approaches.",
+      "max_new_tokens": "Upper bound on generation length per sample. Use high values early (e.g., 2k–8k) and reduce by 25–50% near deadline.",
+      "num_rounds": "How many generate→parse→filter loops to attempt. Usually 1–3; set to 1 when latency is tight.",
+      "sampling_temperature": "Controls diversity for self-consistency; common 0.7–1.2. Higher can help voting but increases variance/time.",
+      "min_p / top_p / top_k": "Controls sampling truncation; modest truncation helps avoid degenerate outputs (e.g., min_p 0.01–0.1).",
+      "fallback_prediction": "Safe default output when time is exceeded or parsing fails (task-dependent; should be valid and within constraints).",
+      "answer_extraction_regex": "Pattern for extracting final answer. Keep strict enough to avoid partials; include multiple formats if needed.",
+      "aggregation_rule": "Voting/selection logic (majority vote, weighted vote by confidence, median for numeric outputs). Include a deterministic tie-break."
+    },
+    "when_to_use": "Use when inference must satisfy strict per-query or global latency SLAs, especially with large generative models where output length and batch size strongly affect runtime. Particularly effective for QA/reasoning tasks where self-consistency (multiple samples + voting) improves accuracy but can be scaled down gracefully. Also useful when serving infrastructure has variable throughput (contention, cold starts) and you need predictable worst-case behavior.",
+    "when_not_to_use": "Avoid when there is no hard latency constraint (simpler fixed decoding is fine), or when the task requires guaranteed optimal outputs and any fallback is unacceptable. Not ideal if output parsing cannot be made reliable or if the model’s accuracy collapses under shorter generations (no meaningful partial-credit behavior). Also less useful for deterministic tasks where ensembling provides minimal gain.",
+    "example_impact": "Not reported in the source notebook (no before/after latency or score deltas attributable specifically to scheduling)."
+  },
+  "source": {
+    "notebook_id": "75307835",
+    "notebook_title": "[LB22] deepseek-r1-distill",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/haoruili_lb22-deepseek-r1-distill/lb22-deepseek-r1-distill.ipynb",
+    "competition": "AI Mathematical Olympiad - Progress Prize 2",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:00:18.444235",
+  "version": "3.0"
+}

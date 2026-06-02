@@ -1,0 +1,103 @@
+{
+  "id": "9444aa78a9ef3e60",
+  "meta_tags": [
+    "datetime_parts",
+    "seasonality",
+    "entity_time_interactions"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Non_Stationarity",
+    "solution_family": "Datetime_Features",
+    "path": "Tabular/Classification/Non_Stationarity/Datetime_Features"
+  },
+  "preview_card": {
+    "method_name": "Datetime decomposition and time-bucket activity ratios",
+    "problem_type": "Non-stationary behavior where outcomes depend on seasonality/time-of-day/week and entity activity changes over time",
+    "applicability": "Works when data includes timestamps but the task is still tabular classification/regression; especially valuable when entities recur and their activity intensity within time buckets is predictive",
+    "risk_warning": "If validation is random-split, time features can look better than they generalize under temporal shift; use time-aware validation when deployment is forward-in-time; too many fine buckets can overfit",
+    "expected_improvement": "1-7% AUC improvement",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": 20,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.4,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Extract calendar parts (hour/day/week/month) and build normalized activity signals like entity-in-bucket frequency divided by total bucket volume."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Can increase false positives during rare time buckets; use coarser buckets or smoothing.",
+      "expected_improvement": "Often boosts AUC 1-3% from calendar parts; additional 1-4% from entity×time activity features"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "validation"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "shift_aware",
+      "lightweight"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "scikit-learn"
+    ],
+    "code_snippet": "import pandas as pd\nimport numpy as np\n\ndef add_time_activity_features(train_df, test_df, timestamp_col, entity_col, use_train_only=False):\n    tr = train_df.copy(); te = test_df.copy()\n    all_df = tr if use_train_only else pd.concat([tr, te], axis=0, ignore_index=True)\n\n    for df in (tr, te, all_df):\n        dt = pd.to_datetime(df[timestamp_col])\n        df[\"hour\"] = dt.dt.hour\n        df[\"dow\"] = dt.dt.dayofweek\n        df[\"day_id\"] = dt.dt.floor(\"D\")\n        df[\"week_id\"] = dt.dt.to_period(\"W\").astype(str)\n        df[\"month_id\"] = dt.dt.to_period(\"M\").astype(str)\n\n    for period in [\"day_id\", \"week_id\", \"month_id\"]:\n        period_total = all_df.groupby(period).size().rename(f\"{period}_total\")\n        for df in (tr, te):\n            df[f\"{period}_total\"] = df[period].map(period_total)\n            key = df[entity_col].astype(str) + \"_\" + df[period].astype(str)\n            key_counts = (all_df.assign(_key=all_df[entity_col].astype(str) + \"_\" + all_df[period].astype(str))\n                               .groupby(\"_key\").size().rename(f\"{entity_col}_{period}_cnt\"))\n            df[f\"{entity_col}_{period}_cnt\"] = key.map(key_counts)\n            df[f\"{entity_col}_{period}_ratio\"] = df[f\"{entity_col}_{period}_cnt\"] / df[f\"{period}_total\"]\n\n    drop_cols = [timestamp_col, \"day_id\", \"week_id\", \"month_id\"]\n    return tr.drop(columns=drop_cols, errors=\"ignore\"), te.drop(columns=drop_cols, errors=\"ignore\")",
+    "usage_example": "X_train_fe, X_test_fe = add_time_activity_features(X_train, X_test, timestamp_col='timestamp', entity_col='entity_id')",
+    "integration_notes": "Apply during feature engineering after basic cleaning and timestamp parsing, and before encoding/scaling and model training. If using target encoding or leakage-sensitive features, ensure time-activity aggregates are computed in a leakage-aware way (train-only or within-fold) and prefer time-based validation when drift is likely.",
+    "strategy_description": "Create robust, non-leaky time-based predictors by converting a raw timestamp into calendar components (hour/day/week/month) and by measuring how “active” an entity is within coarse time buckets (e.g., fraction of an entity’s events occurring in the same week). This captures non-stationarity (seasonality, concept drift, bursts) and behavior patterns without full sequence modeling. The approach works well with tree/GBDT models because it adds informative, low-latency signals and interaction-like features via aggregations and bucketed frequencies.",
+    "pseudocode": "1. Inputs: dataframe df_train, df_test, timestamp_col, entity_cols (one or more identifiers), target y_train (optional for modeling only)\n2. Convert timestamps:\n   a. Parse timestamp_col to datetime (ensure consistent timezone/epoch)\n   b. Create time parts: hour, day_of_week, day_of_month\n3. Create time buckets:\n   a. Derive coarse periods (e.g., month_id, week_id, day_id) from datetime\n4. Global time activity features:\n   For each period in {month_id, week_id, day_id}:\n     - Compute period_total_count = count(rows) per period using (train+test) or train-only depending on leakage policy\n     - Map period_total_count back to rows\n5. Time-bucketed entity activity signals (per entity, per period):\n   For each entity in entity_cols:\n     For each period in {month_id, week_id, day_id}:\n       a. Create key = concat(entity, period)\n       b. Compute key_count = count(rows) per key\n       c. Compute activity_ratio = key_count / period_total_count\n       d. Map key_count and/or activity_ratio back to rows as numeric features\n6. (Optional) Stability tricks:\n   a. Collapse rare entities before counting (min_count threshold)\n   b. Smooth ratios: (key_count + alpha) / (period_total_count + alpha * num_entities_est)\n7. Drop intermediate helper columns (raw datetime, bucket ids, concatenated keys) if not needed\n8. Train model with CV that respects time if drift is strong (e.g., time-based split); otherwise KFold\n9. Evaluate and iterate on bucket granularities and entity definitions",
+    "key_parameters": {
+      "time_buckets": "Which coarse periods to create (e.g., day/week/month). Use multiple granularities; typical: ['day', 'week', 'month']. Finer buckets capture bursts but can be sparse.",
+      "time_parts": "Calendar parts such as hour, day_of_week, day_of_month. Common set: hour + day_of_week; add others if enough data.",
+      "entity_cols": "Identifiers to summarize activity for (single ID or composite). Prefer stable, behavior-linked IDs; avoid IDs that are near-unique per row.",
+      "use_train_only_stats": "If true, compute counts using train data only to avoid test distribution bleed. If false, train+test can improve stability in deployment-like settings but is not appropriate when strict leakage rules apply.",
+      "min_entity_count": "Minimum frequency to keep an entity as-is; rarer values mapped to 'RARE' (e.g., 2–50 depending on size). Reduces noise and overfitting.",
+      "ratio_smoothing_alpha": "Additive smoothing for ratios to reduce variance for small counts (e.g., 1–50).",
+      "cv_scheme": "Use time-based validation (rolling/forward) when temporal drift is expected; otherwise KFold is acceptable but can overestimate performance."
+    },
+    "when_to_use": "Use for tabular classification/regression problems with a timestamp per row and suspected non-stationarity (seasonality, drift, campaigns, fraud waves) and/or repeated entities (users/accounts/devices/merchants). Especially effective with GBDT models on medium-to-large datasets where counts per bucket are meaningful.",
+    "when_not_to_use": "Avoid when timestamps are missing/unreliable, when events are i.i.d. with no temporal structure, or when nearly all entities are unique (activity counts become uninformative). Also avoid computing train+test aggregates if strict leakage constraints require a train-only feature generation process.",
+    "example_impact": "Not reported quantitatively in the source notebook (no before/after metric was provided)."
+  },
+  "source": {
+    "notebook_id": "5317504",
+    "notebook_title": "IEEE - GB-2 (make Amount useful again)",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/kyakovlev_ieee-gb-2-make-amount-useful-again/ieee-gb-2-make-amount-useful-again.ipynb",
+    "competition": "IEEE-CIS Fraud Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Non_Stationarity",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:56:15.363677",
+  "version": "3.0"
+}

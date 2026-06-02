@@ -1,0 +1,105 @@
+{
+  "id": "c8202a9ba0a9dd5f",
+  "meta_tags": [
+    "chunking",
+    "group_integrity",
+    "oom_avoidance"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Tabular/Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Group-aware streaming inference",
+    "problem_type": "Test-time data too large to load/process in memory (CPU or GPU), especially with groupby-based feature engineering",
+    "applicability": "When inference requires group-wise aggregations or per-entity transforms and the dataset is large; critical when using GPUs with limited memory or any pipeline with expensive merges/aggregations.",
+    "risk_warning": "If you split chunks naively, you can break groups across chunks and compute incorrect aggregates; chunk boundaries must respect entity grouping (or you must precompute boundaries). Increased I/O overhead if chunk size is too small.",
+    "expected_improvement": "Enables completion under resource constraints; indirect metric gains by allowing richer features/models without OOM (often the difference between 'cannot run' and a competitive solution)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 1000000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.05,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Iterate over the test set in chunks that do not split entities; run the same preprocessing/feature engineering per chunk, predict, and concatenate outputs."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Trade-off is engineering complexity and potential I/O bottlenecks.",
+      "expected_improvement": "No direct metric change; enables using heavier feature engineering and models that can improve metrics by 1-5%"
+    },
+    "code_stages": [
+      "data_loading",
+      "inference",
+      "data_preprocessing",
+      "feature_engineering"
+    ],
+    "quick_tags": [
+      "memory_safe",
+      "streaming",
+      "production_like"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas (optional for CPU)",
+      "pyarrow (for Parquet IO)",
+      "polars (optional alternative)",
+      "rapids-cudf (optional for GPU DataFrames)",
+      "cupy (optional for GPU arrays)",
+      "xgboost (or any batch-capable model for inference)"
+    ],
+    "code_snippet": "def stream_predict(parquet_path, model, group_key, order_key=None, target_chunk_rows=2_000_000):\n    meta = read_parquet(parquet_path, columns=[group_key] + ([order_key] if order_key else []))\n    group_sizes = meta.groupby(group_key).size().sort_index()  # deterministic group order\n    boundaries = group_sizes.cumsum().to_numpy()              # row offsets at group ends\n\n    start = 0\n    out = []\n    while start < int(boundaries[-1]):\n        tgt = start + target_chunk_rows\n        end = int(boundaries[boundaries.searchsorted(tgt, side='left')])\n        chunk = read_parquet(parquet_path, row_slice=(start, end - start))\n\n        feats = make_features(chunk, group_key=group_key, order_key=order_key)\n        X = feats.drop(columns=[group_key])\n        preds = model.predict(X)\n        out.append(write_or_collect(group_ids=feats[group_key], preds=preds))\n\n        start = end\n    return finalize_outputs(out)",
+    "usage_example": "pred_df = stream_predict(data_path, trained_model, group_key='entity_id', order_key='event_time')",
+    "integration_notes": "Fits in the inference stage after model training. If feature engineering includes groupby aggregations, apply it inside each chunk but ensure chunks are entity-safe; optionally compute lightweight boundary metadata in a separate pre-inference data_loading step. Write predictions incrementally to avoid memory spikes, then perform a final consolidation step to match required output ordering.",
+    "strategy_description": "This strategy performs scalable inference by reading and processing a large tabular dataset in chunks while guaranteeing that all rows belonging to the same entity/group are kept within the same chunk. Preserving group integrity prevents leakage or incorrect aggregation when features are computed per entity (e.g., last observation, group statistics). It works by precomputing group boundaries (row counts or offsets per entity), then choosing chunk cut points only at group boundaries to control peak memory without changing the feature semantics.",
+    "pseudocode": "1. Define group_key (entity identifier) and any time/order key if needed.\n2. First pass (lightweight scan): read only [group_key, order_key] to compute group sizes.\n3. Sort groups into a deterministic order (e.g., by factorized group id); compute cumulative row counts per group to get boundary offsets.\n4. Choose chunk boundaries by selecting target row counts and snapping each boundary to the nearest group boundary using the cumulative counts.\n5. For each chunk:\n   a. Read rows [start_offset : end_offset) from disk.\n   b. Apply preprocessing/feature engineering that may include groupby aggregations.\n   c. Reduce to one row per group if needed (e.g., last record per entity).\n   d. Run model inference on the chunk.\n   e. Append predictions to an output sink (disk or list) to avoid holding all predictions in memory.\n6. Concatenate/write final predictions in original required order (track group_id or row_id if necessary).",
+    "key_parameters": {
+      "group_key": "Column that defines entity membership; must be present in raw data. Required to keep groups intact across chunks.",
+      "order_key": "Optional ordering column (e.g., timestamp or sequence) used to compute last/first/rolling features; required if feature logic depends on temporal order.",
+      "target_chunk_rows": "Approximate number of raw rows per chunk before snapping to a group boundary. Start with 1e6–5e6 (CPU) or as large as fits GPU/VRAM; tune to avoid OOM.",
+      "max_memory_bytes": "Optional explicit cap to adaptively size chunks; set to ~60–80% of available device memory for safety.",
+      "boundary_method": "How to align chunks to group boundaries: 'cumulative_count_snap' (recommended), or 'partition_by_hash' (only if order within group is irrelevant).",
+      "output_mode": "Where to store predictions: 'stream_to_disk' (recommended for huge test sets) vs 'accumulate_in_memory' (faster but memory-heavy).",
+      "n_feature_batches": "If groupby aggregations over many numeric columns are memory-heavy, compute stats in column batches (e.g., 25–100 columns per pass)."
+    },
+    "when_to_use": "Use when inference (or feature engineering) must run on datasets too large to fit in memory/VRAM, especially when features require entity-level aggregation (groupby stats, last observation per entity, sequence-derived features). Particularly effective for wide tables, long event histories per entity, GPU-based pipelines, or when you need deterministic, reproducible chunking that preserves feature correctness.",
+    "when_not_to_use": "Avoid when there is no entity/group concept (purely i.i.d. rows) or when features require cross-chunk global operations (e.g., exact global quantiles computed after heavy transforms) unless you implement a two-pass/streaming statistic. Also avoid if random access reading with skip/offset is extremely slow for your storage format and you cannot use row-group pruning/partitioned files.",
+    "example_impact": "Reported end-to-end runtime: ~20 minutes training and ~5 minutes test-time streaming inference, with overall score around 0.795 (CV) and 0.795 (leaderboard)."
+  },
+  "source": {
+    "notebook_id": "27689849",
+    "notebook_title": "RAPIDS cudf Feature Engineering + XGB",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/jiweiliu_rapids-cudf-feature-engineering-xgb/rapids-cudf-feature-engineering-xgb.ipynb",
+    "competition": "American Express - Default Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:11:35.785466",
+  "version": "3.0"
+}

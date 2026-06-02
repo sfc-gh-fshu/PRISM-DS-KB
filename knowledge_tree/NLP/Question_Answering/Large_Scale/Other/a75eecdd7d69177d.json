@@ -1,0 +1,107 @@
+{
+  "id": "a75eecdd7d69177d",
+  "meta_tags": [
+    "deadline_aware",
+    "dynamic_max_tokens",
+    "fallback"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "NLP/Question_Answering/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Adaptive inference throttling with deadlines",
+    "problem_type": "Online/streaming inference where each query has a hard time limit and model latency is variable",
+    "applicability": "Best when serving LLM inference under strict SLAs (competitions, production APIs, interactive agents) where occasional long generations or too many parallel samples can cause timeouts.",
+    "risk_warning": "Aggressive throttling can reduce answer quality; requires careful monitoring and conservative defaults; fallback answers can harm metrics if triggered too often.",
+    "expected_improvement": "Prevents 100% failure on timed-out queries; net score gains depend on timeout penalty severity",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 1,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.8,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Track wall-clock time; as deadlines approach, reduce max_tokens and number of sampled sequences, and return a deterministic fallback if necessary to guarantee an on-time response."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May slightly reduce per-query quality when throttling triggers.",
+      "expected_improvement": "Eliminates timeout-induced zero-scores; stabilizes overall performance"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "latency_control",
+      "sla",
+      "reliability"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "time",
+      "numpy (optional for scheduling)",
+      "your LLM inference runtime (e.g., vLLM/Transformers)",
+      "re (optional for extraction)"
+    ],
+    "code_snippet": "import time\nfrom collections import Counter\n\nclass InferenceBudgeter:\n    def __init__(self, deadline_ts, checkpoints, normal_cfg, reduced_cfg, fallback):\n        self.deadline_ts = deadline_ts\n        self.checkpoints = list(checkpoints)\n        self.normal_cfg = normal_cfg\n        self.reduced_cfg = reduced_cfg\n        self.fallback = fallback\n\n    def tier_cfg(self):\n        now = time.time()\n        if now > self.deadline_ts:\n            return None\n        if self.checkpoints and now > self.checkpoints[-1]:\n            return self.reduced_cfg\n        return self.normal_cfg\n\ndef majority_vote(valid_answers):\n    if not valid_answers:\n        return None\n    c = Counter(valid_answers)\n    return c.most_common(1)[0][0]\n\ndef answer_query(prompt, llm_generate, extract_answer, budgeter):\n    cfg = budgeter.tier_cfg()\n    if cfg is None:\n        return budgeter.fallback\n    outputs = llm_generate(prompt, **cfg)  # returns list[str]\n    answers = [extract_answer(t) for t in outputs]\n    answers = [a for a in answers if a is not None]\n    return majority_vote(answers) or budgeter.fallback\n",
+    "usage_example": "pred = answer_query(prompt, llm_generate, extract_answer, budgeter)",
+    "integration_notes": "Fits in the inference and post-processing stages: apply the budget policy immediately before decoding to set generation parameters, then use fast extraction/validation and a conservative fallback after decoding. Works best alongside self-consistency sampling and lightweight output parsers to quickly stop once a valid answer is found.",
+    "strategy_description": "Inference-time budgeting enforces strict latency constraints by dynamically shrinking generation effort as a time or compute deadline approaches. It adjusts controllable knobs (e.g., max new tokens, number of parallel samples, retries) based on remaining budget, and falls back to a safe default when time is nearly exhausted. This works because most quality gains come from early decoding and a small number of samples; near deadlines, predictable completion is more valuable than marginal accuracy improvements.",
+    "pseudocode": "1. Initialize wall_clock_start and global_deadline (absolute timestamp).\n2. Define a schedule of intermediate checkpoints (e.g., evenly spaced times) to progressively reduce compute.\n3. For each incoming query:\n   a. If current_time > global_deadline: return fallback_answer.\n   b. Compute remaining_time = global_deadline - current_time.\n   c. Choose inference_budget_tier based on remaining_time (e.g., normal / reduced / emergency).\n   d. Set decoding knobs from tier:\n      - max_new_tokens\n      - num_parallel_samples (or batch size)\n      - number_of_rounds / retries\n      - temperature/top_p/min_p (optional)\n   e. Generate candidate outputs in parallel.\n   f. Post-process each output to extract a structured final answer.\n   g. If enough valid answers collected: aggregate (vote/median/best) and return.\n   h. Else if time remains and retries allowed: run another reduced round.\n   i. Else: return fallback_answer.\n4. After responding, optionally advance or pop the next checkpoint to make later queries more conservative.",
+    "key_parameters": {
+      "global_deadline_seconds": "Hard wall-clock deadline for the entire run or per-request SLA; set from platform constraints (e.g., 60–1800s per request or overall session limit).",
+      "checkpoint_count": "Number of intermediate budget tiers/checkpoints; typically 3–10 for simple policies, 10–50 for smoother decay.",
+      "max_new_tokens_normal": "Upper bound on generated tokens in normal mode; choose based on typical reasoning length (e.g., 512–8192).",
+      "max_new_tokens_emergency_multiplier": "Factor to reduce max_new_tokens near deadline (e.g., 0.3–0.8).",
+      "num_parallel_samples_normal": "How many parallel generations/self-consistency samples to run (e.g., 4–32 depending on hardware).",
+      "num_parallel_samples_emergency_multiplier": "Factor to reduce parallelism near deadline (e.g., 0.25–0.8).",
+      "max_rounds": "Maximum generate→extract→retry loops; usually 1–3 to cap tail latency.",
+      "fallback_answer": "Safe deterministic return when no time/valid output; should be valid for the task schema (e.g., default class, empty span, or sentinel).",
+      "answer_extractor": "Parser/regex/structured decoding rule to detect completion; must be fast and robust to partial outputs.",
+      "aggregation_rule": "How to pick final from candidates (majority vote, best-of-N by heuristic, median for numeric); majority vote is robust under randomness."
+    },
+    "when_to_use": "Use when you have strict latency limits, unpredictable generation lengths, or batch/streaming inference where late requests must still finish on time. Especially helpful for LLM reasoning tasks where you run multiple samples (self-consistency) and can trade off quality vs. time by reducing samples/tokens.",
+    "when_not_to_use": "Avoid if you already have deterministic bounded-time decoding (fixed small outputs) or if reducing tokens/samples catastrophically breaks validity (e.g., must produce long structured outputs with hard minimum length). Also less useful when you can precompute answers offline or when the environment has no meaningful time constraints.",
+    "example_impact": "No quantitative metric improvement reported; technique used to ensure responses complete before strict time cutoffs by reducing max_tokens and parallel sequences near the deadline and returning a safe fallback when out of time."
+  },
+  "source": {
+    "notebook_id": "75436465",
+    "notebook_title": "[LB24] Deepseek-R1 with more prompt Engineering",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/haoruili_lb24-deepseek-r1-with-more-prompt-engineering/lb24-deepseek-r1-with-more-prompt-engineering.ipynb",
+    "competition": "AI Mathematical Olympiad - Progress Prize 2",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Low_Resource"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:11:17.273684",
+  "version": "3.0"
+}

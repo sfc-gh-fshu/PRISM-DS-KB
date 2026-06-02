@@ -1,0 +1,105 @@
+{
+  "id": "c1f58c5c961bfbb2",
+  "meta_tags": [
+    "panel_data",
+    "zero_inflation",
+    "train_test_alignment"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "Missing_Values",
+    "solution_family": "Aggregation",
+    "path": "Time_Series/Forecasting/Missing_Values/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Dense panel construction with explicit zero-inflation",
+    "problem_type": "Sparse transactional/event data where the prediction set includes entity pairs with no historical events (implicit zeros) and train data only contains observed events",
+    "applicability": "Works well when training data is event-level and you forecast aggregated outcomes over regular time buckets for many entity combinations (e.g., user×item, store×product), especially when test contains unseen or rarely seen combinations",
+    "risk_warning": "Can explode row count (cartesian products); must restrict to plausible entity sets per time bucket and manage memory/types. Setting missing to zero can be wrong if missingness is not 'no activity'.",
+    "expected_improvement": "1-5% RMSE/MAE improvement from reduced train-test distribution shift and better handling of cold/zero cases",
+    "conditions": {
+      "max_samples": 50000000,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Construct a regular time grid over entities and time buckets, merge aggregated targets, and explicitly represent 'no events' as zeros to align training with inference-time support."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "mae"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "More rows increases memory and training time; may require downcasting and careful joins.",
+      "expected_improvement": "Typically 1-5% reduction in RMSE on sparse panel forecasting tasks"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing",
+      "validation"
+    ],
+    "quick_tags": [
+      "scalable",
+      "distribution_shift",
+      "sparse_to_dense"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom itertools import product\n\ndef build_entity_time_matrix(events, time_col, entity_cols, target_col, time_ids, future_support=None,\n                             agg_fn=\"sum\", fill_value=0.0, clip_range=None):\n    grids = []\n    for t in time_ids:\n        e_t = events.loc[events[time_col] == t, entity_cols].drop_duplicates()\n        if len(e_t) == 0:\n            continue\n        grids.append(pd.DataFrame(list(product([t], *[e_t[c].unique() for c in entity_cols])),\n                                  columns=[time_col] + entity_cols))\n    matrix = pd.concat(grids, ignore_index=True).drop_duplicates()\n\n    agg = events.groupby([time_col] + entity_cols)[target_col].agg(agg_fn).reset_index()\n    matrix = matrix.merge(agg, on=[time_col] + entity_cols, how=\"left\")\n    matrix[target_col] = matrix[target_col].fillna(fill_value)\n    if clip_range is not None:\n        matrix[target_col] = matrix[target_col].clip(clip_range[0], clip_range[1])\n\n    if future_support is not None:\n        future = future_support.copy()\n        matrix = pd.concat([matrix, future], ignore_index=True)\n        matrix[target_col] = matrix[target_col].fillna(fill_value)\n\n    return matrix.sort_values([time_col] + entity_cols).reset_index(drop=True)\n",
+    "usage_example": "matrix_df = build_entity_time_matrix(events_df, 'time_id', ['entity_a','entity_b'], 'y', time_ids=range(T))",
+    "integration_notes": "Apply after basic data cleaning and timestamp normalization, and before feature engineering that depends on complete time/entity coverage (lags, rolling means, recency features). The resulting dense matrix becomes the canonical table for downstream aggregation-based features, temporal validation splits, and model training/scoring.",
+    "strategy_description": "Construct a complete time-indexed entity matrix by enumerating all relevant entity combinations for each time period, then merge observed aggregates into this grid and fill missing combinations with zeros. This aligns the train-time support with future (test) support, prevents leakage from observing only active entities, and enables consistent lag/rolling features because every entity-time pair exists explicitly.",
+    "pseudocode": "1. Inputs: raw_events with columns [time_id, entity_keys..., target], and a set of future entity_keys combinations to score (optional).\n2. Choose the time granularity (e.g., day/week/month) and define all time_id values needed for training and scoring.\n3. For each time_id in training horizon:\n   a. Collect the unique entities present in raw_events at that time_id (or use a global entity list if appropriate).\n   b. Create the Cartesian product of [time_id] x [entities_at_time] to form a dense grid for that period.\n4. Stack all per-period grids into a single matrix_df and sort by [entity_keys..., time_id].\n5. Aggregate raw_events to the same granularity:\n   a. agg_df = groupby([time_id, entity_keys...]).sum/mean/count to compute target_agg (and any other aggregates).\n6. Left-join agg_df onto matrix_df on [time_id, entity_keys...].\n7. Replace missing target_agg with 0 (true zero-activity) and optionally clip/winsorize target_agg to a reasonable range.\n8. (Optional) Append scoring/future rows:\n   a. Create rows for future time_id(s) using provided future entity combinations.\n   b. Concatenate to matrix_df and fill any non-available aggregates with 0.\n9. Use the dense matrix to compute lag/rolling features safely (missing lags can be filled with 0 for count-like targets).\n10. Split train/validation by time_id to preserve temporal order.",
+    "key_parameters": {
+      "time_granularity": "Aggregation frequency (e.g., day/week/month). Choose based on business cadence and sparsity; coarser granularity reduces sparsity but may lose signal.",
+      "entity_keys": "List of columns defining the entity (e.g., item, store, user). More keys increase sparsity and matrix size; include only what you will forecast at.",
+      "grid_scope": "How to choose entity combinations per time: 'per_time_unique' (entities observed in that time), 'global_unique' (all entities across history), or 'provided_support' (explicit future support). Per-time reduces size; global/provided ensures full alignment.",
+      "fill_value": "Value for missing aggregates after join. For count/sum targets this is typically 0; for rates/means consider NaN + separate indicator or imputation strategy.",
+      "target_aggregation": "Aggregation function(s) applied to raw events (sum/mean/count). Use sum for volume forecasting; mean for average value; count for occurrence modeling.",
+      "target_clip_range": "Optional lower/upper bounds to reduce outlier impact and align training target distribution with prediction constraints; e.g., clip to [0, upper_percentile] for nonnegative volumes.",
+      "dtype_optimization": "Downcast numeric types (int16/float32) to control memory; important because dense grids can be large.",
+      "future_horizon_rows": "Whether and how to append future periods (e.g., single next period) before feature generation to compute lags consistently for scoring."
+    },
+    "when_to_use": "Use when the target is derived from sparse event data (transactions, clicks, sensor events) and you need time-series features (lags/rolling) at an entity level, especially when the scoring set includes entity combinations that may have zero historical activity in some periods. Particularly effective for tree/linear models on tabular time-series where missing rows would otherwise be interpreted as missing data rather than true zeros.",
+    "when_not_to_use": "Avoid when zeros are not meaningful (e.g., missingness is not equivalent to no activity), when the Cartesian product explodes beyond memory/compute limits, or when you are using sequence models that can naturally handle irregular timestamps without requiring a dense grid. Also avoid global full grids if many entities are never scored and you cannot restrict to relevant support.",
+    "example_impact": "Not reported numerically in the source notebook (no before/after metric provided)."
+  },
+  "source": {
+    "notebook_id": "1220580",
+    "notebook_title": "Feature engineering, xgboost",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/dlarionov_feature-engineering-xgboost/feature-engineering-xgboost.ipynb",
+    "competition": "Predict Future Sales",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Missing_Values",
+    "High_Cardinality",
+    "Trend_Seasonality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:15:00.321947",
+  "version": "3.0"
+}

@@ -1,0 +1,108 @@
+{
+  "id": "2725eaf5a2ae75cf",
+  "meta_tags": [
+    "mean_encoding",
+    "smoothing",
+    "out_of_fold"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "High_Cardinality",
+    "solution_family": "Target_Encoding",
+    "path": "Tabular/Classification/High_Cardinality/Target_Encoding"
+  },
+  "preview_card": {
+    "method_name": "Smoothed mean target encoding (with optional noise) for categoricals",
+    "problem_type": "Categorical features with many unique values where one-hot encoding is sparse/memory-heavy and can overfit",
+    "applicability": "Best when a few categorical columns have moderate-to-high cardinality (e.g., tens to thousands of levels) and the target signal differs by category; useful with linear models and boosting/tree models",
+    "risk_warning": "High leakage risk if encoding uses full training target without out-of-fold computation; must use CV/out-of-fold encoding for proper validation and to generalize; rare categories need strong smoothing",
+    "expected_improvement": "1-6% AUC improvement vs one-hot for high-cardinality columns (higher when signal is strong)",
+    "conditions": {
+      "max_samples": 50000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm",
+        "catboost",
+        "sklearn_linear",
+        "sklearn_tree"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Replace category levels with a smoothed estimate of target mean (or class probability), shrinking rare categories toward the global prior; add small noise to reduce overfitting; compute encodings out-of-fold to prevent leakage."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "logloss"
+      ],
+      "secondary_metrics": [
+        "accuracy"
+      ],
+      "trade_off_metrics": [
+        "calibration"
+      ],
+      "trade_off_description": "Can worsen calibration if noisy or improperly smoothed; leakage can inflate offline scores but fail online",
+      "expected_improvement": "Often 1-6% AUC; strongest on sparse, high-cardinality fields"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing",
+      "validation"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "memory_efficient",
+      "leakage_sensitive"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.model_selection import StratifiedKFold\n\ndef target_encode_cv(X_train, y_train, X_test, col, n_splits=5,\n                     min_samples_leaf=20, smoothing_strength=10,\n                     noise_level=0.01, random_state=42):\n    Xtr = X_train[col].astype('category')\n    Xte = X_test[col].astype('category')\n    oof = np.zeros(len(X_train))\n    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)\n\n    for tr_idx, va_idx in skf.split(X_train, y_train):\n        prior = y_train.iloc[tr_idx].mean()\n        tmp = pd.DataFrame({col: Xtr.iloc[tr_idx], 'y': y_train.iloc[tr_idx]})\n        stats = tmp.groupby(col)['y'].agg(['mean', 'count'])\n        w = 1.0 / (1.0 + np.exp(-(stats['count'] - min_samples_leaf) / smoothing_strength))\n        enc_map = (prior * (1 - w) + stats['mean'] * w).to_dict()\n        oof[va_idx] = Xtr.iloc[va_idx].map(enc_map).fillna(prior).to_numpy()\n\n    if noise_level > 0:\n        oof = oof * (1 + noise_level * np.random.randn(len(oof)))\n\n    prior_full = y_train.mean()\n    tmp_full = pd.DataFrame({col: Xtr, 'y': y_train})\n    stats_full = tmp_full.groupby(col)['y'].agg(['mean', 'count'])\n    w_full = 1.0 / (1.0 + np.exp(-(stats_full['count'] - min_samples_leaf) / smoothing_strength))\n    enc_map_full = (prior_full * (1 - w_full) + stats_full['mean'] * w_full).to_dict()\n    test_enc = Xte.map(enc_map_full).fillna(prior_full).to_numpy()\n\n    return oof, test_enc",
+    "usage_example": "X_train[col+'_te'], X_test[col+'_te'] = target_encode_cv(X_train, y_train, X_test, col)",
+    "integration_notes": "Apply after basic missing-value handling for categorical columns (ensure a consistent missing token/category), and before model fitting. Use out-of-fold encoding inside the training pipeline to generate leakage-free training features; then fit final per-category mapping on all training data to transform the test/production data. If you also one-hot encode low-cardinality categoricals, do target encoding first for selected high-cardinality columns, then one-hot encode the remaining categoricals.",
+    "strategy_description": "Target encoding replaces each categorical level with a numeric statistic derived from the target (typically the category-wise target mean), which is especially useful for high-cardinality categoricals where one-hot encoding would explode feature dimensionality. Smoothing shrinks unreliable estimates for rare categories toward the global target mean, reducing overfitting. Adding small random noise to the encoded values can further regularize models (especially linear/NN models) by preventing the model from memorizing exact category means. To avoid leakage, compute encodings using only training-fold data and apply them to the corresponding validation fold (and fit on full training for test).",
+    "pseudocode": "1. Identify categorical columns; flag high-cardinality ones (e.g., nunique > threshold).\n2. Choose CV scheme (StratifiedKFold for classification).\n3. For each categorical column c:\n   a. Initialize oof_encoded as empty array (length = n_train).\n   b. For each fold (train_idx, val_idx):\n      i. Compute global_mean = mean(y_train[train_idx]).\n     ii. On fold-train data, compute per-category count and mean of y for c.\n    iii. Compute smoothing weight w_k = 1 / (1 + exp(-(count_k - min_samples_leaf) / smoothing_strength)).\n     iv. Compute smoothed_mean_k = global_mean * (1 - w_k) + cat_mean_k * w_k.\n      v. Map c values in X_train[val_idx] to smoothed_mean_k; unseen categories -> global_mean.\n     vi. Optionally add noise to val encodings: enc *= (1 + noise_level * N(0,1)).\n    vii. Store into oof_encoded[val_idx].\n   c. Replace X_train[c] with oof_encoded (or add as new column and optionally drop c).\n4. To transform X_test:\n   a. Fit per-category stats using all training data (global_mean + smoothed means).\n   b. Map X_test[c] using those stats; unseen -> global_mean.\n   c. Optionally add small noise to training encodings only (commonly do NOT add noise to test).\n5. Proceed with downstream preprocessing/modeling (scaling, interactions, model training).",
+    "key_parameters": {
+      "cv_folds": "Number of folds for out-of-fold encoding to prevent leakage. Typical: 5-10 (use stratified folds for classification).",
+      "min_samples_leaf": "Controls when a category has enough samples to trust its mean; higher values increase shrinkage for rare levels. Typical: 10-200 depending on dataset size.",
+      "smoothing_strength": "Controls how quickly the sigmoid transitions from global mean to category mean as count increases. Typical: 1-50; larger => smoother/stronger shrinkage.",
+      "noise_level": "Multiplicative Gaussian noise scale for regularization on training encodings. Typical: 0.0-0.05; start around 0.01 for large datasets.",
+      "high_cardinality_threshold": "Unique-level cutoff to decide when to prefer target encoding over one-hot. Typical: 20-100 (depends on memory/model).",
+      "handle_unseen": "Strategy for categories not observed in fit data; recommended: map to global target mean (prior)."
+    },
+    "when_to_use": "Use for tabular supervised learning with categorical features that have many unique levels (high cardinality), especially when one-hot encoding would create too many sparse columns. Works well with limited sample sizes per category due to smoothing, and with models that benefit from dense numeric inputs (linear models, gradient boosting, neural nets). Particularly helpful when categories have predictive signal but are too granular to one-hot safely.",
+    "when_not_to_use": "Avoid naive (non-CV) target encoding when you will evaluate on held-out data, because it leaks target information and inflates validation scores. Also avoid (or heavily regularize) when the dataset is extremely small, categories are mostly singletons, or when the target is very noisy—encodings may add more variance than signal. For time-series or grouped data, do not use random K-fold; use time-based or group-based splits to prevent future/within-group leakage.",
+    "example_impact": "Not quantified in the source notebook (no before/after metric reported)."
+  },
+  "source": {
+    "notebook_id": "386821",
+    "notebook_title": "Data Preparation & Exploration",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/bertcarremans_data-preparation-exploration/data-preparation-exploration.ipynb",
+    "competition": "Porto Seguro’s Safe Driver Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "High_Cardinality",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:07:46.448969",
+  "version": "3.0"
+}

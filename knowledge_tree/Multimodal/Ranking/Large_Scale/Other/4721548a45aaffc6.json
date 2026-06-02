@@ -1,0 +1,104 @@
+{
+  "id": "4721548a45aaffc6",
+  "meta_tags": [
+    "topk_merge",
+    "sharding",
+    "batched_similarity"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Ranking",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Multimodal/Ranking/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Streaming/sharded top-k retrieval with global merge",
+    "problem_type": "Nearest-neighbor retrieval when the reference set is too large to fit in memory or compute full pairwise distances at once",
+    "applicability": "Works when reference embeddings are stored in multiple shards/files; you can compute distances per shard (batched) and keep only top-k candidates, then merge across shards using partial sorting/argpartition",
+    "risk_warning": "Requires careful memory management and batching; risk of accuracy loss if using approximate methods incorrectly; bookkeeping bugs (indices/shards) can silently corrupt retrieval",
+    "expected_improvement": "Enables scaling from millions to tens/hundreds of millions of references; often the difference between OOM/failure and a working strong baseline",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 1000,
+      "max_features": 4096,
+      "min_features": 128,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Compute similarities in batches, keep per-batch/per-shard top-k, and merge top-k lists incrementally to cap memory while preserving exact top-k."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "May increase engineering complexity; performance depends on batch sizing and device throughput",
+      "expected_improvement": "Not a direct metric gain; indirectly improves leaderboard by allowing much larger reference corpora without approximation"
+    },
+    "code_stages": [
+      "data_loading",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "scalable",
+      "engineering"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\n\ndef streaming_topk_cosine(query_np, shard_iter, k=100, q_bs=1024, device='cuda'):\n    Q = torch.from_numpy(query_np).to(device)\n    Q = Q / Q.norm(dim=1, keepdim=True)\n    Nq = Q.shape[0]\n    best_d = torch.full((Nq, k), float('inf'), device='cpu')\n    best_id = torch.full((Nq, k), -1, dtype=torch.long, device='cpu')\n\n    base = 0\n    for shard_np in shard_iter:  # yields (Ns, D)\n        R = torch.from_numpy(shard_np).to(device)\n        R = R / R.norm(dim=1, keepdim=True)\n        for i in range(0, Nq, q_bs):\n            qb = Q[i:i+q_bs]\n            dist = 1 - (qb @ R.T)  # (B, Ns)\n            d2, j2 = torch.topk(dist, k, largest=False)\n            ids2 = (j2 + base).to('cpu')\n            d2 = d2.to('cpu')\n            dcat = torch.cat([best_d[i:i+q_bs], d2], dim=1)\n            icat = torch.cat([best_id[i:i+q_bs], ids2], dim=1)\n            keep = torch.argpartition(dcat, k-1, dim=1)[:, :k]\n            best_d[i:i+q_bs] = torch.gather(dcat, 1, keep)\n            best_id[i:i+q_bs] = torch.gather(icat, 1, keep)\n        base += shard_np.shape[0]\n        del R\n        torch.cuda.empty_cache()\n\n    return best_id.numpy(), best_d.numpy()\n",
+    "usage_example": "nn_ids, nn_dists = streaming_topk_cosine(X_query, shard_iter=iter_reference_shards(), k=100, q_bs=512)",
+    "integration_notes": "Data loading: keep reference embeddings sharded on disk and stream shard-by-shard; optionally memory-map for faster IO. Inference: compute query embeddings once, then run chunked GPU similarity + per-shard top-k + global merge. Post-processing: use the final neighbor list to perform retrieval, re-ranking, or weighted k-NN regression/classification, then optionally normalize or calibrate outputs.",
+    "strategy_description": "This strategy makes exact large-scale k-NN search feasible by streaming similarity computation in GPU-friendly chunks and maintaining only the current global top-k neighbors per query. For each reference shard, compute query–reference similarities on GPU, extract per-shard top-k (small), then merge into a global top-k using partial selection (argpartition) to avoid ever materializing the full distance matrix. It works because top-k selection is composable: the global top-k must be contained in the union of per-shard candidates, so you can prune aggressively while preserving exactness.",
+    "pseudocode": "1. Inputs: query_embeddings Q (Nq x D), reference_shards {R_s} where each shard is (Ns x D), K neighbors.\n2. Normalize Q and each R_s to unit length (for cosine similarity via dot product).\n3. Initialize global_topk_dists = +inf (Nq x K), global_topk_ids = -1 (Nq x K).\n4. For each reference shard s in reference_shards:\n   a. Load R_s (optionally CPU) and move to GPU.\n   b. Normalize R_s.\n   c. For each query batch qb in split(Q, batch_size_q):\n      i. Move qb to GPU and normalize.\n      ii. Compute distances/similarities in a memory-safe way:\n          - cosine_sim = qb @ R_s^T\n          - dist = 1 - cosine_sim  (or use -cosine_sim if maximizing)\n      iii. per_shard_dists, per_shard_idx = topk(dist, K, smallest=True)  # (B x K)\n      iv. Convert per_shard_idx to global reference ids (include shard offset or (s, idx)).\n      v. Merge with global top-k for this qb:\n         - concat_dists = concat(global_topk_dists[qb_rows], per_shard_dists)  # (B x 2K)\n         - concat_ids   = concat(global_topk_ids[qb_rows],   per_shard_ids)    # (B x 2K)\n         - keep = argpartition(concat_dists, K)[:K] per row\n         - global_topk_dists[qb_rows] = gather(concat_dists, keep)\n         - global_topk_ids[qb_rows]   = gather(concat_ids,   keep)\n      vi. Free GPU tensors / clear cache as needed.\n5. (Optional) Use the neighbors for weighted k-NN regression/classification:\n   a. weights = 1 / (global_topk_dists^p + eps)\n   b. prediction[q] = sum_j weights[q,j] * y_ref[global_topk_ids[q,j]] / sum_j weights[q,j]\n6. Return global_topk_ids, global_topk_dists (and optional weights/predictions).",
+    "key_parameters": {
+      "K (top_k)": "Number of neighbors retained per query. Typical: 10–200. Larger improves recall/robustness for downstream weighting but increases compute and merge cost.",
+      "query_batch_size": "Number of queries per GPU matmul. Tune to fit VRAM; common: 64–4096 depending on D and shard size.",
+      "reference_shard_size": "How many reference vectors per shard/file. Choose so (query_batch_size x shard_size) similarity fits VRAM; often 50k–2M depending on precision and GPU.",
+      "precision": "Use fp16/bf16 for faster matmul and lower memory, optionally accumulate/compute distances in fp32 to reduce numeric error.",
+      "similarity_metric": "Cosine (normalize + dot) is common for embeddings; use L2 if embeddings are not directional. Cosine distance: 1 - dot(q, r).",
+      "merge_method": "Use argpartition for O(n) partial selection; optionally sort the final K for ranked output.",
+      "eps (stability)": "Small constant in weight computation to avoid division by zero. Typical: 1e-6 to 1e-3 depending on distance scale.",
+      "distance_power (p)": "Exponent in inverse-distance weighting (e.g., 1–8). Higher p emphasizes closest neighbors more strongly.",
+      "coef (weight scaling)": "Optional multiplicative scale to prevent overflow/underflow in weights when using small distances in low precision."
+    },
+    "when_to_use": "Use when you need exact or near-exact k-NN over very large reference sets that cannot fit in GPU memory at once, especially with dense embeddings (text/image/audio) and cosine similarity. Effective when reference data is naturally sharded (multiple files/partitions) and when downstream only needs top-k neighbors (retrieval, re-ranking, k-NN regression/classification).",
+    "when_not_to_use": "Avoid when you need full pairwise distances, when K is so large that 2K merging becomes expensive (e.g., K in the tens of thousands), or when latency requirements demand sub-millisecond retrieval (then approximate ANN indexes like FAISS IVF/HNSW are better). Also less beneficial if the entire reference set already fits comfortably in GPU memory.",
+    "example_impact": "Not reported in the notebook (no before/after metric deltas provided); technique enables scaling k-NN over many sharded embedding files within limited GPU memory."
+  },
+  "source": {
+    "notebook_id": "38044559",
+    "notebook_title": "[LB0.578]  SDIP CLIP kNNRegression +CLIP+ViT",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/lhllmlt_sdip-clip-knnregression-clip-vit/sdip-clip-knnregression-clip-vit.ipynb",
+    "competition": "Stable Diffusion - Image to Prompts",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:04:00.385564",
+  "version": "3.0"
+}

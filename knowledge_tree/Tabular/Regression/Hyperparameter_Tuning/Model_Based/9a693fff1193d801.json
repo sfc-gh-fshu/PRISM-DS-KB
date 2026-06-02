@@ -1,0 +1,109 @@
+{
+  "id": "9a693fff1193d801",
+  "meta_tags": [
+    "custom_loss",
+    "multi_objective_optimization",
+    "metric_proxy"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Hyperparameter_Tuning",
+    "solution_family": "Model_Based",
+    "path": "Tabular/Regression/Hyperparameter_Tuning/Model_Based"
+  },
+  "preview_card": {
+    "method_name": "Metric-aware composite loss (weighted sum)",
+    "problem_type": "Regression where the leaderboard metric is not pure MSE/MAE and includes uncertainty, clipping, or penalties that standard losses don't capture",
+    "applicability": "Use when the evaluation metric is differentiable or can be approximated differentiably; combine it with a stable auxiliary loss (e.g., MAE/pinball) to stabilize gradients and prevent degenerate solutions",
+    "risk_warning": "Choosing the mixing weight is sensitive; too much metric term can destabilize training, too much auxiliary term can ignore the true objective; metric proxies may introduce bias vs. the true evaluation",
+    "expected_improvement": "0.5-3% leaderboard metric improvement vs. training on generic MAE/MSE alone",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 300,
+      "max_features": 10000,
+      "min_features": 2,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "tensorflow_keras",
+        "pytorch"
+      ],
+      "incompatible_models": [
+        "sklearn_linear_models_without_custom_loss"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Most useful when you can write a differentiable approximation to the evaluation metric and want to regularize it with a standard loss."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "custom_metric"
+      ],
+      "secondary_metrics": [
+        "mae"
+      ],
+      "trade_off_metrics": [
+        "training_stability"
+      ],
+      "trade_off_description": "May require more tuning and careful learning-rate scheduling to avoid divergence.",
+      "expected_improvement": "0.5-3% improvement on the target metric; reduced variance across folds"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop",
+      "hyperparameter_tuning",
+      "validation"
+    ],
+    "quick_tags": [
+      "metric_aware",
+      "robust_training",
+      "custom_loss"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scikit-learn",
+      "tensorflow (keras)"
+    ],
+    "code_snippet": "import numpy as np\nimport tensorflow as tf\nfrom tensorflow import keras\nfrom tensorflow.keras import layers\n\ndef pinball_loss(y_true, y_pred, qs=(0.2, 0.5, 0.8)):\n    q = tf.constant([qs], dtype=tf.float32)\n    e = y_true - y_pred\n    v = tf.maximum(q * e, (q - 1.0) * e)\n    return tf.reduce_mean(v)\n\ndef metric_proxy_loss(y_true, y_pred, unc_floor=1e-3, resid_clip=1e6):\n    y = y_true[:, 0]\n    q_lo, q_mid, q_hi = y_pred[:, 0], y_pred[:, 1], y_pred[:, 2]\n    sigma = tf.maximum(q_hi - q_lo, unc_floor)\n    resid = tf.minimum(tf.abs(y - q_mid), resid_clip)\n    return tf.reduce_mean(resid / sigma + tf.math.log(sigma))\n\ndef composite_loss(lmbda=0.8):\n    def _loss(y_true, y_pred):\n        return lmbda * pinball_loss(y_true, y_pred) + (1 - lmbda) * metric_proxy_loss(y_true, y_pred)\n    return _loss\n\ndef build_quantile_model(n_features):\n    x_in = keras.Input((n_features,))\n    h = layers.Dense(128, activation=\"relu\")(x_in)\n    h = layers.Dense(128, activation=\"relu\")(h)\n    base = layers.Dense(3)(h)\n    inc = layers.Dense(3, activation=\"softplus\")(h)\n    q = base + tf.cumsum(inc, axis=1)\n    model = keras.Model(x_in, q)\n    model.compile(optimizer=keras.optimizers.Adam(1e-3), loss=composite_loss(0.8))\n    return model\n",
+    "usage_example": "model = build_quantile_model(X_train.shape[1]); model.fit(X_train, y_train.reshape(-1,1), epochs=50, batch_size=256)",
+    "integration_notes": "Fits in the model_definition (multi-quantile head with ordering), training_loop (composite loss), hyperparameter_tuning (lambda, LR, floors/clips, architecture), and validation (evaluate both point error and uncertainty/interval quality). Perform feature preprocessing/encoding before training; use cross-validation to select hyperparameters and to calibrate any global uncertainty scaling.",
+    "strategy_description": "Train a regression model to predict multiple quantiles (e.g., lower/median/upper) and optimize a composite objective that blends (1) a proxy for the task’s evaluation metric (often involving both error and predicted uncertainty) with (2) a robust quantile (pinball) loss. The quantile loss stabilizes training and encourages calibrated prediction intervals, while the metric-proxy term aligns optimization with what the leaderboard/production metric actually rewards. This combination often improves both point accuracy and uncertainty quality, especially when the metric penalizes miscalibrated confidence.",
+    "pseudocode": "1. Prepare tabular features X and continuous target y.\n2. Choose quantile levels Q = [q_low, q_mid, q_high] (e.g., [0.2, 0.5, 0.8]).\n3. Define a quantile (pinball) loss:\n   - For each quantile q in Q: pinball(y, yhat_q) = mean(max(q*(y - yhat_q), (q-1)*(y - yhat_q))).\n   - qloss = average pinball over all quantiles.\n4. Define a metric-proxy loss that uses:\n   - point_pred = yhat_q_mid\n   - uncertainty = yhat_q_high - yhat_q_low\n   - optional clipping/flooring of uncertainty and residuals to stabilize gradients\n   - metric_proxy = mean( f(residual, uncertainty) ), where f matches the structure of the true evaluation metric.\n5. Define composite loss: loss = lambda * qloss + (1 - lambda) * metric_proxy.\n6. Build a model that outputs 3 quantiles with monotonicity enforced:\n   - Predict base values b (shape 3) and positive increments d (shape 3, ReLU/softplus)\n   - quantiles = b + cumsum(d) so quantiles are ordered.\n7. Train with K-fold CV:\n   - For each fold: fit on train split with composite loss; validate using metric_proxy and/or MAE.\n   - Aggregate out-of-fold predictions for evaluation and to estimate typical uncertainty scale.\n8. At inference, output:\n   - point estimate = median quantile\n   - uncertainty estimate = upper - lower (optionally apply a minimum/maximum or global scaling based on CV).\n9. (Optional) Hyperparameter tuning:\n   - Search lambda, learning rate, uncertainty floors/clips, network width/depth, quantile levels.\n   - Select by validation metric-proxy (and sanity-check interval calibration).",
+    "key_parameters": {
+      "quantiles (Q)": "Which conditional quantiles to predict (common: [0.1,0.5,0.9] or [0.2,0.5,0.8]). Wider spread gives larger intervals; narrower spread can under-estimate uncertainty.",
+      "lambda (mixing weight)": "Tradeoff between quantile robustness and metric alignment. Typical range 0.5–0.9; higher emphasizes quantile calibration/stability, lower emphasizes metric proxy.",
+      "metric_proxy uncertainty floor": "Lower bound on predicted interval width to avoid exploding loss when uncertainty→0. Tune based on target scale; start with a small positive floor (or a percentile of observed residuals).",
+      "metric_proxy residual clip": "Upper bound on residual magnitude used inside metric proxy for stability; start at a high percentile (e.g., 95–99th) of |y - baseline_pred|.",
+      "monotonic quantile constraint": "Use cumsum of positive increments (ReLU/softplus) to guarantee q_low ≤ q_mid ≤ q_high; usually ON for quantile heads.",
+      "optimizer + learning rate": "Composite losses can be stiff; start with Adam and LR in 1e-4–1e-2 (tabular NN), use decay/scheduler if unstable.",
+      "network capacity": "Hidden units/layers (e.g., 1–3 layers, 64–512 units). Too large may overfit and harm calibration.",
+      "CV folds": "Typically 5–10 folds to stabilize uncertainty estimates and reduce variance in interval predictions."
+    },
+    "when_to_use": "Use for tabular regression when you need both a point prediction and a calibrated uncertainty/interval, or when the evaluation metric explicitly combines error and uncertainty. Particularly helpful with heteroscedastic noise (error variance changes across samples) and when optimizing plain MAE/MSE leads to overconfident intervals.",
+    "when_not_to_use": "Avoid when only point accuracy matters and uncertainty is irrelevant (a simple MAE/MSE objective may suffice), when data is extremely small (NN quantile heads can overfit and produce unstable intervals), or when the true metric is non-differentiable in a way that makes a good proxy hard to design. Also avoid if quantile ordering is not enforced and post-hoc fixes are undesirable.",
+    "example_impact": "Not reported in the source notebook (no before/after metric numbers were provided)."
+  },
+  "source": {
+    "notebook_id": "10614402",
+    "notebook_title": "Osic-Multiple-Quantile-Regression-Starter",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/ulrich07_osic-multiple-quantile-regression-starter/osic-multiple-quantile-regression-starter.ipynb",
+    "competition": "OSIC Pulmonary Fibrosis Progression",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Hyperparameter_Tuning",
+    "Noisy_Labels"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:12:12.173691",
+  "version": "3.0"
+}

@@ -1,0 +1,110 @@
+{
+  "id": "9c67dec8d1c89efe",
+  "meta_tags": [
+    "masking",
+    "derivatives",
+    "nan_safe_stats"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Missing_Values",
+    "solution_family": "Feature_Engineering",
+    "path": "Time_Series/Classification/Missing_Values/Feature_Engineering"
+  },
+  "preview_card": {
+    "method_name": "Masking-aware normalization + temporal derivative channels",
+    "problem_type": "Sequence classification with variable length, padding, and missing timesteps/features",
+    "applicability": "Works well when sequences have variable duration, contain missing values, and the label depends on motion/changes over time (not just absolute positions/values). Particularly useful when a model uses pooling/attention and you need consistent scaling across samples.",
+    "risk_warning": "Derivative channels amplify noise; if sampling rate is inconsistent, derivatives can mislead. Normalization must be computed without leaking padded/missing values; incorrect masking can harm performance.",
+    "expected_improvement": "1-5% relative improvement in accuracy/F1 (often larger stability gains)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 5000,
+      "max_features": null,
+      "min_features": 10,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "transformer",
+        "temporal_cnn",
+        "rnn",
+        "mlp_with_pooling"
+      ],
+      "incompatible_models": [
+        "tabular_gbdt_without_sequence_featurization"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Normalize per-sample (or per-sequence) using statistics computed while ignoring NaNs/padding, then add first/second temporal differences as extra channels; use padding + masking so downstream layers can ignore padded steps."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy",
+        "f1"
+      ],
+      "secondary_metrics": [
+        "logloss"
+      ],
+      "trade_off_metrics": [
+        "robustness_to_noise"
+      ],
+      "trade_off_description": "If data are very noisy, derivatives can reduce robustness unless paired with augmentation/regularization.",
+      "expected_improvement": "Often reduces validation variance and improves F1/accuracy by 1-5%"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "feature_engineering",
+      "model_definition"
+    ],
+    "quick_tags": [
+      "masking",
+      "variable_length",
+      "missing_values"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "tensorflow (or PyTorch equivalent)"
+    ],
+    "code_snippet": "import numpy as np\n\ndef nanmean(x, axis=None, keepdims=False):\n    m = np.isnan(x)\n    return np.sum(np.where(m, 0.0, x), axis=axis, keepdims=keepdims) / np.sum(~m, axis=axis, keepdims=keepdims)\n\ndef nanstd(x, axis=None, keepdims=False, eps=1e-6):\n    mu = nanmean(x, axis=axis, keepdims=True)\n    var = nanmean((x - mu) ** 2, axis=axis, keepdims=keepdims)\n    return np.sqrt(var + eps)\n\ndef preprocess_sequence(X, max_len, pad_value=-1e2, eps=1e-6):\n    # X: (T, P, C) with NaNs\n    keep = ~np.all(np.isnan(X), axis=(1, 2))\n    X = X[keep]\n    X = X[:max_len]\n\n    mu = nanmean(X, axis=(0, 1), keepdims=True)\n    mu = np.where(np.isnan(mu), 0.0, mu)\n    sd = nanstd(X, axis=(0, 1), keepdims=True, eps=eps)\n    Xn = (X - mu) / sd\n\n    d1 = np.zeros_like(Xn); d1[1:] = Xn[1:] - Xn[:-1]\n    d2 = np.zeros_like(Xn); d2[2:] = Xn[2:] - Xn[:-2]\n\n    F = np.concatenate([Xn.reshape(len(Xn), -1), d1.reshape(len(Xn), -1), d2.reshape(len(Xn), -1)], axis=-1)\n    F = np.nan_to_num(F, nan=0.0)\n\n    out = np.full((max_len, F.shape[-1]), pad_value, dtype=np.float32)\n    out[:len(F)] = F\n    return out",
+    "usage_example": "X_proc = preprocess_sequence(X_raw, max_len=256, pad_value=-1e2)",
+    "integration_notes": "Apply in data_preprocessing/feature_engineering before batching. After this step, use fixed-length padded batches plus a masking mechanism in the model (e.g., Masking layer, attention mask) so padded timesteps do not affect normalization-sensitive layers or pooling/attention.",
+    "strategy_description": "Preprocess variable-length multivariate sequences by (1) removing fully-missing timesteps, (2) applying masking-aware normalization that ignores NaNs/padded values, and (3) enriching the representation with temporal derivative features (first/second differences). This improves robustness to missing data and varying sequence lengths while giving the model explicit motion/dynamics cues that are often harder to learn from raw coordinates alone.",
+    "pseudocode": "1. Input: sequence tensor X of shape (T, P, C) with possible NaNs (missing) and variable T.\n2. Drop empty timesteps:\n   a. For each t: keep timestep if NOT all selected points/channels are NaN.\n   b. X <- X[kept_timesteps]\n3. (Optional) Temporal length control:\n   a. If T > max_len: crop or take first max_len.\n   b. If T < max_len: keep as-is; later pad with pad_value and use a Masking layer.\n4. Select relevant points/channels (optional but common):\n   a. X <- X[:, selected_points, selected_channels]\n5. Masking-aware normalization (per-sequence):\n   a. Compute mean over time/points using NaN-ignoring reductions.\n   b. Compute std over time/points using NaN-ignoring reductions.\n   c. X_norm = (X - mean) / (std + eps)\n6. Derivative features:\n   a. d1[t] = X_norm[t] - X_norm[t-1] (pad d1[0] = 0)\n   b. d2[t] = X_norm[t] - X_norm[t-2] (pad first two = 0)\n7. Flatten per-timestep features:\n   a. f0[t] = flatten(X_norm[t])\n   b. f1[t] = flatten(d1[t])\n   c. f2[t] = flatten(d2[t])\n   d. F[t] = concat(f0[t], f1[t], f2[t])\n8. Replace remaining NaNs with 0 (or another neutral value) after normalization/derivatives.\n9. Pad F to (max_len, D) with pad_value and provide a mask to the model (e.g., Masking layer / attention mask).\n10. Output: features F and target y.",
+    "key_parameters": {
+      "max_len": "Maximum sequence length after cropping/padding. Typical: 64–512 depending on FPS and model capacity.",
+      "pad_value": "Constant used for padded timesteps (must match model Masking). Common: -1e2 to -1e4 or another out-of-range value.",
+      "selected_points_or_sensors": "Subset of points/sensors/channels to keep (optional). Use domain knowledge to remove noisy/irrelevant dimensions.",
+      "norm_scope": "Axes used to compute mean/std (e.g., per-sequence over time×points, or per-point over time). Per-sequence is robust to subject-specific scale/shift; per-point preserves relative structure.",
+      "reference_center": "Optionally compute mean from a stable reference subset (e.g., a central point/sensor) to stabilize centering. If unavailable, use global NaN-mean over all points.",
+      "eps": "Numerical stability for std division. Typical: 1e-6 to 1e-3.",
+      "derivative_orders": "Which temporal differences to include (e.g., [1] or [1,2]). Including 2nd-order helps capture acceleration-like changes but increases dimensionality.",
+      "nan_fill_value_post": "Value to replace NaNs after feature construction (commonly 0). Should be consistent with normalization so it represents 'no signal'."
+    },
+    "when_to_use": "Use for multivariate time-series / sequence classification or regression where (a) sequences have variable length, (b) missing values occur as NaNs or absent frames, (c) dynamics/motion patterns are important, and (d) the model benefits from explicit velocity/acceleration-like cues. Particularly effective when you pad to a fixed length and rely on masking in the model.",
+    "when_not_to_use": "Avoid when (a) the time-series is already regularly sampled with negligible missingness, (b) absolute scale/offset is itself a strong signal (normalization may remove it), (c) derivatives amplify sensor noise and you lack smoothing/denoising, or (d) the task is purely static (order/time differences add little and increase dimensionality).",
+    "example_impact": "Not quantified in the source notebook; the notebook uses this preprocessing as a core component of a top-performing training pipeline but does not report an ablation (no numeric before/after)."
+  },
+  "source": {
+    "notebook_id": "38075517",
+    "notebook_title": "1st place solution - training",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/hoyso48_1st-place-solution-training/1st-place-solution-training.ipynb",
+    "competition": "Google - Isolated Sign Language Recognition",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Missing_Values",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:12:46.813858",
+  "version": "3.0"
+}

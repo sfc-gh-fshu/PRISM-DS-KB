@@ -1,0 +1,108 @@
+{
+  "id": "badae424e594f2f2",
+  "meta_tags": [
+    "tta",
+    "threshold_selection",
+    "denoise_postprocess",
+    "oof_calibration"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Imbalanced_Data",
+    "solution_family": "Threshold_Tuning",
+    "path": "CV/Segmentation/Imbalanced_Data/Threshold_Tuning"
+  },
+  "preview_card": {
+    "method_name": "TTA averaging + threshold tuning + small-component suppression",
+    "problem_type": "Segmentation with many empty/near-empty masks where small false positives disproportionately hurt the metric",
+    "applicability": "Binary or multiclass segmentation with strong foreground sparsity, or metrics that reward true negatives/empty masks; works well when model outputs calibrated probabilities/logits",
+    "risk_warning": "Over-aggressive suppression can erase small true positives; thresholds may shift between folds/domains—tune on out-of-fold predictions; TTA increases inference cost",
+    "expected_improvement": "Commonly 1-4% absolute Dice/IoU on leaderboard-style metrics for sparse masks",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 200,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.3,
+      "compatible_models": [
+        "any_probabilistic_segmentation_model"
+      ],
+      "incompatible_models": [
+        "hard_mask_only_models_without_scores"
+      ],
+      "min_imbalance_ratio": 5,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when foreground is rare and the evaluation penalizes spurious positives; requires probability maps to tune thresholds"
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "dice",
+        "iou",
+        "f1"
+      ],
+      "secondary_metrics": [
+        "specificity"
+      ],
+      "trade_off_metrics": [
+        "recall"
+      ],
+      "trade_off_description": "May reduce recall for very small objects if suppression/thresholds are too strict",
+      "expected_improvement": "2-10% reduction in false-positive rate; 0.5-3% absolute Dice/IoU improvement"
+    },
+    "code_stages": [
+      "validation",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "tta",
+      "calibration",
+      "false_positive_control"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "scikit-learn (optional for CV utilities)"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\n\ndef tta_predict_proba(model, image_tensor):\n    p0 = model(image_tensor)              # (1,1,H,W) probabilities\n    p1 = torch.flip(model(torch.flip(image_tensor, [-1])), [-1])\n    return 0.5 * (p0 + p1)\n\ndef tune_threshold(val_probs, val_masks, thresholds, min_pixels):\n    best_thr, best_score = None, -1\n    for thr in thresholds:\n        preds = (val_probs > thr).astype(np.uint8)\n        # noise suppression\n        keep = preds.reshape(preds.shape[0], -1).sum(1) >= min_pixels\n        preds[~keep] = 0\n        # per-image dice with empty-empty = 1\n        inter = (preds & val_masks).reshape(preds.shape[0], -1).sum(1)\n        union = (preds + val_masks).reshape(preds.shape[0], -1).sum(1)\n        dice = np.where(union == 0, 1.0, (2.0 * inter) / union)\n        score = dice.mean()\n        if score > best_score:\n            best_score, best_thr = score, thr\n    return best_thr\n\ndef apply_calibrated_inference(prob_map, thr, min_pixels):\n    mask = (prob_map > thr).astype(np.uint8)\n    if mask.sum() < min_pixels:\n        mask[:] = 0\n    return mask\n",
+    "usage_example": "best_thr = tune_threshold(val_probs, val_masks, thresholds=np.linspace(0.05,0.95,19), min_pixels=min_pixels)",
+    "integration_notes": "Validation stage: generate (optionally TTA-averaged) probability maps and tune the binarization threshold plus a minimum-area/noise rule. Inference stage: run the same TTA averaging, then apply the tuned threshold and the noise suppression post-processing before encoding/exporting predictions. This sits after model prediction and before any formatting/encoding step.",
+    "strategy_description": "At inference time for sparse/imbalanced segmentation, apply lightweight test-time augmentation (e.g., horizontal flip) and average the probability maps to reduce variance, then calibrate the decision rule using validation-based threshold tuning plus a simple post-processing filter that removes tiny predicted masks. This works because class imbalance makes false positives disproportionately harmful; averaging over simple augmentations stabilizes predictions, while a tuned probability threshold and minimum-area rule suppress low-confidence speckle that often appears in negative images.",
+    "pseudocode": "1. Train segmentation model as usual; keep a held-out validation split or out-of-fold (OOF) predictions.\n2. Collect validation probability maps (per-pixel probabilities for the positive class):\n   a. For each validation image:\n      i. p0 = model.predict_proba(image)\n      ii. p1 = inverse_transform(model.predict_proba(augment(image)))  # e.g., flip and unflip\n      iii. p = average(p0, p1, ...)\n      iv. Store p and ground-truth mask y\n3. Determine a post-processing rule for empty/noise suppression:\n   a. Define min_positive_pixels (or min_area) in the model output resolution.\n   b. Optionally apply the rule after thresholding: if sum(mask_pred) < min_positive_pixels => mask_pred = all_zeros\n4. Tune binarization threshold on validation:\n   a. For thr in candidate_thresholds (e.g., 0.05..0.95):\n      i. mask_pred = (p > thr)\n      ii. Apply noise suppression rule\n      iii. Compute per-image Dice (treat empty-empty as perfect, if aligned with your evaluation)\n   b. Select best_thr = argmax(mean_metric_over_images)\n   c. (Optional) If using K-fold, average best_thr across folds or tune on concatenated OOF predictions.\n5. Inference on test/unlabeled data:\n   a. For each image, compute averaged TTA probability map p\n   b. mask_pred = (p > best_thr)\n   c. If sum(mask_pred) < min_positive_pixels => mask_pred = all_zeros\n   d. Export mask_pred in the required submission format.",
+    "key_parameters": {
+      "tta_transforms": "Which lightweight transforms to average at inference. Recommended: horizontal flip; optionally vertical flip/scale if label-preserving. Keep it small to avoid distribution shift.",
+      "candidate_thresholds": "Grid or search space for probability threshold. Typical range 0.05–0.95; step 0.01–0.05 or use coarse-to-fine search.",
+      "best_thr_selection_metric": "Metric used to pick threshold (e.g., mean per-image Dice/IoU). Ensure it matches evaluation conventions (especially handling of empty masks).",
+      "min_positive_pixels": "Minimum predicted positive pixels (or area) to keep a mask; below this, force empty. Tune on validation; common to set relative to image size (e.g., 0.05%–1% of pixels) or based on connected-component area.",
+      "apply_noise_filter_stage": "Whether noise suppression is applied on probabilities (rare) or after thresholding (common). After-threshold is simpler and more interpretable.",
+      "fold_aggregation": "If using CV, how to derive final threshold: average per-fold thresholds, or tune once using all OOF predictions (preferred when memory allows)."
+    },
+    "when_to_use": "Use for segmentation tasks with strong foreground sparsity (many empty/near-empty masks), heavy class imbalance, or evaluation that penalizes false positives on negatives. Especially effective when predicted artifacts appear as small isolated blobs and when simple geometric TTAs are label-preserving.",
+    "when_not_to_use": "Avoid if the task has dense foreground where small objects are truly meaningful (min-area filter would delete true positives), if augmentations are not label-preserving (e.g., text orientation, non-symmetric anatomy, direction-sensitive defects), or if the deployment metric differs from your validation metric (threshold tuning may overfit).",
+    "example_impact": "Achieved a public leaderboard score of 0.818 using flip TTA + threshold tuning + small-mask removal during inference."
+  },
+  "source": {
+    "notebook_id": "4667692",
+    "notebook_title": "Hypercolumns pneumothorax fastai [0.818 LB]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/iafoss_hypercolumns-pneumothorax-fastai-0-831-lb/hypercolumns-pneumothorax-fastai-0-831-lb.ipynb",
+    "competition": "SIIM-ACR Pneumothorax Segmentation",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Imbalanced_Data",
+    "Hyperparameter_Tuning"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:58:18.848788",
+  "version": "3.0"
+}

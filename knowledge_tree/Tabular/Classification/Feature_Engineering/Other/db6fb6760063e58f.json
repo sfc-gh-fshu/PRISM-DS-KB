@@ -1,0 +1,101 @@
+{
+  "id": "db6fb6760063e58f",
+  "meta_tags": [
+    "custom_metric",
+    "grouped_evaluation",
+    "objective_alignment"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Other",
+    "path": "Tabular/Classification/Feature_Engineering/Other"
+  },
+  "preview_card": {
+    "method_name": "Metric-faithful offline evaluation from predicted scores",
+    "problem_type": "When the leaderboard metric is not standard loss/accuracy (e.g., grouped, weighted, time-aggregated, risk-adjusted) and naive validation misleads model selection",
+    "applicability": "Competitions and production tasks with custom metrics involving grouping (by user/day/session), weighting, clipping, aggregation, or ratios; especially important when model outputs are continuous scores but training uses classification loss.",
+    "risk_warning": "Incorrect offline metric implementation leads to optimizing the wrong objective; ensure grouping keys match evaluation; consider time-based splits when data is temporally correlated.",
+    "expected_improvement": "Can yield 2-10% relative improvement on leaderboard metric by enabling correct model/feature selection (even without changing the model family).",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 5000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Derive the evaluation metric directly from predictions (including any clipping, weighting, and grouping/aggregation) and use it for validation-driven decisions (architecture, regularization, thresholds)."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "May reduce generic metrics like accuracy if the true objective rewards different behaviors.",
+      "expected_improvement": "Improves correlation between offline validation and test/leaderboard performance; the gain depends on how non-standard the metric is"
+    },
+    "code_stages": [
+      "validation",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "metric_alignment",
+      "robust_validation",
+      "model_selection"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\n\ndef reconstruct_metric(y_true, y_pred, meta, group_key, weight=None, clip_outcome=None, eps=1e-9):\n    pred = np.asarray(y_pred)\n    outcome = np.asarray(y_true)\n    if clip_outcome is not None:\n        lo, hi = clip_outcome\n        outcome = np.clip(outcome, lo, hi)\n\n    if weight is None:\n        w = 1.0\n    else:\n        w = np.asarray(weight)\n\n    contrib = pred * outcome * w\n    df = pd.DataFrame({\"g\": meta[group_key], \"c\": contrib})\n    agg = df.groupby(\"g\", sort=False)[\"c\"].sum().to_numpy()\n    return float(np.mean(agg) / (np.std(agg) + eps))\n\n\ndef tune_linear_scale(y_true, y_pred, meta, group_key, scales=(0.5, 1.0, 1.5, 2.0)):\n    best_s, best_v = None, -np.inf\n    for s in scales:\n        v = reconstruct_metric(y_true, s * y_pred, meta, group_key)\n        if v > best_v:\n            best_s, best_v = s, v\n    return best_s, best_v\n",
+    "usage_example": "score = reconstruct_metric(y_valid, y_pred_valid_transformed, meta_valid, group_key='group_id')",
+    "integration_notes": "Fits into validation and post-processing: after generating validation predictions, compute the reconstructed business metric for model selection and early stopping; then optionally tune a monotonic prediction transform (scaling/clipping/calibration) to maximize the same metric. Apply the chosen transform consistently at inference before producing final outputs.",
+    "strategy_description": "Reconstruct the real business/competition metric from model outputs on a validation split (or cross-validation) and use that metric—not proxy losses like logloss/accuracy—to select models, tune thresholds/calibration, and guide post-processing. This works because many real-world objectives are non-linear aggregations over groups (e.g., by time, user, region) and may weight examples unequally; optimizing a proxy can mis-rank models that differ on the true objective. By computing the exact metric end-to-end from predictions, you align training iteration, early stopping, and post-processing decisions with what actually matters.",
+    "pseudocode": "1. Define true_metric(y_true, y_pred, meta):\n   a. Optionally transform y_pred into required format (e.g., map probabilities to signed confidence, apply clipping).\n   b. Compute per-row contribution = f(y_pred_i, y_true_i, meta_i) (e.g., weight * prediction * outcome).\n   c. Aggregate contributions by required grouping key(s) from meta (e.g., day/week/user).\n   d. Compute final objective from aggregated series (e.g., mean / std, utility, profit, risk-adjusted return).\n   e. Return scalar metric.\n\n2. Create a validation protocol aligned with deployment:\n   a. Use time-based split or grouped CV if leakage is possible.\n   b. Store meta columns required by the metric for the validation fold.\n\n3. Train a model using a stable surrogate loss (e.g., logloss for classification):\n   a. After each epoch/iteration, predict on validation.\n   b. Compute score = true_metric(y_valid, pred_valid, meta_valid).\n   c. Track best model by score (checkpoint/early stopping on score).\n\n4. Post-process to improve true_metric:\n   a. Tune a transformation of predictions (e.g., scaling, clipping, monotonic mapping, thresholding) using validation score.\n   b. If needed, calibrate probabilities (Platt/isotonic) and re-evaluate true_metric.\n\n5. Report both proxy metrics (e.g., AUC/accuracy) and the reconstructed true_metric; select final model/post-processing by true_metric.\n\n6. In inference, apply the exact same prediction transformation and packaging required by the metric/deployment contract.",
+    "key_parameters": {
+      "validation_split_strategy": "How to split to avoid leakage and match deployment (time-based split, GroupKFold, PurgedKFold). Prefer time/group-aware splits when the metric aggregates by time/group.",
+      "group_key(s)": "Columns/fields used by the metric for aggregation (e.g., day, user, session). Must be available at validation and inference time.",
+      "prediction_transform": "Mapping from model output to metric input (e.g., probability -> signed score; clipping; scaling). Tune simple transforms first. Typical: scaling factor in [0.5, 3], clipping bounds in [-1, 1] or quantile-based.",
+      "example_weights": "If metric weights examples unequally, include weights in contribution function. Ensure weights are non-negative and consistent between train/valid/infer.",
+      "stability_epsilon": "Small constant to avoid division-by-zero in ratio metrics (e.g., std + 1e-9). Recommended 1e-9 to 1e-6 depending on scale.",
+      "checkpoint_patience": "Early stopping patience on true metric. Typical 3–10 evaluations depending on noise level.",
+      "outlier_handling": "Whether to clip targets/outcomes used inside the metric to reduce domination by extreme values. Use only if consistent with metric intent; common bounds are based on domain or robust quantiles."
+    },
+    "when_to_use": "Use when the evaluation objective is not the same as the training loss (e.g., risk-adjusted utility, grouped aggregation, weighted outcomes, or metrics depending on metadata like time/group). Especially beneficial when small changes in prediction scaling/thresholding can significantly affect the final score, or when proxy metrics (accuracy/AUC/logloss) do not correlate well with the business metric.",
+    "when_not_to_use": "Avoid when the metric cannot be computed offline (requires live feedback) or depends on information unavailable at validation time. Also less useful when the metric is identical (or nearly identical) to a standard differentiable loss already being optimized, or when validation sets are too small/noisy such that metric estimates are unstable (e.g., very few groups leading to near-zero variance).",
+    "example_impact": "Notebook computed the exact competition-style risk-adjusted score on the validation set (reported as mean(x_t)/std(x_t)); no before/after improvement numbers were provided, but the reconstructed score was used to assess the model beyond accuracy."
+  },
+  "source": {
+    "notebook_id": "1734464",
+    "notebook_title": "👨‍🔬 Bird Eye 👀 view of Two Sigma + NN Approach",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/ashishpatel26_bird-eye-view-of-two-sigma-nn-approach/bird-eye-view-of-two-sigma-nn-approach.ipynb",
+    "competition": "Two Sigma: Using News to Predict Stock Movements",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:03:54.135488",
+  "version": "3.0"
+}

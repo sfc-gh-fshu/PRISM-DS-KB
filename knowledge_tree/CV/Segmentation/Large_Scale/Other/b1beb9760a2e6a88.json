@@ -1,0 +1,104 @@
+{
+  "id": "b1beb9760a2e6a88",
+  "meta_tags": [
+    "shape_management",
+    "resize_roundtrip",
+    "throughput"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Segmentation/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Fixed-size resizing with shape-aware de-resizing",
+    "problem_type": "Segmentation with variable input sizes where the model requires a fixed tensor shape (memory/throughput constraints)",
+    "applicability": "Works well when images come in many resolutions and you need stable batching (especially on GPUs). Keep track of each sample’s original (H,W), run inference on resized inputs, then resize masks back with nearest-neighbor interpolation to preserve label integrity.",
+    "risk_warning": "Downscaling can erase small structures; upscaling can create blocky artifacts. Use nearest-neighbor for masks; ensure aspect ratio handling is consistent to avoid geometric distortion.",
+    "expected_improvement": "10-50% faster inference throughput; often 1-5% metric improvement vs. naive cropping/tiling mistakes due to consistent preprocessing",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.8,
+      "compatible_models": [
+        "unet",
+        "deeplabv3",
+        "fpn",
+        "segformer",
+        "maskrcnn"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a fixed inference resolution for batching; store original sizes and resize predictions back for submission/evaluation."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "dice",
+        "iou"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "recall"
+      ],
+      "trade_off_description": "Aggressive resizing may reduce recall for very small objects.",
+      "expected_improvement": "Typically neutral to +1-5% if it prevents inconsistent preprocessing; main gain is speed/stability"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "fast",
+      "scalable",
+      "robust"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "opencv-python",
+      "torch"
+    ],
+    "code_snippet": "import cv2\nimport numpy as np\nimport torch\nimport torch.nn.functional as F\n\n@torch.no_grad()\ndef predict_and_restore(model, batch_imgs, orig_sizes, fixed_size, device, thr=0.5):\n    # batch_imgs: (B, C, H_fixed, W_fixed)\n    logits = model(batch_imgs.to(device))  # (B, 1 or K, H_fixed, W_fixed)\n    probs = torch.sigmoid(logits)          # adapt to softmax for multi-class\n    probs = probs.detach().cpu().numpy()\n\n    restored = []\n    for p, (h0, w0) in zip(probs, orig_sizes):\n        p2d = p[0]  # assume binary; for multi-class handle per-channel\n        p_resized = cv2.resize(p2d, (int(w0), int(h0)), interpolation=cv2.INTER_LINEAR)\n        mask = (p_resized >= thr).astype(np.uint8)\n        restored.append(mask)\n    return restored\n",
+    "usage_example": "restored_masks = predict_and_restore(model, images_fixed, orig_sizes, fixed_size=(512,512), device=device, thr=0.5)",
+    "integration_notes": "Data loading/preprocessing: record original spatial dimensions before resizing; apply deterministic resize to a fixed size for model input. Inference: after predicting at fixed size, invert the resize to original size before any output formatting and typically before final thresholding/post-processing to maintain correct geometry.",
+    "strategy_description": "Run training and inference at a fixed (usually smaller) spatial resolution to keep GPU memory and compute predictable, then resize the predicted mask/logits back to each sample’s original height/width before post-processing and exporting. This works because many segmentation models learn scale-robust features and can produce reliable coarse predictions at a standardized size, while restoring to the original size preserves alignment with the required output grid. Storing original shapes alongside inputs ensures the inverse resize is correct even when inputs have varying dimensions.",
+    "pseudocode": "1. Define a fixed model_input_size = (H_fixed, W_fixed)\n2. Dataset __getitem__:\n   a. Read image (and mask if training)\n   b. Record orig_size = (H_orig, W_orig)\n   c. Resize image (and mask) to model_input_size using appropriate interpolation\n      - image: bilinear/area\n      - mask: nearest\n   d. Return resized tensors + orig_size (for inference) or resized tensors (for training)\n3. Train:\n   a. Feed resized images to model\n   b. Compute loss against resized masks\n4. Inference:\n   a. For each batch: get (images_resized, orig_sizes)\n   b. Predict logits/probabilities at fixed size\n   c. For each sample i:\n      - Resize prediction back to (H_orig_i, W_orig_i)\n      - If producing discrete masks: threshold after sigmoid/softmax, then resize with nearest (or resize probabilities then threshold)\n      - Apply optional post-processing (e.g., remove tiny components)\n   d. Save/export predictions in the required original-size coordinate system",
+    "key_parameters": {
+      "model_input_size": "Fixed (H, W) used for both training and inference. Choose based on GPU memory and target detail; common ranges: 256–1024 per side. Larger preserves fine structures but costs memory/latency.",
+      "image_resize_interpolation": "Interpolation for resizing images to fixed size; typically bilinear or area for downsampling to reduce aliasing.",
+      "mask_resize_interpolation": "Interpolation for resizing masks/predictions when they represent classes; use nearest-neighbor to avoid creating mixed labels.",
+      "thresholding_stage": "Whether to threshold before or after resizing back. Recommended: resize probabilities/logits back, then threshold; for speed, threshold at fixed size then resize with nearest.",
+      "postprocess_min_component_size": "Minimum connected-component area/volume to keep when denoising. Tune to trade off false positives vs missing small objects; typical 5–200 pixels (2D) depending on resolution."
+    },
+    "when_to_use": "Effective for segmentation tasks with variable input sizes where full-resolution processing is too expensive, when a standardized input size improves batching throughput, or when the evaluation/output requires predictions aligned to original image dimensions. Especially useful when memory constraints prevent training at native resolution, but the objects are still detectable at the chosen fixed scale.",
+    "when_not_to_use": "Avoid when the task critically depends on very small structures that disappear or alias at the fixed resolution, when geometric fidelity at pixel-level is paramount (e.g., extremely thin boundaries), or when strong anisotropy/scale variation demands multi-scale or patch-based inference instead of global resizing.",
+    "example_impact": "Not reported in the source notebook (no quantitative before/after metric provided)."
+  },
+  "source": {
+    "notebook_id": "46026463",
+    "notebook_title": "[SenNet + HOA] Inference - UNet simple baseline",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/kashiwaba_sennet-hoa-inference-unet-simple-baseline/sennet-hoa-inference-unet-simple-baseline.ipynb",
+    "competition": "SenNet + HOA - Hacking the Human Vasculature in 3D",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:09:21.231211",
+  "version": "3.0"
+}

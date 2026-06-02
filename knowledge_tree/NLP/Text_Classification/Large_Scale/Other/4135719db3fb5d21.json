@@ -1,0 +1,111 @@
+{
+  "id": "4135719db3fb5d21",
+  "meta_tags": [
+    "distributed-inference",
+    "data-parallel",
+    "runtime-budget"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "NLP/Text_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Distributed inference (data-parallel sharding + merge)",
+    "problem_type": "Slow transformer inference that prevents ensembling or multi-checkpoint evaluation within a fixed time budget",
+    "applicability": "Works well when inference is the bottleneck (large transformers, long sequences, large test sets) and the environment provides multiple devices/cores (TPU/GPU multi-process). Especially useful when you want to average many checkpoints/folds.",
+    "risk_warning": "Requires careful handling of sharding (no overlap/gaps), deterministic ordering, and safe aggregation. Multi-process I/O can become a bottleneck; merging must de-duplicate and preserve IDs. Debugging distributed code is harder than single-device inference.",
+    "expected_improvement": "Typically 5-30x reduction in wall-clock inference time; enables 2-10% relative metric gains indirectly by making larger ensembles feasible",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.1,
+      "compatible_models": [
+        "transformers",
+        "pytorch",
+        "torch_xla",
+        "tensorflow"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use distributed samplers to shard the dataset across devices, run inference in parallel, persist per-rank outputs, then merge by unique ID with a deterministic reduction (mean)."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Primary benefit is speed; accuracy only improves if you use the extra budget for better ensembling/calibration.",
+      "expected_improvement": "Indirect: enables checkpoint/fold ensembling which often yields +0.2 to +2.0 leaderboard points depending on metric/difficulty"
+    },
+    "code_stages": [
+      "inference",
+      "ensemble",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "fast",
+      "scalable",
+      "inference"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "torch",
+      "torchvision (optional)",
+      "transformers",
+      "torch_xla (for TPU/XLA setups)",
+      "tqdm (optional)"
+    ],
+    "code_snippet": "def distributed_shard_inference(spawn_fn, num_devices):\n    # spawn_fn(rank) should run inference for shard=rank and write shard file\n    import multiprocessing as mp\n    ctx = mp.get_context('spawn')\n    procs = []\n    for rank in range(num_devices):\n        p = ctx.Process(target=spawn_fn, args=(rank,))\n        p.start(); procs.append(p)\n    for p in procs:\n        p.join()\n\ndef merge_shards(shard_paths):\n    import pandas as pd\n    preds = pd.concat([pd.read_parquet(p) for p in shard_paths], axis=0)\n    preds = preds.groupby('sample_key', as_index=True).mean()  # resolve overlaps\n    return preds\n\ndef blend_predictions(pred_tables, weights=None):\n    import numpy as np\n    if weights is None:\n        weights = [1.0 / len(pred_tables)] * len(pred_tables)\n    out = None\n    for w, t in zip(weights, pred_tables):\n        out = t * w if out is None else out + t * w\n    return out\n",
+    "usage_example": "final_preds = blend_predictions([merge_shards(paths_ckpt1), merge_shards(paths_ckpt2)])",
+    "integration_notes": "Fits in the inference/ensemble stage after model training and checkpoint selection. Requires deterministic preprocessing/tokenization consistent with training. Post-processing (calibration, scaling, thresholding) should be applied after merging shards and before exporting the final predictions.",
+    "strategy_description": "Run inference in parallel across multiple accelerator devices (e.g., TPU/GPU cores) by sharding the inference dataset so each device processes a disjoint subset, writes partial predictions, and then merging the shards back into a single prediction vector. This enables much faster wall-clock inference, making it feasible to evaluate/blend many checkpoints (large ensembles) under strict runtime limits. The shard-and-merge pattern avoids expensive inter-process communication by using the filesystem (or shared storage) as the synchronization boundary.",
+    "pseudocode": "1. Prepare inference dataset D with deterministic ordering and stable unique sample keys.\n2. Initialize distributed runtime with N devices/processes.\n3. For each process i in [0..N-1]:\n   a. Set device context for process i.\n   b. Load model checkpoint(s) onto device.\n   c. Create a distributed sampler/partitioner that selects indices where (index % N == i) (or equivalent).\n   d. Build a DataLoader over D_shard with shuffle = False.\n   e. For each batch in DataLoader:\n      - Run forward pass in eval/no_grad mode.\n      - Convert logits to probabilities (e.g., softmax/sigmoid).\n      - Append (sample_key, prediction) to local buffer.\n   f. Write shard predictions to a unique file: preds_shard_i.ext.\n4. After all processes complete:\n   a. Load all shard files.\n   b. Concatenate into one table.\n   c. Merge by sample_key; if duplicates exist, aggregate (mean).\n   d. Reorder predictions to match required output ordering.\n5. (Optional) Ensemble:\n   a. Repeat steps 3–4 for multiple checkpoints.\n   b. Blend checkpoint predictions (mean/weighted mean/rank averaging).\n6. (Optional) Post-processing:\n   a. Apply calibration or min-max scaling per model before blending.\n7. Export final predictions to submission/output format.",
+    "key_parameters": {
+      "num_devices": "Number of accelerator cores/processes used for inference. Typical: 2–8 (TPU), 1–8 (multi-GPU). More devices lowers wall time but increases startup/IO overhead.",
+      "batch_size_per_device": "Per-device batch size. Tune to maximize throughput without OOM. Typical: 8–64 for transformer inference depending on sequence length and precision.",
+      "max_sequence_length": "Tokenizer truncation/padding length controlling speed vs accuracy. Typical NLP ranges: 128–512; smaller is faster.",
+      "precision_mode": "Numerical precision (fp32/fp16/bf16). bf16/fp16 often speeds inference significantly on TPUs/modern GPUs with minimal accuracy loss.",
+      "shard_strategy": "How data is partitioned across devices (distributed sampler, modulo indexing, or contiguous splits). Must be deterministic and non-overlapping.",
+      "output_write_format": "Shard file format and location (CSV/Parquet/NPZ). Prefer binary formats for speed; CSV is simplest but slower.",
+      "aggregation_on_merge": "How to resolve overlaps or repeated keys during merge (mean/median/first). Mean is common and robust.",
+      "ensemble_weights": "Weights for blending multiple checkpoints/models. Defaults: uniform average; tune if some checkpoints are stronger.",
+      "num_workers_dataloader": "Host-side workers for batch preparation. Typical: 0–4; too many can hurt in notebook environments.",
+      "pin_memory": "Relevant for GPU host-to-device transfer; usually True for GPU, not needed for TPU/XLA."
+    },
+    "when_to_use": "When inference is the bottleneck (large test sets, long sequences, heavy models like transformers) and you have access to multiple accelerator devices/cores. Especially effective when you need to run many checkpoints (K-fold, SWA snapshots, different seeds) but must stay within strict wall-clock limits. Works best when samples are independent and can be partitioned without cross-sample context.",
+    "when_not_to_use": "Avoid when you only have a single device, the test set is small (distributed startup/IO dominates), or when predictions require global context across samples (e.g., retrieval with global normalization, test-time batch statistics that depend on full dataset). Also avoid if shared storage is slow/unreliable, since shard-and-merge depends on fast filesystem IO.",
+    "example_impact": "Reduced single-model transformer inference time to ~2 minutes using multi-core TPU; baseline cited as ~25 minutes on a single GPU for a similar model size, enabling theoretically dozens of checkpoints within the same runtime budget."
+  },
+  "source": {
+    "notebook_id": "9130068",
+    "notebook_title": "[TPU-Inference] Super Fast XLMRoberta",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/shonenkov_tpu-inference-super-fast-xlmroberta/tpu-inference-super-fast-xlmroberta.ipynb",
+    "competition": "Jigsaw Multilingual Toxic Comment Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Ensemble"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:58:08.245223",
+  "version": "3.0"
+}

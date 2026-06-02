@@ -1,0 +1,108 @@
+{
+  "id": "723b8a34e6d399a9",
+  "meta_tags": [
+    "coarse_to_fine",
+    "reranking",
+    "geometric_verification"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Ranking",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Ranking/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Coarse-to-fine retrieval with geometric verification",
+    "problem_type": "Large-scale instance recognition where nearest-neighbor embedding retrieval yields visually similar but incorrect matches",
+    "applicability": "Works well when you can represent images with global descriptors for fast candidate generation, and local keypoints/descriptors exist to verify true correspondences (planar-ish or approximately homography-consistent matches)",
+    "risk_warning": "Geometric verification is compute-heavy and sensitive to keypoint quality; homography/RANSAC assumptions may fail for non-rigid objects or extreme viewpoint changes; nondeterminism can hurt reproducibility if the solver can’t be seeded",
+    "expected_improvement": "1-5% mAP/Recall@K improvement over pure embedding retrieval (often larger when confusers are common)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 5.0,
+      "compatible_models": [],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use global descriptors to retrieve a small candidate set, then re-rank those candidates by local-feature inlier counts from RANSAC-based geometric verification."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map"
+      ],
+      "secondary_metrics": [
+        "recall_at_k"
+      ],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Increases inference time substantially; must cap the number of candidates to re-rank.",
+      "expected_improvement": "Higher precision in the top ranks (often 2-10% better precision@K in hard cases)"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "retrieval",
+      "accuracy_latency_tradeoff"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scipy (or an ANN library such as faiss/hnswlib)",
+      "opencv-python (for keypoints/matching/RANSAC) or a fast RANSAC library",
+      "a deep learning framework for encoders (e.g., PyTorch or TensorFlow)"
+    ],
+    "code_snippet": "def two_stage_retrieval_predict(query_images, db_images, db_labels,\n                             global_encoder, local_extractor,\n                             rerank_N=50, topK=5,\n                             w_local=1.0, w_global=1.0,\n                             max_inliers=100):\n    db_emb = l2norm(global_encoder(db_images))\n    preds = []\n    for q in query_images:\n        q_emb = l2norm(global_encoder([q]))[0]\n        sim = db_emb @ q_emb  # cosine if embeddings are L2-normalized\n        idx = sim.argsort()[-rerank_N:][::-1]\n        q_kp, q_desc = local_extractor(q)\n        scores = []\n        for i in idx:\n            c_kp, c_desc = local_extractor(db_images[i])\n            matches = match_descriptors(q_desc, c_desc)\n            inliers = ransac_inliers(q_kp, c_kp, matches) if len(matches) >= 4 else 0\n            local = min(inliers, max_inliers) / float(max_inliers)\n            total = w_local * local + w_global * float(sim[i])\n            scores.append((i, total))\n        scores.sort(key=lambda x: x[1], reverse=True)\n        agg = {}\n        for i, s in scores[:topK]:\n            lbl = db_labels[i]\n            agg[lbl] = agg.get(lbl, 0.0) + s\n        pred_lbl = max(agg, key=agg.get)\n        preds.append((pred_lbl, agg[pred_lbl]))\n    return preds",
+    "usage_example": "predictions = two_stage_retrieval_predict(X_query, X_db, y_db, global_encoder, local_extractor, rerank_N=50, topK=5)",
+    "integration_notes": "Fits at inference time for retrieval-based recognition: after training (or selecting) a global embedding model and a local feature extractor. The global stage can be accelerated with an ANN index and precomputed database embeddings; the local re-ranking runs as a post-processing step only on shortlisted candidates.",
+    "strategy_description": "Use a two-stage image retrieval pipeline: first compute compact global embeddings for all images and retrieve a small shortlist of nearest neighbors for each query using embedding similarity. Then re-rank only that shortlist by performing local feature matching and geometric verification (e.g., RANSAC homography) to downweight false positives and promote true matches. This works because global descriptors are fast and robust for coarse similarity, while local geometry checks confirm spatial consistency and reject visually similar but incorrect candidates.",
+    "pseudocode": "1. Precompute global embeddings for database images:\n   a. For each image in image_db:\n      - emb_db[i] = L2_normalize(GlobalEncoder(image))\n      - store (image_id, emb_db[i], class_id)\n2. For each query image:\n   a. emb_q = L2_normalize(GlobalEncoder(query_image))\n   b. Compute similarity to all database embeddings (or ANN index)\n   c. shortlist = top_N candidates by similarity (N = rerank_N)\n3. Local geometric verification for each candidate in shortlist:\n   a. (kp_q, desc_q) = LocalFeatureExtractor(query_image)\n   b. For each candidate c in shortlist:\n      - (kp_c, desc_c) = LocalFeatureExtractor(db_image[c])\n      - matches = DescriptorMatch(desc_q, desc_c) (e.g., NN with distance threshold)\n      - if matches < min_matches: inliers = 0 else:\n           inliers = RANSAC_Geometry(kp_q[matches], kp_c[matches])  # homography/fundamental/affine\n      - local_score = clip(inliers, 0, max_inliers) / max_inliers\n      - total_score[c] = w_local * local_score + w_global * global_similarity[c]\n   c. reranked = sort(shortlist by total_score desc)\n4. Convert reranked neighbors to a class prediction:\n   a. Take top_K reranked neighbors\n   b. Aggregate per-class score = sum(total_score of neighbors belonging to class)\n   c. predicted_class = argmax(class_score)\n   d. optional: output (predicted_class, class_score[predicted_class])\n5. Repeat for all queries and write predictions.",
+    "key_parameters": {
+      "embedding_dim": "Dimensionality of global descriptor; common values 256–4096 depending on backbone and memory/speed constraints.",
+      "similarity_metric": "How global similarity is computed (cosine or dot-product for L2-normalized embeddings recommended).",
+      "rerank_N": "Number of top global candidates to verify locally; typical 10–200. Larger improves recall but increases cost roughly linearly.",
+      "top_K_vote": "Number of reranked neighbors used to aggregate class scores; typical 1–20. Higher K can stabilize predictions when classes have multiple near-duplicates.",
+      "local_feature_max_count": "Cap on local keypoints/descriptors per image; typical 500–5000. Higher improves verification robustness but increases matching/RANSAC time.",
+      "descriptor_match_threshold": "Distance threshold (or ratio-test) for accepting tentative matches; tune to control match quality vs quantity (e.g., NN distance 0.7–1.0 for unit-normalized descriptors, or Lowe ratio 0.7–0.9).",
+      "min_matches": "Minimum tentative matches required before running RANSAC; typical 4–20 depending on model (homography needs >=4).",
+      "ransac_model": "Geometric model: homography (planar), fundamental/essential (general 3D), affine (small viewpoint changes). Choose based on scene characteristics.",
+      "ransac_reproj_threshold": "Inlier threshold in pixels (or normalized units); typical 2–8 px depending on image resolution and keypoint noise.",
+      "ransac_max_iters": "Upper bound on RANSAC iterations; typical 500–5000 (trade accuracy vs speed).",
+      "ransac_confidence": "Desired probability of finding a good model; typical 0.95–0.999.",
+      "max_inliers": "Inlier count cap used to normalize local score; choose near the inlier counts observed for true matches (e.g., 50–200).",
+      "score_fusion_weights": "w_local and w_global weights for combining local verification with global similarity; start with w_local=1, w_global=1 and tune on validation."
+    },
+    "when_to_use": "When you have a large image database and need scalable instance-level recognition/retrieval (e.g., landmarks, products, artworks) where global embeddings alone produce visually similar false positives. Especially effective when true matches share consistent spatial layout (repeatable keypoints) and when compute budget allows verifying only a small shortlist per query.",
+    "when_not_to_use": "Avoid when objects lack stable local structure (e.g., heavy textureless regions), when images undergo extreme non-rigid deformation, or when query/database are too low-resolution for reliable keypoints. Also avoid if latency constraints prohibit per-query local matching/RANSAC, or if the domain is better handled by pure classification rather than instance retrieval.",
+    "example_impact": "Not reported in the source notebook (no quantitative before/after metric was provided)."
+  },
+  "source": {
+    "notebook_id": "10976412",
+    "notebook_title": "Host Baseline Example",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/camaskew_host-baseline-example/host-baseline-example.py",
+    "competition": "Google Landmark Recognition 2020",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "High_Dimensionality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:18:11.578012",
+  "version": "3.0"
+}

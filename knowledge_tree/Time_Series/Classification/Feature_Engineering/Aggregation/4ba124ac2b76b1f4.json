@@ -1,0 +1,103 @@
+{
+  "id": "4ba124ac2b76b1f4",
+  "meta_tags": [
+    "event_logs",
+    "entity_aggregation",
+    "prefix_features"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Aggregation",
+    "path": "Time_Series/Classification/Feature_Engineering/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Pre-target rolling/accumulated behavioral aggregates",
+    "problem_type": "Training a classifier from sequential/event-level data where labels exist only at specific decision points",
+    "applicability": "Works well when you have multiple events per entity (user/device/account) and need to predict an outcome at certain timestamps/sessions; especially effective when raw logs are too granular/noisy for direct modeling",
+    "risk_warning": "High risk of label leakage if aggregates include events occurring after (or within) the labeled outcome window; also can create biased validation if folds split within the same entity",
+    "expected_improvement": "3-15% relative improvement on ranking/ordinal or multiclass metrics versus naive per-entity baselines",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Aggregate only information available strictly before each prediction point (counts by event type, cumulative success/failure, running means of past performance, elapsed-time summaries) to produce one row per labeled instance."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1",
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "If leakage occurs, offline metrics can inflate substantially while public/private performance drops.",
+      "expected_improvement": "Often improves robustness and recall on behavior-driven classes by 2-10%"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "high_impact",
+      "leakage_sensitive"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef build_entity_aggregates(events, anchor_selector, label_builder=None, return_last_only=False):\n    events = events.sort_values([\"entity_id\", \"timestamp\"])\n    rows = []\n    for entity_id, g in events.groupby(\"entity_id\", sort=False):\n        counts = {}\n        total_events = 0\n        hist_label_sum, hist_label_n = 0.0, 0\n        durations = []\n        for session_id, s in g.groupby(\"session_id\", sort=False):\n            is_anchor = anchor_selector(s)\n            if is_anchor:\n                feat = {f\"count_{k}\": v for k, v in counts.items()}\n                feat.update({\n                    \"entity_id\": entity_id,\n                    \"anchor_category\": s[\"anchor_category\"].iloc[0] if \"anchor_category\" in s else None,\n                    \"total_events\": total_events,\n                    \"duration_mean\": float(np.mean(durations)) if durations else 0.0,\n                    \"hist_label_mean\": (hist_label_sum / hist_label_n) if hist_label_n else 0.0,\n                })\n                if label_builder is not None:\n                    y = label_builder(s)\n                    feat[\"y\"] = y\n                    hist_label_sum += y\n                    hist_label_n += 1\n                rows.append(feat)\n            total_events += len(s)\n            if \"session_type\" in s:\n                t = s[\"session_type\"].iloc[0]\n                counts[t] = counts.get(t, 0) + 1\n            if \"timestamp\" in s:\n                durations.append((s[\"timestamp\"].iloc[-1] - s[\"timestamp\"].iloc[0]).total_seconds())\n        if return_last_only and rows:\n            rows = [r for r in rows if r.get(\"entity_id\") != entity_id] + [rows[-1]]\n    return pd.DataFrame(rows)\n",
+    "usage_example": "features_df = build_entity_aggregates(events_df, anchor_selector=my_anchor_fn, label_builder=my_label_fn)",
+    "integration_notes": "Fits in feature_engineering/data_preprocessing: run after basic cleaning (timestamp parsing, sorting, deduping) and before model training. Use entity-aware or time-aware cross-validation when evaluating to prevent leakage from future events; then train the final tabular model on the full engineered training table and transform test entities by generating the required anchor row(s).",
+    "strategy_description": "Convert raw event logs into supervised, per-entity tabular rows by aggregating each entity’s historical behavior up to specific prediction points (often session ends or labeled events). This works because many classification targets depend on an entity’s prior interactions; temporal aggregation summarizes long, irregular sequences into fixed-length features that standard tabular models can learn from. The key is to ensure strict time-causality: every feature for a row must be computed using only events that occurred before that row’s cutoff timestamp.",
+    "pseudocode": "1. Input: events table with columns [entity_id, timestamp, session_id, event_type, categorical_fields..., numeric_fields...]\n2. Sort events by (entity_id, timestamp)\n3. Define prediction anchors per entity (e.g., each session of a target type, or each labeled moment)\n4. For each entity_id:\n   a. Initialize running state:\n      - counts_by_type = dict(default 0)\n      - rolling_sums/means for numeric signals\n      - outcome_histogram (if prior outcomes exist)\n      - total_events_so_far, num_prior_anchors\n      - optional: list/EMA of past session durations\n   b. Iterate sessions (or time windows) in chronological order:\n      i. session_events = events for this session/window\n      ii. If session qualifies as an anchor (i.e., a row you want to predict for):\n          - Compute label for this anchor (train only), derived from anchor events if needed\n          - Create feature_row using ONLY running state (pre-anchor):\n              * counts_by_type\n              * cumulative totals (e.g., total_events_so_far)\n              * historical outcome rates (e.g., cumulative accuracy / num_prior_anchors)\n              * historical distribution features (e.g., outcome_histogram)\n              * historical duration stats (mean/median of previous durations)\n              * optionally include anchor metadata (e.g., anchor category/title) as categorical feature\n          - Append feature_row to feature_table\n          - Update running outcome stats using this anchor’s observed outcome (train) if it should be part of history for later anchors\n      iii. Update running state with session_events:\n          - total_events_so_far += len(session_events)\n          - counts_by_type[session_type] += 1 (or increment when type changes, depending on definition)\n          - update rolling numeric aggregates from session_events\n          - compute and store session duration and update duration aggregates\n5. For inference (test): for each entity, return ONLY the last anchor row (or the required anchor) built from history up to that anchor\n6. Train a tabular classifier/regressor on the engineered feature_table; use categorical handling as appropriate\n7. Validate with time-safe or entity-grouped CV to avoid leakage",
+    "key_parameters": {
+      "anchor_definition": "What constitutes a supervised row (e.g., specific session types, fixed time windows, or labeled events). Choose anchors that align with the prediction target.",
+      "history_scope": "How far back to aggregate (all-time cumulative vs last-N sessions vs last-T time). Common: cumulative + recent-window features.",
+      "aggregation_functions": "Which statistics to compute (counts, ratios, means, medians, EMAs, quantiles). Start with counts and rates; add robust summaries for numeric fields.",
+      "sessionization_rule": "How to segment events into sessions/windows (provided session_id, inactivity gaps, fixed windows). Impacts duration and per-session features.",
+      "leakage_guard": "Strict cutoff: features must use events with timestamp < anchor cutoff. Enforce sorting and careful updates (compute features before updating with anchor outcomes).",
+      "categorical_encoding": "How to represent anchor metadata/high-cardinality categories (native categorical models, target encoding with CV, hashing).",
+      "minimum_evidence_threshold": "Filter anchors with too few events/outcome signals (e.g., require >=1 attempt/event) to reduce noisy labels; tune based on sparsity."
+    },
+    "when_to_use": "Use when you have per-entity event logs (clickstream, gameplay, transactions, IoT, support tickets) and need a supervised model at specific moments (sessions, checkpoints, next-action prediction). Especially effective when sequences are long/irregular but entity history strongly influences the target, and you want to use strong tabular models (GBDTs, CatBoost, XGBoost, LightGBM).",
+    "when_not_to_use": "Avoid when the target depends on fine-grained ordering within the recent sequence (where sequence models may be superior) or when anchors cannot be defined without peeking into the future. Also less helpful if entities have extremely short histories (almost no prior events) or if timestamps are unreliable, making leakage hard to control.",
+    "example_impact": "Notebook reports an out-of-fold Quadratic Weighted Kappa (QWK) of approximately 0.55 using these basic pre-anchor aggregated features with a CatBoost multi-class model."
+  },
+  "source": {
+    "notebook_id": "6391188",
+    "notebook_title": "A new baseline for DSB 2019 - Catboost model",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/mhviraf_a-new-baseline-for-dsb-2019-catboost-model/a-new-baseline-for-dsb-2019-catboost-model.ipynb",
+    "competition": "2019 Data Science Bowl",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Noisy_Labels"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:01:14.073241",
+  "version": "3.0"
+}

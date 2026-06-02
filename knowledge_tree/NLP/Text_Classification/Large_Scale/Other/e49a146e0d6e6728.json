@@ -1,0 +1,114 @@
+{
+  "id": "e49a146e0d6e6728",
+  "meta_tags": [
+    "tfdata",
+    "lr_schedule",
+    "metric_monitoring"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "NLP/Text_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Efficient tokenization + tf.data pipeline + metric-driven LR scheduling",
+    "problem_type": "Training large text models where data pipeline and learning rate dominate convergence and iteration speed",
+    "applicability": "Works when dataset is large or sequence length is long; especially helpful on accelerators (GPU/TPU) where input stalls waste compute",
+    "risk_warning": "Aggressive max_length padding can inflate memory/time; AUC computation on very large validation sets can be expensive; mis-specified LR schedules can cause divergence",
+    "expected_improvement": "10-50% faster training iterations and 0.5-3% AUC from better convergence control",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 5000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.8,
+      "compatible_models": [
+        "tensorflow",
+        "keras",
+        "transformers"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use batched/fast tokenization, build streaming datasets with shuffle/batch/prefetch/cache, and monitor the competition metric (e.g., ROC-AUC) with LR reduction on plateau for steadier convergence."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc"
+      ],
+      "secondary_metrics": [
+        "logloss"
+      ],
+      "trade_off_metrics": [
+        "compute_cost"
+      ],
+      "trade_off_description": "More engineering complexity; validation metric callbacks can add overhead",
+      "expected_improvement": "Small but consistent metric gains via better LR control; large gains in wall-clock efficiency"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "training_loop",
+      "validation"
+    ],
+    "quick_tags": [
+      "scalable",
+      "throughput",
+      "training_stability"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "tensorflow",
+      "numpy",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport tensorflow as tf\nfrom sklearn.metrics import roc_auc_score\n\nclass MetricCallback(tf.keras.callbacks.Callback):\n    def __init__(self, valid_data, interval=1):\n        super().__init__()\n        self.Xv, self.yv = valid_data\n        self.interval = interval\n\n    def on_epoch_end(self, epoch, logs=None):\n        if (epoch + 1) % self.interval: \n            return\n        p = self.model.predict(self.Xv, verbose=0).ravel()\n        auc = roc_auc_score(self.yv, p)\n        logs = logs or {}\n        logs[\"val_roc_auc\"] = auc\n        print(f\"val_roc_auc={auc:.6f}\")\n\ndef make_datasets(X_train, y_train, X_valid, y_valid, batch_size, shuffle_buf=8192):\n    AUTO = tf.data.AUTOTUNE\n    train_ds = (tf.data.Dataset.from_tensor_slices((X_train, y_train))\n                .shuffle(shuffle_buf)\n                .repeat()\n                .batch(batch_size, drop_remainder=True)\n                .prefetch(AUTO))\n    valid_ds = (tf.data.Dataset.from_tensor_slices((X_valid, y_valid))\n                .batch(batch_size)\n                .cache()\n                .prefetch(AUTO))\n    return train_ds, valid_ds\n\ncallbacks = [\n  tf.keras.callbacks.ReduceLROnPlateau(monitor=\"val_loss\", factor=0.3, patience=2, min_lr=1e-6),\n  MetricCallback(valid_data=(X_valid, y_valid), interval=1)\n]\n",
+    "usage_example": "model.fit(train_ds, validation_data=valid_ds, steps_per_epoch=steps_per_epoch, epochs=epochs, callbacks=callbacks)",
+    "integration_notes": "Apply after feature/tokenization outputs are available (post-preprocessing) and before model.fit. The input pipeline belongs to data_preprocessing/training_loop, while metric callbacks and LR scheduling belong to training_loop/validation. Use strategy scopes (or equivalent) when constructing/compiling the model for multi-device execution, and ensure dataset batching uses the global batch size.",
+    "strategy_description": "Build a hardware-aware input pipeline (streaming, shuffling, batching, caching, and prefetching) to maximize accelerator utilization and stabilize training by avoiding input stalls. Pair this with metric-aligned callbacks that monitor a task-relevant metric (e.g., ROC-AUC for imbalanced classification) and adapt optimization (e.g., reduce learning rate on plateau) to prevent divergence and improve convergence reliability. This combination increases throughput, makes training more deterministic, and aligns model selection/optimization with the true objective rather than a proxy like accuracy.",
+    "pseudocode": "1. Detect and configure accelerator strategy (GPU/TPU/multi-worker) and set global batch size = per_replica_batch * num_replicas\n2. Convert raw samples into model-ready tensors (e.g., token IDs), preferably offline or in parallel\n3. Build tf.data (or equivalent) pipelines:\n   a. train_ds = Dataset.from_tensor_slices((X_train, y_train))\n   b. train_ds = train_ds.shuffle(buffer_size)\n   c. train_ds = train_ds.repeat()  # if using steps_per_epoch\n   d. train_ds = train_ds.batch(global_batch_size, drop_remainder=True)\n   e. train_ds = train_ds.prefetch(AUTOTUNE)\n   f. Optionally add: train_ds = train_ds.cache() if data fits memory and transforms are deterministic\n   g. valid_ds = Dataset.from_tensor_slices((X_valid, y_valid)).batch(global_batch_size)\n   h. valid_ds = valid_ds.cache().prefetch(AUTOTUNE)\n4. Implement metric-aligned validation monitoring:\n   a. Define a callback that runs at epoch end (or every N epochs)\n   b. Predict on validation data\n   c. Compute primary metric (e.g., ROC-AUC) and log it\n5. Add optimization-stability callbacks:\n   a. ReduceLROnPlateau monitored on validation loss or primary metric\n   b. (Optional) EarlyStopping monitored on primary metric\n   c. (Optional) ModelCheckpoint saving best weights by primary metric\n6. Compile model with a stable optimizer configuration (consider warmup, weight decay, gradient clipping for large models)\n7. Fit with: model.fit(train_ds, validation_data=valid_ds, steps_per_epoch=..., callbacks=..., epochs=...)\n8. Use the tracked primary metric to select the best checkpoint and for final evaluation/inference",
+    "key_parameters": {
+      "global_batch_size": "Total batch size across replicas; typical: 32–512 depending on model/sequence length/memory. Scale with num_replicas and tune LR accordingly.",
+      "buffer_size (shuffle)": "Shuffle buffer for stochasticity; typical: 1k–50k. Larger improves randomness but uses more memory.",
+      "cache": "Whether to cache dataset; use when preprocessing is expensive and data fits in RAM/host memory; avoid if memory-constrained or transforms are random.",
+      "prefetch(AUTOTUNE)": "Enables asynchronous input; usually always on to prevent device idle time.",
+      "drop_remainder": "Set True for TPUs/multi-replica to keep static shapes and avoid shape-related slowdowns/errors.",
+      "repeat": "Use when providing steps_per_epoch; ensures infinite stream and stable training loop.",
+      "steps_per_epoch": "Number of optimizer steps per epoch; compute as floor(num_train_samples / global_batch_size) for repeat() datasets.",
+      "primary_metric": "Metric aligned to the objective (e.g., ROC-AUC for imbalanced binary classification, PR-AUC, macro-F1); computed on validation each epoch.",
+      "metric_interval": "How often to compute custom metric; typical: 1 (every epoch) or >1 to reduce overhead on large validation sets.",
+      "reduce_lr_monitor": "What to monitor for LR scheduling; common: 'val_loss' for stability or a custom metric for alignment.",
+      "reduce_lr_factor": "LR multiplier when plateau detected; typical: 0.1–0.5.",
+      "reduce_lr_patience": "Epochs to wait before reducing LR; typical: 1–5.",
+      "min_lr": "Floor for LR; typical: 1e-7–1e-5 depending on optimizer/model size.",
+      "cooldown": "Epochs to wait after LR reduction; typical: 0–2.",
+      "gradient_clipping": "Stability for large models; clipnorm 0.5–2.0 or clipvalue 0.1–1.0."
+    },
+    "when_to_use": "Use when training on accelerators (GPU/TPU) where input stalls reduce utilization; when datasets are large enough that efficient streaming matters; when classification is imbalanced or the competition/business metric is not accuracy (e.g., ROC-AUC/PR-AUC/F1); and when you observe unstable loss curves, noisy validation performance, or sensitivity to learning rate.",
+    "when_not_to_use": "Avoid heavy custom metric callbacks that predict over the full validation set every epoch if validation is extremely large and inference is expensive (use a subset, increase interval, or compute metric in-graph). Avoid caching if memory is insufficient or if your pipeline includes stochastic augmentation that should differ each epoch. If the target metric is already a built-in training metric computed efficiently, a custom callback may be redundant.",
+    "example_impact": "Not reported numerically in the source notebook (ROC-AUC was printed each epoch, but no baseline vs. improved AUC values were provided)."
+  },
+  "source": {
+    "notebook_id": "8554075",
+    "notebook_title": "Jigsaw Multilingual Toxicity : EDA + Models 🤬",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/tarunpaparaju_jigsaw-multilingual-toxicity-eda-models/jigsaw-multilingual-toxicity-eda-models.ipynb",
+    "competition": "Jigsaw Multilingual Toxic Comment Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Hyperparameter_Tuning"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:56:25.027569",
+  "version": "3.0"
+}

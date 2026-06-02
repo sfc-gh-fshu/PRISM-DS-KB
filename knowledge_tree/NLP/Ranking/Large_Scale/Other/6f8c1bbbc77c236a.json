@@ -1,0 +1,108 @@
+{
+  "id": "6f8c1bbbc77c236a",
+  "meta_tags": [
+    "hybrid_ranking",
+    "fallback",
+    "score_normalization"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Ranking",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "NLP/Ranking/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Heuristic initialization with learned override (hybrid inference)",
+    "problem_type": "Ranking where some item types/subsets have weak labels or the model is only trained to score a subset of items, requiring robust full-output ordering",
+    "applicability": "Works when you can (a) produce a reasonable heuristic ordering/score for all items, and (b) have a model that improves predictions for a subset; you then replace/merge scores for that subset while retaining the heuristic for the rest",
+    "risk_warning": "Score calibration between heuristic and model outputs can be mismatched; ensure both are on comparable scales (e.g., percentile ranks) or apply monotonic normalization before sorting.",
+    "expected_improvement": "Often prevents large regressions and yields 0.5-2% relative gains vs. model-only pipelines when coverage is incomplete",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm",
+        "transformers"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Compute a robust heuristic score for all items; compute model scores where available/appropriate; merge by replacing or blending, then perform final group-wise sorting."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "ndcg",
+        "map"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "complexity"
+      ],
+      "trade_off_description": "Adds an extra scoring path and requires careful normalization/merging logic",
+      "expected_improvement": "Reduces tail-risk and improves stability of ranking outputs across heterogeneous item subsets"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "robust",
+      "failsafe",
+      "production_friendly"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "torch",
+      "transformers",
+      "tqdm"
+    ],
+    "code_snippet": "def two_stage_rank(items_df, group_col, text_col, id_col, heuristic_fn, model_predict_fn,\n                   alpha=1.0, eligible_fn=None, invalid_fallback=True):\n    # 1) heuristic for all\n    items_df = items_df.copy()\n    items_df[\"heuristic_score\"] = items_df.groupby(group_col).apply(\n        lambda g: heuristic_fn(g)\n    ).reset_index(level=0, drop=True)\n\n    # 2) model only for eligible rows\n    if eligible_fn is None:\n        eligible_mask = np.ones(len(items_df), dtype=bool)\n    else:\n        eligible_mask = eligible_fn(items_df)\n\n    model_scores = np.full(len(items_df), np.nan, dtype=float)\n    model_scores[eligible_mask] = model_predict_fn(items_df.loc[eligible_mask, text_col],\n                                                   items_df.loc[eligible_mask, group_col])\n\n    # 3) combine with fallback\n    items_df[\"final_score\"] = items_df[\"heuristic_score\"]\n    valid = np.isfinite(model_scores)\n    if alpha == 1.0:\n        items_df.loc[valid, \"final_score\"] = model_scores[valid]\n    else:\n        items_df.loc[valid, \"final_score\"] = (\n            alpha * model_scores[valid] + (1 - alpha) * items_df.loc[valid, \"heuristic_score\"].to_numpy()\n        )\n    if invalid_fallback:\n        items_df.loc[~np.isfinite(items_df[\"final_score\"]), \"final_score\"] = items_df[\"heuristic_score\"]\n\n    # 4) rank within groups\n    return (items_df.sort_values([group_col, \"final_score\"], ascending=[True, True])\n                  .groupby(group_col)[id_col].apply(list))",
+    "usage_example": "ranked_ids_by_group = two_stage_rank(df, \"group_id\", \"text\", \"item_id\", heuristic_fn, model_predict_fn, alpha=1.0)",
+    "integration_notes": "Fits in inference + post-processing. Run after basic preprocessing/tokenization utilities are available. Heuristic scoring is computed first (cheap, always-on), then model inference is executed (possibly only on a subset), and finally a deterministic group-wise sort produces the ranked output. If training, calibrate alpha/eligibility rules on a validation set; at inference, keep the heuristic as the guaranteed fallback.",
+    "strategy_description": "Use a two-stage scoring pipeline for ordering/ranking items within groups: first compute a strong, deterministic heuristic score that is always available (the baseline), then replace or refine it with ML model predictions where the model is confident/available. This works because the heuristic provides a reliable fallback that prevents catastrophic failures (missing predictions, out-of-distribution inputs, model instability) while the model captures nuanced semantic signals to improve ranking quality. The final rank is produced by sorting items within each group using the blended score with explicit fallback behavior.",
+    "pseudocode": "1. Partition data into groups to be ranked (e.g., per document/session/query).\n2. Compute a heuristic_score for every item (must be defined for all items):\n   a. Derive simple position/structure features available at inference time.\n   b. Map them to a monotonic score (e.g., percentile within group, normalized index).\n3. Build lightweight context features for the ML model (optional):\n   a. For each group, extract a small sample of contextual items.\n   b. Compute coarse group-level ratios/counts.\n4. Run ML inference on eligible items to get model_score:\n   a. Tokenize item text.\n   b. Optionally append sampled context to the model input.\n   c. Concatenate model embedding with small numeric context features.\n5. Combine scores with fallback:\n   a. final_score = model_score where available AND valid.\n   b. Otherwise final_score = heuristic_score.\n   c. (Optional) Use a blend: final_score = alpha*model_score + (1-alpha)*heuristic_score.\n6. Produce ranking:\n   For each group:\n     a. Sort items by final_score ascending/descending (consistent with training objective).\n     b. Output ordered item identifiers.",
+    "key_parameters": {
+      "heuristic_definition": "Deterministic baseline score design (e.g., normalized position, simple rules). Should be monotonic and defined for 100% of items.",
+      "alpha_blend_weight": "Weight for mixing model and heuristic scores. Typical range 0.7–1.0 if model is strong; 0.3–0.7 if model is noisy; 1.0 means hard replace with fallback.",
+      "eligibility_rule_for_model": "Which items get model predictions (e.g., only certain item types, only items with sufficient text length). Keep conservative to avoid garbage predictions.",
+      "context_sample_size": "How many neighboring/context items to include in the model input. Typical 5–30; larger improves context but increases latency and truncation risk.",
+      "max_sequence_length": "Tokenizer/model max length for concatenated item+context. Use model limit; choose truncation policy (keep item head, keep context tails, etc.).",
+      "context_chunk_length": "Max tokens per context snippet when sampling. Typical 16–64 tokens to control total length.",
+      "numeric_context_features": "Small set of group-level scalars (counts/ratios). Keep <10 features; normalize to [0,1] when possible.",
+      "invalid_prediction_policy": "Rules for NaN/inf/out-of-range scores (clip, replace with heuristic, or blend with low alpha).",
+      "sorting_direction": "Ascending vs descending based on what higher score means; keep consistent across heuristic and model outputs.",
+      "batch_size_num_workers": "Inference throughput knobs; choose based on hardware and model size."
+    },
+    "when_to_use": "When you must produce a valid ranking for every group even under inference constraints (missing model outputs, limited compute, variable-length inputs). Effective when there is a simple structural prior that is already reasonably predictive (a strong heuristic), and the model can add semantic/contextual improvements on top. Especially useful for large-scale ranking where robustness and latency matter.",
+    "when_not_to_use": "Avoid if the heuristic has no meaningful correlation with the true order (it can anchor results incorrectly), or if blending/fallback masks model improvements due to overly conservative replacement. Also not ideal when the model is guaranteed to be available and well-calibrated for all items and you can rely entirely on model scoring.",
+    "example_impact": "Not reported in the source notebook (no quantitative metric deltas provided)."
+  },
+  "source": {
+    "notebook_id": "27348511",
+    "notebook_title": "Stronger baseline with code cells",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/suicaokhoailang_stronger-baseline-with-code-cells/stronger-baseline-with-code-cells.ipynb",
+    "competition": "Google AI4Code – Understand Code in Python Notebooks",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:02:32.838685",
+  "version": "3.0"
+}

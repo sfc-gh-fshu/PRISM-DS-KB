@@ -1,0 +1,100 @@
+{
+  "id": "fe666f6cabb83223",
+  "meta_tags": [
+    "offset_mapping",
+    "span_constraints",
+    "windowing"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Long_Text",
+    "solution_family": "Other",
+    "path": "NLP/Question_Answering/Long_Text/Other"
+  },
+  "preview_card": {
+    "method_name": "Span validity filtering via token mapping",
+    "problem_type": "Long-context extractive QA where tokenization/chunking creates tokens that do not map cleanly back to original text or overlap invalid regions",
+    "applicability": "Effective when preprocessing uses sliding windows, special tokens, or truncation, and you maintain a map from model tokens back to source offsets; filters spans whose tokens map to 'no text' or violate length/ordering constraints",
+    "risk_warning": "Over-filtering can remove correct answers if mapping is buggy or too strict; requires careful preprocessing consistency between feature creation and post-processing",
+    "expected_improvement": "0.5-3% relative improvement by reducing invalid submissions and obvious false positives",
+    "conditions": {
+      "max_samples": 100000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "bert",
+        "roberta",
+        "deberta",
+        "electra"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Most helpful in long-text QA with windowing and offset mappings, ensuring predicted token spans correspond to real text."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Main trade-off is potential recall loss if filters are too aggressive.",
+      "expected_improvement": "Improves effective precision by eliminating invalid/unmappable spans"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "robustness",
+      "long_context",
+      "submission_safety"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy"
+    ],
+    "code_snippet": "import numpy as np\n\ndef best_valid_span(start_logits, end_logits, token_map, K=20, max_len=30, cls_idx=0, candidate_regions=None):\n    start_logits = np.asarray(start_logits)\n    end_logits = np.asarray(end_logits)\n    token_map = np.asarray(token_map)\n\n    valid = np.where(token_map != -1)[0]\n    if valid.size == 0:\n        return (-1, -1), float(\"-inf\")\n\n    def topk(arr, idx, k):\n        scores = arr[idx]\n        top = idx[np.argsort(scores)[-k:]]\n        return top\n\n    s_idx = topk(start_logits, valid, K)\n    e_idx = topk(end_logits, valid, K)\n\n    best = ((-1, -1), float(\"-inf\"))\n    null_score = start_logits[cls_idx] + end_logits[cls_idx]\n\n    for s in s_idx:\n        for e in e_idx:\n            if e < s:\n                continue\n            os = int(token_map[s])\n            oe = int(token_map[e]) + 1\n            if oe <= os or (oe - os) > max_len:\n                continue\n            if candidate_regions is not None:\n                if not any(cs <= os and ce >= oe for cs, ce in candidate_regions):\n                    continue\n            score = (start_logits[s] + end_logits[e]) - null_score\n            if score > best[1]:\n                best = ((os, oe), float(score))\n\n    return best",
+    "usage_example": "span, score = best_valid_span(start_logits, end_logits, token_to_text_map, K=20, max_len=30)",
+    "integration_notes": "Fits in post-processing after model inference produces start/end logits. Requires that preprocessing created and persisted a token-to-original-text mapping per feature/window (and optionally candidate regions). Typically run after aggregating per-window logits but before converting spans to final text answers or submission format.",
+    "strategy_description": "This strategy constrains extractive QA span predictions by mapping model token indices back to original text positions and filtering out invalid tokens/spans before scoring. It prevents illegal outputs (e.g., selecting special tokens, padding, or tokens not aligned to the source text) and reduces garbage spans by enforcing simple structural constraints (start/end order, maximum length, and containment within candidate regions). It works because the model’s highest logits often occur on non-text or misaligned tokens; applying a token-to-text map and validity rules converts raw logits into legally grounded spans.",
+    "pseudocode": "Inputs:\n- start_logits[seq_len], end_logits[seq_len] per feature/window\n- token_to_text_map[seq_len] with -1 for tokens that do not map to original text\n- candidate_regions: list of (cand_start, cand_end) in original-text token coordinates (optional)\n\n1) For each feature/window:\n   a) valid_token_indices = {i | token_to_text_map[i] != -1}\n   b) start_top = topK(start_logits over valid_token_indices, K)\n   c) end_top   = topK(end_logits over valid_token_indices, K)\n\n2) Enumerate span pairs:\n   For each s in start_top:\n     For each e in end_top:\n       - If e < s: continue\n       - mapped_s = token_to_text_map[s]\n       - mapped_e = token_to_text_map[e] + 1  # exclusive end\n       - If mapped_s == -1 or mapped_e <= mapped_s: continue\n       - If (mapped_e - mapped_s) > max_answer_length: continue\n       - If candidate_regions provided:\n            keep only if exists region with region.start <= mapped_s and region.end >= mapped_e\n       - score = start_logits[s] + end_logits[e] - (start_logits[cls_idx] + end_logits[cls_idx])\n       - store (score, mapped_s, mapped_e)\n\n3) Choose best span:\n   - If no stored spans: return empty span\n   - Else select span with highest score (tie-break by stable ordering)\n\n4) (Optional) Derive a long span:\n   - If candidate_regions provided, choose the smallest/top-priority region that contains the best short span\n\n5) Output:\n   - short_span (start_token, end_token) in original-text coordinates\n   - long_span (optional) in original-text coordinates\n   - scores and any additional logits needed downstream",
+    "key_parameters": {
+      "K (n_best_size)": "How many top start/end indices to consider after validity filtering. Typical 10–50; larger increases recall but adds O(K^2) compute.",
+      "max_answer_length": "Maximum allowed span length in original-text tokens. Typical 15–50 depending on task; smaller reduces nonsensical long spans.",
+      "cls_idx": "Index of the special classification token used for null calibration (often 0). Used to normalize span scores by subtracting null score.",
+      "null_score_calibration": "How to compare span vs null (e.g., score = span_score - cls_score, or apply a threshold). Use subtraction for robust ranking; optionally add a threshold to prefer empty answers.",
+      "candidate_region_constraint": "Whether to require the chosen short span to be contained within a permitted region (e.g., paragraph/segment candidates). Strongly reduces illegal spans when documents are chunked.",
+      "token_to_text_map_sentinel": "Value indicating non-mappable tokens (commonly -1). Ensure consistent use across preprocessing and postprocessing.",
+      "tie_breaking": "Deterministic rule when scores match (e.g., earlier span, shorter span, or stable insertion order) to ensure reproducibility."
+    },
+    "when_to_use": "Use for extractive QA on long texts where inputs are tokenized with special/padding tokens and/or split into overlapping windows, and where you must return spans aligned to the original text. Especially effective when the model produces logits over all tokens but only a subset correspond to real text, or when downstream evaluation requires strict span legality (start < end, within context, within candidate regions).",
+    "when_not_to_use": "Avoid when the task is not span-extractive (pure generative QA) or when the evaluation accepts free-form text without strict alignment. Also less useful if you already decode only from a masked set of valid tokens (e.g., constrained decoding built into the model) and there is no token-to-original mapping ambiguity.",
+    "example_impact": "Not quantified in the source notebook; no before/after metric values were reported."
+  },
+  "source": {
+    "notebook_id": "6668448",
+    "notebook_title": "TensorFlow 2.0 - Bert YES/NO Answers",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/mmmarchetti_tensorflow-2-0-bert-yes-no-answers/tensorflow-2-0-bert-yes-no-answers.ipynb",
+    "competition": "TensorFlow 2.0 Question Answering",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:14:05.632507",
+  "version": "3.0"
+}

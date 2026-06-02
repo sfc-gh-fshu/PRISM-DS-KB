@@ -1,0 +1,109 @@
+{
+  "id": "53ab7fc73ee841f9",
+  "meta_tags": [
+    "candidate_generation",
+    "blocking",
+    "two_stage_matching"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Ranking",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Tabular/Ranking/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Candidate generation + supervised re-ranking",
+    "problem_type": "Entity/pair matching where all-pairs comparison is computationally infeasible",
+    "applicability": "Works well when there is a cheap, high-recall similarity signal (e.g., proximity, embedding ANN, blocking keys) that can generate a small candidate set per query, followed by a learned model to select/score the best candidate(s).",
+    "risk_warning": "If candidate retrieval misses true matches, downstream models cannot recover (recall ceiling). Candidate generation can also introduce leakage if not done carefully across folds.",
+    "expected_improvement": "Often 10-50x runtime reduction with similar quality; 1-5% metric gain when re-ranker replaces heuristic matching.",
+    "conditions": {
+      "max_samples": 50000000,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a fast retrieval method to produce top-K candidates per item, then train a model to rank/classify within that reduced set."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Increasing K improves recall but can reduce precision and increases compute.",
+      "expected_improvement": "1-5% F1/IoU-style set metric gain when replacing heuristics with learned re-ranking (assuming high-recall candidates)"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "model_definition",
+      "training_loop",
+      "inference"
+    ],
+    "quick_tags": [
+      "scalable",
+      "high_recall",
+      "retrieval_then_rank"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "lightgbm",
+      "python-Levenshtein (optional for fast string distances)"
+    ],
+    "code_snippet": "def two_stage_match(df_query, df_index, retriever, pair_featurizer, model, K=10, threshold=None):\n    # Stage A: retrieve candidates\n    cand_ids, cand_dist = retriever.topk(df_query, df_index, k=K)  # arrays: [n, K]\n\n    # Stage B: build pairwise features\n    X_pairs = []\n    q_ids = []\n    for i in range(len(df_query)):\n        feats_i = pair_featurizer(df_query.iloc[i], df_index.loc[cand_ids[i]], cand_dist[i])\n        X_pairs.append(feats_i)              # shape [K, n_features]\n        q_ids.append(df_query.index[i])\n    X_pairs = np.vstack(X_pairs)             # [n*K, n_features]\n\n    # Stage C/D: score and select\n    scores = model.predict_proba(X_pairs)[:, 1] if hasattr(model, 'predict_proba') else model.predict(X_pairs)\n    scores = scores.reshape(len(df_query), K)\n\n    if threshold is None:\n        best = scores.argmax(axis=1)\n        pred = [ [df_query.index[i], cand_ids[i, best[i]]] for i in range(len(df_query)) ]\n    else:\n        pred = [ [df_query.index[i]] + list(cand_ids[i][scores[i] >= threshold]) for i in range(len(df_query)) ]\n\n    return pred",
+    "usage_example": "pred_matches = two_stage_match(df_query, df_index, retriever, pair_featurizer, model, K=20, threshold=0.5)",
+    "integration_notes": "Fits after basic data cleaning/standardization (e.g., lowercasing, missing handling) and before final clustering/submission formatting. Retrieval runs first to generate candidate pairs; pairwise feature engineering and model scoring operate only on these pairs; optional graph-based post-processing (symmetry/connected components) comes after scoring.",
+    "strategy_description": "Frame large-scale record matching as a two-stage pipeline: (1) retrieve a small candidate set per query record using a cheap similarity (e.g., spatial proximity or embedding distance), then (2) rank/classify only those candidates with a stronger model using richer pairwise features. This works because it reduces the quadratic pair explosion to O(N·K) pairs while preserving recall through high-recall retrieval, and improves precision via a learned re-ranker on informative similarity features. The approach is model-agnostic and applies to any entity resolution / duplicate detection problem where exact all-pairs comparison is infeasible.",
+    "pseudocode": "1. Inputs: table of records D with unique record_id and attributes; optional group key for blocking; label definition for matches.\n2. Stage A (Retrieval / Candidate Generation):\n   a. Choose a fast retrieval signal (e.g., geodesic distance, ANN on embeddings, TF-IDF cosine, locality-sensitive hashing).\n   b. For each block (e.g., within a coarse region/category) to reduce search space:\n      i. Build index on retrieval features.\n      ii. For each record r in block, retrieve top-K nearest neighbor record_ids and distances.\n   c. Store candidate list C[r] = [(cand_id_1, dist_1), ..., (cand_id_K, dist_K)].\n   d. (Training only) Ensure retrieval is computed in a leakage-safe way (e.g., per CV fold) if any derived features could leak.\n3. Stage B (Pairwise Feature Engineering):\n   a. For each record r and each candidate c in C[r]:\n      i. Compute pairwise similarity features across attributes (string similarity scores, numeric differences, category overlaps, distance, length ratios, etc.).\n      ii. Optionally normalize features (e.g., divide edit distance by max length).\n   b. Build a pairwise feature matrix X_pairs with one row per (r, c).\n4. Stage C (Learning to Rank / Classify Candidates):\n   Option 1 (multi-class over candidate positions):\n     - Define label y_r as the index j of the first true match among retrieved candidates, or 0 for 'no-match/self'.\n     - Train a K+1 class classifier to predict which candidate position is the match.\n   Option 2 (binary pair classifier):\n     - Label each (r,c) as match/non-match and train a binary classifier; at inference pick best candidate above threshold.\n   Use cross-validation that respects entity/group boundaries to avoid leakage.\n5. Stage D (Inference):\n   a. Run retrieval to get C[r] for new records.\n   b. Compute pairwise features for each (r,c).\n   c. Predict match scores per candidate; select top candidate(s) per record using argmax or thresholding.\n6. Post-processing (optional but often helpful):\n   a. Enforce symmetric links: if r matches c, ensure c’s match set includes r.\n   b. Optionally compute connected components on predicted links to form clusters.\n7. Output: for each record, predicted match set / cluster id / top match candidate(s).",
+    "key_parameters": {
+      "top_k_candidates": "Number of retrieved candidates per record; controls recall vs compute/memory. Typical 5–50; start 10–20 and tune for retrieval recall.",
+      "retrieval_metric": "Cheap distance/similarity used in stage A (e.g., haversine/cosine/L2/Jaccard). Choose one aligned with the strongest signal available; can be combined with blocking.",
+      "blocking_key": "Optional grouping to limit retrieval (e.g., coarse geography, category, language); improves speed and reduces false candidates but may hurt recall if too strict.",
+      "pairwise_feature_set": "Which similarity features to compute (string edit distances, token overlaps, embedding cosine, numeric deltas). Prefer a diverse set capturing different error modes; keep compute bounded.",
+      "normalization_scheme": "How to scale similarity features (e.g., normalized edit distance by max length, log scaling for distances). Helps model stability across attribute lengths/scales.",
+      "model_type": "Re-ranker model (e.g., gradient-boosted trees, linear model, neural net). GBDT is strong for tabular pairwise features; ranking objectives can be used if available.",
+      "training_objective": "Multi-class over candidate index (K+1) or binary pair classification; multi-class is convenient when selecting exactly one best candidate, binary is flexible for multiple matches.",
+      "decision_rule": "Argmax over candidates, top-N, or threshold on match probability. Threshold tuning should optimize the task metric and precision/recall trade-off.",
+      "cross_validation_scheme": "Group-aware CV to avoid leakage across entities/duplicates; required when records within the same real-world entity appear multiple times.",
+      "symmetry_enforcement": "Whether to make matches bidirectional / cluster via graph. Often improves consistency; can increase false positives if base predictions are noisy."
+    },
+    "when_to_use": "Use when matching/duplicate detection requires pairwise reasoning but the dataset is too large for all-pairs comparison, and there exists a reasonably high-recall cheap retrieval signal (geography, embeddings, tokens, metadata). Especially effective for tabular records with noisy text fields where engineered string similarities plus a tree model can separate true matches from near neighbors.",
+    "when_not_to_use": "Avoid when you cannot construct a retrieval stage with acceptable recall (true matches frequently fall outside top-K under any cheap metric), or when blocking would exclude many true matches. Also less helpful for very small datasets where all-pairs comparison is feasible, or when labels require global clustering constraints that cannot be approximated by local candidate ranking without additional graph/cluster optimization.",
+    "example_impact": "A simple bidirectional match post-processing step improved the public score by about 1% (as reported in the source notebook description)."
+  },
+  "source": {
+    "notebook_id": "26456377",
+    "notebook_title": "Foursquare - LightGBM Baseline",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/ryotayoshinobu_foursquare-lightgbm-baseline/foursquare-lightgbm-baseline.ipynb",
+    "competition": "Foursquare - Location Matching",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:09:26.924903",
+  "version": "3.0"
+}

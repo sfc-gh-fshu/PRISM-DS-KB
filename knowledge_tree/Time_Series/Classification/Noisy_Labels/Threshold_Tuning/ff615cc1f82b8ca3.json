@@ -1,0 +1,104 @@
+{
+  "id": "ff615cc1f82b8ca3",
+  "meta_tags": [
+    "smoothing",
+    "segmentation",
+    "transition_detection"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Threshold_Tuning",
+    "path": "Time_Series/Classification/Noisy_Labels/Threshold_Tuning"
+  },
+  "preview_card": {
+    "method_name": "Temporal smoothing + segment-to-event conversion",
+    "problem_type": "Sequence labeling where predictions must be temporally consistent and/or evaluated on events/segments rather than independent points",
+    "applicability": "Works when model outputs are noisy frame-wise probabilities and the underlying state is piecewise-constant (or changes infrequently). Especially helpful when the submission/output requires detecting transitions (start/end) from a predicted state sequence.",
+    "risk_warning": "Smoothing window length and thresholds can over-smooth and erase short events or shift boundaries. Must be tuned on validation to match the evaluation metric; otherwise can degrade performance.",
+    "expected_improvement": "2-15% improvement on event-based F1/IoU-style metrics; 0-5% on pointwise metrics",
+    "conditions": {
+      "max_samples": 20000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "random_forest",
+        "xgboost",
+        "lightgbm",
+        "neural_network"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Smooth predicted probabilities over time, binarize/classify, then convert runs of predicted states into events by marking segment boundaries."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "boundary_error"
+      ],
+      "trade_off_description": "Can worsen boundary localization and miss brief events if window is too long",
+      "expected_improvement": "Reduces jitter; increases event-level precision/recall by enforcing temporal consistency"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "denoising",
+      "event_detection",
+      "metric_aware"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef smooth_and_extract_events(df, id_col, time_col, prob_col,\n                             window=101, threshold=0.5,\n                             min_run_length=1, min_gap_to_merge=0):\n    out = []\n    for sid, g in df.sort_values([id_col, time_col]).groupby(id_col, sort=False):\n        p = g[prob_col].astype(float)\n        p_s = p.rolling(window, center=True, min_periods=1).mean()\n        state = (p_s >= threshold).to_numpy().astype(int)\n\n        # optionally merge small gaps\n        if min_gap_to_merge > 0:\n            i = 0\n            while i < len(state):\n                if state[i] == 0:\n                    j = i\n                    while j < len(state) and state[j] == 0:\n                        j += 1\n                    if i > 0 and j < len(state) and (j - i) <= min_gap_to_merge:\n                        state[i:j] = 1\n                    i = j\n                else:\n                    i += 1\n\n        # extract runs of 1s\n        idx = np.flatnonzero(np.diff(np.r_[0, state, 0]))\n        starts, ends = idx[0::2], idx[1::2] - 1\n        for s, e in zip(starts, ends):\n            if (e - s + 1) < min_run_length:\n                continue\n            out.append((sid, g.iloc[s][time_col], \"onset\", float(p_s.iloc[s])))\n            out.append((sid, g.iloc[e][time_col], \"offset\", float(p_s.iloc[e])))\n\n    return pd.DataFrame(out, columns=[id_col, time_col, \"event\", \"score\"])\n",
+    "usage_example": "events_df = smooth_and_extract_events(pred_df, id_col='series_id', time_col='t', prob_col='p_state', window=201, threshold=0.55)",
+    "integration_notes": "Place after model inference that yields per-timestep probabilities and before any conversion to an event-based submission/output format. Apply smoothing separately within each independent sequence (grouped by entity/session), then threshold and run-length encode to generate event boundaries; optionally tune window/threshold on a validation set using the downstream event metric.",
+    "strategy_description": "This strategy converts noisy per-timestep class probabilities into cleaner event detections by applying temporal smoothing (e.g., rolling mean) to reduce jitter and isolated spikes, then thresholding to a binary state and extracting contiguous segments as event boundaries. Smoothing leverages the assumption that true states persist over time, so averaging across nearby timesteps increases signal-to-noise. Contiguous-run parsing then translates a dense timestep sequence into sparse, interpretable onset/offset (or start/end) events suitable for event-based evaluation or downstream use.",
+    "pseudocode": "1. Run model inference to obtain per-timestep probabilities p_t for the target state (or each class).\n2. (Optional) Select the probability to smooth (e.g., p(target_state) or 1 - p(other_state)).\n3. For each sequence/entity independently (e.g., each time series):\n   a. Apply temporal smoothing: p_smooth[t] = mean(p[t-w/2 : t+w/2]) (or EMA/median filter).\n   b. Handle edges by forward/back filling or smaller windows near boundaries.\n4. Convert to a binary state:\n   a. state[t] = 1 if p_smooth[t] >= threshold else 0\n   b. (Optional) Apply hysteresis with (threshold_on > threshold_off) to reduce flicker.\n5. Extract contiguous segments where state[t] == 1:\n   a. Find runs (start_idx, end_idx) for each contiguous block of 1s.\n   b. Enforce constraints (optional): drop runs shorter than min_duration; merge gaps shorter than min_gap.\n6. Convert segments to event boundaries:\n   a. For each run: emit an 'onset' at start_idx and an 'offset' (or 'wakeup') at end_idx.\n   b. Attach an event score (optional): max/mean p_smooth within the run, or p_smooth at boundary.\n7. Return event table with [sequence_id, time_index, event_type, score].",
+    "key_parameters": {
+      "smoothing_window": "Size of the temporal window (in timesteps) for rolling mean/median. Typical range: 5–500 depending on sampling rate and expected event duration; start with ~1–5% of the expected event length.",
+      "smoother_type": "Type of temporal filter: rolling_mean (fast, common), rolling_median (robust to outliers), EMA (causal, low-latency), Gaussian filter (smooth transitions).",
+      "centered_window": "Whether smoothing is centered (uses future context) vs causal (only past). Use centered for offline scoring; causal for real-time applications.",
+      "threshold": "Probability cutoff to convert smoothed probabilities to binary state. Typical: 0.3–0.7; tune on validation for best event metric.",
+      "hysteresis_thresholds": "Two thresholds (on, off) to reduce state chattering, e.g., on=0.6, off=0.4. Useful when probabilities oscillate near a single threshold.",
+      "min_run_length": "Minimum contiguous positive length (timesteps) to keep a detected segment; removes spurious short detections. Typical: 2–50+ depending on sampling and noise.",
+      "min_gap_to_merge": "Merge two positive runs if the gap of zeros between them is shorter than this value; prevents fragmented events. Typical: 1–50+.",
+      "boundary_scoring": "How to score events: p_smooth at boundary, max within run, mean within run. Choose what correlates with evaluation metric."
+    },
+    "when_to_use": "Use when labels or predictions are noisy at the timestep level but the underlying state is temporally persistent (e.g., activity states, sleep/wake, device states, sensor-based regimes). Especially effective when evaluation is event-based (start/end times) or when you need stable segments rather than per-timestep accuracy. Works well with any probabilistic classifier producing per-timestep probabilities and with moderate-to-high sampling rates where jitter is common.",
+    "when_not_to_use": "Avoid when true events are extremely brief relative to the smoothing window (smoothing will smear and shift boundaries), when precise boundary timing is critical without tolerance, or when the process is non-stationary with rapid legitimate switching (smoothing may remove real transitions). Also be cautious if sequences are very short (windowing becomes ill-posed) or if you cannot isolate smoothing within each independent sequence/entity (mixing across sequences will corrupt results).",
+    "example_impact": "Not reported in the source notebook (no before/after metric values provided)."
+  },
+  "source": {
+    "notebook_id": "42895766",
+    "notebook_title": "Zzzs: Random Forest model starter",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/carlmcbrideellis_zzzs-random-forest-model-starter/zzzs-random-forest-model-starter.ipynb",
+    "competition": "Child Mind Institute - Detect Sleep States",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:00:14.598022",
+  "version": "3.0"
+}

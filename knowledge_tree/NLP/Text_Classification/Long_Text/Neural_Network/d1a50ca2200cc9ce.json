@@ -1,0 +1,114 @@
+{
+  "id": "d1a50ca2200cc9ce",
+  "meta_tags": [
+    "bilstm_bigru",
+    "capsule_network",
+    "representation_aggregation"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Long_Text",
+    "solution_family": "Neural_Network",
+    "path": "NLP/Text_Classification/Long_Text/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "BiRNN encoder + structured aggregation (Capsule/attention-like routing)",
+    "problem_type": "Text classification where key cues may appear in different positions and multiple independent patterns contribute to the label",
+    "applicability": "Useful for short-to-medium sequences where recurrent encoders work well and simple max/avg pooling is insufficient; especially when multiple motifs/phrases can independently drive the class",
+    "risk_warning": "Capsule/routing increases compute and tuning complexity; may be unstable without careful regularization; transformers may outperform when enough compute/data are available",
+    "expected_improvement": "0.5-3% absolute F1 improvement over BiRNN + pooling in many practical settings",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 5000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "keras",
+        "pytorch"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Works when you need richer sequence-to-vector aggregation than pooling, and when inference/training cost is acceptable."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [
+        "auc"
+      ],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Adds parameters/compute; may slow training/inference by ~1.5-3x versus pooling.",
+      "expected_improvement": "Often increases minority-class recall by 1-5% relative at similar precision after thresholding"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "sequence_model",
+      "better_aggregation",
+      "gpu_recommended"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "tensorflow (keras)"
+    ],
+    "code_snippet": "import tensorflow as tf\nfrom tensorflow.keras import layers, Model\n\nclass Capsule(layers.Layer):\n    def __init__(self, n_caps, d_caps, routings=3):\n        super().__init__(); self.n_caps=n_caps; self.d_caps=d_caps; self.routings=routings\n    def build(self, in_shape):\n        self.W = self.add_weight(shape=(1, in_shape[-1], self.n_caps*self.d_caps), initializer='glorot_uniform')\n    def call(self, x):\n        u_hat = tf.nn.conv1d(x, self.W, stride=1, padding='VALID')\n        b = tf.shape(x)[0]; t = tf.shape(x)[1]\n        u_hat = tf.reshape(u_hat, (b, t, self.n_caps, self.d_caps))\n        u_hat = tf.transpose(u_hat, (0,2,1,3))\n        logits = tf.zeros((b, self.n_caps, t))\n        for i in range(self.routings):\n            c = tf.nn.softmax(logits, axis=-1)\n            s = tf.einsum('bct,bctd->bcd', c, u_hat)\n            v = s / (tf.norm(s, axis=-1, keepdims=True) + 1e-7)\n            if i < self.routings-1:\n                logits += tf.einsum('bcd,bctd->bct', v, u_hat)\n        return v\n\ndef build_model(vocab_size, max_len, emb_matrix):\n    ids = layers.Input((max_len,))\n    x = layers.Embedding(vocab_size, emb_matrix.shape[1], weights=[emb_matrix], trainable=False)(ids)\n    x = layers.SpatialDropout1D(0.2)(x)\n    x = layers.Bidirectional(layers.GRU(128, return_sequences=True))(x)\n    x = Capsule(n_caps=10, d_caps=16, routings=4)(x)\n    x = layers.Flatten()(x)\n    x = layers.Dense(128, activation='relu')(x)\n    out = layers.Dense(1, activation='sigmoid')(x)\n    m = Model(ids, out); m.compile('adam', 'binary_crossentropy')\n    return m",
+    "usage_example": "model = build_model(vocab_size, max_len, embedding_matrix)",
+    "integration_notes": "Fits after text-to-sequence preprocessing (tokenization + padding) and embedding initialization. The Capsule/attention-style aggregation replaces naive pooling on top of a return_sequences encoder. Use with standard training utilities (callbacks, CV, threshold tuning) and optionally ensemble predictions across folds.",
+    "strategy_description": "Train a token-level sequence encoder (e.g., BiGRU/BiLSTM) to produce contextual embeddings for each position, then replace simple pooling with a higher-capacity aggregation layer (Capsule routing or attention-like pooling) to let the model form multiple “views” of salient patterns across the sequence. This helps when a single max/avg pooled vector is too restrictive, because capsules can route different token patterns into different latent capsules before forming the final representation. The result is often better recall/robustness on long or noisy text where multiple cues may indicate the label.",
+    "pseudocode": "1. Preprocess text:\n   a. Normalize (lowercase/Unicode normalize), optional punctuation spacing\n   b. Tokenize into word/subword IDs\n   c. Pad/truncate sequences to max_len\n2. Build embeddings:\n   a. Load one or more pretrained embedding tables\n   b. Create embedding matrix aligned to tokenizer vocab\n   c. Optionally average/concat multiple embeddings (meta-embedding)\n3. Define model:\n   a. input_ids -> Embedding(pretrained, frozen or partially trainable)\n   b. Apply SpatialDropout1D\n   c. Encode with Bidirectional RNN (GRU/LSTM) with return_sequences=True\n   d. Aggregate with Capsule layer:\n      - project per-timestep vectors into (num_capsules * dim_capsule)\n      - reshape to [batch, num_capsules, time, dim_capsule]\n      - dynamic routing for r iterations to produce [batch, num_capsules, dim_capsule]\n      - squash/normalize capsule outputs\n   e. Flatten or pool across capsules\n   f. Dense -> Dropout/BatchNorm (optional) -> Output layer\n4. Train with cross-validation (recommended for robust thresholding/ensembling):\n   for each fold:\n     a. fit model with early stopping / LR reduction on validation loss\n     b. reload best checkpoint\n     c. predict validation probabilities\n     d. tune decision threshold to maximize F1 (or task metric) on validation\n     e. predict test/unlabeled data and average across folds\n5. Finalize:\n   a. choose final threshold (e.g., mean/median of fold thresholds)\n   b. convert probabilities to labels\n   c. report CV metrics and save model/predictions",
+    "key_parameters": {
+      "max_len": "Sequence truncation/padding length. Typical 64–512 depending on text length distribution; longer improves coverage but increases cost.",
+      "vocab_size": "Tokenizer vocabulary size. 20k–300k; larger captures rare words but increases embedding memory.",
+      "embedding_dim": "Dimensionality of pretrained embeddings (e.g., 100/200/300). Higher can help but costs memory.",
+      "embedding_trainable": "Whether to fine-tune embeddings. Often False with small datasets; True/partial unfreezing can help with domain shift.",
+      "spatial_dropout": "Drops entire embedding channels to reduce co-adaptation. Typical 0.1–0.3.",
+      "rnn_type": "GRU vs LSTM. GRU is lighter; LSTM sometimes better for longer dependencies.",
+      "rnn_units": "Hidden size per direction. Common 64–256; larger increases capacity and overfitting risk.",
+      "caps_num_capsules": "Number of capsules (parallel pattern detectors). Typical 5–20.",
+      "caps_dim_capsule": "Dimensionality per capsule. Typical 8–32.",
+      "caps_routings": "Dynamic routing iterations. Typical 3–5; more can help but is slower/less stable.",
+      "caps_share_weights": "Share projection weights across timesteps (True) vs per-position (False). True is cheaper and common for text.",
+      "dense_units": "Post-aggregation MLP size. Typical 64–256.",
+      "dropout_rate": "Dense dropout. Typical 0.1–0.5 depending on data size.",
+      "batch_size": "Common 128–1024 depending on GPU/sequence length.",
+      "optimizer_lr": "Learning rate for Adam/AdamW. Typical 1e-4–3e-3 with scheduling.",
+      "callbacks": "Model checkpointing + ReduceLROnPlateau/early stopping to prevent overfitting."
+    },
+    "when_to_use": "Text classification with medium/long sequences where multiple non-contiguous cues may determine the label (e.g., toxicity, intent, sentiment with qualifiers). Works well when you already have a strong sequential encoder (BiRNN) but max/avg pooling underperforms, and when pretrained embeddings or strong tokenization are available. Particularly useful under class imbalance if you threshold-tune for F1/recall-sensitive metrics.",
+    "when_not_to_use": "Very short texts where simple pooling/CLS token is sufficient; extremely large datasets where a Transformer encoder may dominate and capsules add unnecessary complexity; low-resource/CPU-only settings where dynamic routing is too slow; tasks requiring strict interpretability or calibrated probabilities (capsule outputs can be less well-calibrated without additional calibration).",
+    "example_impact": "Not reported in the source notebook (no baseline-vs-improved metric deltas provided)."
+  },
+  "source": {
+    "notebook_id": "2097410",
+    "notebook_title": "GRU+Capsule",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/gmhost_gru-capsule/gru-capsule.ipynb",
+    "competition": "Quora Insincere Questions Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Long_Text",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:12:28.713917",
+  "version": "3.0"
+}

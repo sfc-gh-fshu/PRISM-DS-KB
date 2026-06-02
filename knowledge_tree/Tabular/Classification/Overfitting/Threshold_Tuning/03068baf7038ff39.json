@@ -1,0 +1,102 @@
+{
+  "id": "03068baf7038ff39",
+  "meta_tags": [
+    "ordinal",
+    "calibration",
+    "thresholds"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Overfitting",
+    "solution_family": "Threshold_Tuning",
+    "path": "Tabular/Classification/Overfitting/Threshold_Tuning"
+  },
+  "preview_card": {
+    "method_name": "Regression + quantile-based ordinal mapping",
+    "problem_type": "Ordinal multi-class prediction where the evaluation metric depends on ordered class structure (e.g., quadratic weighted kappa) and direct classification overfits or yields miscalibrated class proportions",
+    "applicability": "Works well when classes are ordered (0<1<2<3...), the metric is sensitive to distance between classes, and model outputs are continuous or can be made continuous (regression score). Especially helpful when predicted class distribution is shifted vs. training.",
+    "risk_warning": "If train/test label distribution differs, forcing the train prior via quantiles can hurt leaderboard/generalization. Thresholds should be learned strictly inside CV folds to avoid leakage; otherwise OOF score can be inflated.",
+    "expected_improvement": "1-5% relative improvement on kappa-like or ordinal metrics (sometimes larger if baseline is poorly calibrated).",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": 10,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a regressor to predict a continuous score, then map to ordinal classes by choosing thresholds (e.g., using training-label quantiles) so predicted class proportions match an expected distribution."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "auc"
+      ],
+      "trade_off_description": "Calibration toward a fixed prior can decrease performance when deployment distribution shifts.",
+      "expected_improvement": "Often improves ordinal-sensitive metrics; may slightly reduce raw accuracy if the true test prior differs"
+    },
+    "code_stages": [
+      "validation",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "fast",
+      "high_impact"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.model_selection import StratifiedKFold\n\ndef fit_regression_with_distribution_thresholding(X, y, X_test, regressor, n_splits=5, random_state=42):\n    y = np.asarray(y)\n    K = int(y.max()) + 1\n    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)\n\n    oof = np.zeros(len(y), dtype=float)\n    test_pred = np.zeros(len(X_test), dtype=float)\n\n    for tr_idx, va_idx in skf.split(X, y):\n        model = regressor()\n        model.fit(X[tr_idx], y[tr_idx])\n        oof[va_idx] = model.predict(X[va_idx])\n        test_pred += model.predict(X_test) / n_splits\n\n    # thresholds from OOF to avoid test leakage\n    dist = np.bincount(y, minlength=K) / len(y)\n    cum = np.cumsum(dist)[:-1]\n    thr = [np.percentile(oof, 100 * c) for c in cum]\n\n    def discretize(p):\n        return np.digitize(p, bins=np.array(thr), right=True)\n\n    return discretize(oof), discretize(test_pred), thr",
+    "usage_example": "y_oof_cls, y_test_cls, thresholds = fit_regression_with_distribution_thresholding(X_train.values, y_train.values, X_test.values, regressor=MyRegressorFactory)",
+    "integration_notes": "Fit the regression model during the validation/training stage (preferably with OOF predictions). Apply distribution-matched thresholding as a post-processing step after generating continuous predictions (OOF for evaluation and averaged predictions for inference). This sits after model training and before metric evaluation/submission generation.",
+    "strategy_description": "Train a regression model to predict a continuous surrogate for an ordinal class label, then convert the continuous predictions back into discrete classes by choosing thresholds that match an expected class distribution. This often improves ordinal metrics (e.g., quadratic weighted kappa) because regression preserves ordering and reduces the brittleness of multiclass boundaries, while distribution-matched thresholding prevents over/under-predicting rare classes and stabilizes predictions under shift.",
+    "pseudocode": "1. Inputs: features X_train, ordinal labels y_train in {0..K-1}, features X_test\n2. Choose CV splitter appropriate for ordinal target (often stratified by y_train)\n3. For each fold:\n   a. Fit a regression model on (X_tr, y_tr) with objective MSE/Huber\n   b. Predict continuous values p_val on X_val and p_test on X_test\n   c. Store out-of-fold predictions p_oof[val_idx] = p_val; accumulate p_test_mean += p_test / n_folds\n4. Determine thresholds using distribution-matching:\n   a. Compute class proportions q[c] = count(y_train==c) / len(y_train) for c=0..K-1\n   b. Compute cumulative proportions Q[c] = sum_{i<=c} q[i] for c=0..K-2\n   c. Set threshold t[c] = percentile(p_oof or p_test_mean, 100 * Q[c]) for c=0..K-2\n      (Option: compute thresholds on p_oof to avoid test leakage)\n5. Discretize any prediction p into class:\n   if p <= t[0] => 0\n   else if p <= t[1] => 1\n   ...\n   else => K-1\n6. Evaluate on OOF by discretizing p_oof and scoring with an ordinal metric (e.g., QWK).\n7. Produce final test labels by discretizing p_test_mean using the learned thresholds.",
+    "key_parameters": {
+      "n_classes": "Number of ordered classes K. Must be known; typical 3-10 for ordinal problems.",
+      "regressor_type": "Model family (GBDT like LightGBM/XGBoost/CatBoost, linear, NN). GBDTs are strong defaults for tabular.",
+      "regression_objective": "Loss for continuous target (MSE, Huber, MAE). MSE is common; Huber/MAE can be more robust to outliers.",
+      "cv_strategy": "KFold/StratifiedKFold/GroupKFold depending on leakage risk. Stratify by ordinal label when possible.",
+      "n_splits": "Usually 5-10. More splits reduce variance but increase compute.",
+      "threshold_source": "Use OOF predictions for thresholds (recommended to avoid test leakage) vs using test predictions (can help distribution matching but risks optimistic tuning).",
+      "distribution_prior": "Use empirical train proportions vs a desired/known deployment prior. If shift is expected, consider smoothing toward uniform or external prior.",
+      "percentile_interpolation": "Percentile method/interpolation affects thresholds slightly; keep consistent across train/test.",
+      "post_processing_constraints": "Optional monotonicity/clip rules for predictions before thresholding (e.g., clip to [min,max], enforce finite values)."
+    },
+    "when_to_use": "Use for ordinal classification where classes have a natural order and the evaluation metric rewards ordering (QWK, ordinal MAE, weighted penalties). Especially effective with tabular data and when multiclass models produce poorly calibrated class proportions or overfit decision boundaries. Helpful when predicted score distribution can be aligned to a known class prior to stabilize outputs.",
+    "when_not_to_use": "Avoid when labels are nominal (no true order), when class priors in deployment are unknown/unstable and distribution matching would introduce bias, or when you must produce well-calibrated class probabilities (this yields hard labels, not calibrated probabilities). Also avoid if leakage risk is high and thresholds are tuned using test predictions without safeguards.",
+    "example_impact": "Local CV QWK reported around 0.529, with an earlier baseline around 0.456 (LB) mentioned in the notebook narrative; thresholding was used to align prediction distribution to the target distribution."
+  },
+  "source": {
+    "notebook_id": "7356795",
+    "notebook_title": "convert to regression feature test",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/fatsaltyfish_convert-to-regression-feature-test/convert-to-regression-feature-test.ipynb",
+    "competition": "2019 Data Science Bowl",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Overfitting",
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:09:51.726696",
+  "version": "3.0"
+}

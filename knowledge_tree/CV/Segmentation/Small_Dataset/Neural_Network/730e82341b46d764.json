@@ -1,0 +1,114 @@
+{
+  "id": "730e82341b46d764",
+  "meta_tags": [
+    "multi_head_training",
+    "derived_targets",
+    "instance_segmentation"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Small_Dataset",
+    "solution_family": "Neural_Network",
+    "path": "CV/Segmentation/Small_Dataset/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Multi-task learning: detection head + segmentation head with derived targets",
+    "problem_type": "Instance-level segmentation with limited labeled data where pure mask supervision is unstable or misses object-level constraints",
+    "applicability": "Works well when you can reliably compute object-level targets (boxes/centroids) from pixel masks; especially useful for irregular objects where localization + segmentation jointly improves instance separation",
+    "risk_warning": "Derived targets can be wrong if masks are noisy; multi-task losses can conflict—requires balancing and careful validation that both heads learn (and that augmentations preserve mask/box alignment)",
+    "expected_improvement": "Typically 1-5 mAP points or 1-3 IoU/Dice points depending on baseline and data regime",
+    "conditions": {
+      "max_samples": 500000,
+      "min_samples": 200,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "mask_rcnn",
+        "efficientdet",
+        "detr",
+        "yolov8-seg"
+      ],
+      "incompatible_models": [
+        "pure_unet_without_instance_head"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when instance separation matters and you can compute stable per-instance boxes/regions from masks."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map",
+        "panoptic_quality"
+      ],
+      "secondary_metrics": [
+        "iou"
+      ],
+      "trade_off_metrics": [
+        "inference_latency"
+      ],
+      "trade_off_description": "More compute and tuning; inference may be 10-40% slower depending on architecture",
+      "expected_improvement": "1-5% absolute improvement in instance-level metrics (mAP/PQ) vs single-head segmentation"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "model_definition",
+      "training_loop",
+      "validation"
+    ],
+    "quick_tags": [
+      "multi_task",
+      "strong_baseline",
+      "instance_aware"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "opencv-python (optional, for contour-based boxes)",
+      "tensorflow or pytorch (any DL framework)",
+      "a detection+segmentation model implementation (e.g., EfficientDet/Mask R-CNN-style heads)"
+    ],
+    "code_snippet": "def masks_to_targets(instance_mask, max_instances=256, min_pixels=10):\n    # instance_mask: HxW int, 0=bg, 1..K instances\n    import numpy as np\n    H, W = instance_mask.shape\n    ids = [i for i in np.unique(instance_mask) if i != 0]\n\n    boxes, classes, valid = [], [], []\n    for inst_id in ids:\n        ys, xs = np.where(instance_mask == inst_id)\n        if len(xs) < min_pixels:\n            continue\n        xmin, xmax = xs.min(), xs.max()\n        ymin, ymax = ys.min(), ys.max()\n        boxes.append([xmin / W, ymin / H, xmax / W, ymax / H])  # normalized\n        classes.append(1)  # foreground (replace if per-instance class exists)\n        valid.append(1)\n\n    # pad/truncate\n    n = min(len(boxes), max_instances)\n    boxes = (boxes[:n] + [[0, 0, 0, 0]] * (max_instances - n))\n    classes = (classes[:n] + [-1] * (max_instances - n))\n    valid = (valid[:n] + [0] * (max_instances - n))\n\n    seg_target = (instance_mask > 0).astype(np.uint8)  # binary semantic target\n    return {\n        \"boxes\": np.array(boxes, np.float32),\n        \"classes\": np.array(classes, np.int32),\n        \"valid\": np.array(valid, np.uint8),\n        \"seg_target\": seg_target\n    }",
+    "usage_example": "targets = masks_to_targets(instance_mask, max_instances=256)",
+    "integration_notes": "Fits in feature_engineering / label-construction before dataset serialization or batching. Use the derived boxes/classes to feed the detection head targets, and use a binary (or multi-class) mask as the segmentation head target. In the training_loop, ensure losses ignore padded instances (e.g., classes == -1 or valid == 0). In validation, optionally reconstruct instance masks from (boxes + seg logits) to compute instance-level metrics.",
+    "strategy_description": "When only pixel-wise instance masks are available, derive complementary supervision signals such as bounding boxes, object areas, and class labels directly from those masks. Use these derived targets to train a multi-head model (e.g., detection head + segmentation head) so shared features are shaped by both localization and shape cues, often improving generalization on small datasets. This works because detection-style objectives provide strong, dense training signals and regularize mask learning, while segmentation refines boundaries beyond what boxes alone can provide.",
+    "pseudocode": "1. Inputs: images, instance_masks (H×W with 0=background, 1..K=instances), optional instance_classes\n2. For each image:\n   a. Identify instance_ids = unique(instance_masks) excluding 0\n   b. For each instance_id:\n      i. binary = (instance_masks == instance_id)\n      ii. If binary has too few pixels: continue\n      iii. bbox = [xmin, ymin, xmax, ymax] from min/max coordinates of binary pixels (or contour)\n      iv. area = count_nonzero(binary)\n      v. class_id = instance_classes[instance_id] if available else 1 (foreground)\n      vi. Store bbox, area, class_id\n   c. Convert per-instance lists to fixed-size tensors by padding to max_instances:\n      - boxes: (max_instances, 4)\n      - classes: (max_instances,)\n      - is_valid: (max_instances,) where padded entries are invalid\n   d. Create a semantic mask target for the segmentation head:\n      - seg_target = (instance_masks > 0) as {0,1} or as multi-class if needed\n   e. Normalize boxes to [0,1] by dividing by image width/height (recommended)\n3. Build a multi-head model:\n   - shared backbone/neck\n   - detection head outputs: boxes, class logits, objectness scores\n   - segmentation head outputs: per-pixel logits at chosen stride\n4. Training loop:\n   a. Forward pass\n   b. Compute detection losses on valid instances only (ignore padded):\n      - classification loss (e.g., focal)\n      - box regression loss (e.g., smooth-L1 / GIoU)\n   c. Compute segmentation loss (e.g., BCE/Dice) on seg_target\n   d. Total loss = det_loss + seg_loss_weight * seg_loss\n   e. Backprop, optimizer step\n5. Validation:\n   a. For segmentation, threshold logits to binary mask (or argmax)\n   b. For instance-level evaluation, optionally convert predictions to instance masks:\n      - apply NMS to predicted boxes\n      - for each kept box, paste/clip predicted mask into the box region and assign a new instance id\n   c. Compute metrics (IoU/mAP) appropriate to the task",
+    "key_parameters": {
+      "max_instances": "Maximum number of instances per image used for padding/truncation. Set to a high percentile of instance counts (e.g., 95th-99th) to avoid truncation without wasting too much memory.",
+      "bbox_extraction_method": "How to derive boxes: 'minmax_coords' (fast) or 'contour' (more robust to holes/noise). Use contour if masks are ragged or disconnected.",
+      "min_instance_pixels": "Filter threshold to drop tiny/noisy instances. Typical range: 5–100 pixels depending on resolution and noise.",
+      "box_normalization": "Whether to store boxes in absolute pixels or normalized [0,1]. Normalized is preferred when resizing/cropping is used.",
+      "segmentation_target_type": "Binary foreground/background vs multi-class vs per-instance (if model supports it). Binary is simplest and often effective.",
+      "segmentation_output_stride": "Resolution of segmentation head output (e.g., 1/4, 1/8 of input). Lower stride improves edges but costs memory.",
+      "loss_weights": "Relative weights between detection and segmentation losses (e.g., seg_loss_weight in [0.2, 2.0]). Tune to prevent one head from dominating.",
+      "nms_iou_threshold": "IoU threshold for NMS during inference/validation. Typical: 0.3–0.7; lower for crowded scenes.",
+      "score_threshold": "Confidence threshold for keeping detections. Typical: 0.05–0.5; lower if recall is more important."
+    },
+    "when_to_use": "Use when you have instance masks (or per-object polygons) but want to leverage detection-style supervision, especially with limited labeled data, many small objects, or high object count per image. It is particularly useful when planning to deploy a unified detector+segmenter, or when you want robust localization cues (boxes) to complement pixel-level losses.",
+    "when_not_to_use": "Avoid if masks are extremely noisy/unstable (derived boxes will be unreliable), or when the downstream model is strictly semantic segmentation with no benefit from detection heads. Also avoid if instance counts are so large that padding/truncation becomes prohibitive, unless you redesign batching (ragged tensors) or use tiling.",
+    "example_impact": "Not reported in the source notebook (no before/after metric delta provided)."
+  },
+  "source": {
+    "notebook_id": "21241846",
+    "notebook_title": "[TRAIN] Sartorius Segmentation 🧬 EDA+EffDET [TF]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/dschettler8845_train-sartorius-segmentation-eda-effdet-tf/train-sartorius-segmentation-eda-effdet-tf.ipynb",
+    "competition": "Sartorius - Cell Instance Segmentation",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Small_Dataset",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:10:39.762869",
+  "version": "3.0"
+}

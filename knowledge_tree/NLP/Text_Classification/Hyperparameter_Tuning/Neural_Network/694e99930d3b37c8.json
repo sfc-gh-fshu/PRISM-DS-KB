@@ -1,0 +1,115 @@
+{
+  "id": "694e99930d3b37c8",
+  "meta_tags": [
+    "model_selection",
+    "inductive_bias",
+    "cnn_for_text"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Hyperparameter_Tuning",
+    "solution_family": "Neural_Network",
+    "path": "NLP/Text_Classification/Hyperparameter_Tuning/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Head architecture sweep on frozen embeddings (MLP vs. multi-kernel CNN vs. RNN+attention)",
+    "problem_type": "Choosing an effective inductive bias for sequence classification without incurring full transformer fine-tuning cost",
+    "applicability": "Useful when compute is limited, iteration speed matters, or you want to quickly detect whether local n-gram patterns (CNN) or longer dependencies (RNN/attention) are important",
+    "risk_warning": "Frozen embeddings can cap performance; architecture comparisons can be noisy without consistent validation; RNNs may be slower than CNNs on long sequences",
+    "expected_improvement": "1-6% AUC improvement over a naive dense head",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 2000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.3,
+      "compatible_models": [
+        "distilbert",
+        "bert",
+        "xlm-roberta",
+        "word2vec",
+        "fasttext"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Keep the text representation fixed, then try a small set of heads: (1) MLP on pooled embeddings, (2) multi-kernel 1D CNN + global pooling, (3) RNN/LSTM + attention. Pick the best speed/score tradeoff."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "More complex heads can add latency and overfit if not regularized",
+      "expected_improvement": "Often improves recall/F1 by capturing phrase-level cues (CNN) or salient spans (attention)"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop",
+      "validation",
+      "hyperparameter_tuning"
+    ],
+    "quick_tags": [
+      "fast_iteration",
+      "compute_efficient",
+      "architecture_search"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "tensorflow (keras)",
+      "transformers",
+      "tokenizers",
+      "scikit-learn (for metrics and splitting)"
+    ],
+    "code_snippet": "def build_frozen_embedding_backbone(token_embedding_matrix, max_len):\n    inp = Input((max_len,), dtype='int32')\n    x = Embedding(token_embedding_matrix.shape[0], token_embedding_matrix.shape[1],\n                  weights=[token_embedding_matrix], trainable=False)(inp)\n    return inp, x\n\ndef build_head(seq, head_cfg):\n    if head_cfg['type'] == 'cnn':\n        x = SpatialDropout1D(head_cfg.get('sp_dropout', 0.2))(seq)\n        pools = []\n        for k in head_cfg.get('kernels', [2,3,4]):\n            c = Conv1D(head_cfg.get('filters', 64), k, activation='relu')(x)\n            pools.append(GlobalAveragePooling1D()(c))\n        x = Concatenate()(pools)\n    else:  # pool_mlp\n        x = GlobalAveragePooling1D()(seq)\n    x = Dense(head_cfg.get('hidden', 128), activation='relu')(x)\n    x = Dropout(head_cfg.get('dropout', 0.2))(x)\n    out = Dense(1, activation='sigmoid')(x)\n    return out\n\ndef train_one_head(X_tr, y_tr, X_va, y_va, token_embedding_matrix, max_len, head_cfg):\n    inp, seq = build_frozen_embedding_backbone(token_embedding_matrix, max_len)\n    out = build_head(seq, head_cfg)\n    model = Model(inp, out)\n    model.compile(optimizer=Adam(head_cfg.get('lr', 1e-3)), loss='binary_crossentropy')\n    model.fit(X_tr, y_tr, validation_data=(X_va, y_va), epochs=head_cfg.get('epochs', 3), verbose=0)\n    preds = model.predict(X_va, verbose=0)\n    return roc_auc_score(y_va, preds)\n",
+    "usage_example": "best_score = max(train_one_head(X_train_ids, y_train, X_valid_ids, y_valid, emb_matrix, max_len, cfg) for cfg in head_configs)",
+    "integration_notes": "Fits after text cleaning/normalization and tokenization, before any heavy end-to-end fine-tuning. Use it as an early modeling stage to (1) pick an aggregation head, (2) set sensible learning rates/regularization, and (3) establish a strong baseline; then optionally unfreeze encoder layers and continue training with a smaller LR using the selected head.",
+    "strategy_description": "Freeze a pretrained text encoder (or its embedding matrix) and benchmark several lightweight classifier heads on top using the same tokenization, inputs, training budget, and validation protocol. This isolates the contribution of the head architecture (e.g., pooling, CNN, RNN, attention, capsule, linear) while keeping representations fixed, letting you quickly find a strong, compute-efficient baseline before spending time and risk on full end-to-end fine-tuning. It works because many downstream gains come from a suitable aggregation/inductive bias over token embeddings, and head selection is cheaper to iterate than tuning the full transformer.",
+    "pseudocode": "1. Prepare splits\n   a. Create train/validation splits (or K-fold CV) with a fixed random seed.\n   b. Define evaluation metric(s) (e.g., ROC-AUC/F1/accuracy) consistent across all runs.\n\n2. Tokenize once, reuse everywhere\n   a. Load a pretrained tokenizer matching the encoder.\n   b. Encode X_train_text, X_valid_text (and optionally X_test_text) into input_ids (and attention_mask if needed).\n   c. Cache encoded arrays/datasets.\n\n3. Build a frozen embedding/encoder backbone\n   Option A (embedding-matrix heads):\n     a. Load pretrained encoder.\n     b. Extract token embedding matrix.\n     c. Create an Embedding layer initialized with these weights; set trainable = False.\n   Option B (frozen transformer outputs):\n     a. Load pretrained encoder.\n     b. Set all encoder weights trainable = False.\n     c. Use encoder(sequence) as feature sequence.\n\n4. Define a search space of simple heads (all take the same sequence embeddings)\n   Examples:\n     - Pooling + MLP (mean/max/CLS pooling)\n     - Multi-kernel 1D CNN + global pooling + MLP\n     - BiLSTM/GRU (+ attention pooling) + MLP\n     - Capsule or other lightweight sequence aggregators\n   Keep head parameter counts modest and comparable.\n\n5. Standardize training for fair comparison\n   a. Same optimizer family, batch size, epochs, and early stopping / LR scheduling.\n   b. Same regularization knobs (dropout, weight decay) ranges.\n   c. Same preprocessing and max sequence length.\n\n6. Train and validate each head\n   For each head_config in head_configs:\n     a. Build model = backbone(frozen) + head(head_config).\n     b. Train on train set.\n     c. Evaluate on validation; log metric, speed, memory, stability across seeds.\n\n7. Hyperparameter tuning loop (lightweight)\n   a. For top-N heads, tune a small set of parameters (learning rate, dropout, hidden size, kernel sizes, pooling type).\n   b. Prefer random search / Bayesian optimization over large grids.\n\n8. Select a winner and proceed\n   a. Choose head with best validation metric under compute constraints.\n   b. Optionally: unfreeze top layers of the encoder and fine-tune with a lower LR using the selected head.\n   c. Retrain with CV for a robust estimate and final fit.",
+    "key_parameters": {
+      "backbone_freeze_mode": "Whether to freeze only the embedding matrix (fastest) or the full transformer (still fast but heavier). Values: ['embedding_only', 'frozen_transformer'].",
+      "max_seq_len": "Token length cap; trade-off between recall for long texts and compute. Typical: 128–512 depending on task and budget.",
+      "head_type": "Inductive bias for aggregation. Common: ['pool_mlp', 'cnn_multikernel', 'bilstm_attention', 'capsule', 'cls_mlp']. Start with 3–5 diverse heads.",
+      "pooling": "If using pooling heads: ['mean', 'max', 'mean_max_concat', 'cls'] depending on backbone outputs.",
+      "cnn_kernel_sizes": "N-gram receptive fields for Conv1D heads. Typical sizes: [2,3,4,5] with 32–128 filters each.",
+      "rnn_units": "Capacity for LSTM/GRU heads. Typical: 64–256 units; consider bidirectional and return_sequences for attention pooling.",
+      "dropout_rate": "Regularization for heads; common range 0.1–0.5 (SpatialDropout1D for sequence embeddings often helps).",
+      "dense_hidden_dim": "MLP width after aggregation. Typical: 64–512 depending on data size and overfitting risk.",
+      "learning_rate": "Head-only training can use higher LR than full fine-tuning. Typical: 1e-2–1e-4 (head-only often 1e-3–1e-2; frozen-transformer head often 1e-4–1e-3).",
+      "batch_size": "As large as memory allows for stable estimates; typical 16–256 depending on sequence length and hardware.",
+      "epochs_and_early_stopping": "Short runs to compare architectures (e.g., 1–5 epochs) plus early stopping on validation metric.",
+      "metric": "Choose task-appropriate metric; for imbalance often ROC-AUC/PR-AUC, otherwise accuracy/F1."
+    },
+    "when_to_use": "When you have a pretrained text model (transformer/embeddings) and want a fast architecture sweep; when compute is limited and full fine-tuning is expensive; when dataset size is moderate/small and overfitting from full fine-tuning is likely; when you need an efficient baseline to guide later fine-tuning and ensembling decisions; when comparing inductive biases for sequence aggregation matters (short vs long texts, local patterns vs long dependencies).",
+    "when_not_to_use": "When the downstream task requires substantial domain adaptation or label semantics not captured by the pretrained representations (you likely need end-to-end fine-tuning); when you cannot tokenize/encode consistently (e.g., streaming constraints without caching); when latency is dominated by the backbone (benchmarking heads won’t change inference cost much unless you also change backbone); when the task is extremely data-rich and full fine-tuning is clearly feasible and superior.",
+    "example_impact": "Not reported quantitatively in the source notebook (no consolidated validation metric table). Qualitatively, a CNN head and a transformer CLS head were described as outperforming a simple MLP head on a small set of validation examples."
+  },
+  "source": {
+    "notebook_id": "8554075",
+    "notebook_title": "Jigsaw Multilingual Toxicity : EDA + Models 🤬",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/tarunpaparaju_jigsaw-multilingual-toxicity-eda-models/jigsaw-multilingual-toxicity-eda-models.ipynb",
+    "competition": "Jigsaw Multilingual Toxic Comment Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Hyperparameter_Tuning",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:55:54.837995",
+  "version": "3.0"
+}

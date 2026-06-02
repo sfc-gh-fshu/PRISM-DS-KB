@@ -1,0 +1,103 @@
+{
+  "id": "0504713cd83d43f8",
+  "meta_tags": [
+    "aggregation",
+    "grouping",
+    "multi_instance"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Aggregation",
+    "path": "CV/Image_Classification/Large_Scale/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Aggregate instance predictions to entity-level outputs",
+    "problem_type": "Labels/evaluation defined at a higher level than individual samples (multiple views/tiles/frames per entity)",
+    "applicability": "Works when multiple correlated images belong to the same entity and the metric expects one prediction per entity; common in multi-view imaging, video snippets, tiling/patch pipelines",
+    "risk_warning": "Wrong aggregation choice (mean/max/attention) can hurt; also be careful to avoid leakage when validating (use Group_KFold by entity)",
+    "expected_improvement": "1-4% AUC depending on within-entity variability and noise",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.0,
+      "compatible_models": [
+        "tensorflow",
+        "pytorch",
+        "onnxruntime"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Run inference at the smallest unit (image/patch/frame), then aggregate predictions per entity (mean/max/weighted mean) to match the submission granularity."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "logloss"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Some aggregations (e.g., max) can increase false positives and reduce precision.",
+      "expected_improvement": "Often improves stability and AUC by reducing per-instance noise"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "simple",
+      "robust",
+      "entity_level"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef aggregate_group_predictions(pred_df, group_cols, score_col=\"score\",\n                                method=\"mean\", threshold=None, weight_col=None):\n    def agg_scores(g):\n        s = g[score_col].to_numpy()\n        if len(s) == 0:\n            return np.nan\n        if method == \"mean\":\n            return float(np.mean(s))\n        if method == \"max\":\n            return float(np.max(s))\n        if method == \"noisy_or\":\n            return float(1.0 - np.prod(1.0 - s))\n        if method == \"weighted_mean\":\n            w = g[weight_col].to_numpy() if weight_col else np.ones_like(s)\n            w = np.clip(w, 0, None)\n            return float(np.sum(w * s) / (np.sum(w) + 1e-12))\n        raise ValueError(\"Unknown aggregation method\")\n\n    out = pred_df.groupby(group_cols, as_index=False).apply(lambda g: agg_scores(g)).reset_index()\n    out = out.rename(columns={0: \"group_score\"})\n    if threshold is not None:\n        out[\"group_pred\"] = (out[\"group_score\"] >= threshold).astype(int)\n    return out\n",
+    "usage_example": "group_df = aggregate_group_predictions(pred_df, group_cols=[\"group_id\"], method=\"noisy_or\", threshold=0.5)",
+    "integration_notes": "Fits after per-instance inference and before metric computation/submission/export. Ensure preprocessing and model prediction happen at the instance level, then aggregate strictly using group identifiers that match evaluation units; tune thresholds and calibration on validation at the group level (not instance level) to reflect the true objective.",
+    "strategy_description": "This strategy generates predictions at the natural inference unit (e.g., image, tile, slice, frame) and then aggregates them into a single prediction at the evaluation label granularity (e.g., study, subject, session). It works because many real-world labeling schemes assign one label to a group of related instances; aggregating reduces variance from noisy per-instance predictions and aligns outputs with how metrics are computed. Typical aggregations include mean/max/probabilistic OR, optionally followed by thresholding or calibration at the group level.",
+    "pseudocode": "1. Define grouping key(s) that map multiple instances to one evaluation label (e.g., group_id)\n2. For each instance:\n   a. Load and preprocess instance input\n   b. Run model inference to obtain instance_score in [0, 1] (or logits)\n   c. Store (group_id, instance_score)\n3. For each group_id:\n   a. Collect all instance_scores for that group\n   b. Aggregate to group_score using a chosen rule:\n      - mean: group_score = average(instance_scores)\n      - max: group_score = max(instance_scores)\n      - noisy-or: group_score = 1 - product(1 - instance_scores)\n      - weighted mean: group_score = sum(w_i * s_i) / sum(w_i)\n   c. (Optional) Apply group-level calibration (e.g., Platt/isotonic) using validation groups\n   d. (Optional) Convert to class label: group_pred = (group_score >= threshold)\n4. Output predictions at group granularity only (one row per group_id)",
+    "key_parameters": {
+      "aggregation_method": "How to combine instance predictions into a group prediction. Common: 'mean' (stable, good default), 'max' (sensitive to single strong evidence), 'noisy_or' (models probability at least one instance is positive), 'weighted_mean' (use instance quality/area/confidence weights).",
+      "group_threshold": "Decision threshold applied after aggregation for binary tasks. Tune on validation at the group level; typical range 0.1–0.9 (default 0.5 if uncalibrated).",
+      "use_logits_for_aggregation": "Whether to aggregate logits then apply sigmoid/softmax vs aggregating probabilities directly. Logit aggregation can be more stable when probabilities saturate; default: probabilities unless you have a reason.",
+      "min_instances_per_group": "Minimum number of instances required to emit a group prediction; handle smaller groups via fallback (e.g., use available instances). Recommended: 1+ with robust missing handling.",
+      "instance_weights": "Optional weighting scheme for weighted aggregation (e.g., by image quality score, view importance, tile area, model uncertainty). Ensure weights are nonnegative; normalize per group.",
+      "calibration_method": "Optional post-aggregation calibration at group level ('none', 'platt', 'isotonic'). Use when probabilities are miscalibrated; fit on validation groups only.",
+      "missing_instance_policy": "What to do if an instance fails preprocessing/inference: 'skip', 'impute_low', 'impute_mean', or 'fail'. Default: 'skip' with logging and a guard for empty groups."
+    },
+    "when_to_use": "Use when labels/metrics are defined at a higher level than the raw input instances (e.g., multiple images per subject, multiple tiles per slide, multiple frames per video) and you must submit/evaluate one prediction per group. Especially effective when per-instance signals are noisy and combining evidence across instances improves robustness, and when group sizes vary but are not excessively large.",
+    "when_not_to_use": "Avoid when evaluation is strictly per-instance (no grouping), or when grouping introduces label leakage (e.g., groups contain mixed labels but a single label is assigned incorrectly). Also avoid naive mean/max if group sizes are extremely large and dominated by irrelevant instances—prefer learned attention/selection or top-k aggregation in that case.",
+    "example_impact": "Not reported in the source notebook (no before/after metric for aggregation was provided)."
+  },
+  "source": {
+    "notebook_id": "33841895",
+    "notebook_title": "RSNA ConvNextV2 Inference Tensorflow",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/markwijkhuizen_rsna-convnextv2-inference-tensorflow/rsna-convnextv2-inference-tensorflow.ipynb",
+    "competition": "RSNA Screening Mammography Breast Cancer Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Noisy_Labels"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:59:25.865508",
+  "version": "3.0"
+}

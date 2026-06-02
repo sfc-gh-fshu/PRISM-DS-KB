@@ -1,0 +1,106 @@
+{
+  "id": "dcc3610e70d99c9f",
+  "meta_tags": [
+    "tta",
+    "cv_ensemble",
+    "prediction_averaging"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Ensemble",
+    "solution_family": "Ensemble_Tricks",
+    "path": "CV/Image_Classification/Ensemble/Ensemble_Tricks"
+  },
+  "preview_card": {
+    "method_name": "TTA + cross-validation model ensemble",
+    "problem_type": "Reducing variance and improving robustness of image classification predictions",
+    "applicability": "Effective when inference cost is acceptable and the label function is approximately invariant to simple transforms (e.g., horizontal flip, mild crops); also strong when multiple folds/checkpoints are available",
+    "risk_warning": "Can worsen performance if augmentations break label invariances; increases inference time roughly linearly with #TTAs and #models; requires careful averaging in logit/probability space",
+    "expected_improvement": "0.2-2% absolute AUC/accuracy depending on model variance and augmentation validity",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow",
+        "keras"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Average predictions across multiple trained folds/checkpoints and optionally across simple test-time transforms (e.g., original + flip); use mean of probabilities or logits consistently."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "accuracy",
+        "logloss"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Inference time increases 2x for 2-TTA and Nx for N-model ensembles",
+      "expected_improvement": "0.2-1.5% absolute AUC/accuracy improvement"
+    },
+    "code_stages": [
+      "inference",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "robust",
+      "simple",
+      "compute_tradeoff"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "torchvision (optional)",
+      "tqdm (optional)"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\n\ndef predict_ensemble_tta(models, loader, tta_fns, device='cuda'):\n    all_model_preds = []\n    for model in models:\n        model.eval().to(device)\n        preds = []\n        with torch.no_grad():\n            for x in loader:\n                x = x.to(device)\n                xs = torch.cat([fn(x) for fn in tta_fns], dim=0)  # (B*J, ...)\n                logits = model(xs)\n                B, J = x.size(0), len(tta_fns)\n                logits = logits.view(J, B, -1).mean(0)  # average over TTA\n                prob = torch.sigmoid(logits)  # use softmax for multi-class\n                preds.append(prob.cpu().numpy())\n        all_model_preds.append(np.concatenate(preds, axis=0))\n    return np.mean(np.stack(all_model_preds, axis=0), axis=0)\n",
+    "usage_example": "final_probs = predict_ensemble_tta(models=fold_models, loader=test_loader, tta_fns=[lambda x: x, lambda x: torch.flip(x, dims=[-1])])",
+    "integration_notes": "Fits in the inference/serving stage after training and checkpoint selection. Requires consistent preprocessing between training and inference; TTA wraps around the model forward pass and is applied only at inference. Multi-checkpoint ensembling happens after generating per-checkpoint probabilities/logits and before writing final predictions.",
+    "strategy_description": "At inference time, run the same trained model on multiple augmented versions of each input (test-time augmentation, TTA) and average the predicted probabilities to reduce variance and improve robustness to minor perturbations. Additionally, load multiple checkpoints trained on different cross-validation folds (or different seeds) and ensemble their predictions, which tends to improve generalization by averaging out fold-specific overfitting. The combined approach (TTA + multi-checkpoint ensembling) typically yields a stronger, more stable predictor without retraining.",
+    "pseudocode": "1. Train K models using K-fold cross-validation (or multiple seeds), saving best checkpoint per fold.\n2. Define a deterministic test preprocessing pipeline (resize/normalize, etc.).\n3. Define a set of TTA transforms (e.g., horizontal flip, vertical flip, rotations) that preserve label semantics.\n4. For each checkpoint k in 1..K:\n   a. Load model_k and set to eval mode.\n   b. For each test batch X:\n      i. Create augmented batch list: [tta_transform_j(X) for j in 1..J].\n      ii. Concatenate augmented batches along batch dimension.\n      iii. Run forward pass to get logits for all augmented inputs.\n      iv. Reshape logits to [batch_size, J, num_outputs] and average over J.\n      v. Apply activation (sigmoid for multi-label, softmax for multi-class) to get probabilities.\n      vi. Store probabilities for this checkpoint.\n   c. Collect all probabilities P_k over the full test set.\n5. Ensemble across checkpoints: P_final = mean_k(P_k) (optionally weighted).\n6. Export predictions in the required format.",
+    "key_parameters": {
+      "num_checkpoints (K)": "How many independently trained models to ensemble (e.g., CV folds or seeds). Typical: 3–10; diminishing returns after ~5.",
+      "tta_transforms (J)": "Set of inference-time transforms. Start with 2 (identity + horizontal flip) for natural images; expand to 4–8 if compute allows and transforms are label-preserving.",
+      "aggregation_method": "How to combine predictions: mean of probabilities is the default; alternatively mean of logits then activation (often similar). Use geometric mean occasionally for calibration-sensitive tasks.",
+      "checkpoint_weights": "Uniform weights usually work; consider weighting by validation score if fold quality varies (normalize weights to sum to 1).",
+      "batch_size_inference": "Tradeoff between speed and memory. With TTA, effective batch becomes batch_size * J.",
+      "precision": "Use mixed precision (fp16/bf16) to reduce latency and memory if numerically stable.",
+      "num_workers / prefetch": "Data loading parallelism to keep GPU fed; tune to storage/CPU capacity."
+    },
+    "when_to_use": "Effective for vision (and other) tasks where small input perturbations should not change the label (classification, multi-label classification, some segmentation). Particularly helpful when the test distribution differs slightly from training, when models are moderately overfit, or when you have multiple strong checkpoints from CV/seeds and want a low-risk leaderboard gain without architecture changes.",
+    "when_not_to_use": "Avoid TTA when transforms can change the label (e.g., asymmetric medical laterality, text orientation sensitive OCR, or tasks with directional semantics). Avoid heavy TTA/large ensembles when latency, memory, or compute constraints are strict, or when only a single weak model is available (ensembling won’t fix underfitting).",
+    "example_impact": "Reported leaderboard performance: ~0.965 with horizontal-flip TTA vs ~0.964 without TTA (≈ +0.001)."
+  },
+  "source": {
+    "notebook_id": "14019702",
+    "notebook_title": "Resnet200d Public Benchmark 2xTTA [LB0.965]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/underwearfitting_resnet200d-public-benchmark-2xtta-lb0-965/resnet200d-public-benchmark-2xtta-lb0-965.ipynb",
+    "competition": "RANZCR CLiP - Catheter and Line Position Challenge",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:11:45.526246",
+  "version": "3.0"
+}

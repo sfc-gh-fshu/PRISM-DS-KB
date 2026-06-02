@@ -1,0 +1,113 @@
+{
+  "id": "f7fd408255706aa0",
+  "meta_tags": [
+    "mixed_precision",
+    "vectorized_aggregation",
+    "downsampling"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Pragmatic 3D inference acceleration (FP16 + efficient resampling)",
+    "problem_type": "Inference on high-dimensional 3D inputs under strict time/memory budgets",
+    "applicability": "Works well when the bottleneck is preprocessing + forward pass on 3D tensors; especially useful for competition/test-time pipelines or production batch scoring",
+    "risk_warning": "FP16 can introduce numerical issues in preprocessing/statistics; aggressive downsampling can remove small findings—validate speed/accuracy trade-off; ensure deterministic indexing when aggregating points into voxels",
+    "expected_improvement": "1.5-4x faster inference and 30-60% lower GPU memory with minimal metric loss if tuned",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.5,
+      "compatible_models": [
+        "pytorch",
+        "3d_cnn",
+        "vit"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use when 3D model scoring is slow; combine AMP/FP16 with simpler, vectorized resampling/aggregation."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "inference_time"
+      ],
+      "secondary_metrics": [
+        "memory"
+      ],
+      "trade_off_metrics": [
+        "auc",
+        "logloss"
+      ],
+      "trade_off_description": "May slightly degrade accuracy if resolution/downsampling is too aggressive",
+      "expected_improvement": "Often keeps metrics within ±0-1% while significantly improving throughput"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "amp",
+      "fp16",
+      "runtime_optimization"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "torch",
+      "torchvision (optional)",
+      "pydicom (or a format reader for slice stacks)",
+      "torchio (optional for 3D intensity transforms)",
+      "open3d (optional if using point cloud utilities)"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\nfrom torch.utils.data import Dataset, DataLoader\nfrom torch.cuda.amp import autocast\n\nclass VoxelStudyDataset(Dataset):\n    def __init__(self, studies, voxelizer):\n        self.studies = studies\n        self.voxelizer = voxelizer\n    def __len__(self):\n        return len(self.studies)\n    def __getitem__(self, idx):\n        study = self.studies[idx]\n        grid = self.voxelizer(study)              # (C, D, H, W) float16/float32\n        return torch.as_tensor(grid), study[\"id\"]\n\ndef run_amp_inference(model, loader, device):\n    model.eval()\n    preds = {}\n    with torch.no_grad(), autocast(dtype=torch.float16):\n        for x, sid in loader:\n            x = x.to(device, non_blocking=True)\n            y = model(x)\n            preds[sid[0]] = y.detach().float().cpu()\n    return preds\n\n# usage: loader = DataLoader(VoxelStudyDataset(studies, voxelizer), batch_size=1)\n",
+    "usage_example": "preds = run_amp_inference(model, DataLoader(VoxelStudyDataset(studies, voxelizer), batch_size=1), device)",
+    "integration_notes": "Fits in data_preprocessing (slice-to-voxel conversion, intensity normalization) and inference (AMP-enabled forward pass). Apply after basic input discovery/loading and before model forward; post-processing (probability calibration/formatting) happens immediately after inference.",
+    "strategy_description": "Convert a multi-series 3D medical study into a compact voxel representation by sampling/aggregating intensities into a fixed-size grid, then run single-stage 3D model inference using mixed precision to maximize throughput. Lightweight voxelization (resize early, sparse point sampling, max-aggregation per channel) reduces memory and compute while preserving salient high-intensity structures. Automatic mixed precision (FP16) further accelerates GPU inference and lowers VRAM usage with minimal accuracy loss for robust 3D backbones.",
+    "pseudocode": "1. For each 3D study:\n   a. Collect slice files across one or more series (modalities/views).\n   b. For each slice:\n      i. Read pixel array and metadata needed to map slice coordinates into a common patient/world space.\n      ii. Resize slice to target in-plane resolution (do this before any heavy geometric ops).\n      iii. Convert non-zero (or above-threshold) pixels to sparse points: (x, y, z_slice).\n      iv. Optionally downsample points if count exceeds a cap (stride or random sampling).\n      v. Map points into common 3D coordinate space using per-slice affine/pose.\n      vi. Store per-point intensity into the channel corresponding to its series type.\n   c. Build a fixed-size voxel grid:\n      i. Compute bounding box over all points.\n      ii. Normalize coordinates into [0, grid_size-1] and discretize to integer voxel indices.\n      iii. Aggregate points into voxels using a fast reducer (e.g., per-channel max).\n      iv. Cast voxel grid to FP16 (or keep FP32 if CPU-only).\n2. Create a Dataset/DataLoader that yields (voxel_grid, sample_id) with minimal CPU overhead.\n3. Load a 3D backbone + lightweight head(s); set model.eval().\n4. Inference loop:\n   a. Use torch.no_grad().\n   b. Use autocast(fp16/bf16) on GPU.\n   c. Forward pass on voxel grids.\n   d. Post-process logits/probabilities and write outputs.\n5. (Optional) Benchmark latency; tune voxel size, sampling cap, and batch size for best throughput under VRAM limits.",
+    "key_parameters": {
+      "grid_size": "Edge length of the cubic voxel grid (e.g., 128–384). Larger preserves detail but increases O(N^3) memory/compute.",
+      "in_plane_resize": "Target per-slice HxW before voxelization (e.g., 192–320). Resize early to reduce point count and transform cost.",
+      "point_sampling_cap": "Maximum points per slice or per study (e.g., 1e5–2e6 depending on GPU/CPU). Use stride or random sampling to keep voxelization fast.",
+      "intensity_threshold": "Threshold for selecting pixels/points (e.g., >0 after windowing or >p percentile). Higher threshold yields fewer points and faster voxelization.",
+      "aggregation_fn": "Voxel reducer (max/mean/sum). Max often preserves sparse bright anatomy and is robust to varying point density.",
+      "channel_mapping": "Mapping from series/modality/view to voxel channels (e.g., 1–4 channels). More channels increase input bandwidth but can improve discrimination.",
+      "dtype_inference": "Mixed precision type: fp16 (fast, common) or bf16 (more stable on newer GPUs).",
+      "batch_size": "Inference batch size (often 1–4 for 3D). Tune to fill GPU without OOM.",
+      "num_workers": "DataLoader workers (0–8). Increase if CPU voxelization is heavy; ensure not I/O bound.",
+      "slice_thickness_handling": "How to represent inter-slice spacing (e.g., duplicate slices, scale z by spacing, or interpolate). Affects geometric fidelity vs. speed."
+    },
+    "when_to_use": "Use when you need fast 3D inference over many studies/volumes and the raw inputs are stacks of 2D slices possibly from multiple series/modalities. Especially effective when full dense resampling to an isotropic 3D volume is too slow or memory-heavy, and when salient structures can be captured by sparse sampling + simple voxel aggregation. Works well with modern 3D CNN/ViT backbones that tolerate coarse voxelization and benefit from AMP on GPU.",
+    "when_not_to_use": "Avoid when tasks require precise voxel-level geometry (e.g., fine segmentation, registration) where coarse normalization and max-aggregation can distort anatomy. Also avoid if metadata needed for consistent spatial mapping is missing/unreliable, or if inputs are already provided as well-formed 3D volumes (in which case voxelization adds unnecessary overhead). Mixed precision may be problematic if the model is numerically unstable (e.g., extreme logits, sensitive normalization) or if running on CPU-only environments.",
+    "example_impact": "Leaderboard score reported as LB≈0.51 using a single-stage 3D inference pipeline with mixed precision and lightweight voxel sampling/aggregation."
+  },
+  "source": {
+    "notebook_id": "61629674",
+    "notebook_title": "LB=0.51 Single-Stage 3D Inference",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/vsahin_3d-vit-single-stage-classifier-inference/3d-vit-single-stage-classifier-inference.ipynb",
+    "competition": "RSNA 2024 Lumbar Spine Degenerative Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "High_Dimensionality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:06:21.837317",
+  "version": "3.0"
+}

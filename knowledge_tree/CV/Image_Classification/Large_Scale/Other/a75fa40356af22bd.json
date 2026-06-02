@@ -1,0 +1,107 @@
+{
+  "id": "a75fa40356af22bd",
+  "meta_tags": [
+    "tiling",
+    "patch_selection",
+    "foreground_filtering"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Image_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Top-K informative patch extraction (content-aware tiling)",
+    "problem_type": "Extremely large images where full-resolution training/inference is infeasible and much of the image is uninformative background",
+    "applicability": "Works well for gigapixel/high-res imagery (medical slides, satellite, documents) when signal is sparse and background dominates; especially useful when you need a fixed-size tensor per sample (e.g., K patches of size SxS)",
+    "risk_warning": "Heuristic selection can miss small but important regions; may introduce selection bias; requires careful choice of scoring function (e.g., tissue/foreground proxy) and K to maintain recall of rare patterns",
+    "expected_improvement": "5-25% relative improvement over random/center crops on patch-based pipelines, plus large speed/memory gains",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.6,
+      "compatible_models": [
+        "pytorch_cnn",
+        "tf_keras_cnn",
+        "mil_models",
+        "vision_transformers"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Select K patches per image using a simple informativeness score (e.g., darkness/foreground fraction/edge density), then train using the fixed set or treat patches as a bag (MIL/attention pooling)."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "accuracy"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "recall"
+      ],
+      "trade_off_description": "Aggressive filtering can drop hard positives; mitigate by increasing K, mixing some random patches, or using multi-scale patches.",
+      "expected_improvement": "Often improves AUC/accuracy by focusing training on signal-bearing regions; may reduce recall if K is too small or scoring misses subtle targets"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "feature_engineering"
+    ],
+    "quick_tags": [
+      "scalable",
+      "memory_efficient",
+      "fast"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "opencv-python (optional for encoding/IO)",
+      "scikit-image or imageio (optional for reading large/multi-resolution images)",
+      "tqdm (optional)"
+    ],
+    "code_snippet": "import numpy as np\n\ndef select_informative_tiles(image, mask=None, patch_size=128, k=16,\n                             pad_value=255, mask_pad_value=0):\n    H, W = image.shape[:2]\n    pad_h = (patch_size - H % patch_size) % patch_size\n    pad_w = (patch_size - W % patch_size) % patch_size\n    pad_top, pad_bottom = pad_h // 2, pad_h - pad_h // 2\n    pad_left, pad_right = pad_w // 2, pad_w - pad_w // 2\n\n    image_p = np.pad(image, ((pad_top, pad_bottom), (pad_left, pad_right), (0, 0)),\n                     constant_values=pad_value)\n    mask_p = None\n    if mask is not None:\n        mask_p = np.pad(mask, ((pad_top, pad_bottom), (pad_left, pad_right), (0, 0)),\n                        constant_values=mask_pad_value)\n\n    tiles = image_p.reshape(image_p.shape[0]//patch_size, patch_size,\n                            image_p.shape[1]//patch_size, patch_size, 3)\n    tiles = tiles.transpose(0, 2, 1, 3, 4).reshape(-1, patch_size, patch_size, 3)\n\n    scores = tiles.reshape(len(tiles), -1).mean(axis=1)  # lower => less background if background is bright\n    idx = np.argsort(scores)[:k]\n    sel_img = tiles[idx]\n\n    sel_mask = None\n    if mask_p is not None:\n        mtiles = mask_p.reshape(mask_p.shape[0]//patch_size, patch_size,\n                                mask_p.shape[1]//patch_size, patch_size, mask_p.shape[2])\n        mtiles = mtiles.transpose(0, 2, 1, 3, 4).reshape(-1, patch_size, patch_size, mask_p.shape[2])\n        sel_mask = mtiles[idx]\n    return sel_img, sel_mask, idx\n",
+    "usage_example": "tiles, _, _ = select_informative_tiles(X_image, patch_size=256, k=32)",
+    "integration_notes": "Fits in data_preprocessing/feature_engineering before model training. After raw image loading (and optional resolution selection), apply tiling + selection to produce fixed-size tile bags; then apply per-tile augmentation and normalization. If training a tile-aggregating model (MIL/attention pooling), feed the bag directly; if training a single-image CNN, you can treat each tile as a training sample with shared slide-level label (with care for label noise).",
+    "strategy_description": "Convert a very large image into a fixed-size set of smaller patches by (1) padding so patching is exact, (2) extracting a dense grid of equal-sized tiles, and (3) selecting the top-K most informative tiles using a content score (e.g., non-background amount, low brightness, tissue probability). This preserves the most relevant regions while keeping model input size constant, enabling standard CNN training and efficient batching. When labels are available as masks, the same tile indices are applied to both image and mask so supervision stays aligned.",
+    "pseudocode": "1. Set patch_size (P), num_patches (K), and a content_scoring_fn(tile) that is higher for informative content.\n2. For each high-resolution image (and optional aligned mask):\n   a. Read image at desired resolution/level.\n   b. Compute padding needed so height and width are multiples of P.\n   c. Pad image (and mask) using appropriate constants (e.g., white for background, zero for mask).\n   d. Split padded image into a grid of non-overlapping P×P tiles.\n   e. For each tile i:\n       - score_i = content_scoring_fn(tile_i)  (or use mask to compute tissue fraction)\n   f. Sort tiles by score descending (or ascending depending on score definition).\n   g. Select top K tile indices.\n   h. If total tiles < K, pad with dummy tiles (background) and dummy masks.\n   i. Return selected tiles (and selected mask tiles) as a fixed-size \"bag\" per image.\n3. (Optional) Compute dataset-wide channel mean/std by accumulating per-tile first and second moments over selected tiles.\n4. Serialize/store tiles for fast training (e.g., individual images, arrays, TFRecords/LMDB).",
+    "key_parameters": {
+      "patch_size": "Tile width/height in pixels. Common values: 64–512 depending on magnification and GPU memory; 128–256 is a frequent default for histology-like imagery.",
+      "num_patches": "Number of tiles selected per image (fixed bag size). Typical: 8–64; increase if objects are sparse or lesions are small/distributed.",
+      "stride": "Step between tiles. Non-overlapping uses stride=patch_size; overlapping (stride < patch_size) improves recall of small regions but increases compute.",
+      "padding_mode": "How to pad edges before tiling. Use a background-like constant (e.g., white) or reflect; ensure mask padding uses the neutral label (often 0).",
+      "content_scoring_fn": "Defines what \"informative\" means. Options: (a) low mean intensity to avoid blank background, (b) high edge/texture (variance, Laplacian), (c) predicted tissue probability, (d) mask foreground fraction if mask exists. Choose a score aligned with the task signal.",
+      "selection_order": "Whether to pick highest-score tiles or lowest, depending on the score definition (e.g., lowest brightness vs highest tissue probability).",
+      "resolution_level": "If images are multi-resolution, choose the level used for tile extraction. Lower resolution is faster; higher resolution captures detail but increases compute.",
+      "normalization_stats_scope": "Compute mean/std on (a) selected tiles only (faster, biased to informative regions) or (b) all pixels/tiles (more global)."
+    },
+    "when_to_use": "Use when inputs are extremely high-resolution images where resizing would destroy fine detail, and the task signal is localized (e.g., small regions drive the label). Effective when background occupies a large fraction of pixels and a simple heuristic can filter mostly-empty tiles. Also useful when training needs fixed-size tensors but images have variable shapes.",
+    "when_not_to_use": "Avoid when the label depends on global context or spatial arrangement across the whole image (e.g., counting across entire scene) unless your downstream model can aggregate tiles with positional modeling. Not ideal if informative content is uniformly distributed (random tile selection may be equivalent) or if the content-scoring heuristic is unreliable (may systematically discard relevant regions).",
+    "example_impact": "Not reported in the source notebook (no before/after metric provided)."
+  },
+  "source": {
+    "notebook_id": "9161885",
+    "notebook_title": "PANDA 16x128x128 tiles",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/iafoss_panda-16x128x128-tiles/panda-16x128x128-tiles.ipynb",
+    "competition": "Prostate cANcer graDe Assessment (PANDA) Challenge",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "High_Dimensionality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:55:23.248603",
+  "version": "3.0"
+}

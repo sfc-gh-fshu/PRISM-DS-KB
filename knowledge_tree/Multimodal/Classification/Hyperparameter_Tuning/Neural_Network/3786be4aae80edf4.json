@@ -1,0 +1,105 @@
+{
+  "id": "3786be4aae80edf4",
+  "meta_tags": [
+    "classifier_free_guidance",
+    "conditional_generation",
+    "diffusion_inference"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Classification",
+    "challenge": "Hyperparameter_Tuning",
+    "solution_family": "Neural_Network",
+    "path": "Multimodal/Classification/Hyperparameter_Tuning/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Classifier-free guidance (CFG) for conditional generation",
+    "problem_type": "Balancing prompt adherence vs. sample diversity/realism in conditional generative inference",
+    "applicability": "Conditional diffusion/generative pipelines where you can run the model both with the conditioning signal (e.g., text embedding) and with an empty/null condition, then combine predictions with a guidance scale",
+    "risk_warning": "Too-high guidance can cause artifacts, oversharpening, reduced diversity, and prompt overfitting; it roughly doubles compute because it performs conditional+unconditional passes (often implemented as batch doubling).",
+    "expected_improvement": "5-25% relative improvement in conditional alignment (task-specific), often at some diversity cost",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "diffusion_unet",
+        "latent_diffusion",
+        "stable_diffusion_like_pipelines"
+      ],
+      "incompatible_models": [
+        "non_conditional_generative_models_without_null_condition"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when conditional signal exists and you can define a meaningful unconditional (null) condition; tune guidance scale to trade off fidelity vs diversity."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May reduce diversity and increase artifacts as guidance increases.",
+      "expected_improvement": "Stronger conditioning typically improves alignment-oriented metrics; magnitude depends on downstream evaluation"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "inference",
+      "tunable_tradeoff"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "transformers",
+      "diffusers",
+      "Pillow"
+    ],
+    "code_snippet": "def diffusion_infer_cfg(prompt_text, tokenizer, text_encoder, denoiser, scheduler, decoder,\n                        latent_shape, num_steps=50, guidance_scale=7.5, device=\"cuda\"):\n    # 1) Encode conditional + unconditional context\n    cond_tokens = tokenizer([prompt_text], padding=\"max_length\", truncation=True, return_tensors=\"pt\").to(device)\n    uncond_tokens = tokenizer([\"\"], padding=\"max_length\", max_length=cond_tokens.input_ids.shape[-1],\n                              return_tensors=\"pt\").to(device)\n    with torch.no_grad():\n        cond_ctx = text_encoder(cond_tokens.input_ids)[0]\n        uncond_ctx = text_encoder(uncond_tokens.input_ids)[0]\n    ctx = torch.cat([uncond_ctx, cond_ctx], dim=0)\n\n    # 2) Init latents\n    latents = torch.randn(latent_shape, device=device)\n    scheduler.set_timesteps(num_steps)\n\n    # 3) Denoise loop with CFG\n    for i, t in enumerate(scheduler.timesteps):\n        latent_in = torch.cat([latents, latents], dim=0)\n        latent_in = scheduler.scale_model_input(latent_in, t) if hasattr(scheduler, \"scale_model_input\") else latent_in\n        with torch.no_grad():\n            noise_both = denoiser(latent_in, t, encoder_hidden_states=ctx).sample\n        noise_u, noise_c = noise_both.chunk(2)\n        noise = noise_u + guidance_scale * (noise_c - noise_u)\n        latents = scheduler.step(noise, t, latents).prev_sample\n\n    # 4) Decode + post-process\n    with torch.no_grad():\n        img = decoder.decode(latents).sample\n    img = (img / 2 + 0.5).clamp(0, 1)\n    return img",
+    "usage_example": "img = diffusion_infer_cfg(prompt_text, tokenizer, text_encoder, unet, scheduler, vae, latent_shape, num_steps=50, guidance_scale=7.5)",
+    "integration_notes": "Fits in the inference stage of a diffusion pipeline: after prompt tokenization/embedding and latent initialization, but before decoding latents back to pixel space. Post-processing occurs after decoding (normalization, clamping, conversion to display/storage formats). CFG is an inference-only control knob and does not change training.",
+    "strategy_description": "Classifier-free guidance (CFG) is an inference-time technique for conditional diffusion models that blends two noise predictions: one conditioned on the prompt (conditional) and one conditioned on an empty/null prompt (unconditional). By extrapolating from unconditional to conditional predictions using a guidance scale, CFG increases prompt adherence and semantic alignment without retraining. It works because the unconditional branch captures a prior over images while the conditional branch shifts that prior toward the requested concept; their difference provides a direction to steer denoising.",
+    "pseudocode": "1. Load diffusion components: tokenizer, text_encoder, denoiser (e.g., UNet), scheduler, decoder (e.g., VAE)\n2. Prepare conditioning:\n   a. Tokenize prompt_text -> prompt_tokens\n   b. Encode prompt_tokens -> cond_embed\n   c. Tokenize empty string(s) of size batch -> uncond_tokens\n   d. Encode uncond_tokens -> uncond_embed\n   e. Concatenate embeddings: both_embed = concat(uncond_embed, cond_embed)  # along batch dimension\n3. Initialize latents ~ N(0, I) with desired shape; scale/prepare per scheduler requirements\n4. For each timestep t in scheduler_timesteps:\n   a. Duplicate latents for two passes: latent_in = concat(latents, latents)\n   b. Apply any scheduler-specific input scaling to latent_in\n   c. Predict noise for both conditions in one forward pass:\n        noise_pred_both = denoiser(latent_in, t, context=both_embed)\n   d. Split predictions:\n        noise_uncond, noise_cond = split_in_half(noise_pred_both)\n   e. Apply classifier-free guidance:\n        guided_noise = noise_uncond + guidance_scale * (noise_cond - noise_uncond)\n   f. Step the scheduler using guided_noise to update latents\n5. Decode final latents to image space using decoder; post-process (clamp/convert to uint8)\n6. (Optional) Tune guidance_scale and num_inference_steps for best tradeoff between fidelity and diversity",
+    "key_parameters": {
+      "guidance_scale": "Strength of prompt conditioning in CFG: guided = uncond + s*(cond-uncond). Typical range ~1.0–15.0. Lower (1–5) => more diversity/less prompt adherence; higher (7–12) => stronger adherence but can reduce realism, cause artifacts, or oversaturation; very high values often degrade quality.",
+      "num_inference_steps": "Number of denoising steps. Typical range ~20–100 for modern schedulers; higher steps can improve detail but increase compute and may oversharpen. Choose based on scheduler/model; diminishing returns after a point.",
+      "negative_prompt_or_uncond_text": "Text used for unconditional branch; commonly empty string. Some pipelines use an explicit negative prompt to push away undesired attributes; ensure it matches tokenizer max_length/padding scheme.",
+      "scheduler_type": "Sampling algorithm (e.g., LMS, DDIM, DPM-Solver). Affects how latents are scaled and stepped; must use the scheduler’s input scaling and step API correctly.",
+      "batch_size": "When batching, unconditional and conditional embeddings must align per sample; CFG doubles effective batch inside the denoiser (2*batch_size) unless optimized with guidance-specific kernels.",
+      "precision": "Use fp16/bf16 autocast to speed up inference on GPU; watch for numerical instability at high guidance or certain schedulers."
+    },
+    "when_to_use": "Use when generating samples from a conditional diffusion model (text-to-image, image-to-image, audio, etc.) and you need stronger conditioning (better alignment to prompts/labels) without modifying or retraining the model. Particularly effective when prompts are detailed, when default generations ignore attributes, or when you want a controllable knob to trade off diversity vs. adherence.",
+    "when_not_to_use": "Avoid or reduce CFG when you prioritize diversity/creativity over strict conditioning, when high guidance causes artifacts (posterization, halos, texture repetition), or when compute is extremely constrained (since CFG effectively doubles denoiser compute unless using specialized optimizations). Also be cautious if your model was not trained with unconditional drop-out (or equivalent) as CFG effectiveness may be limited.",
+    "example_impact": "Not reported in the source notebook (no quantitative metric/score deltas provided)."
+  },
+  "source": {
+    "notebook_id": "30483372",
+    "notebook_title": "💬Text to Image generation🖼️ (Stable Diffusion)",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/burhanuddinlatsaheb_text-to-image-generation-stable-diffusion/text-to-image-generation-stable-diffusion.ipynb",
+    "competition": "Stable Diffusion - Image to Prompts",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Hyperparameter_Tuning"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:09:01.623741",
+  "version": "3.0"
+}

@@ -1,0 +1,102 @@
+{
+  "id": "f7a6b3ea5dbbd316",
+  "meta_tags": [
+    "noise-injection",
+    "shrinkage",
+    "regularization"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Overfitting",
+    "solution_family": "Target_Encoding",
+    "path": "Tabular/Classification/Overfitting/Target_Encoding"
+  },
+  "preview_card": {
+    "method_name": "Shrinkage + noise-injected target encoding",
+    "problem_type": "Overfitting to category-level target means, especially for rare categories and flexible downstream models",
+    "applicability": "Useful when categories have long-tailed frequency distributions and the downstream model can over-exploit tiny numeric differences (e.g., boosting). Noise injection is most helpful when encodings are high-leakage-risk or when training/validation distributions are slightly mismatched",
+    "risk_warning": "Too much noise can wash out signal; if the downstream model already has strong regularization, added noise may be unnecessary; must keep noise small and reproducible (seeded) for debugging",
+    "expected_improvement": "0-1% AUC improvement; more commonly improves stability/robustness than large raw gains",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": 1,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a smooth shrinkage curve from global prior to per-category mean based on count; optionally multiply encoded values by (1 + ε) with small ε~N(0, noise_level) to reduce brittle fits."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Slight signal loss can reduce peak precision if noise/smoothing is too aggressive.",
+      "expected_improvement": "0-1% AUC lift or reduced fold-to-fold variance"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "regularization",
+      "robustness",
+      "low-cost"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.model_selection import StratifiedKFold\n\ndef regularized_target_encode(X_train, y_train, X_test, col, n_splits=5,\n                              min_samples_leaf=20, smoothing=10, noise_level=0.01,\n                              random_state=0):\n    rng = np.random.RandomState(random_state)\n    oof = pd.Series(index=X_train.index, dtype=float)\n    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)\n\n    for tr_idx, va_idx in skf.split(X_train, y_train):\n        x_tr, x_va = X_train.iloc[tr_idx][col], X_train.iloc[va_idx][col]\n        y_tr = y_train.iloc[tr_idx]\n        prior = y_tr.mean()\n        stats = pd.concat([x_tr, y_tr], axis=1).groupby(col)[y_tr.name].agg(['mean','count'])\n        w = 1.0 / (1.0 + np.exp(-(stats['count'] - min_samples_leaf) / float(smoothing)))\n        mapping = prior * (1.0 - w) + stats['mean'] * w\n        enc_va = x_va.map(mapping).fillna(prior).astype(float)\n        if noise_level > 0:\n            enc_va *= (1.0 + noise_level * rng.randn(len(enc_va)))\n        oof.iloc[va_idx] = enc_va.values\n\n    prior_full = y_train.mean()\n    stats = pd.concat([X_train[col], y_train], axis=1).groupby(col)[y_train.name].agg(['mean','count'])\n    w = 1.0 / (1.0 + np.exp(-(stats['count'] - min_samples_leaf) / float(smoothing)))\n    mapping = prior_full * (1.0 - w) + stats['mean'] * w\n    test_enc = X_test[col].map(mapping).fillna(prior_full).astype(float)\n    return oof, test_enc",
+    "usage_example": "X_train[col + '_te'], X_test[col + '_te'] = regularized_target_encode(X_train, y_train, X_test, col)",
+    "integration_notes": "Use during feature_engineering/data_preprocessing after train/test split (or within CV) and before model training. Always generate out-of-fold encoded features for training rows to prevent leakage; then fit a final mapping on full training data for transforming the test set. Consider scaling/standardization only if required by the downstream model.",
+    "strategy_description": "Regularized target encoding replaces each categorical level with a smoothed estimate of the target mean for that level. It reduces overfitting by shrinking category means toward the global target mean when a category has few samples (prior shrinkage), and can add small Gaussian noise to the encoded values to further discourage models from memorizing id-like categories. To avoid target leakage, the encoding statistics must be computed using only the training portion of each cross-validation fold and then applied to the held-out fold/test set.",
+    "pseudocode": "1. Select categorical columns to encode (often high-cardinality or any non-ordinal categories).\n2. Set cross-validation scheme (e.g., StratifiedKFold for classification).\n3. For each categorical column c:\n   a. Initialize an out-of-fold array enc_oof with length = n_train.\n   b. For each fold (train_idx, valid_idx):\n      i. Compute global_prior = mean(y_train[train_idx]).\n     ii. For each category level v in X_train[c][train_idx]:\n          - count_v = number of rows with level v\n          - mean_v  = mean(y for rows with level v)\n          - weight_v = sigmoid((count_v - min_samples_leaf) / smoothing)\n          - enc_v = global_prior * (1 - weight_v) + mean_v * weight_v\n    iii. Map X_train[c][valid_idx] to enc_v; unseen levels -> global_prior.\n     iv. Optionally add multiplicative Gaussian noise: enc *= (1 + noise_level * N(0,1)).\n      v. Write into enc_oof[valid_idx].\n   c. Fit final per-level encoding on full training data (same formula).\n   d. Transform X_test[c] using full-data mapping; unseen -> global_prior; optionally add noise.\n   e. Replace (or append) encoded feature column(s) in train/test matrices.\n4. Train downstream model using encoded numeric features (and other features as usual).",
+    "key_parameters": {
+      "min_samples_leaf": "Count threshold controlling when category mean becomes reliable; higher values increase shrinkage for rare categories. Typical: 10–200 depending on dataset size/cardinality.",
+      "smoothing": "Controls how quickly the weight transitions from prior to category mean (logistic curve scale). Typical: 1–50; larger => smoother/less sensitive to count changes.",
+      "noise_level": "Std of multiplicative Gaussian noise added to encoded values to reduce overfitting. Typical: 0.0–0.05 (start with 0.01). Use 0.0 for linear/very noise-sensitive models.",
+      "cv_folds": "Number of folds for out-of-fold encoding to prevent leakage. Typical: 5–10; more folds reduce bias but increase variance/compute.",
+      "handle_unseen": "Strategy for categories not observed in fitting split (and in test): map to global prior (recommended) or to a dedicated value.",
+      "encode_scope": "Whether to replace original categorical columns or append encoded columns; appending can help models exploit both raw and encoded representations."
+    },
+    "when_to_use": "When you have categorical features (especially high-cardinality) in tabular classification/regression, and the model benefits from numeric representations (linear models, tree boosting, neural nets). Particularly useful when one-hot encoding would explode dimensionality and when rare categories exist that would otherwise overfit. Best paired with cross-validation / out-of-fold generation to avoid leakage; helpful under class imbalance when encoding uses the global mean prior.",
+    "when_not_to_use": "Avoid using in a naive in-sample way (computing encodings on full training data and applying to the same rows) because it leaks target information and overfits. Less beneficial when categories are very low-cardinality (one-hot is fine), when target is extremely noisy with tiny datasets (encoding becomes unstable even with smoothing), or when using models that natively handle categoricals without leakage-safe encoding (e.g., certain specialized categorical algorithms) unless you validate that it helps.",
+    "example_impact": "Across 5-fold CV, noisy smoothed target encoding improved AUC for encoded categories relative to using raw category values directly (fold-wise AUC comparison was printed as 'Raw Categories' vs 'Encoded Categories', with encoded typically higher)."
+  },
+  "source": {
+    "notebook_id": "389160",
+    "notebook_title": "Python target encoding for categorical features",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/ogrellier_python-target-encoding-for-categorical-features/python-target-encoding-for-categorical-features.ipynb",
+    "competition": "Porto Seguro’s Safe Driver Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Overfitting",
+    "High_Cardinality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:02:03.063556",
+  "version": "3.0"
+}

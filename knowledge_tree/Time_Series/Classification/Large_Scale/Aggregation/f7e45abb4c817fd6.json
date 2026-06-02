@@ -1,0 +1,107 @@
+{
+  "id": "f7e45abb4c817fd6",
+  "meta_tags": [
+    "windowing",
+    "dynamic_shape",
+    "batched_inference"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Aggregation",
+    "path": "Time_Series/Classification/Large_Scale/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Chunked sliding-window inference with dynamic shapes",
+    "problem_type": "Inference on long sequences that exceed training window length or hardware memory limits",
+    "applicability": "Works when training uses fixed/short windows but test inputs are long (audio, sensor streams, logs); also useful when evaluation expects per-window predictions; can batch all windows from a single sample to reduce overhead",
+    "risk_warning": "Windowing can miss events spanning boundaries; choice of window size/stride affects both metric and runtime; padding can introduce artifacts if not handled consistently; batching many chunks may spike memory",
+    "expected_improvement": "5-30% inference speedup and more stable metrics vs ad-hoc truncation; metric gains depend on how much signal lies outside the first window",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 1,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.0,
+      "compatible_models": [
+        "tf_keras_sequence_model",
+        "pytorch_sequence_model",
+        "cnn_1d",
+        "transformer"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Split long inputs into fixed-size chunks (possibly overlapping), run the model on all chunks efficiently, and map predictions back to required granularity."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1",
+        "map",
+        "log_loss"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Smaller stride improves recall but increases latency/compute; boundary effects can slightly harm precision.",
+      "expected_improvement": "Often improves recall by evaluating the full sequence instead of truncating; can reduce runtime by batching windows per sample"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "throughput",
+      "memory_aware"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "tensorflow (or equivalent DL framework)",
+      "a sequence I/O library for your domain (e.g., librosa/soundfile for audio)",
+      "optional: tensorflow-io / other fast decoding backends"
+    ],
+    "code_snippet": "import numpy as np\n\ndef frame_1d(x, frame_len, frame_step, pad_value=0.0):\n    n = len(x)\n    if n <= frame_len:\n        pad = frame_len - n\n        x = np.pad(x, (0, pad), constant_values=pad_value)\n        return x[None, :]\n    n_frames = int(np.ceil((n - frame_len) / frame_step)) + 1\n    total_len = (n_frames - 1) * frame_step + frame_len\n    if total_len > n:\n        x = np.pad(x, (0, total_len - n), constant_values=pad_value)\n    idx = (np.arange(n_frames)[:, None] * frame_step) + np.arange(frame_len)[None, :]\n    return x[idx]\n\ndef chunked_infer(load_sequence_fn, model, paths, sr, chunk_sec, hop_sec, batch_size):\n    all_ids, all_preds = [], []\n    for p in paths:\n        x = load_sequence_fn(p, sr)\n        chunks = frame_1d(x, int(chunk_sec*sr), int(hop_sec*sr))\n        preds = model.predict(chunks, batch_size=batch_size)\n        times = (np.arange(len(chunks)) + 1) * hop_sec  # end-time convention\n        ids = [(p, float(t)) for t in times]\n        all_ids.append(ids); all_preds.append(preds)\n    return all_ids, np.vstack(all_preds)\n",
+    "usage_example": "all_ids, preds = chunked_infer(load_sequence_fn, model, X_test_paths, sr=target_sr, chunk_sec=window_sec, hop_sec=window_sec, batch_size=infer_bs)",
+    "integration_notes": "Data_preprocessing: implement fast decoding/resampling and chunk framing. Inference: run model on chunk batches (optionally ensemble/tta) and keep time alignment metadata. Post_processing: aggregate chunk predictions if needed, apply thresholds/calibration, and format outputs for downstream evaluation or submission.",
+    "strategy_description": "This strategy performs inference on long time-series (e.g., audio) by splitting each long sequence into fixed-duration chunks that match (or are compatible with) the model’s training resolution, then batching those chunks for high-throughput prediction. It works because the model sees inputs with the same time/frequency scale it learned during training, while chunking avoids memory blowups and enables parallel processing. The per-chunk predictions are then aligned to required timestamps and optionally aggregated to a sequence-level output.",
+    "pseudocode": "1. Load trained model(s) and set inference device/strategy\n2. Define chunking config:\n   a. chunk_duration_sec (matches training window or model receptive field)\n   b. chunk_hop_sec (often equal to chunk_duration_sec for non-overlap)\n   c. pad_end = True to cover full sequence\n3. For each long sequence in X_test:\n   a. raw = load_sequence(path)\n   b. raw = optional_resample(raw, target_sample_rate)\n   c. chunks = frame(raw, frame_length=chunk_duration_sec*sr, frame_step=chunk_hop_sec*sr, pad_end=True)\n   d. (Optional) preprocess each chunk to model input (e.g., normalization, STFT/mel layer, etc.)\n   e. preds_chunks = 0\n   f. For each model in ensemble:\n        preds_chunks += model.predict(chunks, batch_size=infer_batch_size) / num_models\n   g. Create time-aligned ids (or timestamps) for each chunk end (or center) time\n   h. Store (ids, preds_chunks)\n4. Post-process:\n   a. If task requires sequence-level output: aggregate chunk predictions per sequence (mean/max/logit-mean)\n   b. Apply optional thresholding/calibration\n5. Export predictions in required format",
+    "key_parameters": {
+      "chunk_duration_sec": "Length of each inference window. Prefer equal to training window; if model supports dynamic length, can be shorter/longer but keep within receptive field. Typical: 1–30s depending on domain.",
+      "chunk_hop_sec": "Stride between chunks. Use =chunk_duration for fastest non-overlapping coverage; use <chunk_duration (e.g., 25–75% overlap) to improve recall/smoothness at higher compute cost.",
+      "pad_end": "Whether to pad the last chunk so all time is covered. Usually True for evaluation formats requiring full coverage.",
+      "infer_batch_size": "Batch size for chunk inference. Increase until GPU/TPU memory limit; often much smaller than training due to longer effective inputs or preprocessing layers.",
+      "dynamic_input_enabled": "Whether the model can accept variable-length time dimension. If False, enforce fixed chunk length; if True, you may still chunk for throughput and alignment.",
+      "aggregation_method": "How to combine chunk predictions when a single output per sequence is needed: mean (stable), max (detect rare events), log-mean-exp (soft-max).",
+      "timestamp_convention": "Whether chunk prediction corresponds to start/center/end time. Must match evaluation/label alignment; common choice is end time for fixed windows."
+    },
+    "when_to_use": "Use when inputs are long sequences but labels/predictions are needed at fixed temporal resolution (or you need to scan for events), and the model was trained on shorter windows. Especially effective when GPU memory is limiting, when you want predictable throughput, or when evaluation expects per-window outputs.",
+    "when_not_to_use": "Avoid when the model relies on global context across the entire sequence (e.g., requires minutes-long dependencies) and chunk-level context is insufficient, unless you add overlap plus aggregation or a second-stage temporal model. Also not ideal if chunking introduces label leakage/misalignment (e.g., labels are global but events are extremely sparse and aggregation is poorly chosen).",
+    "example_impact": "Not quantified in metrics in the source notebook; qualitative impact claimed: faster processing by treating one recording as a batch and enabling dynamic shape inference on different resolution."
+  },
+  "source": {
+    "notebook_id": "36186604",
+    "notebook_title": "BirdCLEF23: Pretraining is All you Need [Infer]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/awsaf49_birdclef23-pretraining-is-all-you-need-infer/birdclef23-pretraining-is-all-you-need-infer.ipynb",
+    "competition": "BirdCLEF 2023",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:13:06.120845",
+  "version": "3.0"
+}

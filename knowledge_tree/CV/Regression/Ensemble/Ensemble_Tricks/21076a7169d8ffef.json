@@ -1,0 +1,112 @@
+{
+  "id": "21076a7169d8ffef",
+  "meta_tags": [
+    "ddp",
+    "throughput_scaling",
+    "model_averaging"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Regression",
+    "challenge": "Ensemble",
+    "solution_family": "Ensemble_Tricks",
+    "path": "CV/Regression/Ensemble/Ensemble_Tricks"
+  },
+  "preview_card": {
+    "method_name": "DDP scaling + multi-model ensembling",
+    "problem_type": "Limited single-run performance and high variance across random seeds/checkpoints",
+    "applicability": "Works well when the task benefits from deep models, training is compute-bound, and multiple independently trained models (or diverse checkpoints) can be averaged at inference to reduce variance",
+    "risk_warning": "DDP introduces complexity (reproducibility, sampler correctness, synchronization bugs); ensembling increases inference cost and may exceed runtime limits; ensure each model adds diversity (different seeds/augmentations/backbones) to justify cost",
+    "expected_improvement": "1-5% relative metric gain from ensembling; 1.5-3x training throughput from multi-GPU scaling depending on bottlenecks",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.0,
+      "compatible_models": [
+        "pytorch_ddp",
+        "cnn",
+        "unet",
+        "transformer"
+      ],
+      "incompatible_models": [
+        "single_thread_cpu_only_pipelines"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use when compute budget allows multi-GPU training and when leaderboard performance benefits from variance reduction via model averaging."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "mae",
+        "rmse",
+        "auc",
+        "dice"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency",
+        "inference_cost"
+      ],
+      "trade_off_description": "Higher inference time/memory; may require batching and mixed precision to stay within limits.",
+      "expected_improvement": "Ensembling commonly yields consistent improvements; DDP mainly enables more/bigger training rather than direct metric gains"
+    },
+    "code_stages": [
+      "training_loop",
+      "ensemble",
+      "inference"
+    ],
+    "quick_tags": [
+      "scalable",
+      "robust",
+      "compute_heavy"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch"
+    ],
+    "code_snippet": "import torch\nfrom torch.nn.parallel import DistributedDataParallel as DDP\n\ndef load_ensemble(checkpoint_paths, build_model, device):\n    models = []\n    for p in checkpoint_paths:\n        m = build_model().to(device)\n        state = torch.load(p, map_location=device)\n        m.load_state_dict(state)\n        m.eval()\n        models.append(m)\n    return models\n\n@torch.inference_mode()\ndef ensemble_predict(models, batch_x):\n    preds = [m(batch_x) for m in models]\n    return torch.stack(preds, dim=0).mean(dim=0)\n\n# DDP training sketch (run under torchrun)\ndef ddp_setup(rank, world_size, backend=\"nccl\"):\n    torch.distributed.init_process_group(backend=backend, rank=rank, world_size=world_size)\n    torch.cuda.set_device(rank)\n\n# usage: models = load_ensemble(paths, build_model, device); y_hat = ensemble_predict(models, x)",
+    "usage_example": "y_pred = ensemble_predict(models, X_batch.to(device))",
+    "integration_notes": "DDP belongs in the training_loop stage (data loading with DistributedSampler, model wrapped with DDP, synchronized optimization). Checkpoint selection happens after training/validation. The ensemble stage loads multiple trained weights and combines them. Inference uses the ensemble forward pass (optionally with mixed precision) after standard preprocessing and before task-specific postprocessing.",
+    "strategy_description": "Train a model using Distributed Data Parallel (DDP) across multiple GPUs to increase throughput and/or effective batch size, improving optimization stability and reducing wall-clock time. Save multiple strong checkpoints (e.g., from different seeds, folds, or epochs/EMAs) and ensemble them at inference by averaging predictions, which typically reduces variance and improves robustness. This combination often yields better generalization than a single model while keeping training feasible under time constraints.",
+    "pseudocode": "1. Configure multi-GPU distributed training (DDP)\n   a. Initialize process group (N GPUs)\n   b. Set local device for each rank\n   c. Wrap model with DDP\n   d. Use DistributedSampler for training data\n2. Choose an effective batch size\n   a. per_gpu_batch = fit_to_memory\n   b. effective_batch = per_gpu_batch * num_gpus * grad_accum_steps\n   c. Scale learning rate if increasing effective batch (optional: linear scaling)\n3. Train and save multiple ensemble candidates\n   Option A: multiple random seeds\n   Option B: K-fold CV models\n   Option C: multiple checkpoints along training (best-N by validation)\n   Option D: EMA weights snapshot(s)\n   For each run:\n     a. Train for E epochs\n     b. Evaluate on validation\n     c. Save checkpoint(s): best, last, and/or periodic\n4. Build ensemble model\n   a. Load checkpoints into identical model architectures\n   b. Set all to eval mode\n5. Inference\n   a. For each batch of inputs:\n        preds = []\n        for model_i in models:\n            preds.append(model_i(inputs))\n        ensemble_pred = mean(preds)\n   b. Postprocess predictions as required by task\n6. (Optional) Validate ensemble\n   a. Compute metric on validation set using ensemble_pred\n   b. Compare vs single best checkpoint",
+    "key_parameters": {
+      "num_gpus": "Number of GPUs for DDP. Use all available if bandwidth allows (commonly 2–8).",
+      "per_gpu_batch_size": "Batch size per GPU constrained by memory. Start with max that fits; common range 4–512 depending on model/input size.",
+      "grad_accum_steps": "Steps to accumulate gradients to increase effective batch without extra memory. Typical 1–8.",
+      "effective_batch_size": "per_gpu_batch_size * num_gpus * grad_accum_steps. Larger can stabilize training; avoid too large if it hurts generalization.",
+      "learning_rate_scaling": "When increasing effective batch, optionally scale LR ~ linearly with batch. Validate; sometimes sqrt scaling works better.",
+      "checkpoint_selection": "Which checkpoints to ensemble (best-by-metric, last-N, EMA). Common: top 3–10 checkpoints/models.",
+      "ensemble_method": "Mean/median of predictions. Mean is default; median can be more robust to outliers.",
+      "num_models_in_ensemble": "Size of ensemble. Typical 3–10; diminishing returns beyond ~5–8.",
+      "mixed_precision": "Enable AMP (fp16/bf16) to speed training/inference and reduce memory; often ON for GPU training.",
+      "sync_batchnorm": "Use if batchnorm exists and per-GPU batch is small; otherwise avoid for speed."
+    },
+    "when_to_use": "Useful when models are GPU-bound and you need higher throughput or a larger effective batch size, or when single-model performance is unstable/variant across runs. Particularly effective for deep learning in CV-style regression/classification, segmentation, and other dense prediction tasks where ensembling reduces prediction noise. Best when you can afford storing/serving multiple checkpoints and inference cost is acceptable.",
+    "when_not_to_use": "Avoid if you only have a single GPU (or very limited GPU memory) and cannot use gradient accumulation effectively, or if inference latency/compute budget is strict (ensembles multiply inference cost). Also less helpful when the model is already extremely stable and variance is low, or when data leakage risk is high due to improper checkpoint selection (e.g., peeking at test set).",
+    "example_impact": "The source notebook reports 3 pretrained checkpoints, each achieving validation MAE of ~60; ensembling is used for more robust predictions (no single-model vs ensemble delta reported)."
+  },
+  "source": {
+    "notebook_id": "82586737",
+    "notebook_title": "HGNet-V2 Starter",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/brendanartley_hgnet-v2-starter/hgnet-v2-starter.ipynb",
+    "competition": "Yale/UNC-CH - Geophysical Waveform Inversion",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:18:32.627207",
+  "version": "3.0"
+}

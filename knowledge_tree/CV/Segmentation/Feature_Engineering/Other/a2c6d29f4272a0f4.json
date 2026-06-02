@@ -1,0 +1,107 @@
+{
+  "id": "a2c6d29f4272a0f4",
+  "meta_tags": [
+    "serialization",
+    "rle",
+    "sanity_checks"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Other",
+    "path": "CV/Segmentation/Feature_Engineering/Other"
+  },
+  "preview_card": {
+    "method_name": "Output-format adapter with validation hooks",
+    "problem_type": "Segmentation competitions where the submission requires a specific mask encoding and formatting, creating high risk of silent format bugs",
+    "applicability": "Use whenever predictions must be serialized (RLE/base64/compressed JSON) and minor mistakes (dtype, memory order, shape, width/height order) can invalidate scores; especially important when using external libraries that output COCO-style RLE",
+    "risk_warning": "Encoding can be CPU-heavy; incorrect dtype/Fortran order/shape conventions can produce valid-looking but wrong encodings; always unit test on synthetic masks and visualize decoded outputs",
+    "expected_improvement": "Avoids catastrophic score loss; typical gain is from preventing near-zero submissions rather than small incremental improvements",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "mask-rcnn",
+        "unet",
+        "deeplabv3",
+        "detectron2"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Create a single well-tested function that converts predicted masks to the required submission representation; include assertions (2D, boolean), correct memory order, and optional visualization of overlayed masks for spot checks."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map",
+        "dice"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "runtime"
+      ],
+      "trade_off_description": "Slightly slower post-processing due to encoding/compression",
+      "expected_improvement": "Prevents severe metric degradation due to formatting errors (can be >50% relative improvement vs. broken submission)"
+    },
+    "code_stages": [
+      "post_processing",
+      "inference"
+    ],
+    "quick_tags": [
+      "submission_safety",
+      "unit_testable",
+      "debuggable"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "base64",
+      "zlib",
+      "pycocotools",
+      "matplotlib (optional for visualization)"
+    ],
+    "code_snippet": "import numpy as np\nimport base64, zlib\nfrom pycocotools import _mask as coco_mask\n\ndef encode_binary_mask(mask_bool: np.ndarray, compress_level: int = 9) -> str:\n    if mask_bool.dtype != np.bool_:\n        raise ValueError(\"mask must be boolean\")\n    if mask_bool.ndim != 2:\n        raise ValueError(\"mask must be 2D\")\n    m = np.asfortranarray(mask_bool.astype(np.uint8)[:, :, None])\n    rle = coco_mask.encode(m)[0][\"counts\"]  # bytes\n    packed = zlib.compress(rle, compress_level)\n    return base64.b64encode(packed).decode(\"ascii\")\n\ndef to_prediction_tokens(instances, image_hw, score_thr=0.3, mask_thr=0.5):\n    H, W = image_hw\n    tokens = []\n    for cls_id, score, raw_mask in instances:\n        if score < score_thr:\n            continue\n        mask = (raw_mask > mask_thr) if raw_mask.dtype != np.bool_ else raw_mask\n        if mask.shape != (H, W):\n            raise ValueError(\"mask size mismatch; resize upstream\")\n        tokens.append(f\"{cls_id} {float(score):.6f} {encode_binary_mask(mask)}\")\n    return \" \".join(tokens)\n",
+    "usage_example": "prediction_string = to_prediction_tokens(pred_instances, image_hw=(H, W), score_thr=0.3, mask_thr=0.5)",
+    "integration_notes": "Fits in post-processing after model inference and before submission export. Place mask thresholding/resizing immediately after inference, then run encoding + formatting. Add unit tests for encode/decode and a small visualization step as a final gate before generating the full submission.",
+    "strategy_description": "Build a strict, testable conversion layer that transforms a segmentation model’s raw mask outputs into the exact submission encoding required by an evaluation server. The layer enforces input invariants (binary dtype/shape, correct orientation), converts masks to a standard interchange format (e.g., COCO RLE), optionally compresses and base64-encodes the result, and produces deterministic prediction strings. Adding sanity visualizations (mask alone and overlay) catches common post-processing bugs (wrong size, transpose errors, non-binary masks, threshold issues) before submission.",
+    "pseudocode": "1. Define encode_mask(mask2d_bool):\n   a. Assert mask is 2D and boolean\n   b. Ensure correct memory order (often Fortran/column-major) if required by encoder\n   c. Convert to RLE using a trusted library (e.g., COCO API)\n   d. Optionally compress RLE bytes (zlib) and base64-encode\n   e. Return ASCII string\n\n2. Define decode_or_resize_model_mask(raw_mask, target_h, target_w):\n   a. If raw_mask is probabilistic/logits: threshold at mask_threshold to bool\n   b. If raw_mask size != target size: resize with nearest-neighbor, then re-binarize\n   c. Return 2D boolean mask\n\n3. For each image in inference set:\n   a. Run model inference → list of instances with (class_id, score, mask)\n   b. Filter instances by score_threshold\n   c. For each remaining instance:\n      i. mask_bool = decode_or_resize_model_mask(instance.mask, image_h, image_w)\n      ii. rle_str = encode_mask(mask_bool)\n      iii. Append token triple: (class_id, score, rle_str)\n   d. Join all instance tokens into a single prediction string\n   e. Write a submission row: (image_identifier, image_width, image_height, prediction_string)\n\n4. Sanity checks (unit + spot checks):\n   a. Round-trip test: decode(encode(mask)) equals original mask\n   b. Assert encoded string is non-empty for non-empty masks\n   c. For N random samples: visualize image, mask, and overlay\n   d. Validate that produced width/height match the masks’ target size\n\n5. Export submission file in required format and run a lightweight validator on a few rows.",
+    "key_parameters": {
+      "score_threshold": "Confidence cutoff for keeping instances; typical 0.05–0.5 depending on calibration. Higher reduces false positives but may miss small objects.",
+      "mask_threshold": "Binarization threshold for probabilistic masks; typical 0.3–0.7 (0.5 default). Tune for precision/recall trade-off.",
+      "resize_strategy": "How to align mask resolution to original image size; use nearest-neighbor for binary masks to avoid boundary artifacts.",
+      "encoding_format": "RLE via a standard library (e.g., COCO RLE). Use a proven encoder to avoid off-by-one and ordering bugs.",
+      "memory_order": "Some RLE encoders expect Fortran-ordered arrays; enforce as needed to ensure correct counts.",
+      "compression": "Whether to zlib-compress the RLE counts before base64; improves size and matches some submission specs.",
+      "compression_level": "zlib level 1–9 (9 = best compression). Higher is smaller but slower.",
+      "max_instances_per_image": "Optional cap to limit submission size/time; typical 50–500 depending on task density."
+    },
+    "when_to_use": "Use when a segmentation task requires a specific textual encoding for masks (e.g., RLE, compressed/base64 RLE) and the model outputs instance masks that must be serialized deterministically. Especially valuable when integrating third-party frameworks (Mask R-CNN/Detectron/MMDetection) where mask formats, resizing, or memory ordering can subtly differ from evaluation requirements.",
+    "when_not_to_use": "Avoid if the task does not require mask serialization (e.g., pixel-wise metrics computed directly from arrays) or if the evaluation expects a different representation (polygons, per-pixel class maps) and converting to RLE adds unnecessary complexity. Also not helpful if you cannot reliably map predicted masks back to the evaluation resolution (e.g., missing original sizing/metadata).",
+    "example_impact": "Not reported in the source notebook (no quantitative metric deltas; notebook focuses on inference + encoding pipeline)."
+  },
+  "source": {
+    "notebook_id": "14565148",
+    "notebook_title": "mmdetection for segmentation [inference]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/its7171_mmdetection-for-segmentation-inference/mmdetection-for-segmentation-inference.ipynb",
+    "competition": "Human Protein Atlas - Single Cell Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:00:13.517155",
+  "version": "3.0"
+}

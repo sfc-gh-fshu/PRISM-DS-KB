@@ -1,0 +1,111 @@
+{
+  "id": "4a1972a238bd90c1",
+  "meta_tags": [
+    "aggregation",
+    "global_pooling",
+    "mil_baseline"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "High_Dimensionality",
+    "solution_family": "Neural_Network",
+    "path": "CV/Image_Classification/High_Dimensionality/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Concat-tile pooling (assemble tile embeddings into a pseudo-spatial map)",
+    "problem_type": "Need to aggregate information from multiple tiles per image while using standard CNN backbones and global pooling heads",
+    "applicability": "Works when the final classifier uses spatially invariant pooling (e.g., global avg/max/concat pool), so tile order is not critical; useful as a strong baseline MIL aggregator with minimal architectural changes",
+    "risk_warning": "Loses true spatial relationships between tiles; can be sensitive to tile ordering if downstream layers inadvertently exploit layout; may underperform attention-based MIL when spatial context matters",
+    "expected_improvement": "1-6% relative improvement vs naive per-tile averaging or single-tile inference",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "resnet",
+        "resnext",
+        "efficientnet",
+        "convnext"
+      ],
+      "incompatible_models": [
+        "pure_transformer_without_pooling"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "A simple aggregation method: run tiles through the shared encoder, concatenate feature maps along a spatial dimension, then apply global pooling + head."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy",
+        "auc",
+        "kappa"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Slightly higher memory/latency than averaging tile logits, but much cheaper than processing the full image.",
+      "expected_improvement": "Often improves metrics by letting the head pool over a richer set of tile features than a single pooled vector per tile"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop",
+      "inference"
+    ],
+    "quick_tags": [
+      "simple",
+      "strong_baseline",
+      "scalable"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "torchvision",
+      "numpy"
+    ],
+    "code_snippet": "import torch\nimport torch.nn as nn\n\nclass ConcatTilePoolingClassifier(nn.Module):\n    def __init__(self, encoder, num_classes):\n        super().__init__()\n        self.encoder = encoder  # should output [N, C, h, w]\n        self.pool = nn.AdaptiveAvgPool2d(1)\n        self.head = nn.Linear(self._enc_channels(), num_classes)\n\n    def _enc_channels(self):\n        # set this explicitly in real code\n        return self.head.in_features\n\n    def forward(self, x):\n        # x: [B, K, C, H, W]\n        b, k, c, h, w = x.shape\n        f = self.encoder(x.view(b * k, c, h, w))          # [B*K, C2, h2, w2]\n        _, c2, h2, w2 = f.shape\n        f = f.view(b, k, c2, h2, w2).permute(0, 2, 1, 3, 4).contiguous()\n        f = f.view(b, c2, k * h2, w2)                     # concat tiles in feature space\n        z = self.pool(f).flatten(1)\n        return self.head(z)\n",
+    "usage_example": "logits = model(batch_tiles)  # batch_tiles shape: [B, K, C, H, W]",
+    "integration_notes": "Fits at model_definition (custom forward that reshapes and concatenates tile feature maps), training_loop (standard supervised training on logits), and inference (tile generation + single forward). Upstream requires a tiling step in the data pipeline; downstream is unchanged (loss, metrics, calibration, ensembling all work as usual).",
+    "strategy_description": "Process very large images by splitting each image into multiple fixed-size tiles, running all tiles through a shared CNN encoder, then concatenating the resulting feature maps along a spatial axis before applying global pooling and a classification head. Because global pooling discards spatial layout, concatenating tile feature maps approximates encoding the full image while avoiding expensive computation on empty/background regions. This yields a memory- and compute-efficient surrogate for whole-slide/full-resolution inference while keeping end-to-end learning simple.",
+    "pseudocode": "1. Preprocess each high-resolution image into K informative tiles (e.g., tissue-rich or non-empty regions) of size (H, W)\n2. Build a multi-tile dataset that returns: tiles_tensor with shape [K, C, H, W] and label y\n3. Define model:\n   a. encoder: CNN backbone up to last convolutional block (no global pooling)\n   b. head: global pooling (avg/max/concat) -> MLP -> logits\n4. Forward pass for a batch:\n   a. Input tiles: X has shape [B, K, C, H, W]\n   b. Flatten tiles into batch: X_flat = reshape(X, [B*K, C, H, W])\n   c. Encode: F = encoder(X_flat)  # [B*K, C_enc, h, w]\n   d. Restore tile dimension: F_tiles = reshape(F, [B, K, C_enc, h, w])\n   e. Concatenate feature maps across tiles into one “pseudo-image” map:\n      F_cat = permute(F_tiles, [B, C_enc, K, h, w])\n      F_cat = reshape(F_cat, [B, C_enc, K*h, w])  # or [B, C_enc, h, K*w]\n   f. Pool and classify: logits = head(F_cat)\n5. Training loop:\n   a. Use standard classification loss on logits vs y\n   b. Train with cross-validation if desired; ensure tiling is deterministic per sample or carefully randomized\n6. Inference:\n   a. Tile each image into K tiles using the same scheme\n   b. Run the same forward; optionally average predictions across multiple tilings/augmentations",
+    "key_parameters": {
+      "num_tiles (K)": "Number of tiles per image. Typical 4–64; common sweet spots 8–24. More tiles capture more context but increase compute linearly.",
+      "tile_size (H, W)": "Input resolution per tile. Typical 128–512 depending on GPU/memory and backbone stride; larger helps capture glandular structure but costs more.",
+      "tile_selection_policy": "How tiles are chosen (tissue fraction, entropy, saliency, random crops, grid). Prefer policies that avoid background/empty regions; can mix deterministic + random for regularization.",
+      "concat_axis": "Whether to concatenate along height or width in feature-map space; choose the axis that is convenient and preserves tensor contiguity (either works with global pooling).",
+      "encoder_output_stride": "Backbone downsampling factor affects feature map size (h,w). Higher stride reduces memory; too high may lose fine detail.",
+      "pooling_type": "GlobalAvgPool, GlobalMaxPool, or concat of both (often strong default).",
+      "head_capacity": "Hidden dimension, dropout, normalization. Increase if encoder is frozen or dataset is small; reduce to prevent overfitting.",
+      "tile_ordering": "Consistent ordering (e.g., by tissue score) can help stability; random ordering can act as augmentation if model is order-invariant via pooling.",
+      "normalization/background_handling": "If padding/background has a known constant, normalize consistently; optionally invert/shift so padding maps to neutral values after normalization."
+    },
+    "when_to_use": "Use when images are extremely large/high-resolution and cannot be processed end-to-end, and when the label depends on the presence/amount of patterns anywhere in the image (weak spatial dependence). Especially effective when large portions are background/empty, or when discriminative regions are sparse and can be captured by a limited number of tiles. Works well with CNN encoders whose heads rely on global pooling (classification, multi-label).",
+    "when_not_to_use": "Avoid when precise global spatial arrangement is essential (e.g., tasks requiring absolute position, structured layout reasoning) or when the model needs to preserve long-range geometry beyond what pooling can discard. Also less helpful if informative signal is uniformly spread across the whole image (tiling provides little benefit) or if tile selection is unreliable (may miss key regions), causing label noise.",
+    "example_impact": "Reported leaderboard score around 0.79 (with an initial trial around 0.76) using the concat-tile pooling approach."
+  },
+  "source": {
+    "notebook_id": "9162257",
+    "notebook_title": "PANDA concat tile pooling starter [0.79 LB]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/iafoss_panda-concat-tile-pooling-starter-0-79-lb/panda-concat-tile-pooling-starter-0-79-lb.ipynb",
+    "competition": "Prostate cANcer graDe Assessment (PANDA) Challenge",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "High_Dimensionality",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T05:58:14.654265",
+  "version": "3.0"
+}

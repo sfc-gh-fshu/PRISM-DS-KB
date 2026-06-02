@@ -1,0 +1,109 @@
+{
+  "id": "a66c6ac965684861",
+  "meta_tags": [
+    "dynamic_padding",
+    "truncation_strategy",
+    "segment_markers"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Long_Text",
+    "solution_family": "Text_Features",
+    "path": "NLP/Text_Classification/Long_Text/Text_Features"
+  },
+  "preview_card": {
+    "method_name": "Structured prompt+responses packing with dynamic padding optimization",
+    "problem_type": "Pairwise/multi-segment text classification with long inputs and tight inference latency constraints",
+    "applicability": "Works well when you must score examples composed of multiple text fields (e.g., prompt + two candidates), where sequence length varies widely and truncation strategy affects performance",
+    "risk_warning": "Naive truncation can drop the most informative segment; overly large max_length increases latency and OOM risk; inconsistent segment markers can hurt generalization across languages/domains",
+    "expected_improvement": "5-30% inference throughput improvement at similar accuracy; 0.5-3% metric lift from better truncation/packing vs naive concatenation",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.7,
+      "compatible_models": [
+        "transformers_sequence_classification",
+        "llm_reranker"
+      ],
+      "incompatible_models": [
+        "classic_bow_linear_models_without_concatenation"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use explicit segment headers, decide between global truncation vs per-segment budgets, and sort by length to minimize padding waste."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy",
+        "logloss"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Increasing max_length may slightly improve quality but can increase latency/memory nonlinearly.",
+      "expected_improvement": "0.5-3% relative improvement from better retention of critical segments; 10-40% lower padding overhead"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "scalable",
+      "latency_aware",
+      "long_context"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "torch",
+      "transformers"
+    ],
+    "code_snippet": "def run_pairwise_inference(examples, tokenizer, model, max_len=2048, batch_size=4,\n                          spread_budget=False, tta=False):\n    def build_features(batch, swap=False):\n        feats = []\n        for ex in batch:\n            ctx = \"<ctx>: \" + ex[\"context\"]\n            a = \"\\n\\n<a>: \" + (ex[\"b\"] if swap else ex[\"a\"])\n            b = \"\\n\\n<b>: \" + (ex[\"a\"] if swap else ex[\"b\"])\n            if spread_budget:\n                ids1 = tokenizer(ctx, truncation=True, max_length=max_len//3).input_ids\n                ids2 = tokenizer(a,   truncation=True, max_length=max_len//3).input_ids\n                ids3 = tokenizer(b,   truncation=True, max_length=max_len//3).input_ids\n                input_ids = ids1 + ids2 + ids3\n                feats.append({\"input_ids\": input_ids, \"attention_mask\": [1]*len(input_ids)})\n            else:\n                tok = tokenizer(ctx + a + b, truncation=True, max_length=max_len)\n                feats.append({\"input_ids\": tok.input_ids, \"attention_mask\": tok.attention_mask})\n        return feats\n\n    examples = sorted(examples, key=lambda e: len(e.get(\"cached_ids\", [])) or 0, reverse=True)\n    probs = []\n    model.eval()\n    for i in range(0, len(examples), batch_size):\n        feats = build_features(examples[i:i+batch_size], swap=False)\n        batch = tokenizer.pad(feats, return_tensors=\"pt\")\n        with torch.no_grad(), torch.cuda.amp.autocast():\n            p = model(**{k: v.to(model.device) for k, v in batch.items()}).logits.softmax(-1)\n        probs.append(p.detach().cpu())\n    p0 = torch.cat(probs, 0)\n\n    if not tta:\n        return p0\n\n    probs = []\n    for i in range(0, len(examples), batch_size):\n        feats = build_features(examples[i:i+batch_size], swap=True)\n        batch = tokenizer.pad(feats, return_tensors=\"pt\")\n        with torch.no_grad(), torch.cuda.amp.autocast():\n            p = model(**{k: v.to(model.device) for k, v in batch.items()}).logits.softmax(-1)\n        probs.append(p.detach().cpu())\n    p1 = torch.cat(probs, 0)\n\n    p1 = p1[:, [1, 0, 2]]  # swap back (A<->B), keep tie\n    return (p0 + p1) / 2",
+    "usage_example": "proba = run_pairwise_inference(examples, tokenizer, model, max_len=4096, batch_size=2, spread_budget=False, tta=True)",
+    "integration_notes": "Fits in the inference stage after basic text cleaning and tokenization design. Length computation and sorting happen before batching; dynamic padding happens inside the batch collation step. Optional multi-device sharding is an outer wrapper around the batch inference loop; optional TTA is a second inference pass whose outputs are reconciled (swap back) and averaged before final label selection.",
+    "strategy_description": "For long-context pairwise text classification, build a single structured input by concatenating the shared context (e.g., prompt) and the two candidate texts with clear delimiters, then run a sequence-classification model on the combined string. To make inference efficient under variable-length inputs, sort examples by token length and use length-aware batching with dynamic padding, optionally spreading the token budget across segments to reduce truncation bias. This works because the model can compare both candidates in one forward pass while batching minimizes wasted computation from padding.",
+    "pseudocode": "1. Clean raw text fields (remove placeholders, normalize whitespace)\n2. For each example:\n   a. Create segment_1 = prefix_for_context + context_text\n   b. Create segment_2 = prefix_for_candidate_A + candidate_A_text\n   c. Create segment_3 = prefix_for_candidate_B + candidate_B_text\n   d. If spread_budget:\n        - Tokenize each segment with max_len = total_max_len/num_segments (truncation enabled)\n        - Concatenate token_ids = ids_1 + ids_2 + ids_3\n        - Create attention_mask = [1] * len(token_ids)\n      Else:\n        - Concatenate raw_text = segment_1 + segment_2 + segment_3\n        - Tokenize once with total_max_len (truncation enabled)\n   e. Store input_ids, attention_mask, and token_length\n3. Sort all examples by token_length descending\n4. (Optional multi-device) Split sorted examples into N shards so total token count per shard is balanced\n5. For each shard/device:\n   a. Iterate in batches:\n      - Gather batch input_ids/attention_mask\n      - Pad to the longest sequence in the batch (dynamic padding)\n      - Run model forward pass under no_grad + mixed precision\n      - Convert logits -> probabilities (softmax)\n      - Save probabilities\n6. (Optional TTA) Repeat steps 2-5 with candidate order swapped; then swap probability columns back and average with original\n7. Produce final prediction:\n   - Either output class probabilities or select argmax class as label\n8. Restore original example order if needed and return predictions",
+    "key_parameters": {
+      "total_max_length": "Total token budget for the concatenated input. Typical: 1k–8k depending on model/context window and latency constraints.",
+      "spread_budget": "If true, allocate total_max_length evenly (or proportionally) across segments before concatenation to reduce one segment dominating truncation. Values: {true,false}.",
+      "segment_prefixes": "Delimiter strings/tokens that clearly mark boundaries and roles (context vs candidate A/B). Keep consistent with model instruction style.",
+      "batch_size": "Number of examples per batch. Tune to GPU memory; for long sequences often 1–8.",
+      "length_sorting": "Whether to sort by token length before batching to minimize padding waste. Usually true for inference on variable-length inputs.",
+      "pad_strategy": "Dynamic padding to longest in batch (recommended) vs fixed padding to max_length (slower).",
+      "mixed_precision": "Use autocast (fp16/bf16) to speed inference and reduce memory. Values: {fp16,bf16,off}.",
+      "multi_gpu_sharding": "Number of parallel workers/devices and how to split data (e.g., alternating rows after length sort) to balance token throughput.",
+      "tta_swap_candidates": "Whether to run a second pass swapping candidate order and average predictions to reduce positional bias. Values: {true,false}.",
+      "temperature_or_calibration": "Optional post-processing for probabilities (temperature scaling) if calibrated probabilities matter."
+    },
+    "when_to_use": "Use when inputs are long and variable-length, and the task requires comparing two candidate texts conditioned on shared context (pairwise ranking/choice, response preference, A-vs-B classification). Especially helpful when inference cost is dominated by padding, or when truncation can bias results and you want better control via segment-wise budgets. Also useful when deploying on multi-GPU where throughput matters.",
+    "when_not_to_use": "Avoid when texts are short and lengths are uniform (length-aware batching yields little benefit), when the model/task expects separate encodings (e.g., bi-encoder retrieval), or when concatenation exceeds the model’s context window frequently (severe truncation). TTA is not advised if latency is critical or if candidate order is semantically meaningful and should not be symmetrized.",
+    "example_impact": "Leaderboard score reported in the source notebook: 0.63 (no before/after ablation provided)."
+  },
+  "source": {
+    "notebook_id": "71087873",
+    "notebook_title": "Gemma-2 9b 4-bit QLoRA - LB 0.63",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/mbmmurad_gemma-2-9b-4-bit-qlora-lb-0-63/gemma-2-9b-4-bit-qlora-lb-0-63.ipynb",
+    "competition": "WSDM Cup - Multilingual Chatbot Arena",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Long_Text",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:57:09.446350",
+  "version": "3.0"
+}

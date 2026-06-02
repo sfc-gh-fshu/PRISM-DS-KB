@@ -1,0 +1,111 @@
+{
+  "id": "8451c6e4d81cbfe3",
+  "meta_tags": [
+    "pretrained_nlp",
+    "tokenization",
+    "sequence_length"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Long_Text",
+    "solution_family": "Neural_Network",
+    "path": "NLP/Text_Classification/Long_Text/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Pretrained transformer fine-tuning with sequence-length budgeting",
+    "problem_type": "High-dimensional text classification where performance depends on capturing contextual cues under compute/memory limits",
+    "applicability": "Works well for most supervised NLP classification tasks; especially when documents can be long but only part of the text is needed for classification, or when you must fit larger batch sizes/accelerators",
+    "risk_warning": "Too short a sequence length can truncate critical evidence; too long increases memory/time and may force tiny batch sizes that destabilize training",
+    "expected_improvement": "2-10% AUC improvement vs. non-pretrained baselines",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 200,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 2.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when pretrained language understanding matters; choose max sequence length by measuring performance/latency trade-offs and truncation effects."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Compute-heavy; longer sequence lengths can improve recall but may reduce throughput and increase variance if batch size becomes too small.",
+      "expected_improvement": "Typically 2-10% lift in AUC/F1 over classical text features; improved calibration with enough data"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "model_definition",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "transfer_learning",
+      "transformers",
+      "compute_tradeoff"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "keras_nlp",
+      "keras-core (keras)",
+      "tensorflow or jax or torch (as backend/runtime)",
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "def train_transformer_text_classifier(texts, labels, preset, max_len, num_folds=5):\n    import numpy as np\n    import tensorflow as tf\n    import keras_nlp\n    import keras_core as keras\n    from sklearn.model_selection import StratifiedKFold\n\n    preproc = keras_nlp.models.Preprocessor.from_preset(preset, sequence_length=max_len)\n\n    def ds_builder(x, y=None, batch=8, shuffle=False, repeat=False):\n        ds = tf.data.Dataset.from_tensor_slices((x, y) if y is not None else x)\n        if shuffle: ds = ds.shuffle(1024, reshuffle_each_iteration=True)\n        ds = ds.map(lambda t, l: (preproc(t), l), num_parallel_calls=tf.data.AUTOTUNE)\n        if repeat: ds = ds.repeat()\n        return ds.batch(batch, drop_remainder=True).prefetch(tf.data.AUTOTUNE)\n\n    def build_model():\n        clf = keras_nlp.models.Classifier.from_preset(preset, preprocessor=None, num_classes=1)\n        x = clf.input\n        p = keras.layers.Activation('sigmoid')(clf(x))\n        m = keras.Model(x, p)\n        m.compile(optimizer=keras.optimizers.AdamW(learning_rate=5e-6),\n                  loss=keras.losses.BinaryCrossentropy(),\n                  metrics=[keras.metrics.AUC(name='auc')])\n        return m\n\n    skf = StratifiedKFold(n_splits=num_folds, shuffle=True, random_state=42)\n    oof = np.zeros(len(texts), dtype=float)\n    for fold, (tr, va) in enumerate(skf.split(texts, labels)):\n        model = build_model()\n        tr_ds = ds_builder(np.array(texts)[tr], np.array(labels)[tr], shuffle=True, repeat=True)\n        va_ds = ds_builder(np.array(texts)[va], np.array(labels)[va], shuffle=False, repeat=False)\n        model.fit(tr_ds, validation_data=va_ds, steps_per_epoch=max(1, len(tr)//8), epochs=3, verbose=0)\n        oof[va] = model.predict(va_ds, verbose=0).ravel()[:len(va)]\n    return oof",
+    "usage_example": "oof_pred = train_transformer_text_classifier(X_text, y, preset='your_preset', max_len=256)",
+    "integration_notes": "Fits after basic text cleaning/normalization (optional) and before evaluation/inference. The standardized preprocessor must be used identically in training, validation, and inference. Sequence-length tuning is an upstream modeling choice that should be decided before final training; data pipeline optimizations (cache/prefetch, drop_remainder) belong in the data_preprocessing stage, while preset loading and head definition belong in model_definition, and scheduling/checkpointing belong in training_loop.",
+    "strategy_description": "Fine-tune a strong pretrained transformer classifier for text classification using the model’s official preprocessor/tokenizer to ensure train–infer parity. Choose and tune a fixed maximum sequence length to preserve enough signal from long documents while keeping memory/throughput feasible, then train with a conservative optimizer setup and a learning-rate schedule for stable transfer learning. This works well because modern transformer encoders provide high-quality linguistic representations out of the box, and standardized tokenization plus a right-sized context window reduces variance and compute waste.",
+    "pseudocode": "1. Select a pretrained transformer encoder+classifier preset appropriate for the language/domain.\n2. Create the model-specific preprocessor/tokenizer with a chosen max_sequence_length.\n3. Split data using stratified K-fold (or a representative validation split).\n4. Build an efficient input pipeline:\n   a. Create tf.data/torch DataLoader from (X_text, y)\n   b. Map: text -> preprocessor(text) to produce token_ids, attention/padding masks, etc.\n   c. Cache (optional), shuffle (train only), batch, prefetch\n   d. Repeat (train only) and set steps_per_epoch\n5. Define model:\n   a. Load pretrained transformer classifier backbone/head (preprocessor disabled inside model)\n   b. Set output head for task (sigmoid for binary, softmax for multi-class)\n6. Compile/train setup:\n   a. Optimizer: AdamW with small LR for finetuning\n   b. Loss: cross-entropy (optional label smoothing)\n   c. Metric: AUC/accuracy/F1 depending on objective\n   d. LR schedule: warmup + cosine/exp decay\n   e. Checkpoint best model by validation metric\n7. For each fold:\n   a. Re-initialize model (fresh weights from preset)\n   b. Fit for a small number of epochs, monitoring validation\n   c. Save best checkpoint\n8. Inference:\n   a. Apply the same preprocessor with identical max_sequence_length\n   b. Predict probabilities; optionally average across folds/checkpoints\n9. Max-seq tuning loop (offline):\n   a. Try candidate lengths (e.g., 128, 256, 384, 512)\n   b. Compare validation metric vs. training speed/memory\n   c. Pick the best trade-off length and retrain.",
+    "key_parameters": {
+      "pretrained_preset": "Which transformer family/size to use (e.g., base vs large). Start with a strong base model; scale up if you have enough data/compute.",
+      "max_sequence_length": "Token length cap; main trade-off knob. Typical candidates: 128–512. Longer can help long-text tasks but increases memory ~O(L^2) for attention.",
+      "batch_size": "Effective batch size (per device * replicas). Use the largest that fits memory; for long sequences often 2–32.",
+      "learning_rate": "Fine-tuning LR should be small; typical 1e-6 to 5e-5 depending on batch size/model. Larger models/shorter training generally need smaller LR.",
+      "weight_decay": "AdamW weight decay, commonly 0.01–0.1; helps generalization during finetuning.",
+      "epochs": "Usually 1–5 for transfer learning; use early stopping/checkpointing if needed.",
+      "label_smoothing": "0.0–0.1; can reduce overconfidence and improve AUC/robustness on noisy labels.",
+      "lr_schedule": "Warmup + cosine/exp/step decay; cosine is a strong default. Warmup ratio often 0.03–0.1 of total steps.",
+      "drop_remainder": "Keep fixed batch shapes for accelerator efficiency (True on TPUs).",
+      "cache_prefetch": "Enable caching/prefetching for throughput; be cautious of RAM/host OOM.",
+      "jit_compile_or_amp": "Enable XLA/JIT or mixed precision to speed training if supported; validate numerical stability."
+    },
+    "when_to_use": "Use for supervised text classification when you have raw text inputs and want strong performance quickly via transfer learning. Especially effective when texts are long or variable-length, labels are moderately noisy, and you need a robust baseline with minimal feature engineering. Works well when you can afford finetuning compute and benefit from careful sequence-length tuning.",
+    "when_not_to_use": "Avoid if you cannot run transformer finetuning due to strict latency/memory constraints or lack of GPU/TPU. Also less helpful when the task is better solved with retrieval/rules (e.g., deterministic patterns), when labels are extremely scarce (few-shot might prefer prompt-based methods), or when documents far exceed context and require hierarchical/chunked modeling rather than truncation.",
+    "example_impact": "Not reported in the source notebook (no before/after metric comparison provided)."
+  },
+  "source": {
+    "notebook_id": "45472559",
+    "notebook_title": "Detect Fake Text: KerasNLP [TF/Torch/JAX][Train]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/awsaf49_detect-fake-text-kerasnlp-tf-torch-jax-train/detect-fake-text-kerasnlp-tf-torch-jax-train.ipynb",
+    "competition": "LLM - Detect AI Generated Text",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "High_Dimensionality",
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:07:48.219091",
+  "version": "3.0"
+}

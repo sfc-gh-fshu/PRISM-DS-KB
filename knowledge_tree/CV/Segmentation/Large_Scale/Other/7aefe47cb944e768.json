@@ -1,0 +1,112 @@
+{
+  "id": "7aefe47cb944e768",
+  "meta_tags": [
+    "tiling",
+    "stitching",
+    "padding"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Segmentation/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Padding-aware tile inference and stitching",
+    "problem_type": "Segmentation on images too large to fit in GPU memory or with extreme aspect ratios",
+    "applicability": "When inputs are high-resolution (e.g., whole-slide, satellite, microscopy, gigapixel scans) and the model expects fixed-size tensors; also useful when test images vary in size and must be processed deterministically",
+    "risk_warning": "Tile boundary artifacts can occur without overlap/feathering; padding/coordinate bookkeeping bugs can silently shift masks; I/O can dominate runtime if tiles are read inefficiently",
+    "expected_improvement": "Enables solving otherwise infeasible tasks; often 1-5% metric gain vs aggressive downsampling due to preserving resolution",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "unet",
+        "deeplab",
+        "fpn",
+        "segmentation_models_pytorch"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a deterministic tiling scheme with symmetric padding so that (1) every pixel is covered, (2) reconstruction is a simple reshape/permute/crop, and (3) the final mask aligns exactly to the original coordinate system."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "dice",
+        "iou"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Inference is slower due to processing many tiles and increased I/O.",
+      "expected_improvement": "Often 1-5% IoU/Dice vs downsampled full-image inference; biggest impact is avoiding OOM while keeping native resolution"
+    },
+    "code_stages": [
+      "data_loading",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "memory_efficient",
+      "deterministic"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "torchvision (optional for models)",
+      "opencv-python or PIL (for resizing/color conversions)",
+      "rasterio or tifffile (for tiled I/O on large images)"
+    ],
+    "code_snippet": "def tiled_segmentation(model, image_reader, H, W, tile_size=512, overlap=0, device='cuda'):\n    stride = tile_size - overlap\n    pad_h = (stride - (H - tile_size) % stride) % stride if H > tile_size else (tile_size - H)\n    pad_w = (stride - (W - tile_size) % stride) % stride if W > tile_size else (tile_size - W)\n    pad_top, pad_left = pad_h // 2, pad_w // 2\n    pad_bottom, pad_right = pad_h - pad_top, pad_w - pad_left\n\n    out_sum = torch.zeros((H + pad_h, W + pad_w), dtype=torch.float32)\n    out_cnt = torch.zeros_like(out_sum)\n\n    for y in range(0, H + pad_h - tile_size + 1, stride):\n        for x in range(0, W + pad_w - tile_size + 1, stride):\n            y0, x0 = y - pad_top, x - pad_left\n            tile = image_reader.read_window(y0, x0, tile_size, tile_size)  # returns padded tile\n            inp = torch.from_numpy(tile).permute(2, 0, 1).unsqueeze(0).to(device).float()\n            with torch.no_grad():\n                prob = model(inp).sigmoid().squeeze().detach().cpu()  # (tile_size, tile_size)\n            out_sum[y:y+tile_size, x:x+tile_size] += prob\n            out_cnt[y:y+tile_size, x:x+tile_size] += 1\n\n    out = (out_sum / out_cnt).clamp(0, 1)\n    out = out[pad_top:pad_top+H, pad_left:pad_left+W]\n    return out",
+    "usage_example": "mask_prob = tiled_segmentation(model, image_reader, H, W, tile_size=512, overlap=128)",
+    "integration_notes": "Fits in the inference stage after model training and before final post-processing/export. Requires a data-loading component capable of reading subwindows/patches from large images efficiently (preferably streaming from disk). Post-processing (thresholding, morphology, encoding) happens after reconstruction and cropping to original size.",
+    "strategy_description": "Patch-based inference with padding-aware tiling splits a very large image into a grid of fixed-size tiles (patches), optionally padding around the borders so every tile is the same size, then runs a segmentation model on each tile. The tile predictions are stitched back into a full-resolution mask, and the padding is cropped away to match the original image size. This works because it keeps GPU memory bounded while preserving spatial coverage, and padding-aware indexing prevents border tiles from being misaligned or partially missing.",
+    "pseudocode": "1. Define tile_size, optional downsample_factor, and a reconstruction rule (e.g., direct overwrite, average overlaps).\n2. For each large image:\n   a. Read image metadata: H, W, channels.\n   b. Compute padded sizes so that padded_H and padded_W are multiples of (tile_size * downsample_factor).\n   c. Define symmetric padding amounts pad_top, pad_bottom, pad_left, pad_right.\n   d. For each tile index (i, j) over the padded grid:\n      i. Compute tile bounding box in original coordinates (may extend outside image due to padding).\n      ii. Clamp bbox to image bounds and load only the valid region from disk.\n      iii. Place the loaded region into a zero-initialized tile canvas (padding fills missing areas).\n      iv. Optionally downsample tile for inference.\n      v. Optionally skip tile if it is \"empty\" using a simple tissue/content heuristic.\n   e. Batch tiles and run model inference (optionally ensemble and/or TTA flips).\n   f. Convert logits to probabilities (sigmoid/softmax), then upsample back to tile_size if needed.\n   g. Write each predicted tile mask into the correct location in a padded full-canvas mask.\n      - If tiles overlap: accumulate sums and counts for later averaging.\n   h. If using overlap-averaging: padded_mask = sum / count.\n   i. Crop padded_mask to remove symmetric padding and recover mask of shape (H, W).\n   j. Apply post-processing (thresholding, argmax, small-object removal as needed).\n   k. Export mask in required format (e.g., RLE or image file).",
+    "key_parameters": {
+      "tile_size": "Spatial size of each patch fed to the model. Common values: 256–1024 depending on GPU memory and model receptive field.",
+      "downsample_factor": "Optional factor to reduce tile resolution during inference to save memory/latency, then upsample predictions back. Typical: 1 (none), 2, or 4; higher can hurt boundary fidelity.",
+      "padding_mode": "How padding areas are filled (zeros/constant, reflect, replicate). For geospatial/medical imagery, constant 0 is common if background is near-zero; reflect/replicate can reduce edge artifacts.",
+      "padding_scheme": "Symmetric padding (half before/after) vs. one-sided. Symmetric is convenient for centering and consistent reconstruction; ensure cropping mirrors the scheme.",
+      "overlap": "Number of pixels tiles overlap (0 for non-overlapping grid; >0 reduces seam artifacts). Typical: 0–50% of tile_size.",
+      "batch_size": "Tiles per inference batch. Tune to maximize throughput without OOM.",
+      "tile_skip_heuristic": "Rule to skip background tiles (e.g., low saturation, low intensity variance, low nonzero count). Improves speed; risk: false skips near faint objects.",
+      "threshold_or_decoding": "Binary threshold for sigmoid outputs (e.g., 0.3–0.7) or argmax for multiclass; tune on validation.",
+      "tta_transforms": "Test-time augmentations (e.g., H/V flips). Typical: none or flips; more TTA increases latency.",
+      "ensemble_size": "Number of models averaged. Improves robustness but increases compute linearly.",
+      "reconstruction_rule": "How to stitch tiles: overwrite (fast), averaging overlaps (smooth seams), or blending with window weights (best seams, more compute).",
+      "upsample_mode": "Interpolation for scaling predictions (bilinear for probabilities/logits; nearest for hard masks)."
+    },
+    "when_to_use": "Use when input images are too large to run end-to-end on GPU/CPU memory, especially for dense prediction tasks (segmentation, heatmaps) where local context within tiles is sufficient. Particularly effective when you can stream tiles from disk and when the model is trained on fixed-size crops. Also useful when the output format requires a full-resolution mask but compute must be bounded.",
+    "when_not_to_use": "Avoid when global context across the entire image is essential (e.g., objects defined by long-range relationships) unless you add overlap/large tiles or multi-scale context. Not ideal when artifacts at tile seams are unacceptable and you cannot use overlap/blending. Be cautious if your \"empty tile\" heuristic may discard subtle positives; in high-recall settings, disable skipping or make it conservative.",
+    "example_impact": "Not reported quantitatively in the source notebook (no before/after metric deltas provided)."
+  },
+  "source": {
+    "notebook_id": "12980793",
+    "notebook_title": "HuBMAP Pytorch/fast.ai starter sub",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/iafoss_hubmap-pytorch-fast-ai-starter-sub/hubmap-pytorch-fast-ai-starter-sub.ipynb",
+    "competition": "HuBMAP - Hacking the Kidney",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:09:42.031695",
+  "version": "3.0"
+}

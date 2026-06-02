@@ -1,0 +1,112 @@
+{
+  "id": "d737bc61c86de0dd",
+  "meta_tags": [
+    "pseudo_labels",
+    "bootstrapping",
+    "blending"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Ensemble",
+    "solution_family": "Ensemble_Tricks",
+    "path": "CV/Image_Classification/Ensemble/Ensemble_Tricks"
+  },
+  "preview_card": {
+    "method_name": "High-confidence pseudo-label bootstrapping + simple ensemble blending",
+    "problem_type": "Small labeled dataset with a larger unlabeled/test pool and a model that can produce highly confident predictions for a subset",
+    "applicability": "Works when the model has a well-calibrated or at least rank-consistent confidence signal such that a strict threshold yields high-precision pseudo-labels; combining a baseline model and a bootstrapped model often improves robustness due to different error profiles",
+    "risk_warning": "Confirmation bias: incorrect pseudo-labels can reinforce mistakes; confidence may be miscalibrated; must use conservative thresholds and ideally monitor precision on a holdout; retraining cost increases",
+    "expected_improvement": "1-6% improvement on ranking/accuracy metrics",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow",
+        "keras"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Pseudo-label only very confident samples to expand training, retrain from scratch or fine-tune, then blend models (linear score averaging) to reduce variance and leverage complementary strengths."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy",
+        "map",
+        "ndcg"
+      ],
+      "secondary_metrics": [
+        "recall_at_k"
+      ],
+      "trade_off_metrics": [
+        "training_time",
+        "robustness_to_shift"
+      ],
+      "trade_off_description": "May reduce robustness if pseudo-labels reflect test distribution quirks; compute cost increases",
+      "expected_improvement": "Improves top-K ranking consistency by adding extra supervision and averaging out idiosyncratic errors"
+    },
+    "code_stages": [
+      "training_loop",
+      "inference",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "semi_supervised",
+      "ensemble",
+      "high_roi"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scikit-learn",
+      "torch or tensorflow/keras",
+      "tqdm (optional)"
+    ],
+    "code_snippet": "import numpy as np\n\nclass BootstrapEnsembler:\n    def __init__(self, model_ctor, tau=0.99, w_base=0.5, pseudo_w=0.5):\n        self.model_ctor, self.tau, self.w_base, self.pseudo_w = model_ctor, tau, w_base, pseudo_w\n        self.base_, self.boot_ = None, None\n\n    def fit(self, X_l, y_l, X_u):\n        self.base_ = self.model_ctor(); self.base_.fit(X_l, y_l)\n        proba = self.base_.predict_proba(X_u)\n        y_hat = proba.argmax(1); conf = proba.max(1)\n        keep = conf >= self.tau\n        X_p, y_p = X_u[keep], y_hat[keep]\n        X_all = np.concatenate([X_l, X_p], 0)\n        y_all = np.concatenate([y_l, y_p], 0)\n        sw = np.concatenate([np.ones(len(y_l)), np.full(len(y_p), self.pseudo_w)])\n        self.boot_ = self.model_ctor(); self.boot_.fit(X_all, y_all, sample_weight=sw)\n        return self\n\n    def predict_proba(self, X):\n        p0 = self.base_.predict_proba(X)\n        p1 = self.boot_.predict_proba(X)\n        return self.w_base * p0 + (1 - self.w_base) * p1\n",
+    "usage_example": "proba_test = BootstrapEnsembler(model_ctor, tau=0.995, w_base=0.45, pseudo_w=0.5).fit(X_l, y_l, X_u).predict_proba(X_test)",
+    "integration_notes": "Fit the base model after standard preprocessing/augmentation and before any final ensembling. Pseudo-label generation happens after the base model reaches reasonable validation quality and (ideally) is calibrated. Bootstrapped retraining replaces or complements the original training stage; the final ensemble is applied at inference time by combining model scores/probabilities before selecting the predicted class.",
+    "strategy_description": "Train a base model on labeled data, then use it to assign pseudo-labels to unlabeled samples where predictions are highly confident. Retrain (or fine-tune) a second model on the union of original labels and pseudo-labels to leverage extra data volume, while reducing noise by filtering to only the most reliable pseudo-labels. Finally, ensemble the base and bootstrapped models (e.g., weighted averaging of logits/scores) to exploit complementary error patterns: the base model tends to overfit less to noisy pseudo-labels, while the bootstrapped model benefits from broader coverage.",
+    "pseudocode": "Inputs: labeled set (X_l, y_l), unlabeled set X_u\n\n1. Train base model M0 on (X_l, y_l)\n   - Use standard augmentation/regularization for the task\n\n2. Generate pseudo-label candidates on X_u using M0\n   - For each sample x in X_u:\n       p = M0.predict_proba(x)\n       y_hat = argmax(p)\n       conf = max(p)  (or margin: top1 - top2)\n\n3. Select high-confidence pseudo-labels\n   - Choose threshold tau (or take top_k percent by confidence)\n   - P = {(x, y_hat) for x in X_u if conf(x) >= tau}\n   - Optionally apply class-balancing caps: limit pseudo-labels per predicted class\n\n4. Create bootstrapped training set\n   - D_boot = (X_l, y_l) union P\n   - Optionally down-weight pseudo-labeled samples via sample_weight < 1\n\n5. Train bootstrapped model M1\n   - Either train from scratch on D_boot, or fine-tune M0 on D_boot\n   - Optionally iterate steps 2-5 for multiple rounds (self-training)\n\n6. Inference with ensembling\n   - For each test sample x:\n       s0 = M0.predict_logits_or_scores(x)\n       s1 = M1.predict_logits_or_scores(x)\n       s_ens = w0 * s0 + w1 * s1   (w0 + w1 = 1)\n       y_pred = argmax(softmax(s_ens))\n\n7. (Optional) Tune tau and ensemble weights (w0, w1)\n   - Use a validation set or cross-validation\n   - If no validation is available, use stability heuristics (agreement rate, calibration) and conservative tau",
+    "key_parameters": {
+      "confidence_threshold_tau": "Minimum confidence to accept a pseudo-label. Typical range 0.90–0.999+ for well-calibrated probabilities; if using margins, start with margin 0.2–0.5. Higher tau reduces noise but yields fewer pseudo-labels.",
+      "selection_scheme": "How to choose pseudo-labels: fixed threshold, top-k percent, or per-class top-k. Per-class selection helps mitigate confirmation bias and imbalance.",
+      "pseudo_label_weight": "Relative weight of pseudo-labeled samples vs. true-labeled samples in training. Common values: 0.1–1.0; start 0.3–0.7 if pseudo-label noise is expected.",
+      "bootstrap_rounds": "Number of self-training iterations. 1–3 typical; more rounds can amplify errors unless thresholds are very strict or a teacher-student/EMA teacher is used.",
+      "retrain_mode": "Train-from-scratch vs fine-tune. Train-from-scratch reduces bias from early mistakes; fine-tune is faster and can work well with strict filtering.",
+      "ensemble_weights_(w0,w1)": "Linear combination weights for base vs bootstrapped model scores/logits. Start near 0.5/0.5 and tune; slight preference to the bootstrapped model often helps when pseudo-label precision is high.",
+      "score_space_for_ensembling": "Ensemble logits/scores (preferred) vs probabilities. Logits/scores usually combine more linearly; probabilities can be overconfident and harm averaging without calibration.",
+      "calibration": "Optional temperature scaling or Platt scaling on a validation set to make confidence meaningful; improves pseudo-label selection and ensemble reliability."
+    },
+    "when_to_use": "Effective when labeled data is limited but unlabeled (or weakly labeled) data is plentiful, and the task/model can produce reliable high-confidence predictions for a subset of unlabeled samples. Works especially well in image classification and other settings where augmentations and strong inductive biases yield confident predictions. Ensembling is most beneficial when the bootstrapped model changes error modes (e.g., better coverage/recall) while the base model remains cleaner (higher precision).",
+    "when_not_to_use": "Avoid when the base model is poorly calibrated or performs near random (high-confidence predictions are often wrong), when unlabeled data is strongly out-of-distribution, or when label noise costs are extremely high. Also less helpful when you already have abundant labeled data, or when the evaluation strongly penalizes systematic confirmation bias (e.g., rare classes that get wiped out by thresholding).",
+    "example_impact": "Observed improvement from an individual model score of 0.766 (base) and 0.774 (bootstrapped) to an ensemble score of 0.78563."
+  },
+  "source": {
+    "notebook_id": "1268763",
+    "notebook_title": "Whale Recognition Model with score 0.78563",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/martinpiotte_whale-recognition-model-with-score-0-78563/whale-recognition-model-with-score-0-78563.ipynb",
+    "competition": "Humpback Whale Identification Challenge",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Small_Dataset",
+    "Ensemble",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:10:40.958990",
+  "version": "3.0"
+}

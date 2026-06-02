@@ -1,0 +1,107 @@
+{
+  "id": "7bbf92390c699899",
+  "meta_tags": [
+    "acf_pacf",
+    "aic_bic",
+    "residual_diagnostics"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "Hyperparameter_Tuning",
+    "solution_family": "Model_Based",
+    "path": "Time_Series/Forecasting/Hyperparameter_Tuning/Model_Based"
+  },
+  "preview_card": {
+    "method_name": "Correlogram-guided ARIMA order initialization + residual whiteness checks",
+    "problem_type": "Selecting ARIMA/SARIMAX (p,d,q) efficiently without exhaustive search",
+    "applicability": "Works well when you can difference to near-stationarity and want an interpretable starting point; especially useful when compute limits make full grid search expensive",
+    "risk_warning": "ACF/PACF heuristics can be ambiguous in noisy series or with multiple seasonalities; AIC-minimizing models can still generalize poorly; residual checks must be done on a proper time-based validation window",
+    "expected_improvement": "2-15% error reduction versus arbitrary/default orders, plus faster convergence to good models",
+    "conditions": {
+      "max_samples": 500000,
+      "min_samples": 150,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "statsmodels_sarimax",
+        "pmdarima"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Use ACF/PACF on the stationary (often differenced) series to propose p and q, optionally refine with AIC/BIC selection, and confirm adequacy by checking residual ACF/PACF (whiteness)."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "mae"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "More diagnostics and candidate fits increase iteration time",
+      "expected_improvement": "Often 2-15% improvement in RMSE/MAE relative to untuned ARIMA orders"
+    },
+    "code_stages": [
+      "eda",
+      "hyperparameter_tuning",
+      "validation"
+    ],
+    "quick_tags": [
+      "interpretable",
+      "diagnostic_driven",
+      "compute_aware"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "statsmodels",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nimport statsmodels.api as sm\nfrom sklearn.metrics import mean_squared_error\n\ndef tune_sarimax(y_train, y_valid, X_train=None, X_valid=None,\n                 d=1, candidate_p=(0,1,2,3), candidate_q=(0,1,2,3),\n                 seasonal_candidates=((0,0,0,0),), top_k=5):\n    fits = []\n    for p in candidate_p:\n        for q in candidate_q:\n            for seas in seasonal_candidates:\n                try:\n                    m = sm.tsa.statespace.SARIMAX(\n                        y_train, exog=X_train,\n                        order=(p,d,q), seasonal_order=seas,\n                        enforce_stationarity=False,\n                        enforce_invertibility=False\n                    ).fit(disp=False)\n                    fits.append((m.aic, (p,d,q), seas, m))\n                except Exception:\n                    continue\n    fits.sort(key=lambda t: t[0])\n    best = None\n    for _, order, seas, m in fits[:top_k]:\n        pred = m.get_prediction(start=y_valid.index[0], end=y_valid.index[-1], exog=X_valid)\n        mse = mean_squared_error(y_valid, pred.predicted_mean)\n        lb_p = sm.stats.acorr_ljungbox(m.resid.dropna(), lags=[10], return_df=True)[\"lb_pvalue\"].iloc[-1]\n        score = (mse, -lb_p)  # minimize mse, prefer larger p-value\n        if best is None or score < best[0]:\n            best = (score, order, seas, m)\n    return best  # (score, order, seasonal_order, fitted_model)\n",
+    "usage_example": "best = tune_sarimax(y_train, y_valid, X_train, X_valid, d=1, seasonal_candidates=[(0,0,0,0), (1,0,1,7)])",
+    "integration_notes": "Fits in the time-series EDA and hyperparameter_tuning stages after basic preprocessing (regular time index, missing handling) and before final training/inference. Use it after deciding whether exogenous regressors are available/appropriate, and before producing final forecasts; validation should be a chronological holdout (or rolling-origin CV) rather than random splits.",
+    "strategy_description": "This strategy narrows ARIMA/SARIMAX hyperparameters by first ensuring stationarity (choosing differencing orders), then using ACF/PACF diagnostics and information criteria (e.g., AIC/BIC) to propose candidate (p, d, q) and seasonal (P, D, Q, s) orders. It validates candidates by checking that residuals resemble white noise (no remaining autocorrelation) and by evaluating out-of-sample forecast error on a time-based holdout. It works because ACF/PACF patterns encode autoregressive/moving-average structure, while information criteria penalize over-parameterized models, and residual autocorrelation tests detect underfitting/misspecification.",
+    "pseudocode": "1. Input time series y indexed by time; optional exogenous regressors X (aligned to y).\n2. EDA:\n   a. Plot y; optionally decompose seasonality/trend to hypothesize seasonal period s.\n   b. Decide a time-based split: train window and validation window.\n3. Stationarity / differencing selection:\n   a. Run unit-root test (e.g., ADF/KPSS) on y_train.\n   b. If non-stationary, difference y_train and increment d; repeat until reasonably stationary (small d, usually 0–2).\n   c. If strong seasonality with period s, optionally apply seasonal differencing and increment D.\n4. Order narrowing with correlograms:\n   a. Compute ACF/PACF on differenced series.\n   b. Propose small candidate sets for p from PACF cutoffs and q from ACF cutoffs (cap at modest max_lag).\n   c. If seasonal pattern exists, propose small candidate sets for P and Q from seasonal lags (multiples of s).\n5. Candidate fitting with information criteria:\n   a. For each (p,d,q) in candidates and each (P,D,Q,s) in seasonal candidates:\n      i. Fit SARIMAX(y_train, X_train, order=(p,d,q), seasonal_order=(P,D,Q,s)).\n      ii. Record AIC/BIC and convergence status.\n   b. Keep top-K models by AIC/BIC (and stable convergence).\n6. Residual validation (whiteness):\n   For each top model:\n     a. Compute residuals on training fit.\n     b. Plot/compute residual ACF; run Ljung-Box test.\n     c. Reject models with significant residual autocorrelation at relevant lags.\n7. Forecast validation:\n   a. Generate forecasts for the validation window (use X_valid if exogenous).\n   b. Compute error metric (e.g., MSE/MAE/RMSE/MAPE).\n8. Select final model:\n   Choose the model that balances: low validation error, low AIC/BIC, and residuals close to white noise.\n9. Refit on full available data (train+validation) with selected orders; forecast future horizon.",
+    "key_parameters": {
+      "order_(p,d,q)": "Non-seasonal ARIMA orders. d chosen via stationarity tests (typically 0–2). p and q narrowed via PACF/ACF (often 0–7; keep small to avoid overfitting).",
+      "seasonal_order_(P,D,Q,s)": "Seasonal ARIMA orders. s is the seasonal period (e.g., 7, 12, 24, etc., depending on sampling). D usually 0–1. P and Q often 0–2 (or small) due to parameter explosion.",
+      "max_lag_for_acf_pacf": "How many lags to inspect in correlograms (commonly 20–60; increase if long memory but avoid noisy tails).",
+      "information_criterion": "Model selection criterion (AIC is common; BIC penalizes complexity more; use one consistently).",
+      "top_k_models": "How many best-IC models to carry into residual/forecast validation (e.g., 5–20).",
+      "train_validation_split": "Time-based split boundaries; ensure validation is chronologically after training and long enough to reflect forecast horizon.",
+      "ljung_box_lags": "Lags to test residual autocorrelation (e.g., include seasonal lag(s) and several short lags; 10–50 depending on frequency).",
+      "enforce_stationarity/enforce_invertibility": "Whether to constrain parameter space; disabling can help convergence but may allow unstable models—use with residual checks.",
+      "optimizer/method": "Fitting optimizer (default often fine; robust alternatives may help convergence on harder series)."
+    },
+    "when_to_use": "Use when forecasting a univariate time series (optionally with exogenous regressors) where autocorrelation structure is meaningful and you need an interpretable, model-based approach. Works well when you have enough history to estimate correlations (typically dozens to hundreds of points) and when a stable seasonal period can be hypothesized. Particularly effective as a disciplined way to search ARIMA orders without brute-forcing an overly large grid.",
+    "when_not_to_use": "Avoid when the series is extremely short, highly irregular with frequent structural breaks, dominated by complex multiple/variable seasonality, or when exogenous drivers dominate and autocorrelation is weak (simpler regression or ML may outperform). Also avoid very large seasonal periods with SARIMA if it causes computational/memory issues; consider alternative seasonal methods (ETS, TBATS, Prophet-like models) or feature-based regressors instead.",
+    "example_impact": "Not reported quantitatively as an improvement over a baseline; the notebook reports MSE for different fitted models (ARIMA vs SARIMA vs ARIMAX/SARIMAX) but does not provide a clear before/after delta attributable solely to this ACF/PACF + IC + residual-autocorrelation validation procedure."
+  },
+  "source": {
+    "notebook_id": "1505824",
+    "notebook_title": "How to use SARIMAX",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/poiupoiu_how-to-use-sarimax/how-to-use-sarimax.ipynb",
+    "competition": "Store Item Demand Forecasting Challenge",
+    "medal": "silver",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Hyperparameter_Tuning",
+    "Trend_Seasonality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:07:09.073228",
+  "version": "3.0"
+}

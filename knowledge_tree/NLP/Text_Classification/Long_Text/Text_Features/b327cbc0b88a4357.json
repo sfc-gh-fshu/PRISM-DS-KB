@@ -1,0 +1,108 @@
+{
+  "id": "b327cbc0b88a4357",
+  "meta_tags": [
+    "token_budgeting",
+    "segment_ids",
+    "truncation_strategy"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Long_Text",
+    "solution_family": "Text_Features",
+    "path": "NLP/Text_Classification/Long_Text/Text_Features"
+  },
+  "preview_card": {
+    "method_name": "Multi-field packing + segment-aware encoding for Transformers",
+    "problem_type": "Learning from multiple long text fields that jointly determine the label (e.g., title/body/response) under a fixed max token budget",
+    "applicability": "Works when each example contains multiple text parts with different information density, and max sequence length constraints force truncation; especially useful when separating fields helps the model attend differently to each part",
+    "risk_warning": "Poor truncation budgets can remove the most predictive content; incorrect segment/mask construction can silently degrade performance; longer max_len increases memory/time sharply",
+    "expected_improvement": "1-5% relative metric improvement versus naïve single-field or naive truncation baselines",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "bert",
+        "roberta",
+        "deberta",
+        "electra",
+        "albert"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Most beneficial when you have 2-3 text fields per row and need a principled way to allocate tokens across them and preserve boundaries via [SEP]/segment IDs."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Higher compute and memory due to longer sequences and multi-field packing",
+      "expected_improvement": "Often improves ranking/correlation-like metrics by 0.005-0.02 absolute when boundary information is important"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "feature_engineering",
+      "model_definition"
+    ],
+    "quick_tags": [
+      "transformers",
+      "long_text",
+      "multi_input"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "tensorflow",
+      "transformers (or tensorflow_hub + tokenizer equivalent)"
+    ],
+    "code_snippet": "def build_multi_field_inputs(text_fields, tokenizer, total_max_len, field_caps, segment_map):\n    # text_fields: list[str]; field_caps: list[int] same length\n    toks = [tokenizer.tokenize(t) for t in text_fields]\n    special = 1 + len(text_fields)  # [CLS] + one [SEP] per field\n\n    # controlled truncation with redistribution\n    lengths = [len(x) for x in toks]\n    if sum(lengths) + special > total_max_len:\n        caps = field_caps[:]\n        new_len = [min(lengths[i], caps[i]) for i in range(len(toks))]\n        budget = total_max_len - special - sum(new_len)\n        # redistribute leftover to fields still longer than their truncated size\n        while budget > 0:\n            grew = False\n            for i in range(len(toks)):\n                if new_len[i] < lengths[i]:\n                    new_len[i] += 1\n                    budget -= 1\n                    grew = True\n                    if budget == 0:\n                        break\n            if not grew:\n                break\n        toks = [toks[i][:new_len[i]] for i in range(len(toks))]\n\n    tokens = ['[CLS]']\n    token_type_ids = [segment_map(0)]\n    for i, part in enumerate(toks):\n        tokens += part + ['[SEP]']\n        token_type_ids += [segment_map(i)] * (len(part) + 1)\n\n    input_ids = tokenizer.convert_tokens_to_ids(tokens)\n    attn_mask = [1] * len(input_ids)\n    pad = total_max_len - len(input_ids)\n    input_ids += [0] * pad\n    attn_mask += [0] * pad\n    token_type_ids += [0] * pad\n    return input_ids, attn_mask, token_type_ids",
+    "usage_example": "input_ids, attention_mask, token_type_ids = build_multi_field_inputs([text_a, text_b, text_c], tokenizer, total_max_len=512, field_caps=[32, 240, 240], segment_map=lambda i: 0 if i < 2 else 1)",
+    "integration_notes": "Use during data_preprocessing/feature_engineering to convert raw multi-column text into Transformer-ready tensors. Feed the resulting (input_ids, attention_mask, token_type_ids) into model_definition (Transformer encoder + pooling + head). Controlled truncation should happen before batching/caching so training uses consistent tensor shapes.",
+    "strategy_description": "Build a single Transformer input sequence from multiple related text fields (e.g., short context + long prompt + response) while explicitly controlling how much token budget each field gets. Use special tokens and segment (token-type) IDs to preserve field boundaries so the model can learn which tokens belong to which part. This improves robustness on long inputs by preventing one field from dominating the 512-token limit and by making cross-field interactions easier for the Transformer to model.",
+    "pseudocode": "1. Choose text fields to concatenate: fields = [field_1, field_2, ..., field_k]\n2. Define total_max_len (model limit) and per-field token budgets max_len[i]\n3. For each example:\n   a. tokens[i] = tokenize(text[i]) for i in 1..k\n   b. If sum(len(tokens[i])) + num_special_tokens > total_max_len:\n        - shrink tokens[i] to fit using a controlled budget policy:\n          i. cap each field to max_len[i]\n          ii. redistribute leftover budget from shorter fields to longer fields\n          iii. ensure final total length == total_max_len - num_special_tokens\n   c. Build sequence:\n        input_tokens = [CLS] + tokens[1] + [SEP] + tokens[2] + [SEP] + ... + tokens[k] + [SEP]\n   d. Build token_type_ids (segment ids):\n        - assign segment 0 to early fields, segment 1 to later fields (or any consistent scheme)\n        - optionally ignore the first [SEP] when switching segments to tune boundary behavior\n   e. Build attention_mask = 1 for real tokens, 0 for padding\n   f. Convert tokens -> input_ids; pad input_ids, attention_mask, token_type_ids to total_max_len\n4. Feed (input_ids, attention_mask, token_type_ids) into a Transformer encoder\n5. Pool sequence output (e.g., mean pooling over tokens) and attach task head (classification/regression)\n6. Train with standard optimization; validate with task metric",
+    "key_parameters": {
+      "total_max_len": "Maximum sequence length supported by the Transformer (commonly 128/256/512). Use the largest that fits memory/latency.",
+      "field_max_lens": "List/dict of per-field caps (e.g., short_field 16–64, long_fields 128–256 each). Tune to preserve the most predictive fields.",
+      "budget_redistribution_policy": "How unused budget is reallocated (e.g., split leftover evenly, prioritize question/response, proportional to original length).",
+      "special_token_scheme": "Placement of [CLS]/[SEP] between fields; typically [CLS] f1 [SEP] f2 [SEP] ... fk [SEP].",
+      "segment_id_scheme": "Mapping from fields to token_type_ids (e.g., fields 1..m -> 0, fields m+1..k -> 1). For >2 fields on BERT-like models, still use 0/1 consistently or consider newer models that support more types.",
+      "sep_switch_behavior": "Whether the first [SEP] triggers a segment switch or is ignored; can affect performance when there are 3+ logical regions.",
+      "pooling": "How to compress sequence output: mean pooling, [CLS] pooling, attention pooling. Mean pooling is stable for multi-field inputs.",
+      "dropout": "Regularization on pooled features (typical 0.1–0.3)."
+    },
+    "when_to_use": "Use when you have multiple text fields that must be jointly modeled (e.g., context + query + answer), and the combined text often exceeds the Transformer’s max length. Especially helpful when fields have very different typical lengths, and you want predictable retention of important short fields (titles, metadata) while still keeping parts of long fields.",
+    "when_not_to_use": "Avoid when you only have a single short text field (no need for segmentation/budgets), or when the task requires full-document coverage beyond 512 tokens (prefer long-context models, hierarchical encoders, chunking with aggregation, or retrieval). Also less useful for models that ignore token_type_ids or when field boundaries are irrelevant.",
+    "example_impact": "Not quantified in the source notebook; described as performing better in terms of validation Spearman rho after adjusting trimming and segment handling."
+  },
+  "source": {
+    "notebook_id": "7040767",
+    "notebook_title": "Bert-base TF2.0 (minimalistic) III",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/khoongweihao_bert-base-tf2-0-minimalistic-iii/bert-base-tf2-0-minimalistic-iii.ipynb",
+    "competition": "Google QUEST Q&A Labeling",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Long_Text",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:55:16.845912",
+  "version": "3.0"
+}

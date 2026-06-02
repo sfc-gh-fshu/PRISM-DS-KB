@@ -1,0 +1,110 @@
+{
+  "id": "6688924bb8bb68e7",
+  "meta_tags": [
+    "max_length_mismatch",
+    "context_coverage",
+    "memory_tradeoff"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Named_Entity_Recognition",
+    "challenge": "Long_Text",
+    "solution_family": "Model_Based",
+    "path": "NLP/Named_Entity_Recognition/Long_Text/Model_Based"
+  },
+  "preview_card": {
+    "method_name": "Length-asymmetric training and inference",
+    "problem_type": "Long documents where full-length training is memory-prohibitive but full-context inference is beneficial",
+    "applicability": "Transformer token classification on long inputs where GPU/TPU memory limits force shorter training windows, but inference can be run with longer max length (or sliding windows) to reduce truncation errors",
+    "risk_warning": "If positional embeddings or packing differs, performance may drop at longer lengths; attention cost grows ~quadratically with length; ensure preprocessing/label masking works at both lengths",
+    "expected_improvement": "Typically 1-5% absolute F-score (often via recall) by reducing truncation and boundary losses at inference",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "deberta",
+        "bert",
+        "roberta",
+        "longformer",
+        "bigbird",
+        "transformer_token_classifier"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a smaller max_length for training to fit batches and stabilize optimization, then run inference at a larger max_length (or windows) and measure validation at inference length to ensure no regression."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [
+        "recall"
+      ],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Inference can be 2-6× slower and more memory intensive at longer lengths.",
+      "expected_improvement": "1-5% absolute F-score via improved recall on late-document entities"
+    },
+    "code_stages": [
+      "validation",
+      "inference"
+    ],
+    "quick_tags": [
+      "memory_aware",
+      "recall_boost",
+      "long_context"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "tensorflow (or another backend)",
+      "keras",
+      "keras-nlp"
+    ],
+    "code_snippet": "def build_ds(X, y=None, max_len=512, batch_size=8, return_word_ids=False):\n    def map_fn(example):\n        token_ids, mask, token_to_word = tokenize_and_pack(example[\"words\"], max_len)\n        if return_word_ids:\n            return token_to_word\n        if y is None:\n            return {\"token_ids\": token_ids, \"padding_mask\": mask}\n        tok_labels = align_word_labels_to_tokens(example[\"labels\"], token_to_word,\n                                                max_len=max_len, ignore_index=-100)\n        return {\"token_ids\": token_ids, \"padding_mask\": mask}, tok_labels\n\n    ds = make_dataset_from_words_labels(X, y)\n    ds = ds.map(map_fn, num_parallel_calls=AUTO).batch(batch_size)\n    return ds\n\n# Train short, validate both short and long\ntrain_ds = build_ds(X_train, y_train, max_len=max_train_len, batch_size=bs_train)\nvalid_short = build_ds(X_valid, y_valid, max_len=max_train_len, batch_size=bs_train)\nvalid_long  = build_ds(X_valid, y_valid, max_len=max_infer_len,  batch_size=bs_infer)\nmodel.fit(train_ds, validation_data=valid_short)\nmetrics_long = model.evaluate(valid_long)\n\n# Infer long, then collapse to word-level using token_to_word ids\ninfer_ds = build_ds(X_test, None, max_len=max_infer_len, batch_size=bs_infer)\nword_ids = build_ds(X_test, None, max_len=max_infer_len, batch_size=len(X_test), return_word_ids=True)\npreds = model.predict(infer_ds)\nword_preds = collapse_token_preds_to_words(preds, word_ids)",
+    "usage_example": "metrics_long = validate_with_mismatched_seq_len(model, X_valid, y_valid, max_train_len=512, max_infer_len=1024)",
+    "integration_notes": "Use after you have a working tokenization/label-alignment pipeline and a baseline model. Add an additional validation stage that rebuilds the validation dataloader with a different max sequence length (typically longer) and evaluates the same trained weights; then apply the same longer-length preprocessing for test-time inference and ensure post-processing correctly maps token outputs back to word-level predictions.",
+    "strategy_description": "Train a token-classification (NER) model with one maximum sequence length for efficiency, then run validation and inference with a different (often longer) maximum sequence length to better cover long documents. Because transformers can typically accept variable-length inputs up to a model limit, this can improve recall on long texts without paying the full compute cost during training. Crucially, explicitly validate the length mismatch to catch distribution shifts (more padding, different truncation behavior) and ensure metrics/post-processing remain correct.",
+    "pseudocode": "1. Choose max_train_len (efficient) and max_infer_len (covers longer texts; <= model_max_len)\n2. Build a preprocessing function preprocess(example, max_len, mode):\n   a. Tokenize words/subwords\n   b. Pack with special tokens + pad/truncate to max_len\n   c. If mode == 'train/valid_with_labels': align word-level labels to token-level labels; mark ignored positions with IGNORE_INDEX\n   d. If mode == 'infer_return_word_ids': produce token_to_word_id mapping (pad with PAD_WORD_ID)\n3. Create datasets:\n   a. train_ds = dataset(X_train, y_train).map(preprocess(max_train_len, labeled)).shuffle().batch()\n   b. valid_trainlen_ds = dataset(X_valid, y_valid).map(preprocess(max_train_len, labeled)).batch()\n4. Train model on train_ds; monitor metric on valid_trainlen_ds\n5. Explicit mismatch validation:\n   a. valid_inferlen_ds = dataset(X_valid, y_valid).map(preprocess(max_infer_len, labeled)).batch()\n   b. Evaluate model on valid_inferlen_ds\n   c. Compare metrics: if large drop, investigate truncation/padding ratios, label alignment, and post-processing\n6. Inference:\n   a. infer_ds = dataset(X_test).map(preprocess(max_infer_len, unlabeled_inputs)).batch()\n   b. word_id_ds = dataset(X_test).map(preprocess(max_infer_len, infer_return_word_ids)).batch(large)\n   c. probs = model.predict(infer_ds)\n   d. pred_ids = argmax(probs)\n7. Post-process to word-level predictions:\n   a. Keep only first subtoken per word using changes in token_to_word_id\n   b. Drop special/pad tokens using PAD_WORD_ID\n   c. Optionally drop background label (e.g., 'O')\n   d. Map ids -> string tags; format output",
+    "key_parameters": {
+      "max_train_len": "Max tokens during training; trade-off speed vs context. Typical 256–1024 depending on GPU/TPU memory.",
+      "max_infer_len": "Max tokens during validation/inference to reduce truncation; must be <= backbone limit. Often 1.5–2.5× max_train_len if model/backbone supports it.",
+      "model_max_len": "Hard limit imposed by backbone positional embeddings/attention implementation; do not exceed.",
+      "batch_size_train": "Training batch size; set by memory. Often larger than inference if using shorter sequences.",
+      "batch_size_infer": "Inference batch size; often smaller because max_infer_len is larger.",
+      "IGNORE_INDEX": "Label id ignored by loss/metrics for special tokens and non-first subtokens (commonly -100).",
+      "PAD_WORD_ID": "Sentinel id for padded/special tokens in token_to_word mapping (commonly -1).",
+      "metric_ignore_labels": "Labels excluded from metric (e.g., IGNORE_INDEX, background class) to match evaluation protocol.",
+      "truncation_policy": "How to truncate long inputs (head-only, tail-only, sliding window). If using longer infer_len, head-only truncation becomes less harmful."
+    },
+    "when_to_use": "When documents vary widely in length and a significant fraction exceed a practical training length; when training at full length is too expensive; and when recall on long contexts matters (NER, span labeling, token classification). Especially useful if the backbone supports variable-length inputs and you can afford longer sequences at inference time.",
+    "when_not_to_use": "Avoid if the backbone has a strict low max length (cannot accept longer inputs), or if evaluation/inference inputs are always short so mismatch adds complexity without benefit. Also avoid if your pipeline cannot reliably align token-level outputs back to word-level labels across different lengths (high risk of silent metric/post-processing bugs).",
+    "example_impact": "Not reported in the source notebook (no before/after metric comparison provided)."
+  },
+  "source": {
+    "notebook_id": "50896954",
+    "notebook_title": "PII Data Detection: KerasNLP Starter Notebook",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/awsaf49_pii-data-detection-kerasnlp-starter-notebook/pii-data-detection-kerasnlp-starter-notebook.ipynb",
+    "competition": "The Learning Agency Lab - PII Data Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:17:11.005421",
+  "version": "3.0"
+}

@@ -1,0 +1,104 @@
+{
+  "id": "9c78ddb10861f6ba",
+  "meta_tags": [
+    "tokenization",
+    "mmap",
+    "throughput"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "NLP/Text_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Offline tokenization + memory-mapped dataset loading",
+    "problem_type": "Transformer training where tokenization and dataset materialization become CPU/RAM bottlenecks",
+    "applicability": "Works well when input text is large-scale and repeated across many epochs/folds/experiments, and when you can store pre-tokenized IDs/masks on disk; especially helpful in constrained notebook/VM environments",
+    "risk_warning": "Tokenization artifacts can become stale if you change tokenizer/max_length/normalization; mmap access patterns can be slower on some filesystems; must ensure correct dtype/shapes and avoid copying mmap arrays into RAM inadvertently",
+    "expected_improvement": "10-40% reduction in end-to-end iteration time and materially fewer OOMs (often enabling larger models/batches)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.7,
+      "compatible_models": [
+        "transformers",
+        "pytorch"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when tokenization is a dominant cost or when RAM is limited; store token IDs (and masks if used) as .npy and load with mmap_mode='r'."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "No direct metric gain; benefit comes from being able to train stronger settings reliably.",
+      "expected_improvement": "Indirect: enables larger models/longer context or more epochs within the same compute budget, often yielding 0.5-3% relative metric gains"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "scalable",
+      "fast"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "transformers"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\nfrom torch.utils.data import Dataset, DataLoader\n\nclass MemmapTokenDataset(Dataset):\n    def __init__(self, ids_path, mask_path=None, y_path=None):\n        self.input_ids = np.load(ids_path, mmap_mode='r')\n        self.attn_mask = np.load(mask_path, mmap_mode='r') if mask_path else None\n        self.y = np.load(y_path, mmap_mode='r') if y_path else None\n\n    def __len__(self):\n        return self.input_ids.shape[0]\n\n    def __getitem__(self, i):\n        x_ids = torch.from_numpy(np.array(self.input_ids[i])).long()\n        out = {\"input_ids\": x_ids}\n        if self.attn_mask is not None:\n            out[\"attention_mask\"] = torch.from_numpy(np.array(self.attn_mask[i])).long()\n        if self.y is not None:\n            out[\"labels\"] = torch.from_numpy(np.array(self.y[i]))\n        return out\n\ndataset = MemmapTokenDataset('train_ids.npy', 'train_mask.npy', 'train_y.npy')\nloader = DataLoader(dataset, batch_size=32, shuffle=True, num_workers=0)",
+    "usage_example": "loader = DataLoader(MemmapTokenDataset(ids_path, mask_path, y_path), batch_size=bs, shuffle=True)",
+    "integration_notes": "Fits between raw text ingestion and model training. Run the tokenization-and-save step once (or whenever tokenizer/max_len changes), then replace the usual on-the-fly tokenization collate function with a Dataset that reads from memmapped arrays and yields tensors directly to the training loop.",
+    "strategy_description": "Precompute expensive text preprocessing (e.g., tokenizer encoding to fixed-length token id arrays) once, save the results to disk, and load them during training via memory-mapped arrays. This removes repeated CPU-bound tokenization from the training loop and avoids holding the full tokenized dataset in RAM, which speeds up iteration and reduces out-of-memory risk. The model then trains directly on prebuilt integer tensors, making throughput more stable and scalable for large corpora or long sequences.",
+    "pseudocode": "OFFLINE PREPROCESS (run once)\n1. Load raw text dataset: texts, targets (if available)\n2. Initialize tokenizer\n3. For each split (train/valid/test) and/or each shard:\n   a. Allocate numpy arrays: token_ids[N, max_len] (int32/int64), attention_mask[N, max_len] (optional)\n   b. For i in 0..N-1:\n        enc = tokenizer(texts[i], truncation=True, padding='max_length', max_length=max_len)\n        token_ids[i] = enc['input_ids']\n        attention_mask[i] = enc.get('attention_mask', ones)\n   c. Save arrays to disk as .npy (or .npz): token_ids, attention_mask, targets\n\nONLINE TRAINING (every run)\n4. Load arrays with memory mapping:\n   token_ids = np.load(path_token_ids, mmap_mode='r')\n   attention_mask = np.load(path_attention_mask, mmap_mode='r')  # optional\n   y = np.load(path_targets, mmap_mode='r')  # optional\n5. Build a Dataset that indexes into memmaps and converts slices to torch tensors\n6. Create DataLoader (optionally with distributed sampler)\n7. Training loop:\n   for batch in loader:\n      move batch to device\n      forward(model, input_ids, attention_mask)\n      compute loss, backward, optimizer step\n8. (Optional) Delete large in-memory references and rely on memmap-backed arrays",
+    "key_parameters": {
+      "max_len": "Fixed sequence length used during tokenization; higher captures more context but increases compute/memory. Typical range: 64–512 depending on model and hardware.",
+      "tokenizer_padding": "Padding policy ('max_length' for fixed arrays is simplest for memmaps; 'longest' requires variable-length handling). Recommended: 'max_length' for memmap datasets.",
+      "dtype_token_ids": "Integer dtype for saved ids (int32 often sufficient; int64 safest for PyTorch). Recommended: int32 on disk, cast to int64 in training if required.",
+      "mmap_mode": "Memory mapping mode for numpy load. Recommended: 'r' (read-only) for safety and low RAM.",
+      "sharding_size": "Number of samples per saved shard file; improves parallelism and reduces single-file overhead. Typical: 50k–500k depending on disk and dataset size.",
+      "store_attention_mask": "Whether to precompute and store attention masks; recommended true for transformer models.",
+      "num_workers": "DataLoader workers. If RAM is tight, keep low (0–2); if CPU and RAM allow, increase (2–8) to speed host-side batching.",
+      "pin_memory": "If training on GPU, enabling can speed host-to-device copies; for TPU/XLA this may be irrelevant. Recommended: True for GPU, False otherwise.",
+      "cache_format": "On-disk format for arrays (.npy/.npz/HDF5/Arrow). Recommended: .npy for simple memmap, or multiple .npy files (one per field)."
+    },
+    "when_to_use": "Use when tokenization or text normalization is a major bottleneck, when the dataset is large enough that repeated preprocessing wastes significant time, or when RAM is constrained relative to the tokenized dataset size. Especially useful for transformer-based text classification/regression with fixed max sequence length and multi-epoch training, and for distributed training where repeated tokenization per process is costly.",
+    "when_not_to_use": "Avoid when texts are small and tokenization cost is negligible, when you rely heavily on dynamic sequence lengths/padding-by-batch without a plan to store variable-length data, or when you need strong online augmentation at the text level (e.g., stochastic masking/paraphrasing) that changes tokens every epoch. Also less beneficial if storage I/O is extremely slow or constrained and becomes the new bottleneck.",
+    "example_impact": "Not quantified in the source notebook (no before/after speed or metric deltas reported); described as a memory-usage and training-speed optimization."
+  },
+  "source": {
+    "notebook_id": "9166087",
+    "notebook_title": "The Ultimate PyTorch+TPU Tutorial (Jigsaw XLM-R)🔥",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/tanlikesmath_the-ultimate-pytorch-tpu-tutorial-jigsaw-xlm-r/the-ultimate-pytorch-tpu-tutorial-jigsaw-xlm-r.ipynb",
+    "competition": "Jigsaw Multilingual Toxic Comment Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:09:57.601302",
+  "version": "3.0"
+}

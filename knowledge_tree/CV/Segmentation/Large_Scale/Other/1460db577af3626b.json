@@ -1,0 +1,99 @@
+{
+  "id": "1460db577af3626b",
+  "meta_tags": [
+    "grad_accumulation",
+    "effective_batch_size",
+    "memory_limit"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Segmentation/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Gradient accumulation for effective batch size scaling",
+    "problem_type": "Training deep segmentation models when GPU memory limits prevent desired batch sizes",
+    "applicability": "Works when per-sample memory footprint is high (large images, multi-channel masks, heavy encoders) and training becomes unstable with very small batches.",
+    "risk_warning": "Learning rate and scheduler behavior effectively change with batch size; ensure loss is scaled properly, step optimizer at the right cadence, and watch wall-clock time (it increases).",
+    "expected_improvement": "0-5% metric lift from improved stability; often prevents divergence rather than boosting peak accuracy",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "any_pytorch_model",
+        "any_tf_model_with_custom_train_step"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use when you need an effective batch size larger than what fits in memory, especially for segmentation and detection."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "dice",
+        "iou"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "Longer epochs and slower experimentation cycles.",
+      "expected_improvement": "More stable convergence; small-to-moderate gains depending on batchnorm/optimizer sensitivity"
+    },
+    "code_stages": [
+      "training_loop"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "stability",
+      "gpu_constraints"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch"
+    ],
+    "code_snippet": "def train_one_epoch(model, loader, optimizer, criterion, device, accumulation_steps=1, max_grad_norm=None):\n    model.train()\n    optimizer.zero_grad(set_to_none=True)\n    running_loss = 0.0\n\n    for step, (inputs, targets) in enumerate(loader):\n        inputs, targets = inputs.to(device), targets.to(device)\n        outputs = model(inputs)\n        loss = criterion(outputs, targets)\n        (loss / accumulation_steps).backward()\n\n        if (step + 1) % accumulation_steps == 0:\n            if max_grad_norm is not None:\n                torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)\n            optimizer.step()\n            optimizer.zero_grad(set_to_none=True)\n\n        running_loss += loss.item()\n\n    if (step + 1) % accumulation_steps != 0:\n        if max_grad_norm is not None:\n            torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)\n        optimizer.step()\n        optimizer.zero_grad(set_to_none=True)\n\n    return running_loss / len(loader)\n",
+    "usage_example": "accumulation_steps = target_effective_batch_size // micro_batch_size",
+    "integration_notes": "Integrate inside the training loop between loss computation and optimizer stepping. Divide the loss by accumulation_steps before backprop to keep gradient scale consistent, and call optimizer.step()/zero_grad() only after the desired number of micro-batches. Validation/inference code is unchanged; learning-rate schedulers must be stepped at optimizer-update boundaries (or per-epoch if epoch-based).",
+    "strategy_description": "Gradient accumulation simulates a larger effective batch size by summing gradients over multiple micro-batches before applying an optimizer step. This stabilizes optimization (smoother gradient estimates, often enabling a higher or more reliable learning rate schedule) when GPU memory limits prevent using large real batches. It preserves the model architecture and forward pass while only changing the training loop: scale the loss, accumulate gradients, then update weights periodically.",
+    "pseudocode": "1. Choose micro_batch_size that fits GPU memory.\n2. Choose target_effective_batch_size (desired stability) and set accumulation_steps = target_effective_batch_size / micro_batch_size.\n3. Initialize optimizer; set model.train(); optimizer.zero_grad().\n4. For each epoch:\n   a. optimizer.zero_grad()\n   b. For each iteration i, (inputs, targets) in train_loader:\n      i. outputs = model(inputs)\n      ii. loss = criterion(outputs, targets)\n      iii. loss_scaled = loss / accumulation_steps\n      iv. backpropagate(loss_scaled)\n      v. If (i + 1) % accumulation_steps == 0:\n           - (optional) clip gradients\n           - optimizer.step()\n           - optimizer.zero_grad()\n   c. After loop, if there are leftover gradients (num_batches % accumulation_steps != 0):\n      - optimizer.step(); optimizer.zero_grad()\n5. Log metrics using the unscaled loss (or rescale when reporting) and validate normally.\n6. If using schedulers:\n   - step per optimizer update (iteration-based schedulers) OR per epoch (epoch-based schedulers) consistently with effective batch behavior.",
+    "key_parameters": {
+      "micro_batch_size": "Per-GPU batch size that fits in memory; typical range 1–16 for large CV models, depending on resolution/model.",
+      "target_effective_batch_size": "Desired batch size for stable gradients; often 16–256+ depending on task; should be multiple of micro_batch_size.",
+      "accumulation_steps": "Number of micro-batches to accumulate before optimizer.step(); set to target_effective_batch_size / micro_batch_size (integer). Common values 2–64.",
+      "loss_scaling_divisor": "Usually equal to accumulation_steps to keep gradient magnitude comparable to true large-batch training; do not change unless intentionally tuning effective learning rate.",
+      "gradient_clipping": "Optional; clip norm (e.g., 0.5–5.0) to prevent spikes since accumulated gradients can grow.",
+      "scheduler_step_granularity": "If stepping per-iteration, step after each optimizer.step() (not each micro-batch). If per-epoch (e.g., plateau), use epoch validation metric as usual."
+    },
+    "when_to_use": "When GPU memory constrains batch size below what yields stable training (high-resolution images, 3D volumes, large encoders/decoders, multi-head losses). Helpful when gradients are noisy/unstable, loss oscillates, or small batches degrade normalization behavior (especially if not using batchnorm or using frozen BN). Also useful when you want to match an effective batch size from a reference implementation without changing the model.",
+    "when_not_to_use": "When training is already stable with the available batch size and accumulation increases wall-clock time too much (more frequent forward/backward passes per effective update). Avoid if your training code assumes per-iteration optimizer updates for certain schedules/regularizers (e.g., some cyclic schedulers) unless you correctly move the step to optimizer-update boundaries. Be cautious with BatchNorm: accumulation does not change BN statistics (still computed on micro-batches), so it may not replicate true large-batch behavior.",
+    "example_impact": "Not quantified explicitly in the source notebook; used to enable an effective batch size of 32 with a micro-batch size of 4 (accumulation_steps=8), contributing to a reported leaderboard score > 0.88 (≈0.89)."
+  },
+  "source": {
+    "notebook_id": "5208829",
+    "notebook_title": "UNet starter kernel (Pytorch) LB>0.88",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/rishabhiitbhu_unet-starter-kernel-pytorch-lb-0-88/unet-starter-kernel-pytorch-lb-0-88.ipynb",
+    "competition": "Severstal: Steel Defect Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:02:14.775243",
+  "version": "3.0"
+}

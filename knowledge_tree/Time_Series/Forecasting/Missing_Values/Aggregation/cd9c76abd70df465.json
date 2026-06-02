@@ -1,0 +1,102 @@
+{
+  "id": "cd9c76abd70df465",
+  "meta_tags": [
+    "panel-data",
+    "zero-inflation",
+    "sparse-observations"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "Missing_Values",
+    "solution_family": "Aggregation",
+    "path": "Time_Series/Forecasting/Missing_Values/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Entity–time full-grid + zero-fill then aggregate",
+    "problem_type": "Sparse panel time series where many entity-time combinations are unobserved but should be treated as zeros (not missing)",
+    "applicability": "Works well when the target represents counts/volume and the raw data is transactional/event-level; especially when test contains entity pairs that were inactive in many historical periods",
+    "risk_warning": "Can explode data size (|entities|×|time|); must control memory and possibly limit to relevant entity subsets; zero-fill is inappropriate if 'missing' means unknown rather than no-activity",
+    "expected_improvement": "1-5% RMSE improvement (often larger stability gains vs. naive aggregation)",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Create the Cartesian product over time periods and key entities, left-join observed events, fill missing targets with 0, then compute period-level aggregates."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "Increases dataset size and training time by ~1.2–3×",
+      "expected_improvement": "More reliable generalization; typical 1-5% RMSE reduction"
+    },
+    "code_stages": [
+      "data_cleaning",
+      "feature_engineering",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "leakage_safe",
+      "robust"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom itertools import product\n\ndef build_entity_time_panel(events, time_col, entity_cols, target_col,\n                            time_values=None, entity_values=None,\n                            fill_value=0, agg_funcs=None):\n    if time_values is None:\n        time_values = np.sort(events[time_col].unique())\n    if entity_values is None:\n        entity_values = events[entity_cols].drop_duplicates()\n    else:\n        entity_values = entity_values[entity_cols].drop_duplicates()\n\n    # cartesian product grid\n    grid = pd.DataFrame(list(product(time_values, range(len(entity_values)))),\n                        columns=[time_col, \"_eid\"]) \n    entity_values = entity_values.reset_index(drop=True).reset_index().rename(columns={\"index\": \"_eid\"})\n    grid = grid.merge(entity_values, on=\"_eid\", how=\"left\").drop(columns=[\"_eid\"])\n\n    aligned = grid.merge(events[[time_col, *entity_cols, target_col]],\n                         on=[time_col, *entity_cols], how=\"left\")\n    aligned[target_col] = aligned[target_col].fillna(fill_value)\n\n    if agg_funcs is None:\n        agg_funcs = {target_col: [\"sum\", \"count\"]}\n\n    out = aligned.groupby([time_col, *entity_cols], as_index=False).agg(agg_funcs)\n    out.columns = [c[0] if c[1] == \"\" else f\"{c[0]}_{c[1]}\" for c in out.columns.to_flat_index()]\n    return out\n",
+    "usage_example": "panel_df = build_entity_time_panel(events=df, time_col='t', entity_cols=['e1','e2'], target_col='y')",
+    "integration_notes": "Apply early in data cleaning / preprocessing, before any time-based aggregation or lag/rolling feature creation. After building the complete panel and aggregating, perform feature engineering (lags/rolling/entity stats) and then assemble train/test matrices for modeling.",
+    "strategy_description": "Construct a complete panel (entity \u00120 time) by enumerating every entity combination and every time period before performing any time-based aggregation. Then left-join raw events onto this grid and fill missing targets with zeros so that \u0002 activity\u0003 months are explicitly represented rather than silently dropped. This prevents missing-history bias, stabilizes lag/rolling features, and ensures train and test share the same support (same entity-time keys), which is critical for supervised forecasting on sparse transactional data.",
+    "pseudocode": "1. Define identifiers:\n   - time_index: discrete period index (e.g., month number)\n   - entity_keys: one or more categorical IDs (e.g., store_id, product_id)\n   - target: event quantity/value to aggregate\n2. Choose the modeling universe (entity combinations to include):\n   - universe_entities = unique entity combinations from train and/or test (recommended: union so train aligns to test)\n   - time_range = all discrete time periods present in training history\n3. Build full entity-time grid:\n   - grid = cartesian_product(time_range, universe_entities)\n4. Align raw data to grid:\n   - df_aligned = left_join(grid, raw_events, on=[time_index] + entity_keys)\n5. Handle missing events:\n   - df_aligned[target] = fill_na(df_aligned[target], 0)\n6. Aggregate to period level:\n   - df_period = groupby(df_aligned, [time_index] + entity_keys).aggregate({\n         target: [sum, count],\n         optional_numeric_features: [mean, sum],\n     })\n7. (Optional) Post-aggregation cleanup:\n   - clip/winsorize target to reasonable bounds\n   - cast dtypes / reduce memory\n8. Proceed with feature engineering on df_period:\n   - create lags, rolling stats, entity-level means, etc. (now safe because zeros exist for no-activity periods)\n9. Build train matrix from historical periods; build test matrix by selecting the forecast period keys and merging engineered features.",
+    "key_parameters": {
+      "universe_definition": "Which entity combinations are included in the grid. Common choices: (a) entities appearing in test (prevents unseen-at-inference), (b) union(train,test) for full coverage, (c) top-K frequent entities to control size.",
+      "time_range": "Discrete periods included in the grid (min..max). Usually all historical periods needed for lags/rolling windows; ensure it covers the maximum lag horizon.",
+      "period_granularity": "Aggregation granularity (day/week/month). Must match forecasting target period; coarser periods reduce sparsity but may lose signal.",
+      "missing_target_fill_value": "Value used for missing events after left-join. Typically 0 for counts/amounts; for rates or averages, consider leaving NaN and aggregating carefully.",
+      "aggregation_functions": "Which summaries to compute (e.g., sum, count, mean). Count is useful to distinguish \u0002no records\u0003 vs \u0002zero-valued records\u0003 when relevant.",
+      "grid_size_control": "Techniques to limit memory/time: restrict entity universe, restrict time_range, use categorical dtypes, chunked joins, or sparse representations."
+    },
+    "when_to_use": "Use for time-series forecasting from event/transaction logs where many entity-time pairs have no observations (sparse panel) and you need lag/rolling features or consistent training rows across time. Especially helpful when the evaluation/inference requires predictions for a fixed set of entity combinations and missing months should be treated as zero demand/activity.",
+    "when_not_to_use": "Avoid when the natural meaning of missing is \u0002unknown/unobserved\u0003 rather than \u0002true zero\u0003 (e.g., sensor outages), or when the full cartesian product is prohibitively large and cannot be constrained. Also unnecessary if your raw data is already a complete regular panel with explicit zeros for non-events.",
+    "example_impact": "Not quantified in the source notebook (no before/after metric reported specifically for this step)."
+  },
+  "source": {
+    "notebook_id": "911438",
+    "notebook_title": "Future Sales Prediction: playground",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/plasticgrammer_future-sales-prediction-playground/future-sales-prediction-playground.ipynb",
+    "competition": "Predict Future Sales",
+    "medal": "silver",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Missing_Values",
+    "High_Cardinality",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:14:08.712111",
+  "version": "3.0"
+}

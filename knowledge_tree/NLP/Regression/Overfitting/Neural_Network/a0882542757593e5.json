@@ -1,0 +1,106 @@
+{
+  "id": "a0882542757593e5",
+  "meta_tags": [
+    "pooling",
+    "multisample-dropout",
+    "regression-head"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Regression",
+    "challenge": "Overfitting",
+    "solution_family": "Neural_Network",
+    "path": "NLP/Regression/Overfitting/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Enhanced pooling + robust regression head for transformer fine-tuning",
+    "problem_type": "Transformer fine-tuning where naive pooling (single token) or a weak head leads to unstable training and overfitting",
+    "applicability": "Works well for document/sentence-level prediction tasks, especially when key information is distributed across tokens; also useful when label noise or small datasets make heads overfit easily",
+    "risk_warning": "Attention pooling adds parameters and may overfit if not regularized; multi-sample dropout increases compute slightly; benefits depend on task (some tasks are fine with simple pooling)",
+    "expected_improvement": "0.5-3% relative error reduction (often more stability than raw gain)",
+    "conditions": {
+      "max_samples": 500000,
+      "min_samples": 200,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "transformers",
+        "roberta",
+        "bert",
+        "deberta"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Replace/augment default pooling with token-level attention pooling or average pooling; add multi-sample dropout in the head and keep the head simple (e.g., LayerNorm + Linear) to reduce overfitting."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "mae"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "Slightly slower training/inference and additional tuning of dropout/hidden sizes",
+      "expected_improvement": "Often 0.5-3% relative improvement or improved CV stability"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop",
+      "validation"
+    ],
+    "quick_tags": [
+      "stability",
+      "regularization",
+      "transformers"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "transformers",
+      "numpy"
+    ],
+    "code_snippet": "import torch\nimport torch.nn as nn\nfrom transformers import AutoModel\n\nclass TransformerRegressor(nn.Module):\n    def __init__(self, backbone_name, hidden_size, attn_pool=True, msd_k=5, p=0.5):\n        super().__init__()\n        self.encoder = AutoModel.from_pretrained(backbone_name)\n        self.attn_pool = attn_pool\n        if attn_pool:\n            self.attn = nn.Sequential(nn.Linear(hidden_size, hidden_size//2), nn.Tanh(), nn.Linear(hidden_size//2, 1))\n        self.norm = nn.LayerNorm(hidden_size)\n        self.dropouts = nn.ModuleList([nn.Dropout(p) for _ in range(msd_k)])\n        self.head = nn.Linear(hidden_size, 1)\n\n    def forward(self, input_ids, attention_mask):\n        out = self.encoder(input_ids=input_ids, attention_mask=attention_mask)\n        token_emb = out.last_hidden_state  # [B,T,H]\n        if self.attn_pool:\n            scores = self.attn(token_emb).masked_fill(~attention_mask.bool().unsqueeze(-1), -1e4)\n            w = torch.softmax(scores, dim=1)\n            pooled = (w * token_emb).sum(1)\n        else:\n            pooled = out.pooler_output if hasattr(out, \"pooler_output\") else token_emb[:, 0]\n        pooled = self.norm(pooled)\n        logits = sum(self.head(d(pooled)) for d in self.dropouts) / len(self.dropouts)\n        return logits.squeeze(-1)\n",
+    "usage_example": "model = TransformerRegressor(backbone_name, hidden_size=hidden_dim, attn_pool=True, msd_k=5, p=0.5)",
+    "integration_notes": "Model definition: replace the default pooling/regression head with attention pooling and/or multi-sample dropout. Training loop: unchanged aside from computing pooled features and averaging logits across dropout samples; use standard optimizer/scheduler and regression loss. Validation: run model in eval mode and compute regression metrics; optionally ensemble multiple folds/seeds by averaging predictions at inference.",
+    "strategy_description": "Replace the default transformer regression head that relies solely on the pooled [CLS] representation with stronger aggregation and regularization. Use token-level attention pooling (learned weighted average over all token embeddings) and/or multi-sample dropout (average predictions across multiple dropout masks) to reduce overfitting and improve stability. This typically improves regression performance on small-to-medium NLP datasets where the [CLS] token alone is a noisy summary and the head overfits quickly.",
+    "pseudocode": "1. Load a pretrained transformer encoder (optionally enable hidden states if you will pool from a specific layer).\n2. Choose a pooling strategy:\n   a. Attention pooling: compute per-token weights from last hidden states and take a weighted sum.\n   b. Multi-sample dropout: run the same pooled vector through K dropout layers and average logits.\n3. Build a regression head:\n   - pooled_vector -> (layer_norm) -> (dropout(s)) -> linear -> scalar\n4. Training loop:\n   For each epoch:\n     For each batch (input_ids, attention_mask, y):\n       - encoder_outputs = encoder(input_ids, attention_mask)\n       - token_embeddings = encoder_outputs.last_hidden_state\n       - pooled_vector = attention_pool(token_embeddings, attention_mask) OR pooled_output\n       - if multi-sample dropout:\n           logits = mean_k( regressor(dropout_k(pooled_vector)) )\n         else:\n           logits = regressor(dropout(pooled_vector))\n       - loss = regression_loss(logits, y) (often MSE; optionally optimize RMSE by sqrt(MSE))\n       - backprop, optimizer step, scheduler step\n5. Validation:\n   - Disable grad, run forward pass, compute metric (e.g., RMSE)\n6. Inference:\n   - Use model.eval(); if multi-sample dropout is used, keep dropout disabled (standard) since training already enforced robustness, or optionally use MC-dropout at test time if desired.\n7. Optional: Ensemble across multiple folds/seeds by averaging predictions.",
+    "key_parameters": {
+      "pooling_type": "Aggregation method for token embeddings. Use 'attention' (learned weighted average) when [CLS] is weak/noisy; use 'cls' if the pretrained model is known to pool well; also consider 'mean' over masked tokens. Typical choices: ['attention', 'cls', 'mean'].",
+      "attention_hidden_dim": "Hidden size of the attention MLP used to compute token weights. Common values: 128–1024; often ~0.5–1.0x transformer hidden_size.",
+      "dropout_rate": "Dropout probability applied before the regressor. Typical range 0.1–0.5; higher (0.3–0.5) often helps small datasets.",
+      "multisample_dropout_K": "Number of dropout samples to average. Typical values 3–8; common default 5. Larger K increases compute linearly.",
+      "use_layer_norm": "Whether to apply LayerNorm to pooled features before regression head. Often true for stability, especially with attention pooling.",
+      "loss_function": "Regression loss. Common: MSE (train) with RMSE metric; or directly optimize RMSE via sqrt(MSE) (watch gradient scaling near zero).",
+      "which_layer_to_pool": "Which transformer layer output to pool from. Typical: last layer; sometimes last-2/last-4 average improves robustness."
+    },
+    "when_to_use": "Use for transformer-based regression (or ordinal/continuous scoring) when training data is limited, labels are noisy, validation is unstable across seeds, or overfitting appears quickly. Especially helpful when important information is distributed across tokens and the [CLS] token embedding is not reliably summarizing the sequence.",
+    "when_not_to_use": "Avoid if you already have a strong task-specific pooling (e.g., well-tuned mean pooling with large data) and overfitting is not the main issue, or if latency/compute is extremely constrained (multi-sample dropout adds extra head computations; attention pooling adds extra token-level computation). Also less beneficial when sequences are extremely long and token-level attention pooling becomes a bottleneck.",
+    "example_impact": "Source notebook references two inference models around RMSE ≈ 0.467 and ≈ 0.468 (public score), demonstrating that stronger pooling/regularization heads can reach ~0.46–0.47 RMSE compared to weaker baselines (exact baseline not provided)."
+  },
+  "source": {
+    "notebook_id": "18254420",
+    "notebook_title": "commonlit-two-models",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/andretugan_commonlit-two-models/commonlit-two-models.ipynb",
+    "competition": "CommonLit Readability Prize",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Overfitting",
+    "Small_Dataset"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:14:46.094044",
+  "version": "3.0"
+}

@@ -1,0 +1,105 @@
+{
+  "id": "2509f7e6b2f7c94d",
+  "meta_tags": [
+    "folds",
+    "logit_averaging",
+    "stability"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Ensemble",
+    "solution_family": "Voting",
+    "path": "NLP/Question_Answering/Ensemble/Voting"
+  },
+  "preview_card": {
+    "method_name": "Fold ensemble with mean probability/logit averaging",
+    "problem_type": "Reducing variance and improving generalization when single-model predictions are unstable across random seeds or folds",
+    "applicability": "Strong default when you already trained K-fold models; works for classification, token-level heads, and span start/end heads by averaging logits/probabilities before decoding",
+    "risk_warning": "Linear increase in inference cost and operational complexity; improvements diminish beyond ~5-10 models; if folds are leaky or not representative, ensemble can amplify bias",
+    "expected_improvement": "Commonly 0.5-2.0 absolute points on robust metrics; sometimes more on noisy/small datasets",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 5.0,
+      "compatible_models": [
+        "transformers",
+        "xgboost",
+        "lightgbm",
+        "catboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Average predictions from multiple independently trained folds/seeds; for span tasks, average start/end distributions before argmax/decoding."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Inference time roughly scales with number of models; memory needs increase if models are loaded concurrently.",
+      "expected_improvement": "1-5% relative improvement via variance reduction"
+    },
+    "code_stages": [
+      "inference",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "cv_ensemble",
+      "variance_reduction",
+      "robust"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "transformers",
+      "tokenizers"
+    ],
+    "code_snippet": "import torch\n\ndef ensemble_predict(models, batch, task='classification'):\n    # batch: dict of tensors already on device\n    probs_list = []\n    for m in models:\n        m.eval()\n        with torch.no_grad():\n            out = m(**batch)  # logits or structured logits\n        probs_list.append(out)\n\n    # Example for span models returning (start_logits, end_logits)\n    if task == 'span':\n        start_logits = torch.stack([p[0] for p in probs_list]).mean(0)\n        end_logits   = torch.stack([p[1] for p in probs_list]).mean(0)\n        start_probs = torch.softmax(start_logits, dim=-1)\n        end_probs   = torch.softmax(end_logits, dim=-1)\n        start_idx = start_probs.argmax(-1)\n        end_idx = torch.maximum(end_probs.argmax(-1), start_idx)\n        return start_idx, end_idx\n\n    # Generic classification\n    logits = torch.stack(probs_list).mean(0)\n    probs = torch.softmax(logits, dim=-1)\n    return probs.argmax(-1)\n",
+    "usage_example": "preds = ensemble_predict(fold_models, batch_tensors, task='span')",
+    "integration_notes": "Use after training K fold models and before final decoding/post-processing. The inference dataloader must mirror training-time preprocessing/tokenization. If post-processing depends on probabilities (thresholding, span constraints), apply it to the ensembled probabilities, not per-fold outputs.",
+    "strategy_description": "Train the same model architecture on K cross-validation folds, then at inference time run all K fold-specific checkpoints on the same inputs and ensemble their predictions by averaging probabilities (or logits). This reduces variance and stabilizes predictions because each fold model has seen a slightly different training subset and thus makes partially uncorrelated errors. For span-based NLP (start/end token prediction), average the per-token distributions for start and end positions before decoding the final output.",
+    "pseudocode": "1. Train K fold models using the same preprocessing and architecture; save one checkpoint per fold.\n2. Build an inference dataset/dataloader that reproduces the exact tokenization, truncation, padding, and any special tokens used during training.\n3. Load all K checkpoints (or load one-by-one to save memory) and set to eval mode.\n4. For each inference batch:\n   a. For each fold model k in 1..K:\n      - Compute raw outputs (e.g., logits) for the batch.\n      - Convert to probabilities (e.g., softmax over classes or per-token positions).\n   b. Average predictions across folds:\n      - probs_ensemble = mean_k(probs_k)  (or average logits then softmax, consistently with your calibration preference)\n   c. Decode final prediction from the ensembled probabilities:\n      - Classification: argmax over classes\n      - Regression: mean value\n      - Span extraction: start_idx = argmax(start_probs), end_idx = argmax(end_probs); apply constraints (end_idx >= start_idx) and map token indices back to text using offsets.\n5. Collect predictions and write them in the required output format.",
+    "key_parameters": {
+      "n_folds": "Number of CV models to ensemble. Typical: 3–10; 5 is a common trade-off between gains and compute.",
+      "ensemble_space": "Average in probability space (mean(softmax(logits))) vs logit space (softmax(mean(logits))). Probability averaging is simple and robust; logit averaging can work better when models are similarly calibrated.",
+      "checkpoint_selection": "Which checkpoint per fold (best validation metric vs last epoch). Use best-on-fold validation for stronger ensembles.",
+      "weights": "Uniform weights (default) vs weighted averaging (e.g., proportional to fold validation score). Weighted can help when fold quality varies.",
+      "batch_size_inference": "Controls speed/memory during multi-model inference. Increase until GPU/CPU memory bound.",
+      "decode_constraints": "Task-specific decoding rules (e.g., ensure end >= start; max span length; handle empty spans). Important for structured outputs like spans.",
+      "seed_and_determinism": "If reproducibility is required, fix seeds and inference determinism settings; ensemble still helps even if individual runs vary."
+    },
+    "when_to_use": "When you can afford multiple checkpoints at inference and want a consistent boost without changing features/model design. Especially effective for high-variance settings (small/medium datasets, noisy labels, unstable fine-tuning) and for NLP transformer fine-tuning where different folds converge to slightly different solutions. Works well when the evaluation metric benefits from calibrated probabilities or stable argmax decisions (classification, token tagging, span extraction).",
+    "when_not_to_use": "When inference latency or memory is strict (real-time serving), or when you only have one trained model/checkpoint. Provides limited benefit if all fold models are near-identical (very large data, heavy regularization, or extremely stable optimization) or if preprocessing differs between folds/checkpoints (will degrade performance). Avoid if you cannot reproduce the exact training-time tokenization/normalization during inference.",
+    "example_impact": "Not reported in the source notebook (no validation metrics or before/after numbers provided)."
+  },
+  "source": {
+    "notebook_id": "8766704",
+    "notebook_title": "roberta inference 5 folds",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/abhishek_roberta-inference-5-folds/roberta-inference-5-folds.ipynb",
+    "competition": "Tweet Sentiment Extraction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation",
+    "Ensemble"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:56:02.883112",
+  "version": "3.0"
+}

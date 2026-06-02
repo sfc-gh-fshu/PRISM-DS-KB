@@ -1,0 +1,108 @@
+{
+  "id": "9f6756388abaa949",
+  "meta_tags": [
+    "tta",
+    "wbf",
+    "post_processing"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Object_Detection",
+    "challenge": "Ensemble",
+    "solution_family": "Ensemble_Tricks",
+    "path": "CV/Object_Detection/Ensemble/Ensemble_Tricks"
+  },
+  "preview_card": {
+    "method_name": "Rotation/flip TTA + Weighted Box Fusion for object detection",
+    "problem_type": "Prediction instability and duplicate/shifted boxes from a single detector, especially near object boundaries or under viewpoint variance",
+    "applicability": "Useful when objects are roughly invariant to flips/rotations (or when you can apply only valid transforms), and when you can afford multiple forward passes at inference.",
+    "risk_warning": "Compute scales with number of augmentations. Incorrect box de-augmentation can misalign boxes. If transforms are not label-preserving (e.g., text, asymmetric objects), TTA can hurt.",
+    "expected_improvement": "0.5-3% mAP improvement depending on baseline and TTA set",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 4.0,
+      "compatible_models": [
+        "yolov5",
+        "yolov8",
+        "fasterrcnn",
+        "retinanet",
+        "detr"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Run inference on multiple augmented versions of each image, map boxes back to original coordinates, then fuse overlapping boxes using WBF to reduce jitter and duplicates."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Inference latency increases proportionally to number of TTAs; may be unsuitable for strict runtime limits.",
+      "expected_improvement": "Often improves localization and reduces missed detections; best gains when baseline has noisy box coordinates"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "inference_only",
+      "robustness",
+      "compute_tradeoff"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "opencv-python (or equivalent image transform library)",
+      "torch (or the detector framework you use)",
+      "ensemble-boxes (for weighted_boxes_fusion) or equivalent WBF implementation"
+    ],
+    "code_snippet": "def tta_wbf_infer(detector, image, transforms, wbf_fn, iou_thr=0.55, skip_thr=0.2,\n                 pre_thr=0.2, post_thr=0.3, weights=None):\n    H, W = image.shape[:2]\n    all_boxes, all_scores, all_labels = [], [], []\n\n    for t in transforms:\n        img_t = t.apply(image)\n        boxes, scores, labels = detector(img_t)  # xyxy in pixels\n        keep = scores >= pre_thr\n        boxes, scores, labels = boxes[keep], scores[keep], labels[keep]\n        boxes = t.invert_boxes(boxes, (H, W))\n        boxes = boxes.clip(min=0, max=[W, H, W, H])\n        all_boxes.append(boxes / [W, H, W, H])\n        all_scores.append(scores)\n        all_labels.append(labels)\n\n    f_boxes, f_scores, f_labels = wbf_fn(all_boxes, all_scores, all_labels,\n                                        iou_thr=iou_thr, skip_box_thr=skip_thr,\n                                        weights=weights)\n    f_boxes = (f_boxes * [W, H, W, H])\n    keep = f_scores >= post_thr\n    return f_boxes[keep], f_scores[keep], f_labels[keep]\n",
+    "usage_example": "boxes, scores, labels = tta_wbf_infer(detector, img, transforms=T, wbf_fn=weighted_boxes_fusion)",
+    "integration_notes": "Fits in the inference and post-processing stages: run after model forward pass logic is available and before final NMS/thresholding is finalized. Replace standard single-pass + NMS with multi-pass TTA prediction collection and WBF fusion (optionally followed by light filtering/clipping). Also applicable as an ensemble step across multiple models by treating each model’s prediction set as a separate WBF input (with optional model weights).",
+    "strategy_description": "Run multiple test-time augmentations (e.g., rotations/flips/scales) at inference to obtain diverse but correlated detection hypotheses for the same image, then map all predictions back to the original coordinate system. Merge these hypotheses with Weighted Box Fusion (WBF), which averages box coordinates weighted by confidence (and optional model weights), producing more stable boxes than selecting a single augmentation or using hard-NMS. This reduces variance from viewpoint/resize artifacts and can recover missed objects when different augmentations expose different features.",
+    "pseudocode": "1. Define a set of deterministic test-time transforms T = {t1..tK} (e.g., identity, flips, 90° rotations).\n2. For each image img:\n   a. Initialize all_boxes = [], all_scores = [], all_labels = []\n   b. For each transform tk in T:\n      i. img_k = apply_transform(img, tk)\n      ii. preds_k = detector_infer(img_k)  # boxes in (x1,y1,x2,y2), scores, class_ids\n      iii. boxes_k = invert_transform_boxes(preds_k.boxes, tk, original_image_shape)\n      iv. Append boxes_k, preds_k.scores, preds_k.class_ids to all_* lists\n   c. (Optional) Normalize boxes to [0,1] by dividing by image width/height\n   d. Run WBF per class (or with labels):\n      fused_boxes, fused_scores, fused_labels = WBF(all_boxes, all_scores, all_labels,\n                                                   iou_thr, skip_box_thr, weights)\n   e. Convert fused boxes back to pixel coordinates (if normalized)\n   f. Apply final score filtering and clipping to image bounds\n3. Return fused predictions for evaluation/submission or downstream steps.",
+    "key_parameters": {
+      "tta_transforms": "Set/number of inference-time transforms (K). Common: identity + horizontal flip; rotations (0/90/180/270) for square-ish imagery. More transforms increases robustness but costs latency.",
+      "iou_thr (WBF)": "IoU threshold to consider boxes as the same cluster for fusion. Typical 0.4–0.7; higher = stricter merging (less fusion), lower = more aggressive merging.",
+      "skip_box_thr (WBF)": "Minimum score for a box to be considered by WBF. Typical 0.0–0.6 depending on detector calibration; lower keeps more hypotheses for fusion.",
+      "weights (WBF)": "Optional per-source weights (e.g., per model or per augmentation). Use equal weights by default; increase weight for stronger models/augmentations if known.",
+      "detector_conf_thr (pre-WBF)": "Per-augmentation confidence threshold before collecting boxes. Often set lower than final threshold (e.g., 0.1–0.5) to allow WBF to rescue weaker but consistent boxes.",
+      "final_score_thr (post-WBF)": "Score threshold after fusion. Typical 0.05–0.5 depending on metric and desired precision/recall trade-off.",
+      "max_detections": "Optional cap on number of boxes per image before/after fusion to control compute and avoid pathological clustering.",
+      "box_format_and_normalization": "WBF commonly expects normalized xyxy in [0,1]. Ensure consistent conversion and correct inverse-transform mapping."
+    },
+    "when_to_use": "Effective for object detection when predictions are sensitive to image orientation/flip/resize artifacts, when evaluation favors tight localization, or when you need higher recall without overly increasing false positives. Particularly useful with single-model setups to approximate ensembling, or when running multiple models/weights and needing a principled merge.",
+    "when_not_to_use": "Avoid when strict real-time latency or memory constraints prohibit multiple forward passes. May not help if the detector is already highly invariant to the chosen transforms, if transforms break semantics (e.g., text direction, gravity-dependent objects), or if box inversion is error-prone (e.g., complex geometric warps) causing systematic misalignment that hurts fusion.",
+    "example_impact": "Not reported in the source notebook (no quantitative before/after metric for TTA+WBF was provided)."
+  },
+  "source": {
+    "notebook_id": "10370002",
+    "notebook_title": "YoloV5 Pseudo Labeling",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/nvnnghia_yolov5-pseudo-labeling/yolov5-pseudo-labeling.ipynb",
+    "competition": "Global Wheat Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:14:12.169014",
+  "version": "3.0"
+}

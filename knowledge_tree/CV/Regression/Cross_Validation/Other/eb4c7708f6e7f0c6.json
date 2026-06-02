@@ -1,0 +1,106 @@
+{
+  "id": "eb4c7708f6e7f0c6",
+  "meta_tags": [
+    "metric_correctness",
+    "checkpoint_selection",
+    "silent_bug"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Regression",
+    "challenge": "Cross_Validation",
+    "solution_family": "Other",
+    "path": "CV/Regression/Cross_Validation/Other"
+  },
+  "preview_card": {
+    "method_name": "Full-epoch metric computation via prediction accumulation",
+    "problem_type": "Incorrect evaluation when the competition metric is non-additive across batches (e.g., RMSE, Pearson, custom metrics)",
+    "applicability": "Any deep learning setup where metrics are computed in mini-batches and the metric is not a simple mean of per-sample losses; especially common when using frameworks that default to averaging batch-level metric values",
+    "risk_warning": "Requires storing/accumulating predictions and targets for the whole validation epoch (memory cost); be careful with distributed training (need proper all-gather) and with post-processing (sigmoid/softmax) consistency",
+    "expected_improvement": "Often 0% to 20% relative improvement in leaderboard progress due to fixing a silent evaluation bug; primarily improves reliability of model selection rather than raw model capability",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.05,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow",
+        "fastai",
+        "timm",
+        "huggingface"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use an epoch-level accumulator (store preds/targets, then compute metric once per epoch) whenever the metric cannot be correctly decomposed into a mean of batch metrics."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "mae"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time",
+        "memory"
+      ],
+      "trade_off_description": "Slightly higher validation-time memory and compute overhead",
+      "expected_improvement": "Avoids misleading validation curves and bad checkpoint selection; can translate to meaningful leaderboard gains if the previous selection was driven by wrong metrics"
+    },
+    "code_stages": [
+      "validation",
+      "training_loop",
+      "hyperparameter_tuning"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "pitfall_avoidance",
+      "framework_agnostic"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch"
+    ],
+    "code_snippet": "import torch\n\n@torch.no_grad()\ndef validate_with_accumulation(model, val_loader, metric_fn, postprocess_fn=None, device=\"cuda\"):\n    model.eval()\n    preds_all, targets_all = [], []\n    for x_batch, y_batch in val_loader:\n        x_batch = x_batch.to(device)\n        y_batch = y_batch.to(device)\n        y_pred = model(x_batch)\n        if postprocess_fn is not None:\n            y_pred = postprocess_fn(y_pred)\n        preds_all.append(y_pred.detach().float().cpu())\n        targets_all.append(y_batch.detach().float().cpu())\n    y_pred_all = torch.cat(preds_all, dim=0)\n    y_true_all = torch.cat(targets_all, dim=0)\n    return metric_fn(y_pred_all, y_true_all)\n",
+    "usage_example": "val_rmse = validate_with_accumulation(model, val_loader, metric_fn=rmse_fn, postprocess_fn=torch.sigmoid)",
+    "integration_notes": "Use in the validation stage of each training epoch to compute the logged metric used by early stopping and best-checkpoint selection; also use the same approach during hyperparameter tuning to rank trials by the correct validation metric. This sits after forward passes on the validation loader and before any callback logic that depends on the metric.",
+    "strategy_description": "For non-linear or non-decomposable metrics (e.g., RMSE, F1, AUC, correlation), compute the metric using predictions accumulated over the entire validation set rather than averaging per-batch metric values. This avoids bias introduced by unequal batch sizes and by metrics that are not linear in their sufficient statistics (e.g., sqrt in RMSE). Accumulating all validation predictions and targets ensures the reported score matches the true dataset-level definition of the metric.",
+    "pseudocode": "1. Define metric_function(y_pred_all, y_true_all) that computes the metric on full arrays/tensors.\n2. During each validation epoch:\n   a. Initialize empty containers: all_preds = [], all_targets = []\n   b. For each batch (X_batch, y_batch) in val_loader:\n      i. y_pred_batch = model(X_batch) (no grad)\n      ii. Append y_pred_batch (optionally post-processed) to all_preds\n      iii. Append y_batch to all_targets\n   c. Concatenate: y_pred_all = concat(all_preds), y_true_all = concat(all_targets)\n   d. metric_value = metric_function(y_pred_all, y_true_all)\n3. Log metric_value for early stopping / checkpointing / hyperparameter selection.\n4. (Optional) For multi-output tasks, ensure consistent flattening/reshaping before metric computation.",
+    "key_parameters": {
+      "metric_function": "Implements the dataset-level metric. Must accept full-length predictions/targets; ensure correct post-processing (e.g., sigmoid/argmax/clipping) consistent with how the metric is defined.",
+      "prediction_postprocess": "Transforms raw model outputs to metric-ready predictions (e.g., sigmoid for logits, softmax->class, inverse-scaling for normalized regression). Keep consistent across validation and test. Typical values: identity, sigmoid, softmax+argmax, clamp.",
+      "accumulation_device": "Where to store accumulated tensors. Options: CPU to reduce GPU memory, GPU for speed. Recommended: move to CPU when validation set is large.",
+      "dtype_casting": "Use float32 for metric calculation to avoid numerical issues (especially if training uses mixed precision). Recommended: cast preds/targets to float32 before metric.",
+      "batch_size_last_handling": "Ensure the final smaller batch is included without special-casing; do not weight per-batch metrics equally. Accumulation inherently handles this.",
+      "distributed_sync": "In multi-GPU/DDP, gather predictions/targets across ranks before computing the final metric. Options: all_gather tensors then concatenate."
+    },
+    "when_to_use": "Use when the evaluation metric is non-linear or not safely averaged across batches (RMSE, MAE with sample weights, F1/precision/recall, ROC-AUC/PR-AUC, Pearson/Spearman correlation, Matthews CC) and you care about exact validation scoring for early stopping, checkpoint selection, or hyperparameter tuning. Particularly important with variable batch sizes (last batch smaller) or when using distributed evaluation.",
+    "when_not_to_use": "May be unnecessary when the metric is strictly decomposable as a mean of per-sample contributions and you compute it as a properly weighted sum (e.g., average cross-entropy, average MSE if accumulated as sum of squared errors divided by N). Avoid full accumulation if the validation set is extremely large and memory constraints prevent storing predictions/targets; in that case compute the metric via streaming sufficient statistics (e.g., sum of squared error and count for RMSE) instead of per-batch averaging.",
+    "example_impact": "Notebook notes a \"major bug\" fix: replacing per-batch-averaged RMSE with full-validation accumulation to obtain the correct RMSE; no specific numeric improvement was reported."
+  },
+  "source": {
+    "notebook_id": "21485799",
+    "notebook_title": "Petfinder Pawpularity EDA & fastai starter 🐱🐶",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/tanlikesmath_petfinder-pawpularity-eda-fastai-starter/petfinder-pawpularity-eda-fastai-starter.ipynb",
+    "competition": "PetFinder.my - Pawpularity Contest",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation",
+    "Hyperparameter_Tuning"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:11:36.668883",
+  "version": "3.0"
+}

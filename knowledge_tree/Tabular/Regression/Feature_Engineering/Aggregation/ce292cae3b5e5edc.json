@@ -1,0 +1,106 @@
+{
+  "id": "ce292cae3b5e5edc",
+  "meta_tags": [
+    "relational-learning",
+    "groupby-aggregations",
+    "count-nunique-stats"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Aggregation",
+    "path": "Tabular/Regression/Feature_Engineering/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Entity-level feature synthesis via aggregations over linked tables",
+    "problem_type": "Learning from one-to-many relational data where the label is at the entity level but signals live in event logs",
+    "applicability": "Works well when you have a primary table (entities) and one or more secondary tables with many rows per entity (transactions, events, sessions). Particularly effective with tree/GBDT models that benefit from summary statistics.",
+    "risk_warning": "High leakage risk if aggregations accidentally include information from after the prediction cutoff; aggregation explosion can increase memory/time; some aggregates (e.g., std) can be unstable for low-count entities.",
+    "expected_improvement": "5-20% RMSE/MAE improvement depending on how predictive the event table is",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 5000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Summarize linked event rows per entity using counts, nunique, sum/mean/min/max/std, and temporal span; then merge into the main entity table."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "mae"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "More feature computation and memory use; may require careful pruning of redundant aggregates.",
+      "expected_improvement": "Often 3-15% improvement in RMSE/MAE on tabular relational problems"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "scalable",
+      "relational"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy"
+    ],
+    "code_snippet": "import pandas as pd\nimport numpy as np\n\ndef build_entity_aggregates(entity_df, event_df, entity_id, ts_col=None, time_bucket_col=None):\n    ev = event_df.copy()\n    if ts_col is not None:\n        ev[ts_col] = pd.to_datetime(ev[ts_col])\n\n    num_cols = ev.select_dtypes(include=[np.number]).columns.drop([entity_id], errors='ignore')\n    base_agg = {c: ['mean', 'sum', 'min', 'max', 'std'] for c in num_cols}\n    base = ev.groupby(entity_id).agg(base_agg)\n    base.columns = [f\"base__{c}__{s}\" for c, s in base.columns]\n    base = base.reset_index()\n\n    if time_bucket_col is None:\n        return entity_df.merge(base, on=entity_id, how='left')\n\n    per_bucket = ev.groupby([entity_id, time_bucket_col])[list(num_cols)].agg(['count', 'mean', 'sum'])\n    per_bucket.columns = [f\"{c}__{s}\" for c, s in per_bucket.columns]\n    per_bucket = per_bucket.reset_index()\n\n    temporal = per_bucket.groupby(entity_id).agg(['mean', 'std'])\n    temporal.columns = [f\"temp__{c}__{s}\" for c, s in temporal.columns]\n    temporal = temporal.reset_index()\n\n    return entity_df.merge(base, on=entity_id, how='left').merge(temporal, on=entity_id, how='left')\n",
+    "usage_example": "X_fe = build_entity_aggregates(X, events, entity_id='entity_id', ts_col='event_time', time_bucket_col='time_bucket')",
+    "integration_notes": "Apply after basic cleaning and train/test split definition, but before model training. If using time-based validation, ensure reference_time and any time_bucket definitions are computed without peeking into the future of each fold. The output is an entity-level feature matrix ready for encoding/standardization (if needed) and model fitting.",
+    "strategy_description": "Convert an event/transaction-level table into entity-level features by computing aggregations (e.g., counts, unique counts, sums, means, dispersions, recency) grouped by an entity key, then join these features to the main training table. This works because many tabular problems have a one-to-many relationship (entity → events) where the distribution, intensity, diversity, and temporal patterns of events provide strong signal for predicting an entity-level target. Extending this to multi-level aggregation (e.g., aggregate per time bucket first, then aggregate those summaries per entity) captures within-entity temporal variability and stability beyond simple global aggregates.",
+    "pseudocode": "1. Inputs:\n   - entity_table: one row per entity with entity_id\n   - event_table: multiple rows per entity with entity_id, numeric fields, categorical fields, timestamp, optional status flags\n2. Basic cleaning:\n   a. Cast timestamp to datetime\n   b. Encode boolean/categorical flags if needed (0/1 or one-hot)\n   c. Optionally reduce memory footprint (downcast numerics)\n3. Derive event-level helper columns (optional):\n   a. time_since_event = reference_time - timestamp\n   b. time_bucket = discretize(timestamp) or use provided lag/bucket column\n4. Level-1 aggregation (entity-level):\n   a. Define agg_spec over event fields:\n      - counts: size\n      - numeric: sum/mean/min/max/std\n      - categorical: mean of one-hot; nunique of ids/categories\n      - time: min/max/range (peak-to-peak), mean recency\n   b. groupby(entity_id).agg(agg_spec) → entity_event_features\n   c. Flatten column names with prefixes\n5. Multi-level aggregation (time-bucket then entity):\n   a. groupby(entity_id, time_bucket).agg(per_bucket_spec) → bucket_summary\n   b. groupby(entity_id).agg({each bucket_summary col: [mean, std, min, max]}) → entity_temporal_features\n   c. Flatten column names and prefix\n6. Successive (nested) aggregation (optional, for interactions):\n   For each (group_field, value_field):\n     i. Compute per-entity, per-group_field mean(value_field)\n    ii. Aggregate those per-entity means with [mean, min, max, std]\n7. (Optional) Segment-specific aggregates:\n   - Split events by a status flag (e.g., approved vs. rejected) and repeat steps 4–6, adding prefixes per segment\n8. Merge features:\n   - X = entity_table left-join entity_event_features and entity_temporal_features and nested features on entity_id\n9. Missing values:\n   - Leave NaN for models that handle it (e.g., GBDT) or fill with 0/median depending on feature meaning\n10. Train downstream model using X (entity-level) and y",
+    "key_parameters": {
+      "entity_id_col": "Primary key used to group events and merge back to entity table. Must uniquely identify an entity row in the main table.",
+      "timestamp_col": "Event time column used for recency, ranges, and time-bucket features. Use datetime; if absent, skip temporal parts.",
+      "reference_time": "Anchor time for recency features (e.g., max timestamp in training, prediction cutoff). Avoid leaking future information.",
+      "agg_spec_numeric": "Which statistics to compute for numeric fields. Common: [count, sum, mean, min, max, std]. Add quantiles if data is large enough.",
+      "agg_spec_categorical": "How to summarize categorical fields. Common: one-hot then mean (rates), or nunique for diversity. For high cardinality, prefer nunique/top-k frequency.",
+      "time_bucket_granularity": "Defines the first-level temporal grouping (e.g., month/week/day or precomputed lag buckets). Coarser buckets reduce sparsity; finer buckets capture dynamics but may overfit.",
+      "min_events_per_entity": "Threshold to trust higher-order stats like std/quantiles. If small, consider fallback/fill values or exclude those stats.",
+      "segment_flags": "Optional list of boolean/status filters to compute separate aggregates (e.g., by event type). Adds signal but increases feature count.",
+      "feature_prefixing": "Prefix scheme to avoid collisions and preserve provenance (e.g., base vs temporal vs segment).",
+      "memory_optimization": "Downcast numeric dtypes and prune unused columns for large event tables to keep groupby feasible."
+    },
+    "when_to_use": "Use when your prediction target is at an entity level (customer/account/device/item) and you have one-to-many event logs with meaningful numeric amounts, categories, or timestamps. Especially effective with tree/GBDT models that benefit from distributional summaries and can handle many correlated features. Works best when many entities have multiple events and event behavior differs across entities.",
+    "when_not_to_use": "Avoid if there is no reliable entity key to join on, if most entities have 0–1 events (aggregates add little), or if timestamps/segments would introduce leakage (e.g., using post-outcome events). Also be cautious when the event table is extremely large and aggregation cannot be done within resource limits without sampling or incremental processing.",
+    "example_impact": "Not explicitly quantified in the source notebook; the author reports that adding new aggregated features improved cross-validation score and that CV variations tracked leaderboard variations."
+  },
+  "source": {
+    "notebook_id": "2212076",
+    "notebook_title": "Elo world",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/fabiendaniel_elo-world/elo-world.ipynb",
+    "competition": "Elo Merchant Category Recommendation",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "High_Cardinality",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:00:48.024425",
+  "version": "3.0"
+}

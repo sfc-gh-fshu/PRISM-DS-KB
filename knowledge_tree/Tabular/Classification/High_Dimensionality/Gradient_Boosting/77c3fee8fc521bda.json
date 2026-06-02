@@ -1,0 +1,108 @@
+{
+  "id": "77c3fee8fc521bda",
+  "meta_tags": [
+    "multi_label",
+    "per_target_models",
+    "segmented_modeling"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "High_Dimensionality",
+    "solution_family": "Gradient_Boosting",
+    "path": "Tabular/Classification/High_Dimensionality/Gradient_Boosting"
+  },
+  "preview_card": {
+    "method_name": "Per-target (and optionally per-segment) gradient boosting models",
+    "problem_type": "Multi-label/multi-target prediction where each target may depend on different parts of the data distribution or different feature subsets",
+    "applicability": "Works well when targets are heterogeneous (different prevalence, different signal sources) or when the data naturally segments into regimes where different features matter",
+    "risk_warning": "More models increase operational complexity and risk of inconsistent preprocessing; requires careful bookkeeping and validation; can overfit if some targets have few positives",
+    "expected_improvement": "1-6% mean metric improvement across targets",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 2000,
+      "max_features": null,
+      "min_features": 50,
+      "requires_gpu": false,
+      "estimated_time_factor": 3.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Train separate GBDT models per target (and optionally per data segment) so each model can specialize; keep feature extraction identical and only vary feature subsets/parameters where necessary."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Inference time scales with number of targets/models; requires model management.",
+      "expected_improvement": "Often improves macro-averaged metrics by 1-4% by reducing target interference"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop",
+      "inference"
+    ],
+    "quick_tags": [
+      "specialization",
+      "multi_target",
+      "robust"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "xgboost (or lightgbm/catboost equivalent)"
+    ],
+    "code_snippet": "from sklearn.base import clone\nimport numpy as np\n\nclass PerTargetModels:\n    def __init__(self, base_model, segment_fn=None):\n        self.base_model = base_model\n        self.segment_fn = segment_fn or (lambda df: \"all\")\n        self.models = {}  # (segment, target_idx) -> fitted model\n        self.meta = {}    # (segment, target_idx) -> dict(feature_cols=..., threshold=...)\n\n    def fit(self, df_train, Y, feature_fn, thresholds=None):\n        thresholds = thresholds or {}\n        for seg in np.unique(df_train.apply(self.segment_fn, axis=1)):\n            df_s = df_train[df_train.apply(self.segment_fn, axis=1) == seg]\n            X_s = feature_fn(df_s, seg)\n            for t in range(Y.shape[1]):\n                y = Y[df_s.index, t]\n                m = clone(self.base_model).fit(X_s, y)\n                self.models[(seg, t)] = m\n                self.meta[(seg, t)] = {\n                    \"feature_cols\": list(X_s.columns),\n                    \"threshold\": thresholds.get((seg, t), 0.5),\n                }\n        return self\n\n    def predict_proba(self, df_test, feature_fn):\n        seg = self.segment_fn(df_test.iloc[0])\n        X = feature_fn(df_test, seg)[self.meta[(seg, 0)][\"feature_cols\"]]\n        P = []\n        for t in range(len({k[1] for k in self.models if k[0] == seg})):\n            P.append(self.models[(seg, t)].predict_proba(X)[:, 1])\n        return np.vstack(P).T",
+    "usage_example": "trainer = PerTargetModels(base_model).fit(df_train, Y, feature_fn)",
+    "integration_notes": "Place after feature engineering design: implement a single reusable feature function/pipeline, then loop over targets (and segments) in the training loop to fit and persist independent models plus per-target metadata (feature list, hyperparameters, thresholds). During inference, determine the segment first, rebuild features with the same pipeline, select the stored feature columns, then load/apply each target model and post-process (thresholding or probability output) before assembling the final multi-target prediction object.",
+    "strategy_description": "Train one independent model per target (and optionally per data segment) while keeping a consistent feature engineering and preprocessing pipeline. This converts a multi-target prediction problem into multiple simpler single-target problems, allowing each model to specialize in the signal distribution, class balance, and optimal hyperparameters of its specific target/segment. It also enables modular training/inference: you can retrain or tune only the underperforming targets without affecting others.",
+    "pseudocode": "1. Define segmentation rule (optional): segment_id = segment_fn(row)  # e.g., by time window, cohort, or scenario\n2. Build a single feature pipeline factory: make_features(raw_df, segment_id) -> X\n3. For each segment s in segments:\n   a. X_s = make_features(raw_train_df[segment==s], s)\n   b. Determine target indices T_s applicable to this segment (or use all targets)\n   c. For each target t in T_s:\n      i. y_{s,t} = extract_target(train_labels, t) aligned to X_s rows\n     ii. Optionally run CV to tune hyperparams / early stopping / thresholds for (s,t)\n    iii. Fit model_{s,t} on X_s, y_{s,t}\n     iv. Persist model_{s,t} and metadata (feature_cols, threshold, segment id)\n4. Inference:\n   a. For each test batch/session/group:\n      i. s = segment_fn(test_batch)\n     ii. X_test = make_features(test_batch, s) and select saved feature_cols for s\n    iii. For each target t in T_s:\n          - load model_{s,t}\n          - p = model_{s,t}.predict_proba(X_test)[:, 1]\n          - pred = (p >= threshold_{s,t}) or output p depending on submission format\n   b. Assemble predictions in required multi-target output layout\n5. Monitoring:\n   - Track per-target metrics; retrain/tune only failing targets; keep pipeline fixed to avoid feature drift",
+    "key_parameters": {
+      "segment_fn": "Defines how data is partitioned into segments; use when targets are only relevant in certain contexts or feature distributions shift. Values: None (no segmentation) or a deterministic mapping; must be reproducible at inference.",
+      "model_class": "Estimator used per target (e.g., gradient boosting classifier). Common choices: XGBoost/LightGBM/CatBoost; pick based on speed, handling of missing values, and categorical support.",
+      "shared_feature_pipeline": "Ensures identical transforms across targets within a segment (and ideally across segments). Include: aggregations, encoding, imputation; must be serializable or re-creatable.",
+      "feature_cols_per_segment": "List of features used for each segment; keep consistent within segment and store to avoid train-test mismatch. Typically derived by dropping constant/high-null columns per segment.",
+      "n_estimators / early_stopping_rounds": "Controls boosting iterations per target; often differs by target difficulty. Typical ranges: n_estimators 200–2000; early_stopping_rounds 20–200 depending on dataset size.",
+      "learning_rate": "Step size for boosting; typical 0.01–0.1. Smaller values usually need more trees.",
+      "max_depth / num_leaves": "Model capacity; typical depth 3–8 (XGB) or leaves 16–256 (LGBM). Increase for complex interactions but monitor overfitting.",
+      "subsample / colsample_bytree": "Stochastic regularization; typical 0.5–1.0. Useful for high-dimensional sparse/tabular features.",
+      "class_weight / scale_pos_weight": "Handles per-target imbalance; compute per target. Recommended when positive rate is low/highly variable.",
+      "decision_threshold": "Probability cutoff per target (and optionally per segment). Tune on validation for the metric used (F1, accuracy, cost-sensitive). Default 0.5; commonly 0.3–0.8 depending on imbalance/metric."
+    },
+    "when_to_use": "Use when you have multiple binary targets (or many tasks) where each target may have different difficulty, imbalance, or feature relevance; when targets are conditionally defined by segment/context; when you want modular training and the ability to tune thresholds per target; and when a single joint model underperforms due to heterogeneity across targets or segments.",
+    "when_not_to_use": "Avoid when targets are strongly correlated and you have limited data, where multi-task learning could share signal and reduce variance; when inference latency/memory is tightly constrained (many models to load); when maintaining many models creates operational risk; or when segments are unstable/rare causing insufficient samples per segment-target model.",
+    "example_impact": "Not reported in the source notebook (no before/after metric deltas provided)."
+  },
+  "source": {
+    "notebook_id": "35005101",
+    "notebook_title": "Simple XGB",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/pourchot_simple-xgb/simple-xgb.ipynb",
+    "competition": "Predict Student Performance from Game Play",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "High_Dimensionality",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:58:02.786146",
+  "version": "3.0"
+}

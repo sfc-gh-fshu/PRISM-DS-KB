@@ -1,0 +1,109 @@
+{
+  "id": "d49942f5401e404c",
+  "meta_tags": [
+    "affine_transforms",
+    "voxel_grid",
+    "coordinate_normalization"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Classification",
+    "challenge": "High_Dimensionality",
+    "solution_family": "Other",
+    "path": "CV/Classification/High_Dimensionality/Other"
+  },
+  "preview_card": {
+    "method_name": "Geometry-aware volume standardization (affine alignment + voxelization)",
+    "problem_type": "3D imaging classification with inconsistent scan orientations, spacing, and slice geometry across samples",
+    "applicability": "Works well when raw data arrives as multi-slice stacks (e.g., DICOM) with per-slice metadata describing pose/spacing and you need a single fixed-size 3D tensor per example",
+    "risk_warning": "Voxelization can be lossy; incorrect metadata handling silently corrupts spatial alignment; naive dense grids can blow up memory/time—prefer bounded grids, downsampling, and simple aggregations",
+    "expected_improvement": "2-10% relative improvement on accuracy/AUC depending on how heterogeneous geometry is",
+    "conditions": {
+      "max_samples": 200000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow",
+        "3d_cnn",
+        "vit"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when scan pose/spacing varies across examples and a fixed-shape 3D input is required."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "accuracy"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "inference_time"
+      ],
+      "trade_off_description": "Preprocessing and voxelization add latency and require careful QA/visual checks",
+      "expected_improvement": "Often improves generalization by reducing nuisance variation; gains depend on baseline heterogeneity"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "robustness",
+      "geometry",
+      "3d"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pydicom (or equivalent DICOM reader)",
+      "torch",
+      "torch.utils.data",
+      "torchio (optional for 3D intensity transforms)",
+      "open3d (optional for point cloud utilities; can be replaced with pure numpy)"
+    ],
+    "code_snippet": "import numpy as np\n\ndef voxelize_to_fixed_grid(slices, grid_size=256, n_channels=1, agg='max'):\n    # slices: iterable of dicts with keys: pixels, affine_3x4, channel_id\n    points = []\n    for s in slices:\n        img = s['pixels']  # (H,W)\n        rr, cc = np.where(img != 0)\n        vals = img[rr, cc].astype(np.float32)\n        ones = np.ones_like(rr, dtype=np.float32)\n        ij1 = np.stack([rr.astype(np.float32), cc.astype(np.float32), ones], axis=1)  # (N,3)\n        xyz = ij1 @ s['affine_3x4'].T  # (N,3) world coords\n        ch = np.full((xyz.shape[0], 1), s['channel_id'], dtype=np.int32)\n        points.append((xyz, vals, ch))\n    xyz = np.concatenate([p[0] for p in points], 0)\n    vals = np.concatenate([p[1] for p in points], 0)\n    ch = np.concatenate([p[2] for p in points], 0).squeeze(1)\n\n    mn, mx = xyz.min(0), xyz.max(0)\n    denom = np.maximum(mx - mn, 1e-6)\n    uvw = (xyz - mn) / denom\n    ijk = np.clip(np.round(uvw * (grid_size - 1)), 0, grid_size - 1).astype(np.int32)\n\n    vol = np.zeros((n_channels, grid_size, grid_size, grid_size), dtype=np.float32)\n    idx = (ch, ijk[:, 0], ijk[:, 1], ijk[:, 2])\n    if agg == 'max':\n        np.maximum.at(vol, idx, vals)\n    else:\n        np.add.at(vol, idx, vals)\n    return vol\n",
+    "usage_example": "volume = voxelize_to_fixed_grid(subject_slices, grid_size=192, n_channels=3, agg='max')",
+    "integration_notes": "Fits in data_loading + data_preprocessing: after reading per-slice images/metadata and before any model-specific transforms/augmentations. Output is a fixed-shape 3D tensor suitable for 3D CNN/ViT inference/training; apply intensity normalization either immediately after voxelization or as part of a 3D transform pipeline. In inference, ensure identical standardization/voxelization parameters as used during training.",
+    "strategy_description": "Standardize 3D medical image volumes into a single, consistent coordinate system (e.g., patient/world space) before voxelization and modeling. This aligns anatomy across scans despite differing slice orientations, spacings, and acquisition planes, reducing nuisance variation the model would otherwise need to learn. The approach uses DICOM (or similar) geometry metadata to map per-slice pixel indices into real-world coordinates, then resamples/voxelizes into a fixed-size grid so all studies share the same spatial frame and resolution.",
+    "pseudocode": "1. For each subject/case:\n   2. Load all 2D slices across relevant series (if multiple modalities/sequences, track which channel each belongs to)\n   3. For each slice:\n      a. Read pixel array and geometry metadata (pixel spacing, slice thickness, image orientation, image position)\n      b. (Optional) Resize slice to reduce compute; keep scaling factor\n      c. Convert nonzero (or sampled) pixels from (row, col) indices into 3D coordinates using the slice affine:\n         - Build direction vectors from orientation * spacing\n         - Use image position as origin\n         - Apply any resize scaling correction\n      d. Assign intensity into the appropriate channel (one channel per modality/sequence), store as (x,y,z,value,channel)\n      e. (Optional) Densify along slice-normal using thickness (repeat/interpolate positions) to reduce empty gaps\n   4. Aggregate points from all slices into a single point set in world coordinates\n   5. Compute a bounding box (or predefined physical FOV) and map world coordinates to a fixed output grid:\n      a. Normalize coordinates to [0, grid_size-1] per axis\n      b. Discretize to integer voxel indices\n   6. Voxelize into tensor volume [C, D, H, W] using an aggregation rule (e.g., max/mean) for collisions\n   7. Apply 3D preprocessing (intensity rescale/clip, optional normalization)\n   8. Feed standardized voxel grid into 3D model for inference/training",
+    "key_parameters": {
+      "output_grid_size": "Final voxel grid resolution (e.g., 128^3, 192^3, 256^3). Higher improves detail but increases VRAM/latency; choose based on anatomy size and GPU budget.",
+      "resample_mode": "How to map points/voxels (e.g., point-based voxelization with max/mean, or full 3D resampling with trilinear interpolation). Max often preserves bright structures; mean is smoother.",
+      "field_of_view_definition": "Bounding-box per subject (fits anatomy tightly) vs fixed physical extent across subjects (more consistent absolute scale). Per-subject BB is simpler but may leak scale differences.",
+      "downsampling_factor": "Subsample points/pixels to control memory/time (e.g., 1 = none; 2–10 typical). Can be adaptive based on point count to cap runtime.",
+      "slice_thickness_handling": "Repeat/densify along slice-normal (integer repeats or interpolation) vs leave sparse. Densifying can help models handle anisotropy but may distort true spacing.",
+      "intensity_normalization": "Rescale to [0,1], z-score, or robust clipping (e.g., percentile clip) before/after voxelization. Choose consistent scheme across train/test.",
+      "multi_series_channel_mapping": "How modalities/sequences are assigned to channels (C). Keep consistent ordering; optionally handle missing sequences with zeros or learned embedding.",
+      "resize_before_geometry": "Whether to resize 2D slices before 3D mapping. If yes, must apply correct scale factor in the affine to preserve geometry; improves speed."
+    },
+    "when_to_use": "When 3D volumes come from heterogeneous acquisition protocols (varying orientation, spacing, slice thickness, scanner settings) and anatomical alignment matters. Especially helpful for 3D CNN/ViT models that assume spatial consistency, multi-series fusion where each series must align, and tasks sensitive to laterality/level localization. Also useful when you want a fixed tensor shape per subject for batching and deployment.",
+    "when_not_to_use": "Avoid if geometry metadata is unreliable/missing, if volumes are already provided as standardized NIfTI in a common space, or if task is largely invariant to spatial pose (e.g., global presence/absence with strong augmentations). Also be cautious when per-subject bounding-box normalization removes clinically meaningful absolute scale differences, or when heavy densification along slice thickness introduces misleading geometry.",
+    "example_impact": "Leaderboard score reported: LB = 0.51 (single-stage 3D inference)."
+  },
+  "source": {
+    "notebook_id": "61629674",
+    "notebook_title": "LB=0.51 Single-Stage 3D Inference",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/vsahin_3d-vit-single-stage-classifier-inference/3d-vit-single-stage-classifier-inference.ipynb",
+    "competition": "RSNA 2024 Lumbar Spine Degenerative Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "High_Dimensionality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:05:22.008255",
+  "version": "3.0"
+}

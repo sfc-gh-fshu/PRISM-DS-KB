@@ -1,0 +1,103 @@
+{
+  "id": "b27e8d340da181d4",
+  "meta_tags": [
+    "train_serve_skew",
+    "export",
+    "tflite",
+    "end_to_end_graph"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Classification",
+    "challenge": "Overfitting",
+    "solution_family": "Other",
+    "path": "Multimodal/Classification/Overfitting/Other"
+  },
+  "preview_card": {
+    "method_name": "Train-to-deploy parity via end-to-end exported inference graph",
+    "problem_type": "Train/serve skew where preprocessing/decoding differences cause leaderboard vs. deployment performance gaps",
+    "applicability": "Best when competition or production requires an exported artifact and strict runtime constraints; also valuable when preprocessing is nontrivial (masking, resizing, normalization) and easy to mismatch between Python training and deployed inference",
+    "risk_warning": "Export constraints may restrict ops; debugging exported graphs is harder; may force simplifications that slightly reduce peak offline performance",
+    "expected_improvement": "Often prevents 1-5% performance loss due to train/serve skew (and reduces submission/runtime failures)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.3,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Wrap preprocessing and post-processing/decoding with the model into a single exported function, then run validation using the exact deployed runtime to catch discrepancies early."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May slightly reduce maximum achievable metric if exportable ops constrain model design",
+      "expected_improvement": "Improves reliability and preserves offline gains in real inference"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing",
+      "validation"
+    ],
+    "quick_tags": [
+      "deployment",
+      "reproducible",
+      "runtime_parity"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "tensorflow",
+      "numpy"
+    ],
+    "code_snippet": "import tensorflow as tf\n\nclass DeployableGraph(tf.Module):\n    def __init__(self, core_model, preprocess_fn, decode_fn):\n        super().__init__()\n        self.core_model = core_model\n        self.preprocess_fn = preprocess_fn\n        self.decode_fn = decode_fn\n\n    @tf.function(input_signature=[tf.TensorSpec([None, None], tf.float32, name='raw_input')])\n    def __call__(self, raw_input):\n        x = tf.cond(tf.shape(raw_input)[0] > 0,\n                    lambda: raw_input,\n                    lambda: tf.zeros([1, tf.shape(raw_input)[1]], tf.float32))\n        x = self.preprocess_fn(x)           # tensor-only preprocessing\n        logits = self.core_model(x[None], training=False)[0]\n        tokens = self.decode_fn(logits)     # tensor-only decoding\n        return {'tokens': tokens}\n\ndef export_tflite(deploy_module, path):\n    converter = tf.lite.TFLiteConverter.from_keras_model(deploy_module)\n    converter.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS]\n    tflite_model = converter.convert()\n    open(path, 'wb').write(tflite_model)\n",
+    "usage_example": "export_tflite(DeployableGraph(model, preprocess_fn, decode_fn), 'model.tflite')",
+    "integration_notes": "Fits at inference/post-processing time: after model training, wrap the exact preprocessing + decoding used in training into a single graph, then convert to the production runtime format. Validation should be done after conversion by running the same evaluation set through the target runtime and comparing metrics to the native framework output.",
+    "strategy_description": "Package the full inference path (preprocessing, model forward pass, and decoding/post-processing) into a single deployable computation graph (e.g., TFLite/ONNX) and validate predictions using the exact same runtime you will ship. This eliminates training–serving skew caused by mismatched feature transforms or decoding logic, and surfaces operator/precision differences early. The result is more reliable offline-to-production metrics and fewer last-minute deployment surprises.",
+    "pseudocode": "1. Define preprocessing as pure tensor ops (no Python-side loops):\n   a. Clean/replace missing values\n   b. Filter unusable timesteps (optional)\n   c. Pad/resize sequences to fixed length\n   d. Normalize using stored statistics\n   e. Reshape/pack features to model input shape\n2. Train model normally using the same preprocessing function inside the training pipeline.\n3. Define decoding/post-processing as tensor ops (e.g., argmax + collapse repeats + remove blanks).\n4. Wrap everything in a single callable module/graph:\n   graph(input_raw) -> preprocess(input_raw) -> model(preprocessed) -> decode(logits) -> output\n5. Convert the wrapped graph to a deployable format (TFLite/ONNX):\n   a. Restrict to supported ops (or enable select ops if necessary)\n   b. (Optional) apply quantization and verify numerics\n6. Validate with the target runtime:\n   a. Run a held-out dataset through the converted model runtime\n   b. Compare outputs/metrics against the native framework\n   c. If mismatch: locate drift (preprocess, model ops, decode) and adjust until parity.\n7. Ship the deployable artifact plus a minimal config describing required raw input schema (not code).",
+    "key_parameters": {
+      "fixed_sequence_length": "Target length after pad/resize for variable-length sequences; choose based on latency/accuracy tradeoff (e.g., 64–512).",
+      "missing_value_policy": "How NaNs/invalid values are handled (zero-fill, mask, sentinel); must be identical in training and deployment.",
+      "normalization_stats_source": "Where mean/std (or other scalers) come from; compute on training set only and freeze for inference.",
+      "blank_token_id_or_background_class": "Identifier removed during decoding (CTC blank or background class); must match training loss/labeling.",
+      "decode_method": "Greedy vs beam search; greedy is simpler and more deployment-friendly, beam may improve accuracy but increases complexity/latency.",
+      "tflite_supported_ops_mode": "Use built-ins only for maximum portability; enable select ops if needed but reduces deployment simplicity.",
+      "quantization_mode": "None, float16, dynamic range, full int8; affects size/latency and can alter accuracy—validate parity.",
+      "input_signature_shapes": "Static vs dynamic shapes; prefer fixed shapes for edge deployment, allow dynamic only if runtime supports it robustly."
+    },
+    "when_to_use": "When deploying models to constrained or different runtimes (mobile/edge/web) where preprocessing and decoding are easy to accidentally implement differently than training; when inputs are variable-length sequences/time series; when using CTC/sequence decoding or any nontrivial post-processing; when reproducible offline-to-online behavior is critical.",
+    "when_not_to_use": "When deployment will always occur in the same training runtime with identical codepaths (low risk of skew); when preprocessing relies on non-tensor operations that cannot be expressed in the target graph (unless you redesign it); when operator support is insufficient and you cannot accept select/custom ops.",
+    "example_impact": "Not quantified in the source notebook (no before/after metric reported)."
+  },
+  "source": {
+    "notebook_id": "40404310",
+    "notebook_title": "ASLFR CTC based on prev comp 1st place",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/irohith_aslfr-ctc-based-on-prev-comp-1st-place/aslfr-ctc-based-on-prev-comp-1st-place.ipynb",
+    "competition": "Google - American Sign Language Fingerspelling Recognition",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:10:29.832934",
+  "version": "3.0"
+}

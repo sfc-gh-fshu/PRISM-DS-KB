@@ -1,0 +1,104 @@
+{
+  "id": "f2744e7a0ddfa151",
+  "meta_tags": [
+    "offline_calibration",
+    "distribution_shift_risk",
+    "prediction_alignment"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Ensemble",
+    "solution_family": "Blending",
+    "path": "Tabular/Regression/Ensemble/Blending"
+  },
+  "preview_card": {
+    "method_name": "Holdout ground-truth calibration for blending",
+    "problem_type": "Choosing ensemble/blend weights when cross-validation is unreliable or when you want to avoid iterative leaderboard probing",
+    "applicability": "Works when you can obtain a trusted labeled subset that matches the test distribution (e.g., delayed labels, audits, verified samples, partial annotations) and you have multiple candidate model predictions to combine",
+    "risk_warning": "If the labeled subset is distribution-shifted vs. the true test set, blend weights can overfit and degrade performance; also requires careful key-based joins to avoid leakage/misalignment",
+    "expected_improvement": "0.2-2% relative metric gain vs. naive averaging/median (can be larger when base models are diverse)",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost",
+        "catboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Most useful when you have multiple strong-but-different predictors and a small reliable labeled slice to score candidate blends offline."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Little direct trade-off; main risk is overfitting to the calibration subset if it is not representative.",
+      "expected_improvement": "Often improves stability and reduces variance vs. single models; typical RMSE reduction 0.1-1.0% depending on model diversity"
+    },
+    "code_stages": [
+      "validation",
+      "ensemble",
+      "hyperparameter_tuning"
+    ],
+    "quick_tags": [
+      "leaderboard_safe",
+      "robust",
+      "ensemble"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.metrics import mean_squared_error\n\ndef tune_linear_blend(pred_df, gold_df, key_cols, pred_cols, target_col,\n                      n_samples=20000, weight_min=0.0, weight_max=1.0,\n                      sum_tol=0.05, transform=np.log1p, clip_min=None, seed=0):\n    rng = np.random.default_rng(seed)\n    eval_df = gold_df.merge(pred_df[key_cols + pred_cols], on=key_cols, how='inner')\n    y = transform(eval_df[target_col].to_numpy())\n    P = eval_df[pred_cols].to_numpy()\n    best_w, best_score = None, np.inf\n    for _ in range(n_samples):\n        w = rng.uniform(weight_min, weight_max, size=P.shape[1])\n        s = w.sum()\n        if not (1.0 - sum_tol <= s <= 1.0 + sum_tol):\n            continue\n        w = w / s\n        pred = P @ w\n        if clip_min is not None:\n            pred = np.maximum(pred, clip_min)\n        score = np.sqrt(mean_squared_error(y, transform(pred)))\n        if score < best_score:\n            best_w, best_score = w.copy(), score\n    return best_w, best_score",
+    "usage_example": "best_w, best_score = tune_linear_blend(pred_df, gold_df, key_cols=['id'], pred_cols=['m1','m2','m3'], target_col='y')",
+    "integration_notes": "Place this after generating out-of-sample or test-time predictions from multiple base models, and after assembling the external gold subset keyed to the same identifiers. Use the selected weights (or trained meta-model) to produce the final blended predictions, then apply any domain constraints and finally export predictions.",
+    "strategy_description": "Use an external, trusted subset of ground-truth targets (a \"gold\" or \"leak\" set) that overlaps with your prediction set to evaluate and tune ensemble/blending choices offline, instead of repeatedly probing an online leaderboard. This works because the gold subset provides an unbiased signal (relative to leaderboard noise and overfitting) for selecting model weights, aggregation functions, and constraints. The technique is especially effective for blending multiple independently-trained models by searching for weights that minimize error on the gold subset, then applying those weights to the full prediction set.",
+    "pseudocode": "1. Inputs:\n   - pred_table: rows keyed by unique id(s) with columns pred_m1..pred_mk (predictions from k models)\n   - gold_table: rows keyed by the same unique id(s) with column y_gold (true target for a subset)\n   - metric(y_true, y_pred): evaluation metric\n   - optional transform T(·): e.g., log1p for skewed regression targets\n\n2. Align gold subset:\n   a. gold_eval = join(gold_table, pred_table, on=keys, how='inner')\n   b. Optionally clean invalid predictions (e.g., clip to domain) before scoring.\n\n3. Score individual models:\n   For each model j in 1..k:\n     score_j = metric(T(gold_eval.y_gold), T(gold_eval.pred_mj))\n\n4. Establish simple baselines:\n   - mean_blend = average(pred_m1..pred_mk)\n   - median_blend = median(pred_m1..pred_mk)\n   - score these baselines on gold_eval\n\n5. Tune blend weights without leaderboard probing:\n   Option A (coarse-to-fine grid search):\n     a. Define search space for weights w in R^k (e.g., each w_j in [0,1], sum(w)=1 within tolerance)\n     b. For each candidate weight vector w:\n          pred_blend = sum_j w_j * gold_eval.pred_mj\n          score_w = metric(T(gold_eval.y_gold), T(pred_blend))\n     c. Select w* with lowest score_w\n   Option B (random/heuristic search):\n     - Sample many weight vectors, keep best; optionally tighten search around the best.\n\n6. Fit final blender (optional):\n   - If using a meta-model, train it on gold_eval predictions -> y_gold, with regularization.\n   - Otherwise, keep w* for linear blend.\n\n7. Create final predictions:\n   a. pred_full_blend = sum_j w*_j * pred_table.pred_mj (or meta-model output)\n   b. Apply post-processing constraints (e.g., enforce non-negativity) if required by the target domain.\n\n8. If gold subset overlaps with the final output rows:\n   - Replace blended predictions with y_gold for those overlapping keys (only if permissible and trusted).\n\n9. Export submission/output with the final predictions.",
+    "key_parameters": {
+      "gold_subset_quality": "How reliable the external ground-truth subset is; must be correct and representative. If noisy/biased, it will mislead tuning.",
+      "metric": "Must match the task objective (e.g., RMSE, MAE). Use the same target transform as used during training/evaluation.",
+      "target_transform_T": "Optional transform (e.g., log1p) to stabilize variance for skewed regression; ensure it is applied consistently to both y and predictions when scoring.",
+      "weight_search_method": "Grid search (deterministic, expensive), random search (cheap, scalable), or heuristic coarse-to-fine (recommended).",
+      "weight_ranges": "Typical [0,1] per model; allow small negatives only if justified and safe. Start narrow around reasonable blends; widen if models are diverse.",
+      "weight_sum_constraint": "Commonly enforce sum(w)=1; in heuristic search you can allow sum within tolerance (e.g., 0.95–1.05) then optionally renormalize.",
+      "search_budget": "Number of candidate weight vectors to evaluate; start 1e3–1e5 depending on k and speed.",
+      "post_processing": "Domain constraints like clipping, monotonicity, rounding; apply consistently (ideally after blending).",
+      "overlap_handling": "Whether to overwrite predictions with gold targets on overlapping rows; only if allowed/ethical and the gold is truly ground-truth."
+    },
+    "when_to_use": "When you have an external or otherwise trusted ground-truth subset that overlaps with the prediction set (or a comparable distribution) and you want to tune an ensemble/blend without leaderboard overfitting. Particularly useful in tabular regression with multiple strong but differently-biased base models, where small weight changes materially affect performance and online feedback is noisy or limited.",
+    "when_not_to_use": "Avoid when the gold subset is not representative of the deployment/test distribution, is too small (high variance selection), contains systematic bias, or may violate data-use rules. Also less useful if you only have one model (no ensemble decision) or if the performance differences between blends are within the noise level of the gold subset.",
+    "example_impact": "On the gold subset, a heuristic weighted blend achieved an error around 0.9208, reported as better than a simple mean blend."
+  },
+  "source": {
+    "notebook_id": "6778909",
+    "notebook_title": "ASHRAE Leak Validation BruteForce Heuristic Search",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/khoongweihao_ashrae-leak-validation-bruteforce-heuristic-search/ashrae-leak-validation-bruteforce-heuristic-search.ipynb",
+    "competition": "ASHRAE - Great Energy Predictor III",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:13:57.747824",
+  "version": "3.0"
+}

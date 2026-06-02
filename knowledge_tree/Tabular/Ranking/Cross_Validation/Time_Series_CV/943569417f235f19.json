@@ -1,0 +1,111 @@
+{
+  "id": "943569417f235f19",
+  "meta_tags": [
+    "time-split",
+    "leakage",
+    "topk-metrics"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Ranking",
+    "challenge": "Cross_Validation",
+    "solution_family": "Time_Series_CV",
+    "path": "Tabular/Ranking/Cross_Validation/Time_Series_CV"
+  },
+  "preview_card": {
+    "method_name": "Forward-chaining / holdout-by-time validation for top-K metrics",
+    "problem_type": "Evaluation leakage in timestamped interaction data where future events can inadvertently enter training",
+    "applicability": "Use when interactions are timestamped and the production/test setting predicts future actions. Split by time (train on past, validate on future) and evaluate with MAP/NDCG/Recall@K to tune model capacity and regularization.",
+    "risk_warning": "If user/item sets shift heavily, validation may under/over-estimate performance; ensure consistent ID mapping and handle users with no history in train (cold-start) separately.",
+    "expected_improvement": "Indirect but often decisive; prevents overly optimistic offline scores and improves leaderboard transfer",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 50000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "implicit-als",
+        "bpr",
+        "two-tower",
+        "xgboost-ranker",
+        "lightgbm-ranker"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Applies whenever the prediction target is in the future relative to observed events."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map@k",
+        "ndcg@k",
+        "recall@k"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "offline_score_stability"
+      ],
+      "trade_off_description": "May lower offline scores compared to random splits but is more trustworthy.",
+      "expected_improvement": "Better correlation between offline and online/leaderboard performance"
+    },
+    "code_stages": [
+      "validation",
+      "hyperparameter_tuning"
+    ],
+    "quick_tags": [
+      "leakage-resistant",
+      "realistic-eval",
+      "recommended"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scipy",
+      "implicit (or any recommender library)",
+      "a ranking-metric implementation (e.g., MAP@K/NDCG@K)"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom scipy.sparse import coo_matrix\n\ndef time_split(interactions, horizon):\n    cutoff = interactions['timestamp'].max() - pd.Timedelta(horizon)\n    train_df = interactions[interactions['timestamp'] < cutoff]\n    val_df   = interactions[interactions['timestamp'] >= cutoff]\n    return train_df, val_df\n\ndef to_sparse(df, user_index, item_index, n_users, n_items):\n    rows = df['user_id'].map(user_index).to_numpy()\n    cols = df['item_id'].map(item_index).to_numpy()\n    data = np.ones(len(df), dtype=np.float32)\n    return coo_matrix((data, (rows, cols)), shape=(n_users, n_items)).tocsr()\n\ndef evaluate_time_holdout(interactions, model_fn, metric_fn, horizon, k, model_params):\n    train_df, val_df = time_split(interactions, horizon)\n    users = pd.Index(interactions['user_id'].unique())\n    items = pd.Index(interactions['item_id'].unique())\n    user_index = {u:i for i,u in enumerate(users)}\n    item_index = {it:i for i,it in enumerate(items)}\n    X_train = to_sparse(train_df, user_index, item_index, len(users), len(items))\n    X_val   = to_sparse(val_df,   user_index, item_index, len(users), len(items))\n    model = model_fn(**model_params)\n    model.fit(X_train)\n    return metric_fn(model, X_train, X_val, k)\n",
+    "usage_example": "score = evaluate_time_holdout(interactions_df, model_fn, mapk_metric_fn, horizon='7D', k=12, model_params=params)",
+    "integration_notes": "Use during validation and hyperparameter tuning after basic preprocessing (ID mapping, timestamp parsing, interaction weighting). It replaces random K-fold CV for ranking tasks with temporal dependence. After selecting hyperparameters, retrain on all history up to the prediction time, then run batch recommendation to generate top-K outputs.",
+    "strategy_description": "Use a time-based holdout (or rolling time-series cross-validation) for recommender ranking so the model is always trained on past interactions and evaluated on future interactions. This prevents temporal leakage (training on events that happen after the validation period) and yields hyperparameters that better match real deployment, where recommendations are made forward in time. The approach builds train/validation interaction matrices from the split and evaluates ranking metrics (e.g., MAP@K, NDCG@K) on the future window.",
+    "pseudocode": "1. Ensure interactions table has columns: user_id, item_id, timestamp (and optionally weight/value).\n2. Sort interactions by timestamp.\n3. Choose a validation scheme:\n   a. Single time holdout: last T days (or last N interactions per user) as validation.\n   b. Rolling/expanding windows: multiple folds with increasing train windows and fixed validation horizon.\n4. For each fold:\n   a. Define cutoff_time.\n   b. train_df = interactions where timestamp < cutoff_time\n   c. val_df   = interactions where cutoff_time <= timestamp < cutoff_time + horizon\n   d. Build user/item index mappings (option: fixed global mapping across folds).\n   e. Convert train_df to sparse interaction matrix (users x items) for training.\n   f. Convert train_df and val_df to sparse matrices for evaluation.\n   g. Train the recommender model on the training matrix.\n   h. Evaluate ranking metric@K using train-matrix as \"known items\" and val-matrix as ground truth.\n5. Hyperparameter tuning:\n   a. Iterate over candidate hyperparameter grid/random search.\n   b. For each candidate, compute metric across folds; aggregate (mean/median).\n   c. Select best candidate; optionally refit on full available history up to final cutoff.\n6. Final training:\n   a. Train on the full training period (e.g., all history up to prediction time).\n7. Prediction:\n   a. Generate top-K recommendations per user; decide whether to filter already-seen items depending on task definition.\n8. Sanity checks:\n   a. Confirm no timestamps in train occur after validation window.\n   b. Confirm evaluation only scores users/items present in mappings (or handle unknowns explicitly).",
+    "key_parameters": {
+      "validation_horizon": "Length of the future window used for validation (e.g., 1–4 weeks, or last 5–20% of timeline). Should approximate the real prediction horizon.",
+      "cutoff_selection": "How the split point is chosen (e.g., last_timestamp - horizon; fixed calendar cut; or multiple rolling cutoffs).",
+      "n_folds": "Number of rolling folds (e.g., 1 for simple holdout; 3–10 for rolling CV). More folds improve stability but increase compute.",
+      "window_type": "Expanding window (train grows over time) vs sliding window (fixed-size recent history). Sliding helps non-stationary preferences; expanding helps when more data is always beneficial.",
+      "metric_at_k": "K for ranking metric (commonly 10–50). Must match downstream objective (e.g., MAP@12, NDCG@K, Recall@K).",
+      "filter_seen_items": "Whether to exclude already-interacted items at recommendation time. Set to true for typical next-item recommendation; set to false if repeats are allowed/desired.",
+      "user_item_mapping_scope": "Global mapping across all data vs per-fold mapping. Global eases engineering; per-fold avoids accidentally including unseen entities (handle cold-start separately).",
+      "min_interactions_per_user": "Optional threshold to include users in evaluation (e.g., >=1 val interaction, >=N train interactions) to reduce metric noise.",
+      "hyperparameter_search": "Grid vs random vs Bayesian; typical to tune embedding dimension, regularization, iterations/epochs, and confidence scaling for implicit feedback models."
+    },
+    "when_to_use": "When interactions are time-stamped and the goal is to recommend items in the future (next-item, next-basket, session-to-item, implicit feedback ranking). Especially important when user tastes, inventory, or popularity shift over time, and when you plan to tune model hyperparameters based on offline ranking metrics.",
+    "when_not_to_use": "Avoid if there is no meaningful temporal ordering (e.g., static preference survey) or if the deployment setting is not forward-in-time (rare). Also less helpful if timestamps are extremely noisy/missing, or if the product requires random IID evaluation (e.g., purely content-based similarity without time dynamics).",
+    "example_impact": "Notebook reports a public score of 0.014 for the overall approach (implicit ALS baseline). No explicit before/after validation comparison is provided in the source."
+  },
+  "source": {
+    "notebook_id": "24517914",
+    "notebook_title": "H&M - Implicit ALS model [0.014]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/julian3833_h-m-implicit-als-model-0-014/h-m-implicit-als-model-0-014.ipynb",
+    "competition": "H&M Personalized Fashion Recommendations",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation",
+    "Non_Stationarity"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:16:01.366582",
+  "version": "3.0"
+}

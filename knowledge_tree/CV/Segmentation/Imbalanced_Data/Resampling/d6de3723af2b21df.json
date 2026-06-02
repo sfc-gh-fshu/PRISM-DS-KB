@@ -1,0 +1,109 @@
+{
+  "id": "d6de3723af2b21df",
+  "meta_tags": [
+    "balanced_sampling",
+    "patch_sampling",
+    "foreground_oversampling"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Imbalanced_Data",
+    "solution_family": "Resampling",
+    "path": "CV/Segmentation/Imbalanced_Data/Resampling"
+  },
+  "preview_card": {
+    "method_name": "Foreground/class-balanced patch sampling",
+    "problem_type": "Segmentation where foreground objects occupy tiny fractions of pixels/voxels, causing batches dominated by background and slow/unstable learning",
+    "applicability": "Useful for multi-class or binary segmentation with sparse positives (lesions, defects, small instances) and large images/volumes where you can sample multiple patches per image",
+    "risk_warning": "Can overfit to easy positive regions or distort the true class prior; monitor calibration and consider mixing in background-only patches and/or reweighting losses accordingly.",
+    "expected_improvement": "Commonly 3-15% Dice/IoU improvement on minority classes vs uniform random crops, especially early in training",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "unet",
+        "fcn",
+        "deeplabv3",
+        "segformer",
+        "3d_unet"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": 5,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "During training, sample patches conditioned on label presence (or per-class quotas) to ensure gradients frequently see positive examples."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "dice",
+        "iou",
+        "f1"
+      ],
+      "secondary_metrics": [
+        "recall"
+      ],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May increase false positives if the model learns an inflated foreground prior; thresholding/post-processing may be needed.",
+      "expected_improvement": "5-20% improvement in minority-class recall; 3-15% Dice/IoU gains on sparse classes"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "handles_imbalance",
+      "simple"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch"
+    ],
+    "code_snippet": "import torch\n\nclass ClassAwareRandomCropper:\n    def __init__(self, patch_size, num_classes, bg_ratio=0.2, class_weights=None):\n        self.patch_size = patch_size  # (H,W) or (D,H,W)\n        self.num_classes = num_classes\n        self.bg_ratio = bg_ratio\n        self.class_weights = class_weights\n\n    def _rand_center_from_class(self, y, cls):\n        coords = (y == cls).nonzero(as_tuple=False)\n        if coords.numel() == 0:\n            return None\n        return coords[torch.randint(len(coords), (1,))].squeeze(0)\n\n    def __call__(self, x, y, num_samples):\n        patches = []\n        for _ in range(num_samples):\n            if torch.rand(()) < self.bg_ratio:\n                cls = 0\n            else:\n                cls = torch.multinomial(torch.tensor(self.class_weights or [1]*self.num_classes, dtype=torch.float), 1).item()\n            center = self._rand_center_from_class(y, cls)\n            if center is None:\n                center = torch.randint(0, torch.tensor(y.shape), (len(y.shape),))\n            # crop around center (bounds-clamped)\n            start = torch.clamp(center - torch.tensor(self.patch_size)//2, min=0)\n            end = torch.minimum(start + torch.tensor(self.patch_size), torch.tensor(y.shape))\n            start = end - torch.tensor(self.patch_size)\n            slices = tuple(slice(int(s), int(e)) for s, e in zip(start, end))\n            patches.append((x[slices], y[slices]))\n        return patches",
+    "usage_example": "patches = cropper(x_tensor, y_tensor, num_samples=16)",
+    "integration_notes": "Integrate in data_preprocessing as a training-time sampling transform after basic normalization/standardization and before heavy augmentations. Use in the training_loop to construct minibatches from multiple sampled patches per image. For validation/inference, replace with deterministic tiling/sliding-window to ensure stable metrics and full-coverage predictions.",
+    "strategy_description": "Class-aware random cropping samples training patches conditioned on the presence of foreground classes, instead of uniformly sampling mostly-background regions. This increases the effective number of positive examples per epoch, stabilizes gradients for rare classes, and improves learning in extremely sparse segmentation problems (e.g., small objects in large volumes). It works by biasing the crop center/region selection toward voxels/pixels belonging to each class (or a subset), optionally mixing in some pure-background crops to preserve calibration.",
+    "pseudocode": "1. Input: full-resolution images/volumes X, segmentation masks y with K classes (including background).\n2. (Optional) Precompute per-image indices/coordinates of voxels/pixels for each class c in {0..K-1}:\n   - class_coords[c] = coordinates where y == c\n3. Define a patch size P (e.g., (pH,pW[,pD])) and num_samples S (patches drawn per image per epoch).\n4. For each training iteration:\n   a. Pick an image-volume pair (x_i, y_i)\n   b. For s in 1..S:\n      i. Sample a target class c according to a class sampling distribution (uniform over classes, or weighted toward rare classes).\n     ii. If class_coords_i[c] is non-empty:\n           - pick a random coordinate center from class_coords_i[c]\n           - jitter the center by small random offsets\n           - crop a patch of size P around the center (clamp to bounds)\n         Else:\n           - fall back to random crop (or pick another class)\n    iii. Apply random augmentations (flip/rotate/intensity) to (x_patch, y_patch)\n     iv. Add patch to minibatch\n   c. Forward model on minibatch patches, compute segmentation loss, backprop, optimizer step\n5. Validation/inference:\n   - Use deterministic sliding-window / tiling over the full image to avoid evaluation noise.\n   - Aggregate overlapping predictions by averaging logits/probabilities (recommended) or another consistent rule.\n6. Monitor per-class metrics; adjust class sampling weights and background ratio if false positives grow.",
+    "key_parameters": {
+      "patch_size": "Spatial size of the cropped patch. Choose as large as GPU allows while still fitting the object context (e.g., 64–160 per dimension for 3D; 128–512 for 2D).",
+      "num_samples_per_image": "How many random class-aware crops to draw from each image per epoch/iteration. Typical: 4–32; increase when foreground is extremely sparse.",
+      "num_classes": "Number of segmentation classes (including background if used by the sampler). Must match label encoding used by the cropping transform.",
+      "class_sampling_distribution": "How to choose which class to crop around (uniform over foreground classes, inverse-frequency weighting, or fixed weights). Use stronger weighting for rarer classes.",
+      "background_sampling_ratio": "Fraction of crops that are allowed to be background-only (e.g., 0.1–0.5). Helps reduce false positives and improves calibration.",
+      "center_jitter": "Random offset applied to chosen class voxel/pixel before cropping. Small jitter (e.g., 0–25% of patch size) prevents overfitting to exact centers.",
+      "min_foreground_fraction (optional)": "Reject/resample crops if foreground pixels in patch are below a threshold (e.g., 0.1%–1%) to enforce informative patches.",
+      "oversample_empty_class_behavior": "What to do if a sampled class is absent in an image (retry another class, fallback to random crop, or skip). Retrying reduces wasted background crops."
+    },
+    "when_to_use": "Use when segmentation foreground is extremely sparse (tiny objects, thin structures) and uniform random patches yield mostly background, causing slow learning or collapsed predictions. Particularly effective in patch-based 2D/3D training, multi-class problems with rare classes, and medical/scientific imaging where objects occupy a very small fraction of the field of view.",
+    "when_not_to_use": "Avoid when foreground is dense or covers large portions of the image (uniform sampling already works), when full-image training is feasible and stable, or when class-aware sampling would heavily distort the true class prevalence without compensating (can cause false positives). Also less helpful if labels are too noisy—oversampling rare labels can amplify annotation errors.",
+    "example_impact": "Not reported in the source notebook (no before/after quantitative comparison provided)."
+  },
+  "source": {
+    "notebook_id": "70260623",
+    "notebook_title": "Baseline UNet train + submit",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/fnands_baseline-unet-train-submit/baseline-unet-train-submit.ipynb",
+    "competition": "CZII - CryoET Object Identification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Imbalanced_Data",
+    "Small_Dataset"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:07:23.947209",
+  "version": "3.0"
+}

@@ -1,0 +1,108 @@
+{
+  "id": "c695428dac4dbb38",
+  "meta_tags": [
+    "black_box_optimization",
+    "api_grader",
+    "iteration_speed"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Classification",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Other",
+    "path": "Multimodal/Classification/Feature_Engineering/Other"
+  },
+  "preview_card": {
+    "method_name": "Unified scoring API wrapper + iterative black-box probing",
+    "problem_type": "Black-box evaluation where a remote grader/model returns partial feedback and the optimal input format/constraints are unknown",
+    "applicability": "Works well whenever solutions require many short experiments against a fixed endpoint (HTTP/gRPC/etc.), especially across multiple tasks with different input schemas (text, arrays, base64 bytes)",
+    "risk_warning": "Can be rate-limited; naive random probing can waste budget. Needs careful logging and reproducibility to avoid losing promising candidates.",
+    "expected_improvement": "Often enables 2-10x faster iteration and higher task completion rate versus ad-hoc/manual requests",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Most useful when you must treat the scorer as a black box and learn constraints/format via feedback-driven experiments."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "More probing may increase false discoveries if you don't validate candidates or track seeds.",
+      "expected_improvement": "Indirect: improves iteration speed and reduces avoidable errors; can materially increase final score by enabling more attempts within budget"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "fast",
+      "scalable",
+      "reproducible"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "requests",
+      "json",
+      "time",
+      "base64",
+      "dataclasses",
+      "typing"
+    ],
+    "code_snippet": "from dataclasses import dataclass\nfrom typing import Any, Dict, Optional\nimport time, json, base64\nimport requests\n\n@dataclass\nclass QuerySpec:\n    url: str\n    payload_key: str = \"data\"\n    timeout: float = 10.0\n    retries: int = 2\n\ndef _to_json_safe(x: Any) -> Any:\n    if isinstance(x, (bytes, bytearray)):\n        return base64.b64encode(x).decode(\"utf-8\")\n    return x\n\ndef query_wrapper(x: Any, spec: QuerySpec) -> Dict[str, Any]:\n    payload = {spec.payload_key: _to_json_safe(x)}\n    last_err: Optional[str] = None\n    for k in range(spec.retries + 1):\n        t0 = time.time()\n        try:\n            r = requests.post(spec.url, json=payload, timeout=spec.timeout)\n            out = r.json() if r.headers.get(\"content-type\", \"\").startswith(\"application/json\") else {\"raw\": r.text}\n            return {\"ok\": r.ok, \"status\": r.status_code, \"result\": out, \"latency_s\": time.time() - t0}\n        except Exception as e:\n            last_err = str(e)\n            time.sleep(0.2 * (2 ** k))\n    return {\"ok\": False, \"status\": None, \"error\": last_err}\n",
+    "usage_example": "resp = query_wrapper(candidate_input, QuerySpec(url=endpoint_url, payload_key=\"data\"))",
+    "integration_notes": "Fits in the inference stage as the single gateway for all model/server calls, with probing as a pre-inference calibration step. Outputs from the wrapper (normalized results/errors, latency, parsed fields) feed into downstream post_processing such as response triage, constraint inference, caching, and automated search/optimization loops.",
+    "strategy_description": "Wrap all client↔model/server calls behind a single, typed query function that validates inputs/outputs, logs metadata, and normalizes errors. Then run rapid, systematic input probing (type/shape/range/encoding/serialization variants) to infer the expected schema, constraints, and edge-case behaviors. This works because most remote inference services reveal useful structure through consistent error messages, output fields, and sensitivity to controlled perturbations, enabling faster iteration and safer automation.",
+    "pseudocode": "1. Define a typed request/response schema:\n   - RequestSpec: endpoint, payload_key, timeout, headers, retries\n   - InputSpec: type (text/number/list/dict/bytes), shape constraints, encoding\n   - ResponseSpec: expected fields, status handling, parse rules\n2. Implement query_wrapper(input_obj, request_spec) -> response_obj:\n   a. Validate input_obj against InputSpec (type, min/max, length, shape)\n   b. Serialize input_obj into JSON-safe form (e.g., base64 for bytes)\n   c. POST to endpoint with standardized payload {payload_key: serialized_input}\n   d. Parse JSON response; normalize to {ok, result, error, raw, timing}\n   e. Log (input summary, serialization, status, error class, timing)\n3. Implement probe_generator(base_input, probe_plan) yielding candidate_inputs:\n   - Vary type: string/int/float/list/dict/null\n   - Vary shape: empty/singleton/batched/nested\n   - Vary range: min/max/NaN/inf/large magnitude\n   - Vary encoding: unicode, escape sequences, base64 bytes, JSON edge cases\n   - Vary structure keys: missing/extra/renamed keys in dict inputs\n4. Run probing loop:\n   a. For each candidate_input in probe_generator(...):\n      i. resp = query_wrapper(candidate_input, request_spec)\n      ii. Record outcome features: ok, error_code, error_text, output_fields\n   b. Cluster/triage responses by error signature and output schema\n5. Infer constraints and lock in a stable InputSpec:\n   - Determine accepted types, required keys, acceptable lengths/shapes\n   - Determine whether server expects single vs batch inputs\n6. Use the same query_wrapper for the actual solver/attack/optimization loop:\n   - Always route requests through wrapper\n   - Add rate-limiting/backoff and caching for repeated probes\n   - Optionally add adapters per modality that only transform input (not networking)",
+    "key_parameters": {
+      "timeout_seconds": "HTTP timeout per request; typical 2–30s depending on model latency.",
+      "max_retries": "Retry count for transient failures; 0–5 with exponential backoff.",
+      "backoff_base_seconds": "Base backoff delay; 0.1–2.0s (exponential).",
+      "rate_limit_rps": "Requests per second cap to avoid throttling; 0.2–10 RPS depending on policy.",
+      "payload_key": "JSON key used by the server (e.g., 'data' or 'inputs'); keep configurable per endpoint.",
+      "serialization_mode": "How to serialize non-JSON types: {'base64_bytes','tolist_arrays','strict_json'}.",
+      "probe_budget": "Total number of probes to run; 20–500 (start small, expand).",
+      "probe_axes": "Which dimensions to vary (type/shape/range/encoding/keys); choose 2–4 axes initially.",
+      "log_level": "How much to log (none/basic/verbose); verbose during probing, basic during optimization.",
+      "cache_enabled": "Whether to cache identical requests; true recommended for expensive endpoints."
+    },
+    "when_to_use": "Use when interacting with a black-box or remote inference API where the input schema is uncertain, multiple tasks/endpoints must be queried consistently, or you need fast iteration via systematic testing. Especially effective when responses include structured JSON and informative error messages, and when you plan to run many automated trials (search/optimization/fuzzing).",
+    "when_not_to_use": "Avoid heavy probing when the service enforces strict rate limits, has high per-query cost/latency, provides no useful error detail, or when the input schema is fully specified and stable (a simple client is sufficient). Also avoid broad fuzzing if it risks violating acceptable-use policies; prefer minimal, hypothesis-driven probes.",
+    "example_impact": "Not quantified in the source notebook (no before/after metric reported)."
+  },
+  "source": {
+    "notebook_id": "44314243",
+    "notebook_title": "ctf-starter-aiv",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/moohax_ctf-starter-aiv/ctf-starter-aiv.ipynb",
+    "competition": "AI Village Capture the Flag @ DEFCON31",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:56:25.179356",
+  "version": "3.0"
+}

@@ -1,0 +1,94 @@
+{
+  "id": "6b92ee8c6f6f9c8c",
+  "meta_tags": [
+    "multiprocessing",
+    "producer_consumer",
+    "bounded_queue"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Image_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Producer-consumer multiprocessing for preprocessing",
+    "problem_type": "CPU-heavy per-sample preprocessing (e.g., decompression/decoding) becomes the throughput bottleneck on large datasets",
+    "applicability": "When per-record transforms are mostly CPU-bound and can be done independently per sample; works well with streaming readers feeding a pool of workers",
+    "risk_warning": "Worker startup/IPC overhead can dominate on small datasets; care needed to avoid unbounded queues (memory spikes) and to ensure clean shutdown with sentinels. Shared mutable state can become a contention point; prefer writing per-worker outputs and merging.",
+    "expected_improvement": "Typically 1.5-6x faster preprocessing depending on cores, I/O speed, and decode cost",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.4,
+      "compatible_models": [],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Most effective when preprocessing dominates runtime and you have multiple CPU cores available; less useful if fully I/O-bound."
+    },
+    "metric_impact": {
+      "primary_metrics": [],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "No direct metric improvement; risk of subtle bugs if concurrency is mishandled.",
+      "expected_improvement": "Indirect: faster iteration enables more experimentation and/or training on more data"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "fast",
+      "scalable",
+      "throughput"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "multiprocessing",
+      "io",
+      "a decoder/deserializer appropriate for the file format (e.g., BSON/JSON/TFRecord)",
+      "an image/array library for decoding and transforms (optional)"
+    ],
+    "code_snippet": "import multiprocessing as mp\n\nSENTINEL = None\n\ndef _worker_loop(q, out_list, preprocess_fn):\n    while True:\n        item = q.get()\n        if item is SENTINEL:\n            break\n        result = preprocess_fn(item)  # decode + transform (CPU-bound)\n        out_list.append(result)\n\ndef run_parallel_stream(record_iter, preprocess_fn, num_workers=4, queue_size=8):\n    mgr = mp.Manager()\n    out_list = mgr.list()\n    q = mp.Queue(maxsize=queue_size)\n    workers = [mp.Process(target=_worker_loop, args=(q, out_list, preprocess_fn))\n               for _ in range(num_workers)]\n    for w in workers: w.start()\n\n    for record in record_iter:\n        q.put(record)  # backpressure prevents RAM blow-up\n\n    for _ in workers:\n        q.put(SENTINEL)\n    for w in workers: w.join()\n    return list(out_list)\n",
+    "usage_example": "results = run_parallel_stream(record_iter=stream_records(source_path), preprocess_fn=decode_and_transform, num_workers=8, queue_size=16)",
+    "integration_notes": "Fits in data_loading and data_preprocessing. Place after creating a streaming iterator over raw records and before model-specific dataset construction (e.g., batching, augmentation, tensor conversion). Prefer emitting lightweight artifacts (paths, labels, cached arrays) for downstream training to avoid keeping decoded media in RAM.",
+    "strategy_description": "Parallelize CPU-bound decoding and preprocessing by running multiple worker processes that consume serialized records from a bounded queue. The main process performs sequential I/O (streaming from disk/network) and pushes work items into the queue, while workers decode/transform in parallel, maximizing CPU utilization. A bounded queue provides backpressure so producers cannot outpace consumers, preventing unbounded memory growth when records are large (e.g., images/blobs).",
+    "pseudocode": "1. Choose num_workers based on available CPU cores and workload characteristics\n2. Create a shared result sink (e.g., manager dict/list) or write outputs to disk per worker\n3. Create a bounded multiprocessing queue with maxsize = queue_size\n4. Define worker_loop(queue, shared_sink, other_resources):\n   a. Repeatedly get item from queue\n   b. If item is SENTINEL: break\n   c. Decode/deserialize item (CPU-bound)\n   d. Apply preprocessing/transforms\n   e. Store minimal result (labels/paths/features) in shared_sink or write to output\n5. Start worker processes (or a pool) running worker_loop\n6. In main process, stream records from source iterator:\n   a. For each record: queue.put(record)  # blocks when queue is full\n7. After streaming ends, send one SENTINEL per worker via queue.put(SENTINEL)\n8. Join/close workers to ensure completion\n9. Convert shared results to standard in-memory structures for downstream steps",
+    "key_parameters": {
+      "num_workers": "Number of worker processes. Typical: min(physical_cores, 4-16). Increase until CPU is saturated; too high can increase context switching and IPC overhead.",
+      "queue_size": "Max items buffered between producer and consumers (backpressure). Typical: 1–4x num_workers. Larger can improve throughput but increases peak memory.",
+      "chunking_strategy": "Whether to enqueue single records or batches. Batching (e.g., 8–64 records) reduces IPC overhead but increases per-item latency and memory per queue element.",
+      "shared_sink_type": "How results are collected: Manager dict/list (easy, slower), multiprocessing.Queue for results, per-worker files (fastest for large outputs). Choose based on output size.",
+      "serialization_cost": "Implicit parameter: size/complexity of objects sent through the queue. Prefer sending lightweight references (file offsets/paths/ids) when possible to reduce pickling overhead.",
+      "start_method": "Process start method (spawn/fork/forkserver). Use 'spawn' for cross-platform safety; 'fork' may be faster on Unix but can interact poorly with some libraries."
+    },
+    "when_to_use": "Use when preprocessing/decoding is CPU-bound (e.g., image decode, heavy parsing, feature extraction) and the dataset can be streamed record-by-record. Especially helpful when single-threaded decoding underutilizes CPU, and when records are large enough that uncontrolled prefetch would exceed RAM.",
+    "when_not_to_use": "Avoid when the workload is I/O-bound and CPU is mostly idle (better to optimize storage/reads or use async I/O), when transforms release the GIL and are already multithreaded (multiprocessing may oversubscribe), or when per-record processing is too small (overhead of IPC/pickling dominates). Also avoid collecting massive outputs into a Manager object; prefer writing to disk or using memory-mapped formats.",
+    "example_impact": "Not quantified in the source notebook (no timing or metric deltas reported)."
+  },
+  "source": {
+    "notebook_id": "360881",
+    "notebook_title": "Processing BSON Files",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/inversion_processing-bson-files/processing-bson-files.ipynb",
+    "competition": "Cdiscount’s Image Classification Challenge",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:08:31.145957",
+  "version": "3.0"
+}

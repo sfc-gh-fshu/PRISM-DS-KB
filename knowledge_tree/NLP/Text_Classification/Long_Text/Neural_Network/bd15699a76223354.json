@@ -1,0 +1,106 @@
+{
+  "id": "bd15699a76223354",
+  "meta_tags": [
+    "sdp_attention",
+    "amp",
+    "context_length"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Long_Text",
+    "solution_family": "Neural_Network",
+    "path": "NLP/Text_Classification/Long_Text/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Memory-efficient attention + AMP for long-context inference",
+    "problem_type": "Context truncation hurting accuracy because GPU memory limits prevent long sequence inference",
+    "applicability": "Effective when task quality depends on retaining more of the input text (long prompts, multi-turn chat, document pairs) and you are VRAM-bound",
+    "risk_warning": "Backend availability depends on GPU/driver/PyTorch build; numerical differences can occur across backends/precisions; may require smaller batch sizes and careful testing for stability",
+    "expected_improvement": "0.2-2.0% relative metric gain when truncation previously removed important content (often larger on long-tail samples)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.9,
+      "compatible_models": [
+        "transformers",
+        "pytorch"
+      ],
+      "incompatible_models": [
+        "cpu-only inference"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Enable optimized scaled dot-product attention backends (memory-efficient/flash where supported) and autocast fp16/bf16 to reduce VRAM, allowing higher max_length with acceptable throughput."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "logloss"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "May increase per-batch latency slightly if falling back to less optimized kernels; typically offset by preventing OOM and avoiding aggressive truncation.",
+      "expected_improvement": "Often neutral-to-positive; biggest gains come from increasing max_length without OOM"
+    },
+    "code_stages": [
+      "model_definition",
+      "inference"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "long_context",
+      "gpu"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "transformers",
+      "bitsandbytes (optional, for 8-bit/4-bit weight loading)",
+      "accelerate (optional, for device_map/sharding)"
+    ],
+    "code_snippet": "import torch\nfrom transformers import AutoTokenizer, AutoModelForSequenceClassification\n\n# 1) Prefer efficient SDPA backends (if available)\ntorch.backends.cuda.enable_flash_sdp(True)\ntorch.backends.cuda.enable_mem_efficient_sdp(True)\n\ntokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)\nmodel = AutoModelForSequenceClassification.from_pretrained(\n    MODEL_NAME,\n    torch_dtype=torch.float16,\n).eval().to(\"cuda\")\n\n@torch.no_grad()\ndef predict(text_list, max_length=2048, batch_size=4):\n    preds = []\n    for i in range(0, len(text_list), batch_size):\n        batch = text_list[i:i+batch_size]\n        enc = tokenizer(batch, truncation=True, max_length=max_length, padding=True, return_tensors=\"pt\")\n        with torch.cuda.amp.autocast(dtype=torch.float16):\n            logits = model(**{k: v.to(\"cuda\") for k, v in enc.items()}).logits\n        preds.append(torch.softmax(logits, dim=-1).cpu())\n    return torch.cat(preds, dim=0)\n",
+    "usage_example": "probs = predict(X_text, max_length=2048, batch_size=2)",
+    "integration_notes": "Apply after text preprocessing/tokenization decisions are made, at model definition/loading and inference stages. Set attention backend flags before model execution, load the model with reduced precision/quantization as appropriate, then run inference with autocast + no_grad and dynamic padding/length-aware batching to minimize wasted compute.",
+    "strategy_description": "Enable compute/memory-efficient attention kernels (e.g., PyTorch SDPA backends) and use mixed precision (autocast + reduced-precision weights/quantization) to reduce GPU memory and accelerate attention-heavy inference. This frees headroom to increase the maximum sequence length (longer context windows) and/or batch size under strict VRAM limits while keeping throughput high. The approach works because attention is the dominant cost for long sequences, and optimized kernels plus lower-precision arithmetic cut both memory bandwidth and activation storage.",
+    "pseudocode": "1. Select an attention backend policy:\n   a. Prefer Flash Attention if supported by GPU + dtype\n   b. Otherwise enable memory-efficient attention\n   c. Fall back to math/naive attention only if necessary\n2. Choose mixed-precision strategy:\n   a. Use autocast (fp16 or bf16) for inference\n   b. Optionally load weights in 8-bit (or 4-bit) with an appropriate compute dtype\n3. Load tokenizer and model:\n   a. Set pad_token_id and other inference-safe config\n   b. Move model to GPU(s); optionally shard across devices\n   c. Set model.eval()\n4. Prepare batches for long-sequence inference:\n   a. Tokenize with truncation at max_length\n   b. Use dynamic padding per batch (pad to longest sequence in the batch)\n   c. (Optional) Sort examples by length to reduce padding waste\n5. Run inference:\n   a. For each batch:\n      i. Create padded tensors (input_ids, attention_mask)\n      ii. With no_grad + autocast, call model\n      iii. Convert logits to probabilities as needed\n6. If out-of-memory occurs:\n   a. Reduce batch_size\n   b. Reduce max_length\n   c. Increase quantization (8-bit -> 4-bit) or switch compute dtype\n   d. Ensure efficient attention backend is active and supported",
+    "key_parameters": {
+      "max_length": "Maximum token length (context window). Increase until VRAM limit; common ranges: 512–4096+ depending on model/GPU. Larger values raise attention cost ~O(L^2).",
+      "batch_size": "Per-forward-pass batch size. Tune to fill GPU without OOM; for long context often 1–8. Reduce first when hitting OOM.",
+      "attention_backend": "Which SDPA backend(s) to allow: {flash, mem_efficient, math}. Prefer flash if supported; else mem_efficient to cut memory.",
+      "mixed_precision_dtype": "Autocast dtype: fp16 (widely supported) or bf16 (better numerics on supported GPUs). Use fp16 when bf16 unsupported.",
+      "quantization_mode": "Optional weight quantization (none/8-bit/4-bit). 8-bit often a good balance; 4-bit maximizes VRAM savings but can affect accuracy/latency.",
+      "quant_compute_dtype": "Compute dtype used with quantized weights (e.g., fp16/bf16). Typically fp16 for consumer/datacenter GPUs without bf16 support.",
+      "pad_strategy": "Dynamic padding 'longest in batch' vs fixed padding. Dynamic reduces wasted compute; pair with length-based batching/sorting.",
+      "device_map": "Placement strategy for model parameters across devices (single GPU, tensor/pipe parallel, or manual sharding). Impacts feasible max_length and throughput."
+    },
+    "when_to_use": "Use when performing transformer inference/training under tight GPU memory limits, especially for long-text classification or any task requiring longer context windows. Most beneficial when sequence lengths vary widely (dynamic padding + length grouping) and when attention dominates runtime (large models, long inputs).",
+    "when_not_to_use": "Avoid if your hardware/software stack cannot use efficient attention kernels (e.g., unsupported GPU architecture/dtype) and the overhead of enabling features provides no speedup. Also avoid aggressive quantization if the task is highly sensitive to small probability differences or if you require full-precision logits for calibration-critical use cases.",
+    "example_impact": "Reported ~38% faster inference time (65 min -> 40 min on a large sample) and enabled increasing max sequence length up to 2048 while staying within runtime limits; leaderboard improved from ~0.983 to ~0.979 after increasing max_length with memory-efficient attention."
+  },
+  "source": {
+    "notebook_id": "61389395",
+    "notebook_title": "🦙Llama-3 8B 38% faster inference",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/emiz6413_llama-3-8b-38-faster-inference/llama-3-8b-38-faster-inference.ipynb",
+    "competition": "LMSYS - Chatbot Arena Human Preference Predictions",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:03:05.291348",
+  "version": "3.0"
+}

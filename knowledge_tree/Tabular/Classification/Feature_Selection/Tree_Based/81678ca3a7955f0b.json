@@ -1,0 +1,108 @@
+{
+  "id": "81678ca3a7955f0b",
+  "meta_tags": [
+    "gain_vs_split",
+    "correlated_features",
+    "importance_bias"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Feature_Selection",
+    "solution_family": "Tree_Based",
+    "path": "Tabular/Classification/Feature_Selection/Tree_Based"
+  },
+  "preview_card": {
+    "method_name": "Dual-importance scoring (gain + split) with null calibration",
+    "problem_type": "Feature importance bias due to correlation and tree-splitting artifacts (one correlated feature dominates while others look unimportant)",
+    "applicability": "Tree-based models where multiple correlated predictors or redundant encodings exist; useful when you want a more reliable shortlist by cross-checking importance types and their significance vs noise.",
+    "risk_warning": "Gain can be dominated by a few large splits; split-count can overvalue high-cardinality/continuous features; use null calibration and/or require agreement between measures; may still miss purely interaction-driven features.",
+    "expected_improvement": "0-1.5% AUC improvement from more reliable feature ranking and pruning",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 5000,
+      "max_features": null,
+      "min_features": 20,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [
+        "models_without_multiple_importance_types"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Compute both gain-based and split-count importances; score each feature by its calibrated separation from null (e.g., actual / null-quantile); prioritize features that are consistently significant under both measures."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May discard niche features that help only via rare but high-gain splits.",
+      "expected_improvement": "Improves robustness of selected feature set and reduces fold-to-fold variance"
+    },
+    "code_stages": [
+      "feature_selection"
+    ],
+    "quick_tags": [
+      "robust",
+      "correlation_aware",
+      "tree_models"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "lightgbm (or another tree boosting library)",
+      "scikit-learn (for metrics/CV utilities)",
+      "matplotlib/seaborn (optional, for plotting distributions)"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nimport lightgbm as lgb\n\n\ndef null_importance_select(X, y, feature_cols, cat_cols=None, n_runs=50, null_q=75, eps=1e-10, params=None):\n    params = params or {\"objective\": \"binary\", \"boosting_type\": \"rf\", \"subsample\": 0.7, \"colsample_bytree\": 0.7,\n                        \"num_leaves\": 64, \"max_depth\": -1, \"n_jobs\": -1}\n\n    def fit_imps(y_used, seed=0):\n        p = dict(params); p[\"seed\"] = seed\n        d = lgb.Dataset(X[feature_cols], y_used, categorical_feature=cat_cols or [], free_raw_data=False)\n        m = lgb.train(p, d, num_boost_round=200)\n        return pd.DataFrame({\n            \"feature\": feature_cols,\n            \"gain\": m.feature_importance(\"gain\"),\n            \"split\": m.feature_importance(\"split\"),\n        })\n\n    actual = fit_imps(y, seed=1).set_index(\"feature\")\n    null_list = []\n    for r in range(n_runs):\n        y_perm = np.random.permutation(y)\n        df = fit_imps(y_perm, seed=1000 + r)\n        df[\"run\"] = r\n        null_list.append(df)\n    null_df = pd.concat(null_list, axis=0)\n\n    scores = []\n    for f in feature_cols:\n        for t in [\"gain\", \"split\"]:\n            null_qv = np.percentile(null_df.loc[null_df.feature == f, t].values, null_q)\n            scores.append((f, t, float(np.log(eps + actual.loc[f, t] / (1.0 + null_qv)))))\n    scores = pd.DataFrame(scores, columns=[\"feature\", \"type\", \"score\"])\\\n               .pivot(index=\"feature\", columns=\"type\", values=\"score\").reset_index()\n\n    selected = scores[(scores[\"gain\"] > 0) | (scores[\"split\"] > 0)][\"feature\"].tolist()\n    return selected, scores, null_df",
+    "usage_example": "selected_cols, score_table, null_dist = null_importance_select(X_train, y_train, feature_cols, cat_cols=cat_cols)",
+    "integration_notes": "Use after basic preprocessing/encoding and before final model training. The null-importance phase is a feature selection module: it produces a reduced feature list that you then feed into your normal CV, hyperparameter tuning, and final training. Keep preprocessing identical across actual/null fits; if you use folds or groups in the main pipeline, consider using the same constraints when shuffling labels (e.g., group-wise permutations).",
+    "strategy_description": "This strategy estimates whether a feature’s tree-based importance is genuinely linked to the target by comparing its importance on the real labels to a null distribution obtained by repeatedly training on shuffled labels. Using two complementary importance types (e.g., gain and split) helps reduce bias: split-count can overvalue high-cardinality/noisy features, while gain can concentrate importance among correlated substitutes. Features are kept if their real importance is consistently higher than what would be expected under the null, indicating signal beyond random chance and mitigating correlated-feature decay artifacts.",
+    "pseudocode": "Inputs: X (tabular features), y (binary/multiclass labels), feature_cols, cat_cols (optional)\n\n1) Preprocess\n   - Encode categorical columns in a way supported by your tree model (native categorical or integer encoding).\n\n2) Define a function train_and_importance(X, y_used, model_params) -> importance_table\n   - Fit a tree-based model (often fast) on (X[feature_cols], y_used)\n   - Extract feature importances for at least two types: importance_gain, importance_split\n   - Return a table with columns: feature, importance_gain, importance_split\n\n3) Compute actual importances\n   - actual_imp = train_and_importance(X, y, params)\n\n4) Build null importance distributions\n   - null_imps = empty list\n   - For run in 1..n_runs:\n       a) y_perm = permute(y)  # shuffle labels\n       b) imp_run = train_and_importance(X, y_perm, params_with_seed(run))\n       c) append imp_run to null_imps\n   - null_imp = concatenate(null_imps)\n\n5) Score features against null (for each feature f)\n   Option A (ratio-to-null percentile score):\n     - null75_gain = percentile(null_imp[gain][f], 75)\n     - null75_split = percentile(null_imp[split][f], 75)\n     - score_gain = log(eps + actual_gain[f] / (1 + null75_gain))\n     - score_split = log(eps + actual_split[f] / (1 + null75_split))\n   Option B (empirical significance):\n     - p_gain = mean(null_imp[gain][f] >= actual_gain[f])\n     - p_split = mean(null_imp[split][f] >= actual_split[f])\n     - score_gain = -log(p_gain + eps), score_split = -log(p_split + eps)\n\n6) Select features\n   - Choose a rule, e.g. keep if (score_gain >= t_gain) OR (score_split >= t_split)\n   - Or rank by combined score: combined = w1*score_gain + w2*score_split; keep top_k\n\n7) Validate selection\n   - Train your main model with CV on: (a) all features, (b) selected features\n   - Pick thresholds/top_k based on CV metric stability and performance.\n\nOutputs: selected_feature_cols, feature_scores, null_importance_distributions",
+    "key_parameters": {
+      "n_runs": "Number of shuffled-label trainings to estimate the null distribution. Typical 30–200; more runs yields smoother null estimates but increases compute.",
+      "importance_types": "Which importances to compare. Recommend at least ['gain','split'] for complementary bias profiles; optionally add permutation importance for a third view.",
+      "null_percentile": "Reference percentile of null importances (e.g., 75th or 95th). Higher values are more conservative (fewer features kept). Common: 75–95.",
+      "score_function": "How to score against null: log-ratio to null percentile, empirical p-value, or z-score-like normalization. Empirical p-values are easiest to interpret; log-ratio is robust and simple.",
+      "selection_rule": "How to keep features: threshold per score, top_k, or combined weighted score. For correlated features, consider OR across gain/split to avoid discarding useful substitutes.",
+      "model_family_for_importance": "Tree-based model used to compute null/actual importances (e.g., LightGBM/XGBoost/CatBoost). Prefer fast training; optionally use random-forest-style boosting for stability.",
+      "num_boost_round / n_estimators": "Training budget for importance estimation. Keep moderate (e.g., 100–500) since repeated many times; ensure enough to learn stable splits.",
+      "random_seed_control": "Set seeds per run and for the actual model to make results reproducible and reduce variance.",
+      "categorical_handling": "Native categorical support or consistent encoding. Must be identical across actual and null runs to keep distributions comparable."
+    },
+    "when_to_use": "Use for tabular classification/regression when you have many features, potential leakage-like artifacts, high-cardinality/noisy predictors, or strong multicollinearity where standard tree importances become biased or unstable. Especially useful when you want a model-agnostic(ish) significance test for tree importances without relying purely on a single training run. Works best with moderate-to-large sample sizes where repeated training is feasible and importances are not dominated by sampling noise.",
+    "when_not_to_use": "Avoid when compute budget is very limited (requires many repeated fits), when the dataset is extremely small (null vs actual separation can be too noisy), or when your modeling approach is not tree-based and you do not have a meaningful importance measure. Also avoid if target shuffling breaks grouped/time-dependent structure; in those cases, use structure-preserving shuffles (e.g., group-wise or time-block permutations).",
+    "example_impact": "Not reported quantitatively in the source notebook (no baseline vs selected-feature AUC numbers were provided)."
+  },
+  "source": {
+    "notebook_id": "1062852",
+    "notebook_title": "Feature Selection with Null Importances",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/ogrellier_feature-selection-with-null-importances/feature-selection-with-null-importances.ipynb",
+    "competition": "Home Credit Default Risk",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Selection",
+    "High_Dimensionality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:57:46.096134",
+  "version": "3.0"
+}

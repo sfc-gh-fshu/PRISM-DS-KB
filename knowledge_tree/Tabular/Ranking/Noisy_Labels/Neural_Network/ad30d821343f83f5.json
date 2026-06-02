@@ -1,0 +1,110 @@
+{
+  "id": "ad30d821343f83f5",
+  "meta_tags": [
+    "pairwise_ranking",
+    "masking",
+    "survival_style_targets"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Ranking",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Neural_Network",
+    "path": "Tabular/Ranking/Noisy_Labels/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Censored-aware pairwise ranking (hinge/margin) loss",
+    "problem_type": "Learning a risk score when the target is a time-to-event outcome with censoring, where naive regression/classification misuses partially observed labels",
+    "applicability": "Works when you can define valid ordering constraints between samples (e.g., observed events create reliable comparisons) but many samples have incomplete/ambiguous outcomes (censoring/partial labels)",
+    "risk_warning": "O(N^2) pair construction can be expensive; must subsample pairs or compute pairs within batch. If masking logic is wrong, training collapses or optimizes the wrong ordering. Margin is sensitive and can require tuning.",
+    "expected_improvement": "1-5% improvement in concordance-style metrics vs. naive regression on time",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 2000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow",
+        "jax"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a ranking model that optimizes pairwise ordering, while masking invalid/ambiguous pairs created by censoring/partial observability."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "concordance_index"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "Higher compute due to pair generation and potentially slower convergence.",
+      "expected_improvement": "0.01-0.03 absolute gain in c-index in many survival/risk-ranking setups"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop",
+      "validation"
+    ],
+    "quick_tags": [
+      "censoring_aware",
+      "ranking_objective",
+      "robust_labels"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "torch",
+      "pytorch-lightning (optional)",
+      "scikit-learn (for preprocessing)",
+      "lifelines (for concordance index, optional)"
+    ],
+    "code_snippet": "import torch\nimport torch.nn.functional as F\n\ndef pairwise_rank_loss(scores, times, events, margin=0.5, eps=1e-8):\n    # scores, times, events: (B,)\n    B = times.shape[0]\n    idx = torch.combinations(torch.arange(B, device=times.device), r=2)\n\n    i, j = idx[:, 0], idx[:, 1]\n    keep = (events[i] == 1) | (events[j] == 1)\n    i, j = i[keep], j[keep]\n\n    ti, tj = times[i], times[j]\n    si, sj = scores[i], scores[j]\n\n    y = (ti > tj).to(torch.int8) * 2 - 1  # +1 if i later than j else -1\n    hinge = F.relu(-y.float() * (si - sj) + margin)\n\n    invalid = ((ti >= tj) & (events[i] == 1) & (events[j] == 0)) | ((tj >= ti) & (events[j] == 1) & (events[i] == 0))\n    valid = ~invalid\n\n    return (hinge * valid.float()).sum() / (valid.float().sum() + eps)\n",
+    "usage_example": "loss = pairwise_rank_loss(model(X_batch).squeeze(-1), T_batch, E_batch, margin=0.5)",
+    "integration_notes": "Fits in the training_loop stage after standard tabular preprocessing and model_definition of a scalar scoring network. Replace (or augment) standard regression/classification loss with the masked pairwise ranking loss computed within each minibatch. In validation, compute ranking metrics (e.g., concordance index) on predicted scores; if using auxiliary or fairness regularizers, log them separately to monitor trade-offs.",
+    "strategy_description": "Train a neural scoring model for time-to-event targets using a pairwise ranking objective instead of direct regression: the model learns to assign higher risk scores to samples that experience the event earlier. To handle right-censoring, generate pairs within each minibatch but mask (exclude) pair comparisons that are not order-identifiable due to censoring, while keeping pairs where at least one sample has an observed event. This converts survival supervision into many weak ranking constraints, improving robustness to noisy/partial labels and aligning training with concordance-style evaluation.",
+    "pseudocode": "1. Input data: features X, event_time T, event_indicator E (1=event observed, 0=censored)\n2. Preprocess:\n   a. Impute missing values; standardize numeric features\n   b. Encode categorical features (embeddings or integer encoding)\n   c. Optionally transform time target (e.g., log(T)) for numerical stability\n3. Define model f(·) -> scalar risk score s (higher means higher risk / earlier event)\n4. For each epoch:\n   For each minibatch (X_b, T_b, E_b):\n     a. Compute scores s_b = f(X_b)\n     b. Build all index pairs (i, j) with i < j within the batch\n     c. Keep only pairs where (E_b[i] == 1) OR (E_b[j] == 1)  # at least one event observed\n     d. For each kept pair, define desired ordering label:\n          y_ij = +1 if T_b[i] > T_b[j] else -1   # later time should have lower risk score\n        (Tie handling: either drop ties or set y_ij = 0 and ignore)\n     e. Compute hinge ranking loss per pair:\n          L_ij = relu( -y_ij * (s_b[i] - s_b[j]) + margin )\n     f. Apply censored-pair mask to remove non-identifiable comparisons:\n          invalid if (T_b[i] >= T_b[j] AND E_b[i]==1 AND E_b[j]==0) OR\n                     (T_b[j] >= T_b[i] AND E_b[j]==1 AND E_b[i]==0)\n          valid_mask = NOT invalid\n     g. Aggregate loss:\n          L = sum(L_ij * valid_mask) / (sum(valid_mask) + eps)\n     h. (Optional) Add auxiliary loss computed only on uncensored samples, e.g. MSE between an auxiliary head and transformed time:\n          L_aux = mean_over_i(E_b[i]==1) (aux_head(emb_i) - g(T_b[i]))^2\n          L_total = L + aux_weight * L_aux\n     i. Backpropagate L_total, update parameters; use LR scheduling if desired\n5. Validation:\n   a. Compute risk scores on validation set\n   b. Evaluate concordance index (or similar ranking metric), optionally stratified across sensitive groups\n6. Inference:\n   a. Output risk scores; if needed, negate scores to match metric convention\n   b. (Optional) Post-process scores with a separate event-probability model to shift risk for likely-event cases",
+    "key_parameters": {
+      "margin": "Hinge margin controlling how strongly to enforce separation between correctly ordered pairs. Typical range 0.1–1.0; larger increases aggressiveness but can destabilize training.",
+      "batch_size": "Affects number of within-batch pairs (O(B^2)); larger batches yield more pair constraints but increase compute/memory. Commonly 256–4096 depending on model and GPU.",
+      "pair_sampling": "How pairs are selected: 'all_pairs_in_batch' (strong signal, expensive) vs 'random_pairs' or 'semi-hard mining' (cheaper). Use sampling when batch is large.",
+      "censor_mask_rule": "Exact definition of invalid pairs under censoring. Recommended: drop pairs where the censored sample would need to be ranked relative to an event sample beyond the censoring time (non-identifiable ordering).",
+      "time_transform": "Optional transform of event time (e.g., log, z-score) used for stability and auxiliary heads; does not change pairwise ordering.",
+      "aux_weight": "Weight for auxiliary loss (e.g., 0.05–0.5). Helps representation learning; too high can bias toward regression rather than ranking.",
+      "model_capacity": "Embedding dims / hidden dims / dropout for tabular NN. Increase with feature complexity; use dropout ~0.0–0.3.",
+      "optimizer_lr": "Learning rate for Adam/AdamW typically 1e-4–5e-2 depending on normalization and batch size; tune with scheduler.",
+      "weight_decay": "L2 regularization, commonly 1e-6–1e-2 for tabular NNs.",
+      "group_fairness_regularizer": "Optional term penalizing variance of loss/metric across groups; tune small (e.g., 0.01–0.2) to avoid over-constraining."
+    },
+    "when_to_use": "Use when the target is time-to-event with right-censoring and the evaluation emphasizes ranking (e.g., concordance/c-index) or relative risk ordering. Works well for tabular data with mixed numeric/categorical features and moderate-to-large sample sizes where pairwise constraints provide richer supervision than direct regression on censored times. Particularly useful when censoring is substantial and naive regression/classification would treat censored times as exact labels (noisy labels).",
+    "when_not_to_use": "Avoid when you need calibrated survival probabilities or hazard estimates (this produces relative risk scores, not full survival curves). Also avoid with extremely small datasets (pairwise training can overfit), or when batches must be tiny (few pairs, weak signal). If censoring is minimal and absolute time prediction matters, direct regression/survival likelihood methods (Cox/DeepSurv/AFT) may be better.",
+    "example_impact": "The notebook reports a cross-validated competition score for the pairwise ranking NN and a small improvement after adding an event-predicted mask (+0.2 shift) but does not provide the exact numeric values in the shared text."
+  },
+  "source": {
+    "notebook_id": "76802645",
+    "notebook_title": "Event-masked PRL-NN",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/albansteff_event-masked-prl-nn/event-masked-prl-nn.ipynb",
+    "competition": "CIBMTR - Equity in post-HCT Survival Predictions",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels",
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:15:07.855236",
+  "version": "3.0"
+}

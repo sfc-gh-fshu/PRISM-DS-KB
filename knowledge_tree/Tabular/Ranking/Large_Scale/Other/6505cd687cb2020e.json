@@ -1,0 +1,105 @@
+{
+  "id": "6505cd687cb2020e",
+  "meta_tags": [
+    "chunking",
+    "parquet",
+    "gpu_acceleration"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Ranking",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Tabular/Ranking/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Throughput-first data pipeline: chunked processing, columnar formats, staged aggregation/merging",
+    "problem_type": "Large-scale data processing bottlenecks during feature/candidate computation and inference",
+    "applicability": "Use when logs are too large for naive in-memory pandas operations. Combine: (1) chunk/partition processing sized to memory/GPU VRAM, (2) columnar storage (Parquet/Arrow) for faster I/O, (3) staged reduction (many small aggregates → medium → final) to control peak memory, (4) caching raw reads to avoid repeated disk scans.",
+    "risk_warning": "GPU acceleration adds environment constraints and potential OOM failures; chunk boundaries must be handled to avoid incorrect aggregates; performance wins depend on I/O bandwidth and careful dtype management.",
+    "expected_improvement": "5-30x wall-clock speedup for aggregations/joins; enables larger candidate K or more feature variants within time limits",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 1000000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.2,
+      "compatible_models": [],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "General engineering approach for any large-scale tabular ML pipeline where feature generation/inference is the limiting factor."
+    },
+    "metric_impact": {
+      "primary_metrics": [],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "development_time"
+      ],
+      "trade_off_description": "More complex pipeline can increase implementation/debugging time.",
+      "expected_improvement": "Indirect: often enables higher-performing feature/candidate sets by making them computationally feasible"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "feature_engineering",
+      "inference"
+    ],
+    "quick_tags": [
+      "fast",
+      "memory_efficient",
+      "scalable"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pyarrow",
+      "pandas",
+      "numpy",
+      "tqdm",
+      "glob",
+      "gc",
+      "cudf (optional for GPU acceleration)"
+    ],
+    "code_snippet": "from pathlib import Path\nimport pandas as pd\n\ndef build_global_aggregate(parquet_files, cols, agg_key, agg_ops, out_dir,\n                           batch_size=8, dtype_map=None):\n    out_dir = Path(out_dir); out_dir.mkdir(parents=True, exist_ok=True)\n    partial_paths = []\n    # 1) per-chunk partials\n    for i, fp in enumerate(parquet_files):\n        df = pd.read_parquet(fp, columns=cols)\n        if dtype_map: df = df.astype(dtype_map)\n        part = df.groupby(agg_key, sort=False).agg(agg_ops).reset_index()\n        p = out_dir / f\"partial_{i}.parquet\"; part.to_parquet(p, index=False)\n        partial_paths.append(p)\n    # 2) staged merge\n    level = 0; cur = partial_paths\n    while len(cur) > 1:\n        nxt = []\n        for j in range(0, len(cur), batch_size):\n            batch = [pd.read_parquet(p) for p in cur[j:j+batch_size]]\n            mid = pd.concat(batch, ignore_index=True)\n            mid = mid.groupby(agg_key, sort=False).agg(agg_ops).reset_index()\n            p = out_dir / f\"merge_L{level}_{j//batch_size}.parquet\"\n            mid.to_parquet(p, index=False); nxt.append(p)\n        cur = nxt; level += 1\n    return cur[0]  # path to final aggregate\n",
+    "usage_example": "final_path = build_global_aggregate(parquet_files, cols=feature_cols, agg_key=key_cols, agg_ops=agg_ops, out_dir='./cache', batch_size=8)",
+    "integration_notes": "Fits in data_loading and data_preprocessing to create cached intermediate tables, and in feature_engineering to produce global lookup features (counts/top-K/co-occurrences). Use before model training/inference so the expensive global statistics are computed once and reused; at inference, load the final artifact(s) and do chunked joins/lookups.",
+    "strategy_description": "This strategy scales preprocessing and feature generation for massive tabular event/log data by reading data in chunks, using columnar formats (e.g., Parquet) and optional GPU DataFrames for heavy groupby/merge operations, and aggregating results via staged (hierarchical) merges to avoid memory blow-ups. It works because chunking bounds peak memory, columnar storage reduces I/O and accelerates selective reads, and multi-stage aggregation reduces shuffle/merge cost by combining many small partials into fewer larger intermediates before producing final global artifacts. The approach is model-agnostic and is most useful when your pipeline requires large joins, co-occurrence counts, or other global statistics over billions of rows.",
+    "pseudocode": "1. Convert raw logs to columnar files (Parquet) partitioned into N pieces (by time/hash/session or fixed row counts)\n2. Choose an execution engine:\n   a. GPU DataFrame engine if available (faster groupby/merge)\n   b. CPU DataFrame engine otherwise\n3. For each partition file in parallel or sequentially:\n   a. Read only needed columns (projection pushdown)\n   b. Downcast dtypes (int32/int16/float32) and categorical-encode where possible\n   c. Apply lightweight filters (time windows, event subsets) early\n   d. Compute per-chunk partial aggregates needed for later features (e.g., counts, co-occurrences, top-K per key)\n   e. Write each partial aggregate to disk as Parquet (not Python dict) to avoid RAM pressure\n4. Stage-1 merge (reduce many small partials -> several medium aggregates):\n   a. Group partial files into batches of size B\n   b. For each batch: read partials, concatenate, re-aggregate (groupby-sum/topK), write medium aggregate\n5. Stage-2 merge (reduce several medium aggregates -> final aggregate):\n   a. Read medium aggregates, concatenate, re-aggregate, write final global artifact(s)\n6. Cache artifacts (final aggregates / feature tables) in columnar format for reuse across pipeline stages\n7. In inference/serving:\n   a. Load final artifacts into memory (or memory-map)\n   b. Process incoming data in chunks; join/lookup against artifacts; emit features/predictions\n8. Monitor and tune: adjust N (partitions), B (batch size), and engine (GPU/CPU) to fit memory and maximize throughput",
+    "key_parameters": {
+      "num_partitions (N)": "How many disk pieces to split raw data into; higher N lowers peak memory but increases overhead. Typical: 2–64 depending on data size and RAM/VRAM.",
+      "batch_merge_size (B)": "How many partial aggregates to merge per staged batch; increase until near memory limit. Typical: 4–32.",
+      "engine": "Execution backend: 'gpu' (cuDF/Polars GPU) or 'cpu' (pandas/polars). Use GPU for heavy groupby/merge if VRAM allows.",
+      "columns_to_read": "Subset of columns required for features/aggregations; keep minimal to reduce I/O and memory.",
+      "dtype_downcast_map": "Rules for downcasting numeric/categorical types (e.g., int64->int32, float64->float32) to reduce memory; validate no overflow.",
+      "aggregation_spec": "Which partial stats to compute (counts/sums/topK/co-occurrence); choose associative/commutative ops to enable correct staged merges.",
+      "topk": "If producing top-K per key, K controls artifact size and speed; common: 20–200.",
+      "write_format": "Use Parquet (or similar columnar) for partials/intermediates; compression like snappy/zstd balances size vs speed.",
+      "parallelism": "Number of workers/streams for reading and chunk processing; tune to disk bandwidth and CPU/GPU utilization."
+    },
+    "when_to_use": "Use when tabular logs are too large to fit in memory and you need global aggregates or joinable feature tables (e.g., co-occurrence statistics, frequency tables, top-K mappings). Especially effective with high-cardinality keys, heavy groupby operations, repeated reuse of computed artifacts across stages, and when you can leverage columnar storage and/or GPU acceleration.",
+    "when_not_to_use": "Avoid when the dataset already fits comfortably in memory and a single-pass aggregation is simpler, or when aggregations are not associative/commutative (making staged merges incorrect without extra bookkeeping). Also less helpful if your bottleneck is complex row-wise Python logic (not vectorizable) or if GPU transfer overhead dominates due to tiny partitions.",
+    "example_impact": "Reported ~30x faster co-visitation/aggregate computation using GPU DataFrames vs CPU pandas; end-to-end per-matrix build reduced to ~1 minute on larger VRAM setups and ~3 minutes on smaller VRAM setups (with more partitions)."
+  },
+  "source": {
+    "notebook_id": "32689037",
+    "notebook_title": "otto-pipeline2 [LB 0.576]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/tuongkhang_otto-pipeline2-lb-0-576/otto-pipeline2-lb-0-576.ipynb",
+    "competition": "OTTO – Multi-Objective Recommender System",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "High_Cardinality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:15:14.916740",
+  "version": "3.0"
+}

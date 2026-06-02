@@ -1,0 +1,104 @@
+{
+  "id": "40ed51bdbac83d8a",
+  "meta_tags": [
+    "two_stage_retrieval",
+    "candidate_pruning",
+    "approximate_exhaustive"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Ranking",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Ranking/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Global-embedding retrieval before expensive local matching",
+    "problem_type": "Too many possible image pairs (O(N^2)) to run local feature matching and geometric verification on all of them",
+    "applicability": "Works well when you can compute a compact global descriptor per item (image/document/audio) and true matches are near in embedding space; especially useful when N is large and downstream verification is expensive",
+    "risk_warning": "If the embedding model is misaligned with the domain, recall of true pairs can drop; thresholds/top-K need tuning to avoid missing hard positives; embedding computation adds a fixed upfront cost",
+    "expected_improvement": "2-10x runtime reduction at similar accuracy, or 1-5% metric gain by reallocating compute budget to higher-quality verification",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 100,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.4,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a fast global similarity model to propose candidate pairs (top-K or distance-threshold), then run the costly fine-stage only on candidates; add a fallback (minimum neighbors) for isolated items to preserve recall."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "If candidate generation is too aggressive, recall drops (hard positives missed) even though precision of evaluated pairs increases.",
+      "expected_improvement": "Often improves recall at fixed compute, or maintains recall while reducing latency by 2-10x"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "compute_saving",
+      "two_stage"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "a vision embedding model library (e.g., transformers/timm/open_clip)",
+      "optional: faiss (for approximate nearest neighbors at large scale)"
+    ],
+    "code_snippet": "def generate_candidate_pairs(items, embed_fn, sim_thresh=0.3, min_neighbors=10, max_dist=None):\n    # items: list of inputs; embed_fn(x)->1D vector (numpy or torch)\n    import numpy as np\n\n    E = []\n    for x in items:\n        v = embed_fn(x)\n        v = v / (np.linalg.norm(v) + 1e-12)\n        E.append(v)\n    E = np.stack(E, axis=0)  # [N,D]\n\n    # cosine distance for normalized embeddings\n    S = E @ E.T                      # cosine similarity\n    D = np.sqrt(np.maximum(2 - 2*S, 0.0))  # monotonic w.r.t. cosine distance\n\n    N = len(items)\n    M = (D <= sim_thresh)\n    np.fill_diagonal(M, False)\n\n    for i in range(N):\n        if M[i].sum() < min_neighbors:\n            nn = np.argsort(D[i])\n            nn = nn[nn != i][:min_neighbors]\n            M[i, nn] = True\n\n    if max_dist is not None:\n        M[D >= max_dist] = False\n\n    pairs = set()\n    ii, jj = np.where(M)\n    for a, b in zip(ii.tolist(), jj.tolist()):\n        pairs.add((a, b) if a < b else (b, a))\n    return sorted(pairs)\n",
+    "usage_example": "pairs = generate_candidate_pairs(item_list, embed_fn=compute_global_embedding, sim_thresh=0.35, min_neighbors=20)",
+    "integration_notes": "Place this after basic input loading and before any expensive pairwise processing (local feature extraction/matching, reranking, geometric verification). In large pipelines, replace the NxN distance computation with k-NN (exact or approximate) and then apply the same min_neighbors + optional pruning logic before running fine matching.",
+    "strategy_description": "Use a global (coarse) image embedding to quickly estimate which items are likely to match, then run expensive local feature matching only on those candidate pairs. This replaces an O(N^2) exhaustive pairwise matching step with a much smaller set of plausible pairs while keeping recall high by enforcing a minimum number of neighbors per item. The approach works because images that truly correspond typically lie near each other in a semantic embedding space, even before precise geometric verification.",
+    "pseudocode": "1. Input: list_of_items (e.g., image paths), embedding_model, distance_metric\n2. If exhaustive_mode:\n     candidate_pairs = all_combinations(list_of_items, 2)\n     return candidate_pairs\n3. Compute coarse embeddings:\n   a. For each item i in list_of_items:\n        emb[i] = normalize( embedding_model( preprocess(item_i) ) )\n4. Build candidate graph by similarity:\n   a. D = pairwise_distances(emb, metric=distance_metric)   # NxN\n   b. M = (D <= similarity_threshold)  # boolean adjacency\n   c. Set diagonal of M to False\n5. Enforce minimum neighbors (recall safeguard):\n   a. For each i where sum(M[i, :]) == 0 (or < min_neighbors):\n        nn = argsort(D[i, :]) excluding i\n        set M[i, nn[0:min_neighbors]] = True\n6. Optional pruning to remove clearly bad pairs:\n   a. If max_distance is set: set M[D >= max_distance] = False\n7. Convert adjacency to unique undirected pairs:\n   a. candidate_pairs = {(min(i,j), max(i,j)) for all i,j where M[i,j] is True}\n8. Return candidate_pairs\n9. Downstream (fine stage): run local-feature extraction + matching + geometric verification only for candidate_pairs.",
+    "key_parameters": {
+      "embedding_model": "Backbone used for coarse similarity (e.g., CLIP/DINO/ResNet). Choose a model with good semantic invariance; larger models improve recall but increase compute.",
+      "preprocess_resolution": "Input size for coarse model. Typical: 224–384. Higher can improve discrimination but costs more.",
+      "distance_metric": "How to compare embeddings. Common: cosine distance (with L2-normalized vectors) or Euclidean. Cosine is typical for normalized embeddings.",
+      "similarity_threshold": "Controls candidate density. Lower threshold (stricter) => fewer pairs, faster, but risks missing matches. Tune to keep high recall; often set via validation to target an average neighbors-per-node.",
+      "min_neighbors": "Minimum candidate pairs per item to prevent isolated nodes and preserve recall (e.g., 5–100 depending on dataset size). Higher increases robustness but adds compute.",
+      "max_distance": "Hard pruning cutoff to discard extremely dissimilar pairs (optional). Use only if it demonstrably improves precision without harming recall.",
+      "exhaustive_mode": "Fallback to all pairs for small N or debugging; complexity O(N^2) matching downstream."
+    },
+    "when_to_use": "When pairwise matching is the bottleneck due to many items (hundreds to tens of thousands) and the downstream matcher is expensive (local descriptors, neural matching, RANSAC). Especially effective when true matches are sparse and items have sufficient semantic/appearance signal for a global embedding model to separate likely matches.",
+    "when_not_to_use": "Avoid when N is small (exhaustive is cheap), when global embeddings are unreliable (e.g., extreme viewpoint/illumination changes with little semantic overlap), or when recall must be perfect and no validation is available to tune thresholds/min_neighbors. Also less helpful if you already have strong metadata/temporal adjacency that yields better candidate generation.",
+    "example_impact": "Not reported in the source notebook (no before/after quantitative comparison provided)."
+  },
+  "source": {
+    "notebook_id": "54728559",
+    "notebook_title": "IMC2024 Starter",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/nartaa_imc2024-starter/imc2024-starter.ipynb",
+    "competition": "Image Matching Challenge 2024 - Hexathlon",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:13:39.389116",
+  "version": "3.0"
+}

@@ -1,0 +1,103 @@
+{
+  "id": "c72f3534ad367824",
+  "meta_tags": [
+    "leakage_detection",
+    "dataset_artifacts",
+    "lag_search"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Other",
+    "path": "Tabular/Regression/Feature_Engineering/Other"
+  },
+  "preview_card": {
+    "method_name": "Shifted-block key matching to recover hidden targets/proxies",
+    "problem_type": "Tabular tasks where the dataset may contain deterministic generation artifacts (e.g., repeated/shifted feature blocks) that can be exploited to infer the label or a strong proxy",
+    "applicability": "Works when features can be ordered into sequences/blocks and some rows share nearly identical patterns except for a shift/lag; common in synthetic, anonymized, or pipeline-generated datasets with repeated templates",
+    "risk_warning": "High risk of leaderboard/validation mismatch if the 'leak' does not exist out-of-sample; can overfit to dataset construction; computationally heavy if implemented naively (tuple keys across many columns). Also may be disallowed ethically/competition-wise—check rules.",
+    "expected_improvement": "Large when present (often 20-80% metric reduction vs pure modeling), near-zero otherwise",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 10000,
+      "max_features": 500000,
+      "min_features": 50,
+      "requires_gpu": false,
+      "estimated_time_factor": 3.0,
+      "compatible_models": [],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "If the data contains repeated/shifted feature templates, build row 'keys' from one block and match them to another shifted block to recover the value at a specific position (interpreted as label/proxy)."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "mae",
+        "rmsle"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "robustness"
+      ],
+      "trade_off_description": "May not generalize if the test distribution or data generation changes; can catastrophically fail if artifact is absent.",
+      "expected_improvement": "Can reduce RMSE by 10-50% when true leakage exists"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "validation",
+      "inference"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "artifact_detection",
+      "pattern_matching"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef leak_match(df, feature_cols, extra_groups=None, lag=0):\n    extra_groups = extra_groups or []\n    left = feature_cols[:-(lag+2)]\n    right = feature_cols[(lag+2):]\n    for g in extra_groups:\n        left += g[:-(lag+2)]\n        right += g[(lag+2):]\n\n    k_left = df[left].apply(tuple, axis=1)\n    k_right = df[right].apply(tuple, axis=1)\n\n    left_unique = ~k_left.duplicated(keep=False)\n    right_unique = ~k_right.duplicated(keep=False)\n\n    right_map = pd.DataFrame({\"key\": k_right[right_unique],\n                             \"val\": df.loc[right_unique, feature_cols[lag]].values})\n    right_map = right_map.drop_duplicates(\"key\")\n\n    out = pd.Series(0.0, index=df.index)\n    join_df = pd.DataFrame({\"key\": k_left[left_unique]})\n    joined = join_df.merge(right_map, on=\"key\", how=\"left\")\n    out.loc[left_unique] = joined[\"val\"].fillna(0.0).values\n    return out\n\ndef compiled_leak(df, feature_cols, extra_groups=None, max_lag=20):\n    pred = pd.Series(0.0, index=df.index)\n    for lag in range(max_lag):\n        cand = leak_match(df, feature_cols, extra_groups, lag)\n        pred = pred.mask(pred.eq(0), cand)\n    return pred",
+    "usage_example": "leak_pred = compiled_leak(X_test, feature_cols=ordered_features, extra_groups=extra_blocks, max_lag=30)",
+    "integration_notes": "Feature engineering stage: compute per-row leak predictions and optionally add them as a feature and/or use them to override final predictions for rows with confident leaks. Validation stage: select max_lag (and key construction) using cross-validated metrics with an explicit fallback for non-leak rows. Inference stage: recompute leakage-only on the inference set (do not mix train/test keys unless the deployment setting truly allows it), then apply the same fallback policy.",
+    "strategy_description": "This strategy detects and exploits deterministic proxy signals (“leaks”) by searching for rows whose values match a unique pattern across two shifted blocks of features. If the same row-wise pattern (a tuple of feature values) appears uniquely in a later block, the value at a specific offset can be treated as a near-deterministic target proxy. It works when the dataset contains engineered or time-ordered feature blocks where some rows implicitly encode the target (or a monotonic transform) through repeated/shifted sequences.",
+    "pseudocode": "Inputs: dataframe D with feature_cols ordered as a sequence, optional extra_feature_groups (list of ordered feature lists), max_lag\nOutput: leak_pred (vector), per_lag_stats\n\n1) Initialize leak_pred = zeros(n_rows)\n2) Optionally compute fallback_pred per row (e.g., mean of non-zero features) for rows without leak\n3) For lag in 0..max_lag-1:\n   a) Define split points using lag:\n      - left_block = feature_cols[0 : -(lag+2)]\n      - right_block = feature_cols[(lag+2) : ]\n   b) If extra_feature_groups provided, extend both blocks similarly for each group:\n      - left_block += group[0 : -(lag+2)]\n      - right_block += group[(lag+2) : ]\n   c) Build keys:\n      - key_left[i]  = tuple(D[i, left_block])\n      - key_right[i] = tuple(D[i, right_block])\n   d) Create mapping candidates from right keys to proxy value:\n      - proxy_value[i] = D[i, feature_cols[lag]]\n   e) Keep only keys that are unique on both sides:\n      - unique_left = rows where key_left occurs exactly once\n      - unique_right = rows where key_right occurs exactly once\n   f) Join on key to transfer proxy values:\n      - For each row r in unique_left, if key_left[r] exists in unique_right keys:\n           leak_candidate[r] = proxy_value[row_with_matching_right_key]\n        else leak_candidate[r] = 0\n   g) Update compiled predictions:\n      - For rows where leak_pred == 0, set leak_pred = leak_candidate\n   h) Track stats (train only):\n      - leak_coverage = fraction(leak_pred > 0)\n      - if y available: leak_exact_match_rate = mean(leak_pred[leak_pred>0] == y[leak_pred>0])\n      - if using log-target: compute RMSE after filling remaining zeros with fallback_pred\n4) Choose best_lag or best_max_lag (train only) using validation metric over the compiled leak series\n5) Recompute leak_pred using only lags up to selected lag for reproducibility\n6) For inference: compute leak_pred similarly on the inference dataset; fill remaining zeros with fallback_pred (or model predictions)\n7) Return leak_pred and lag-wise diagnostics",
+    "key_parameters": {
+      "feature_cols_order": "Ordered feature list assumed to form a sequence; correctness is critical. Use domain/time order if known; otherwise try candidate orders or known blocks.",
+      "max_lag": "Maximum shift to test. Typical: 10–50 (or up to len(feature_cols)-2), but cap for compute. Larger increases coverage but risks spurious matches.",
+      "lag_definition": "Uses two blocks separated by (lag+2) offset and predicts value at position lag. Keep consistent across train/test.",
+      "extra_feature_groups": "Additional ordered feature blocks concatenated into key construction to strengthen uniqueness and reduce collisions. Use 0–many groups; more groups increase precision but reduce coverage.",
+      "uniqueness_filter": "Whether to require keys to be unique on both left and right sides. Recommended: true to avoid ambiguous joins; can relax to 'unique on right only' if coverage is too low.",
+      "compiled_update_rule": "How to combine multiple lag candidates. Common: first-nonzero wins (early lags first) or choose per-row best by confidence; first-nonzero is simplest and stable.",
+      "fallback_strategy": "Value used when no leak is found. Options: row-wise non-zero mean/median, model prediction, or global prior. Choose based on target distribution and sparsity.",
+      "target_transform": "If target uses a transform (e.g., log1p), evaluate selection metric in that space for consistency."
+    },
+    "when_to_use": "Use when you suspect data leakage or deterministic proxies: features represent repeated/shifted measurements, templated aggregates, time-lagged blocks, or engineered sequences; many rows are sparse/zero-heavy; and you observe unusually strong validation improvements from simple matching rules. Particularly effective when feature blocks share identical row patterns except for a shift/offset and when collisions can be reduced via uniqueness constraints.",
+    "when_not_to_use": "Avoid when features are i.i.d. with no sequential/block structure, when ordering is unknown and cannot be inferred, or when uniqueness is low (many duplicated patterns) causing unstable/ambiguous matches. Also avoid if leakage would not exist in production (e.g., offline artifact), because it will not generalize and may violate deployment constraints.",
+    "example_impact": "Achieved a public score around 0.56 (as indicated by notebook title: \"... - 0.56\"); lag selection was performed by minimizing RMSE after filling missing leak predictions with a row-wise non-zero mean fallback."
+  },
+  "source": {
+    "notebook_id": "1459144",
+    "notebook_title": "Jiazhen to Armamut via gurchetan1000 - 0.56",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/nulldata_jiazhen-to-armamut-via-gurchetan1000-0-56/jiazhen-to-armamut-via-gurchetan1000-0-56.ipynb",
+    "competition": "Santander Value Prediction Challenge",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:12:01.228418",
+  "version": "3.0"
+}

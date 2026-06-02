@@ -1,0 +1,108 @@
+{
+  "id": "8a7801af278b19ee",
+  "meta_tags": [
+    "dataset_shift",
+    "robust_features",
+    "validation_mismatch"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Cross_Validation",
+    "solution_family": "Adversarial_Validation",
+    "path": "Tabular/Classification/Cross_Validation/Adversarial_Validation"
+  },
+  "preview_card": {
+    "method_name": "Train–test distribution shift auditing",
+    "problem_type": "Hidden distribution shift between training and inference data that causes validation–leaderboard mismatch",
+    "applicability": "Works well when you have a separate test set and many categorical/numerical features; especially important for staged competitions or when leaderboard shake-ups suggest non-iid splits",
+    "risk_warning": "Overreacting to small visual differences can lead to unnecessary feature dropping; use quantitative checks (e.g., KS test, adversarial classifier AUC) when possible",
+    "expected_improvement": "1-5% improvement in validation-to-test stability (often modest direct metric gain, larger reduction in overfitting risk)",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": 10,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Audit per-feature distributions and optionally train an adversarial classifier (train vs test) to identify leaky or non-robust features and adjust validation strategy/feature set accordingly."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May reduce apparent CV if you remove predictive-but-shifted features; improves real-world/test robustness.",
+      "expected_improvement": "Primarily improves generalization; metric gains are inconsistent but reduces leaderboard drop risk"
+    },
+    "code_stages": [
+      "eda",
+      "feature_engineering",
+      "validation"
+    ],
+    "quick_tags": [
+      "robustness",
+      "fast",
+      "diagnostic"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "lightgbm (or xgboost/catboost)",
+      "matplotlib",
+      "seaborn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.model_selection import StratifiedKFold\nfrom sklearn.metrics import roc_auc_score\n\ntry:\n    import lightgbm as lgb\nexcept ImportError:\n    lgb = None\n\ndef adversarial_validation(X_train, X_test, model_params=None, n_splits=5, random_state=42):\n    X_all = pd.concat([X_train, X_test], axis=0).reset_index(drop=True)\n    y_domain = np.r_[np.zeros(len(X_train)), np.ones(len(X_test))]\n\n    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)\n    oof = np.zeros(len(X_all))\n\n    for tr_idx, va_idx in skf.split(X_all, y_domain):\n        if lgb is None:\n            raise ImportError(\"Install lightgbm or swap in another classifier\")\n        dtr = lgb.Dataset(X_all.iloc[tr_idx], label=y_domain[tr_idx])\n        dva = lgb.Dataset(X_all.iloc[va_idx], label=y_domain[va_idx])\n        params = model_params or {\"objective\": \"binary\", \"learning_rate\": 0.05, \"num_leaves\": 64, \"verbosity\": -1}\n        m = lgb.train(params, dtr, valid_sets=[dva], num_boost_round=5000, callbacks=[lgb.early_stopping(100, verbose=False)])\n        oof[va_idx] = m.predict(X_all.iloc[va_idx])\n\n    auc = roc_auc_score(y_domain, oof)\n    return {\"domain_auc\": auc, \"domain_oof_proba\": oof}\n",
+    "usage_example": "shift_report = adversarial_validation(X_train[feature_cols], X_test[feature_cols])",
+    "integration_notes": "Run early in EDA after basic cleaning/imputation and before heavy feature engineering to identify unstable raw signals. Re-run after feature engineering to verify that transformations reduced separability. Use findings to adjust feature set, encoding choices, and to design a validation split or weighting scheme that better matches the test distribution before final model training.",
+    "strategy_description": "This strategy detects dataset shift by training a model to distinguish whether a row comes from the training set or the test set (adversarial validation) and by directly comparing feature distributions between splits. If a classifier can separate train vs test with high performance, the model is likely exploiting spurious, non-stationary patterns that will not generalize; this signals the need for shift-robust feature engineering and/or a validation scheme that mimics the test distribution. The outputs (shift score and feature importances) identify which features are unstable, guiding which features to transform, bin, clip, re-encode, or exclude.",
+    "pseudocode": "1. Concatenate datasets:\n   a. df_all = concat(X_train, X_test)\n   b. domain_label = [0]*len(X_train) + [1]*len(X_test)   # 0=train, 1=test\n2. Quick univariate checks (EDA):\n   a. For each numeric feature:\n      - Compare hist/KDE/quantiles between domain_label groups\n      - Compute a divergence metric (e.g., PSI/KS/JS)\n   b. For each categorical feature:\n      - Compare frequency tables; compute PSI or chi-square statistic\n   c. Rank features by shift magnitude and log top offenders\n3. Adversarial validation (core):\n   a. Choose a classifier suitable for mixed tabular data (e.g., gradient-boosted trees)\n   b. Define CV splits that avoid leakage (e.g., GroupKFold or time-based if needed)\n   c. For each fold:\n      - Fit domain_classifier on df_all[train_idx] -> domain_label[train_idx]\n      - Predict probabilities on df_all[val_idx]\n      - Store out-of-fold domain probabilities\n      - Track fold AUC (or logloss)\n   d. Compute mean AUC across folds as dataset-shift score\n4. Interpret results:\n   a. Extract feature importances/SHAP for the domain_classifier\n   b. Identify features with highest contribution to separating train vs test\n5. Mitigate shift (feature engineering & validation):\n   a. For shifted numeric features: apply clipping/winsorization, log transforms, robust scaling, quantile binning\n   b. For shifted categoricals: harmonize rare levels, frequency encoding, add \"unknown\" bucket, avoid target leakage encodings\n   c. Optionally drop or downweight highly shifted features if they do not represent stable signals\n   d. Use domain probability as a sample weight or create a \"hard\" validation split:\n      - Define a validation set with similar domain-probability distribution as test\n6. Re-train main predictive model using updated features/validation and re-check adversarial AUC until acceptable",
+    "key_parameters": {
+      "domain_model": "Model used to discriminate train vs test. Common: LightGBM/XGBoost/CatBoost or regularized logistic regression. Prefer tree boosting for mixed types; logistic for linear, highly regularized baselines.",
+      "cv_strategy": "How adversarial validation is split. Use StratifiedKFold on domain_label by default; use GroupKFold for grouped entities; use TimeSeriesSplit for temporal data to avoid leakage.",
+      "n_splits": "Number of folds for stable domain AUC estimate (typical 5-10). More folds reduces variance but increases compute.",
+      "domain_metric": "Metric to quantify separability (AUC recommended; 0.5=no shift, 0.6-0.7=moderate, >0.8=severe).",
+      "feature_shift_metric": "For univariate checks: PSI (0-0.1 small, 0.1-0.25 moderate, >0.25 large), KS statistic for numeric, chi-square for categorical.",
+      "categorical_handling": "How categoricals are represented in the domain model: native categorical support (CatBoost/LightGBM) or one-hot/target/frequency encoding. Keep it leak-free (no target usage).",
+      "regularization_or_early_stopping": "Prevents overfitting the domain classifier (e.g., early stopping rounds, max_depth, min_child_samples). Overfit domain models can exaggerate shift.",
+      "threshold_for_action": "AUC/PSI cutoff that triggers mitigation. Common: adversarial AUC > 0.7 or PSI > 0.25 on important features."
+    },
+    "when_to_use": "Use when train/test are collected from different sources, time periods, geographies, user segments, or pipelines; when leaderboard/generalization is unstable; when you plan heavy feature engineering and want early warnings about non-stationary features. Particularly useful for tabular problems with many categorical IDs, counts, or engineered aggregates that may differ between splits.",
+    "when_not_to_use": "Avoid as a primary tool when there is no separate test set (or test is tiny/unrepresentative), when the split is intentionally i.i.d. and already well-controlled, or when you cannot prevent leakage in the domain classifier (e.g., features derived from split membership). Also less informative if all features are high-dimensional sparse text/image embeddings without careful regularization and sampling.",
+    "example_impact": "Not reported in the source notebook (no adversarial AUC/PSI values or before/after metric deltas were provided)."
+  },
+  "source": {
+    "notebook_id": "2528816",
+    "notebook_title": "Exploration of data step by step",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/artgor_exploration-of-data-step-by-step/exploration-of-data-step-by-step.ipynb",
+    "competition": "PetFinder.my Adoption Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:59:34.153353",
+  "version": "3.0"
+}

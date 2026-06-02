@@ -1,0 +1,109 @@
+{
+  "id": "9137366acb901103",
+  "meta_tags": [
+    "quantization",
+    "token_budgeting",
+    "throughput"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "NLP/Text_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Budgeted LLM inference (quantization + context/output caps)",
+    "problem_type": "Need to run large LLM inference on limited GPU memory/time while scoring many examples",
+    "applicability": "Works when model quality scales with size but deployment constraints are tight. Particularly effective when the task can tolerate truncated inputs (most-salient-first prompting) and minimal outputs (e.g., single-token labels).",
+    "risk_warning": "Quantization can degrade accuracy (especially for subtle preference judgments); truncation can remove decisive context; aggressive GPU utilization can cause OOM/instability—requires monitoring and fallback behavior.",
+    "expected_improvement": "Enables 2-4x larger models or 2-10x more throughput on the same hardware; wall-clock reductions commonly 3-20x depending on baseline",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.2,
+      "compatible_models": [
+        "vllm",
+        "awq_quantized_llm",
+        "tensor_parallel_llm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use quantized weights, optimized inference runtimes, and strict token limits to meet latency/VRAM constraints at scale."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "log_loss",
+        "accuracy"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "calibration"
+      ],
+      "trade_off_description": "Over-truncation or low-bit quantization may reduce calibration/accuracy; tune token limits and quantization level.",
+      "expected_improvement": "Indirect metric gains by allowing a stronger/larger base model within constraints; direct metric may drop slightly if truncation/quantization is too aggressive"
+    },
+    "code_stages": [
+      "model_definition",
+      "inference"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "fast",
+      "deployable"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "vllm",
+      "transformers",
+      "torch",
+      "numpy"
+    ],
+    "code_snippet": "from vllm import LLM, SamplingParams\nimport numpy as np\n\nclass AllowedTokensProcessor:\n    def __init__(self, allowed_ids, boost=100.0):\n        self.allowed_ids = allowed_ids\n        self.boost = boost\n    def __call__(self, input_ids, scores):\n        scores[self.allowed_ids] += self.boost\n        return scores\n\ndef llm_classify_fast(text_list, model_path, labels, tp=1, max_len=1024):\n    llm = LLM(model=model_path, quantization=\"awq\", tensor_parallel_size=tp,\n              gpu_memory_utilization=0.95, dtype=\"half\", max_model_len=max_len,\n              trust_remote_code=True)\n    tok = llm.get_tokenizer()\n    label_ids = [tok.encode(l, add_special_tokens=False)[0] for l in labels]\n    params = SamplingParams(max_tokens=1, temperature=0.0, logprobs=20,\n                            logits_processors=[AllowedTokensProcessor(label_ids)])\n    outputs = llm.generate(text_list, params)\n    probs = []\n    for out in outputs:\n        lp = out.outputs[0].logprobs[0]\n        p = np.array([np.exp(lp[i].logprob) if i in lp else 0.0 for i in label_ids])\n        probs.append(p / (p.sum() + 1e-12))\n    return np.vstack(probs)\n",
+    "usage_example": "proba = llm_classify_fast(text_list=X_texts, model_path=\"/path/to/quantized_model\", labels=[\"A\",\"B\",\"tie\"], tp=num_gpus, max_len=1024)",
+    "integration_notes": "Use in the inference stage after text preprocessing/prompt formatting. Apply truncation to enforce max_model_len before calling the inference engine. For evaluation, convert returned label probabilities to metrics or downstream decision rules; for deployment, tune caps (max_model_len/max_new_tokens) and batch sizing to meet latency/throughput targets.",
+    "strategy_description": "Maximize LLM inference throughput under strict GPU memory and wall-clock limits by combining (1) low-bit quantization to fit larger models, (2) a high-performance inference engine with GPU-parallel execution, and (3) hard caps on prompt context length and generation length to bound compute per request. For classification-style tasks, constrain decoding to a small set of label tokens and read first-token probabilities instead of generating long outputs, yielding fast, stable, and cheap predictions.",
+    "pseudocode": "1. Select a strong instruction-tuned/base LLM appropriate for the task.\n2. Choose a quantized checkpoint/format (e.g., 4-bit AWQ/GPTQ) to fit available VRAM.\n3. Initialize a fast inference engine:\n   a. Set tensor_parallel_size to number_of_gpus (or subset)\n   b. Set gpu_memory_utilization close to max safe value\n   c. Set dtype (fp16/bf16) and enable/disable eager execution as required\n   d. Set max_model_len to a strict cap (context budget)\n4. Define label space for classification:\n   a. labels = [label_1, label_2, ...]\n   b. Map each label to its token_id(s); prefer single-token labels\n5. Build a prompting template:\n   a. system_instruction describing task\n   b. user_content containing input text (truncate/clip to fit max_model_len)\n6. Configure decoding for throughput:\n   a. max_new_tokens = 1 (or minimal)\n   b. temperature ~ 0 (or low) for determinism\n   c. request logprobs for first generated token\n   d. Apply a logits constraint so only label tokens are likely/allowed\n7. Run batched inference over inputs using the engine’s generate API.\n8. For each output:\n   a. Extract first-token logprobs for label token_ids\n   b. Convert logprobs -> probabilities (softmax over label set)\n   c. If missing/failed, fall back to uniform distribution or a safe prior\n9. Return probabilities (or argmax labels) for downstream evaluation/submission.\n10. Estimate total runtime from a small timing sample and adjust caps/batch size as needed.",
+    "key_parameters": {
+      "quantization": "Low-bit weight quantization to reduce VRAM and bandwidth (e.g., AWQ/GPTQ/int4). Use 4-bit when model otherwise OOM; 8-bit if quality loss is a concern.",
+      "tensor_parallel_size": "Number of GPUs used to shard the model. Set to available GPUs (1, 2, 4, ...). Too high can add comms overhead for small batches.",
+      "gpu_memory_utilization": "Fraction of VRAM to allocate (typ. 0.85–0.97). Increase to fit larger models; reduce if OOM/fragmentation occurs.",
+      "dtype": "Compute dtype (fp16/bf16). fp16 is common; bf16 can be more stable if supported.",
+      "max_model_len": "Hard cap on context tokens (e.g., 512–4096). Lower values dramatically increase throughput; must still cover essential input.",
+      "max_new_tokens": "Generation cap (use 1–5 for classification; higher for generative tasks). Smaller is faster and more predictable.",
+      "logprobs_top_k": "How many token logprobs to request (e.g., 5–50). Must be large enough to include all label tokens or explicitly fetch those tokens.",
+      "label_token_design": "Prefer labels that are single tokens for the tokenizer; otherwise handle multi-token labels carefully or redesign labels.",
+      "logits_constraints": "Technique to restrict decoding to label tokens (biasing, masking, allowed-token list). Strong constraints improve stability and speed for classification outputs.",
+      "batch_size / request_parallelism": "Increase until GPU is saturated without causing OOM; vLLM-style engines often benefit from larger batches/continuous batching.",
+      "prompt_truncation_policy": "How to truncate inputs to fit max_model_len (head-only, tail-only, or keep instruction + last N tokens). Impacts accuracy."
+    },
+    "when_to_use": "When inference must run under tight GPU memory and runtime budgets (e.g., large test sets or real-time constraints), and the task can be cast as classification or short structured output. Especially effective when you only need a small label set and can cap context/generation without losing critical information.",
+    "when_not_to_use": "Avoid when the task requires long-form generation, chain-of-thought style reasoning, or long context retention beyond a small cap. Also avoid aggressive quantization if small accuracy losses are unacceptable or if you cannot ensure labels are reliably represented as tokens (e.g., multi-token labels without careful handling).",
+    "example_impact": "Reduced end-to-end submission inference time for a ~34B model to ~5 hours by combining 4-bit quantization, fast inference engine, max context length cap, and 1-token generation cap (as reported in the notebook description)."
+  },
+  "source": {
+    "notebook_id": "62328774",
+    "notebook_title": "Infer 34B with vLLM",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/cdeotte_infer-34b-with-vllm/infer-34b-with-vllm.ipynb",
+    "competition": "LMSYS - Chatbot Arena Human Preference Predictions",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:03:58.627326",
+  "version": "3.0"
+}

@@ -1,0 +1,108 @@
+{
+  "id": "798a318057a6d0ae",
+  "meta_tags": [
+    "self_consistency",
+    "prompt_ensemble",
+    "weighted_voting"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Ensemble",
+    "solution_family": "Voting",
+    "path": "NLP/Question_Answering/Ensemble/Voting"
+  },
+  "preview_card": {
+    "method_name": "Multi-sample prompting + weighted self-consistency voting",
+    "problem_type": "Single-question LLM inference where outputs are stochastic and may contain reasoning errors",
+    "applicability": "Works well when you can afford multiple generations per query and the task has a well-defined, verifiable answer format (e.g., integer/label/string constrained outputs). Particularly useful when model variance is high and individual samples are unreliable.",
+    "risk_warning": "Costs scale roughly linearly with number of generations; correlated failure modes can still dominate. Weighting schemes can bias toward systematically wrong answers if not validated.",
+    "expected_improvement": "~2-10% absolute accuracy improvement over single-sample inference (task-dependent)",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 4.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Run multiple diverse prompts/samples per item and select the most supported answer (optionally with calibrated reweighting) to reduce variance-driven errors."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "If reweighting favors certain answer ranges/classes, it may increase false positives for those ranges, reducing precision.",
+      "expected_improvement": "2-10% absolute gain in exact-match/accuracy-type metrics (often reflected as higher F1 on strict matching tasks)"
+    },
+    "code_stages": [
+      "inference",
+      "ensemble",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "robust",
+      "variance_reduction",
+      "scalable"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "concurrent.futures (or asyncio)",
+      "collections.Counter",
+      "math",
+      "re",
+      "an LLM client library (e.g., OpenAI-compatible SDK) or HTTP client"
+    ],
+    "code_snippet": "import re, math\nfrom collections import Counter\nfrom concurrent.futures import ThreadPoolExecutor, as_completed\n\ndef boxed_int(text):\n    m = re.findall(r\"oxed\\{(.*?)\\}\", text)\n    return m[-1].strip() if m else None\n\ndef is_valid(ans, lo=0, hi=99999):\n    try:\n        v = int(ans)\n        return str(v) == ans or float(ans) == v and lo <= v <= hi\n    except Exception:\n        return False\n\ndef solve_with_weighted_sc(question_text, llm_call, prompts, n=4):\n    counts = Counter()\n    def weight(a):\n        return math.log(1.25 + abs(a))\n    def worker(p):\n        out = llm_call(question_text, system_prompt=p)\n        ans = boxed_int(out) or out.strip().splitlines()[-1]\n        return int(ans) if ans is not None and is_valid(ans) else None\n    with ThreadPoolExecutor(max_workers=n) as ex:\n        futs = [ex.submit(worker, prompts[i % len(prompts)]) for i in range(n)]\n        for f in as_completed(futs):\n            a = f.result()\n            if a is not None:\n                counts[a] += 1\n    if not counts:\n        return None\n    return max(counts, key=lambda a: counts[a] * weight(a))",
+    "usage_example": "final_answer = solve_with_weighted_sc(question_text, llm_call=my_llm_generate, prompts=prompt_list, n=8)",
+    "integration_notes": "Inference/ensemble-time technique: run after basic prompt construction and before final post-processing/format validation. Post-processing should normalize/parse candidates, apply validity checks, compute weighted votes, and optionally early-stop to save compute.",
+    "strategy_description": "Generate multiple independent answers to the same question by running the LLM in parallel with diverse prompts (and/or sampling), then aggregate the candidate answers using self-consistency voting. Apply a weighted voting scheme that down-weights suspiciously small/implausible outputs and optionally finalizes early when one answer has a strong margin. This reduces variance from stochastic decoding and prompt sensitivity, often improving accuracy on single-question inference workloads.",
+    "pseudocode": "Inputs: question_text, llm_client, prompt_list, num_parallel, decode_params, parse_answer(), is_valid_answer(), weight_fn(), finalize_rule()\n\n1. Initialize counter = empty map(answer_int -> count)\n2. Define worker(prompt):\n   a. messages = [system(prompt), user(question_text)]\n   b. Generate streamed completion with decode_params\n   c. If output contains a parseable final answer: ans = parse_answer(output)\n   d. If is_valid_answer(ans): return ans else return None\n3. Run workers in parallel using up to num_parallel threads/processes:\n   a. For each result ans as it completes:\n      i. If ans is not None: counter[ans] += 1\n      ii. If finalize_rule(counter) is True: cancel/stop remaining generations\n4. Compute weighted_scores:\n   a. For each answer a in counter:\n      score[a] = counter[a] * weight_fn(a)\n5. Select final_answer = argmax_a score[a]\n6. If counter is empty, return fallback_answer (or trigger an extra round with stricter formatting prompts)\n7. Return final_answer",
+    "key_parameters": {
+      "num_parallel_generations": "How many independent generations to run per question. Typical 4–16; increase when questions are hard or model is unstable, decrease when latency/cost is tight.",
+      "prompt_diversity_strategy": "How to diversify runs: different system prompts (rigor/refutation/alternative methods), different temperatures/seeds, or different few-shot exemplars. Use at least 3–5 distinct prompts for best gains.",
+      "decoding_temperature": "Controls sampling diversity. Typical 0.7–1.2 for self-consistency; lower (0–0.4) if the model is already stable and you want speed.",
+      "min_p_or_top_p": "Sampling filter to avoid extremely low-probability tokens. Common: top_p 0.9–0.98 or min_p ~0.01–0.05 depending on backend support.",
+      "max_tokens": "Budget per generation. Set high enough to finish reasoning; for long math/logic tasks often 1k–8k+ depending on model/context.",
+      "answer_parser": "Rule to extract the final answer (e.g., LaTeX \\boxed{}, JSON field, or last line). Must be robust to partial/streamed outputs.",
+      "validity_checks": "Guards for domain constraints (integer range, allowed formats, unit constraints). Reject invalid candidates to keep the vote clean.",
+      "weight_function": "Maps candidate answer -> weight multiplier. Example: log(c + |a|) to down-weight tiny values if they are empirically over-produced; or inverse-length penalties; or confidence heuristics if available.",
+      "finalize_rule_threshold": "Early-stop condition based on vote margin or score dominance. Example: stop if top_score > max(absolute_min, total_score / (k + log(1+total_score))) and margin > delta.",
+      "fallback_policy": "What to do if no valid answers are produced: run a formatting-only follow-up prompt, run extra generations, or output a safe default."
+    },
+    "when_to_use": "Use for LLM question answering where decoding is stochastic and a single run is unreliable (math/logic proofs, multi-step reasoning, long-context QA). Especially effective when you can afford a small ensemble per query and when answers can be normalized into a canonical form (e.g., integer, multiple-choice option, short string).",
+    "when_not_to_use": "Avoid when latency/cost must be minimal (single-shot only), when answers are highly open-ended and hard to normalize for voting (creative writing), or when the model is deterministic and already very stable (temperature=0 with constrained decoding). Also avoid ad-hoc weighting if you lack evidence it correlates with correctness—bad weights can bias toward wrong outputs.",
+    "example_impact": "Not reported in the source notebook (no aggregate metric deltas provided)."
+  },
+  "source": {
+    "notebook_id": "102989613",
+    "notebook_title": "[27/50] streaming-inference reflexion prompting",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/nihilisticneuralnet_27-50-streaming-inference-reflexion-prompting/27-50-streaming-inference-reflexion-prompting.ipynb",
+    "competition": "AI Mathematical Olympiad - Progress Prize 3",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:08:52.068050",
+  "version": "3.0"
+}

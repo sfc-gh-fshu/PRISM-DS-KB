@@ -1,0 +1,114 @@
+{
+  "id": "584c0a1b77673514",
+  "meta_tags": [
+    "tiling",
+    "stitching",
+    "padding"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Segmentation/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Tile-based inference with overlap/padding-safe stitching",
+    "problem_type": "Inference on images too large to fit into GPU memory while maintaining full-resolution segmentation output",
+    "applicability": "Works well when test images are very large (e.g., whole-slide, satellite, aerial) and the model is trained on fixed-size crops; especially useful when objects span large areas and resizing would destroy details",
+    "risk_warning": "Seams/artifacts can occur at tile borders if padding/overlap is not handled; throughput can be slow without efficient IO and batching; stitching bugs can silently ruin masks",
+    "expected_improvement": "Often 3-15% relative improvement vs naive downscaling or single-pass resizing, depending on how much detail is lost otherwise",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "unet",
+        "deeplabv3",
+        "fpn",
+        "segformer",
+        "swin_unet",
+        "hrnet",
+        "mmsegmentation",
+        "pytorch_segmentation_models"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a Dataset/DataLoader that reads windows/tiles, pads to multiples of tile size, runs batched inference, then reassembles and unpads to original size."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "dice",
+        "iou"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Increases inference time due to many forward passes; memory may increase if storing all tile logits before stitching.",
+      "expected_improvement": "Typical +0.01 to +0.05 absolute Dice/IoU in high-res settings where downscaling is otherwise required"
+    },
+    "code_stages": [
+      "data_loading",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "scalable",
+      "high_resolution"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "opencv-python",
+      "torch",
+      "segmentation framework (e.g., mmsegmentation or equivalent)",
+      "tqdm"
+    ],
+    "code_snippet": "def tiled_segmentation_infer(image, predict_fn, tile_size=512, stride=512, pad_mode='reflect', threshold=0.5):\n    import numpy as np\n\n    H, W = image.shape[:2]\n    pad_h = (tile_size - H % tile_size) % tile_size\n    pad_w = (tile_size - W % tile_size) % tile_size\n    pad_top, pad_left = pad_h // 2, pad_w // 2\n    pad_bottom, pad_right = pad_h - pad_top, pad_w - pad_left\n\n    padded = np.pad(image, ((pad_top, pad_bottom), (pad_left, pad_right), (0, 0)), mode=pad_mode)\n    PH, PW = padded.shape[:2]\n\n    prob_sum = np.zeros((PH, PW), dtype=np.float32)\n    w_sum = np.zeros((PH, PW), dtype=np.float32)\n\n    window = np.ones((tile_size, tile_size), dtype=np.float32)  # replace with cosine/Gaussian for overlap\n\n    for y in range(0, PH - tile_size + 1, stride):\n        for x in range(0, PW - tile_size + 1, stride):\n            tile = padded[y:y+tile_size, x:x+tile_size]\n            prob = predict_fn(tile)  # returns (tile_size, tile_size) probabilities\n            prob_sum[y:y+tile_size, x:x+tile_size] += prob * window\n            w_sum[y:y+tile_size, x:x+tile_size] += window\n\n    prob_full = prob_sum / np.maximum(w_sum, 1e-6)\n    prob_full = prob_full[pad_top:pad_top+H, pad_left:pad_left+W]\n    mask = (prob_full > threshold).astype(np.uint8)\n    return mask",
+    "usage_example": "mask = tiled_segmentation_infer(image, predict_fn=model_predict_proba, tile_size=1024, stride=512, threshold=0.5)",
+    "integration_notes": "Fits in the inference stage after image loading and preprocessing, and before post-processing/encoding/export. If using ensembling or TTA, apply them inside predict_fn (per tile) and return an aggregated probability map so stitching remains consistent.",
+    "strategy_description": "Sliding-window tiling runs segmentation inference on very large images by splitting them into manageable, fixed-size tiles, optionally adding padding so border tiles are valid, and then stitching tile predictions back into a full-resolution mask. This avoids GPU/CPU memory limits while preserving fine spatial detail that would be lost by resizing the whole image down. Overlaps (or padding + cropping) reduce boundary artifacts by ensuring each pixel is predicted with sufficient context.",
+    "pseudocode": "1. Load trained segmentation model (and optionally multiple models for ensembling).\n2. For each large image:\n   a. Read image dimensions (H, W).\n   b. Choose tile_size and stride (stride <= tile_size for overlap).\n   c. Compute required padding so (H + pad_h) and (W + pad_w) are compatible with the tiling grid.\n   d. Create padded image (e.g., constant/reflect padding).\n   e. Initialize full_prob_map and full_weight_map as zeros with padded spatial size.\n   f. For y from 0 to padded_H - tile_size step stride:\n        For x from 0 to padded_W - tile_size step stride:\n          i. tile = padded_image[y:y+tile_size, x:x+tile_size]\n          ii. tile_pred = model_infer(tile)  # logits or probabilities per class\n          iii. If using overlap: compute blend_window (e.g., cosine/Gaussian/center-weight)\n          iv. Accumulate: full_prob_map[y:y+tile_size, x:x+tile_size] += tile_pred * blend_window\n          v. Accumulate: full_weight_map[y:y+tile_size, x:x+tile_size] += blend_window\n   g. Normalize: full_prob_map /= clip(full_weight_map, eps)\n   h. Crop out padding to original (H, W).\n   i. Post-process:\n      - Convert probabilities to labels (argmax) or binary mask (prob > threshold)\n      - Optional: remove small objects, fill holes, smooth edges\n   j. Export mask in required format (e.g., RLE/PNG).",
+    "key_parameters": {
+      "tile_size": "Spatial size of each inference crop. Larger gives more context but uses more memory. Common: 256–2048 depending on model + GPU.",
+      "stride": "Step between tiles. stride=tile_size means no overlap; smaller stride adds overlap to reduce seams. Typical: 0.5–1.0 * tile_size.",
+      "padding_mode": "How to pad borders (constant/reflect/replicate). Reflect/replicate often reduces edge artifacts vs constant.",
+      "blend_window": "Weighting for overlapping tiles (uniform, cosine, Gaussian center-weight). Non-uniform windows reduce seam artifacts; uniform is simplest.",
+      "normalization": "Per-tile preprocessing (e.g., scale to [0,1], mean/std). Must match training preprocessing.",
+      "prob_threshold": "Binary segmentation cutoff (e.g., 0.3–0.7) or per-class thresholds for multi-label tasks; tune on validation.",
+      "output_upsample_factor": "If the model outputs lower-resolution logits, upsample back to tile_size (bilinear/nearest).",
+      "batch_size_tiles": "How many tiles to run per forward pass; trade-off speed vs memory.",
+      "tta_flips": "Optional test-time augmentation (flip/rotate). Improves robustness but increases compute ~N augmentations.",
+      "min_object_size": "Post-processing parameter to remove tiny components; set based on expected smallest valid region size."
+    },
+    "when_to_use": "Use when inference images are too large to fit into memory at once, when preserving native resolution is important (microscopy, satellite, gigapixel scans), or when resizing would harm small-structure accuracy. Especially effective for fully convolutional segmentation models that accept fixed-size inputs and for datasets where boundary quality matters.",
+    "when_not_to_use": "Avoid if images are already small/medium and fit comfortably in memory (tiling adds overhead), if the model requires global context across the entire image (rare but possible), or if you cannot tolerate stitching artifacts and cannot afford overlap/blending. Also avoid if downstream requires strict geometric fidelity but your padding/resizing introduces distortions.",
+    "example_impact": "Reported leaderboard score around 0.78 (single model/fold inference) in the source notebook context."
+  },
+  "source": {
+    "notebook_id": "29221693",
+    "notebook_title": "mmsegmentation LB0.78[Inference](1/5folds)",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/w3579628328_mmsegmentation-lb0-78-inference-1-5folds/mmsegmentation-lb0-78-inference-1-5folds.ipynb",
+    "competition": "HuBMAP + HPA - Hacking the Human Body",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:01:15.545137",
+  "version": "3.0"
+}

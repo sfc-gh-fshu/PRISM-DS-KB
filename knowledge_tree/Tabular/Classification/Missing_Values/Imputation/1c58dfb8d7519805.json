@@ -1,0 +1,107 @@
+{
+  "id": "1c58dfb8d7519805",
+  "meta_tags": [
+    "duplicate_removal",
+    "sentinel_value_handling",
+    "groupwise_imputation"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Missing_Values",
+    "solution_family": "Imputation",
+    "path": "Tabular/Classification/Missing_Values/Imputation"
+  },
+  "preview_card": {
+    "method_name": "Context-aware imputation after explicit anomaly detection",
+    "problem_type": "Tabular classification with corrupted values, duplicates, and feature outliers that can dominate model splits",
+    "applicability": "Works well when (a) a subset of rows contains clearly invalid values (sentinels, impossible ranges), and (b) there exists a meaningful grouping variable (region, segment, device type, customer cohort) whose conditional mean/median is more accurate than a global statistic",
+    "risk_warning": "Group-wise imputation can leak target-correlated structure if the grouping is defined using post-outcome information; also can over-smooth rare groups and hide true anomalies. Validate by checking performance with/without the imputed rows and using fold-consistent preprocessing.",
+    "expected_improvement": "0.5-3% relative improvement on logloss/AUC; larger (up to ~5%) when corruption is frequent or extreme",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 5000,
+      "max_features": null,
+      "min_features": 5,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Detect invalid/outlier patterns, de-duplicate, replace invalids with missing, then impute using robust statistics conditioned on a stable grouping variable."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "logloss",
+        "auc"
+      ],
+      "secondary_metrics": [
+        "accuracy"
+      ],
+      "trade_off_metrics": [
+        "calibration"
+      ],
+      "trade_off_description": "Over-imputation may slightly harm calibration for rare cohorts if variance is suppressed",
+      "expected_improvement": "Typically reduces logloss by improving probability quality on corrupted regions of feature space"
+    },
+    "code_stages": [
+      "data_cleaning",
+      "data_preprocessing",
+      "validation"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "robustness",
+      "low_complexity"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.impute import SimpleImputer\n\nclass GroupwiseImputer:\n    def __init__(self, group_cols, num_cols, strategy=\"median\", min_group_size=100):\n        self.group_cols = list(group_cols)\n        self.num_cols = list(num_cols)\n        self.strategy = strategy\n        self.min_group_size = min_group_size\n        self.global_imp = SimpleImputer(strategy=strategy)\n        self.group_stats_ = {}\n\n    def fit(self, X):\n        X = X.copy()\n        self.global_imp.fit(X[self.num_cols])\n        grouped = X.groupby(self.group_cols, dropna=False)\n        for key, df_g in grouped:\n            if len(df_g) >= self.min_group_size:\n                imp = SimpleImputer(strategy=self.strategy)\n                imp.fit(df_g[self.num_cols])\n                self.group_stats_[key] = imp\n        return self\n\n    def transform(self, X):\n        X = X.copy()\n        # default global\n        X[self.num_cols] = self.global_imp.transform(X[self.num_cols])\n        # overwrite with group-specific where available\n        keys = X[self.group_cols].apply(lambda r: tuple(r.values), axis=1)\n        for key, idx in keys.groupby(keys).groups.items():\n            imp = self.group_stats_.get(key)\n            if imp is not None:\n                X.loc[idx, self.num_cols] = imp.transform(X.loc[idx, self.num_cols])\n        return X\n\ndef replace_corrupted_with_nan(X, num_cols, rules):\n    X = X.copy()\n    for c in num_cols:\n        if c in rules.get(\"sentinels\", {}):\n            X.loc[X[c].isin(rules[\"sentinels\"][c]), c] = np.nan\n        lo, hi = rules.get(\"bounds\", {}).get(c, (None, None))\n        if lo is not None:\n            X.loc[X[c] < lo, c] = np.nan\n        if hi is not None:\n            X.loc[X[c] > hi, c] = np.nan\n    return X\n",
+    "usage_example": "X_train = GroupwiseImputer(group_cols, num_cols, strategy='median').fit(X_train).transform(X_train)",
+    "integration_notes": "Place after initial schema parsing/type casting and before feature engineering that depends on the cleaned numeric values. In a validated pipeline, compute corruption thresholds and imputation statistics on training folds only, then apply to validation/test to prevent leakage. After imputation, proceed with encoding, scaling (if needed), and model training.",
+    "strategy_description": "This strategy performs a systematic audit to detect corrupted, impossible, or out-of-domain values (often masquerading as valid numbers) and converts them into missing values, then imputes them using context-aware statistics (e.g., within-group means/medians). It works because many tabular pipelines fail when sentinel values or extreme outliers distort feature distributions; replacing them with NA and imputing within a relevant context preserves signal while reducing noise. Group-conditioned imputation also prevents pooling distinct subpopulations that have different typical ranges, improving downstream model stability and calibration.",
+    "pseudocode": "1. Define numeric_features and grouping_features (optional) based on schema and domain knowledge\n2. Data quality audit (train only for thresholds):\n   a. For each numeric feature f:\n      - Compute basic stats (min, max, quantiles, missing rate)\n      - Flag impossible values using domain rules (if available)\n      - Flag likely corrupted values using robust rules (e.g., outside [Q1 - k*IQR, Q3 + k*IQR] or beyond percentile cutoffs)\n      - Identify sentinel constants (suspicious spikes at exact values)\n   b. Create an audit report (counts per rule per feature)\n3. Standardize corruption handling:\n   a. Replace flagged/sentinel/impossible values with NA in both train and test\n   b. (Optional) Deduplicate exact duplicate rows if duplicates are known to be artifacts\n4. Context-aware imputation:\n   a. Choose imputation strategy per feature type:\n      - Numeric: group-wise mean/median; fallback to global mean/median\n      - Categorical: group-wise most_frequent; fallback to global mode or 'Unknown'\n   b. For each group g in grouping_features combinations:\n      - Fit imputer on train rows in group g\n      - Transform train rows in group g\n      - Transform test/validation rows in group g using the same fitted statistics\n   c. For groups not seen in train: apply global imputer\n5. Validation hygiene:\n   a. If using cross-validation, compute group statistics within each training fold only\n   b. Apply fold-fitted imputers to the corresponding validation fold to avoid leakage\n6. Proceed with feature engineering, encoding, and model training",
+    "key_parameters": {
+      "outlier_rule": "How to detect non-domain outliers. Common choices: 'iqr' (k=1.5 to 3.0), 'percentile' (e.g., [0.5, 99.5] or [1, 99]), or domain constraints. Use stricter bounds when corruption is common; use looser when tails are informative.",
+      "sentinel_detection": "How to identify corrupted sentinel constants: manually provided list (preferred) or heuristic (values with unusually high frequency and extreme magnitude). If heuristic, inspect audit report before applying.",
+      "group_cols": "Context columns used for conditional imputation (0–3 columns typical). Choose columns that define meaningful subpopulations with enough samples per group; avoid overly granular groups.",
+      "numeric_impute_strategy": "Statistic for numeric imputation: 'median' (robust; recommended default) or 'mean' (works if distributions are symmetric and outliers already removed).",
+      "categorical_impute_strategy": "Fill rule for categorical features: 'most_frequent' or constant 'Unknown'. Use constant when missingness may be informative.",
+      "min_group_size": "Minimum rows required to trust group statistics (e.g., 50–500 depending on dataset size). If below, fallback to broader group or global statistic.",
+      "deduplication": "Whether to remove exact duplicates (true/false). Enable when duplicates are known ingestion artifacts; disable when duplicates reflect true repeated events.",
+      "leakage_control": "Whether to compute imputation statistics within CV folds (true/false). Should be true for honest validation; false only for quick prototyping."
+    },
+    "when_to_use": "Use when tabular data contains known or suspected corrupted numeric values, sentinel placeholders, or implausible coordinates/measurements; when missingness must be handled robustly; and when the feature distributions differ meaningfully across a contextual grouping variable (e.g., region, segment, device type), making global imputation biased. Especially helpful for tree/GBM models sensitive to distribution shifts and for pipelines where corrupted values create extreme leverage.",
+    "when_not_to_use": "Avoid when outliers are genuinely informative rare events (e.g., extreme transaction amounts that signal fraud) and cannot be reliably distinguished from corruption; when grouping creates tiny groups (high cardinality group keys) leading to noisy imputations; or when missingness itself is a predictive signal and should be modeled explicitly (in that case, add missingness indicators and consider leaving NA if the model supports it). Also avoid applying heuristics blindly without reviewing an audit summary.",
+    "example_impact": "Final model achieved multi-class log loss of 2.25697 versus naive baseline 2.68015 (≈16% lower loss)."
+  },
+  "source": {
+    "notebook_id": "2558858",
+    "notebook_title": "SF-Crime Analysis & Prediction",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/yannisp_sf-crime-analysis-prediction/sf-crime-analysis-prediction.ipynb",
+    "competition": "San Francisco Crime Classification",
+    "medal": "gold",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Missing_Values",
+    "Noisy_Labels"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:03:11.667105",
+  "version": "3.0"
+}

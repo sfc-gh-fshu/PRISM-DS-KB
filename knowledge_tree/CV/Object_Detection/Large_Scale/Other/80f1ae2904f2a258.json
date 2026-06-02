@@ -1,0 +1,103 @@
+{
+  "id": "80f1ae2904f2a258",
+  "meta_tags": [
+    "prefetching",
+    "async_io",
+    "cuda_streams"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Object_Detection",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Object_Detection/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "I/O prefetch + asynchronous GPU execution",
+    "problem_type": "GPU under-utilization caused by slow image decoding/disk I/O and synchronous batch processing",
+    "applicability": "When reading many files (images/tiles/frames) from disk or network storage and inference is run in batches; especially helpful when per-sample preprocessing is non-trivial",
+    "risk_warning": "More moving parts (threads/streams) can introduce hard-to-debug issues; too much parallelism can increase RAM usage or contend for disk bandwidth",
+    "expected_improvement": "1.2-2.5x throughput improvement depending on I/O bottleneck severity",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.6,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow",
+        "yolov8"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Prefetch the next batch on CPU while the GPU is processing the current batch; optionally split work across CUDA streams to increase overlap and utilization."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "May increase peak RAM and complexity; indirect metric gains come from enabling more exhaustive inference.",
+      "expected_improvement": "Usually no direct metric gain; enables running stronger TTA/more tiles within runtime budgets"
+    },
+    "code_stages": [
+      "data_loading",
+      "inference"
+    ],
+    "quick_tags": [
+      "throughput",
+      "scalable",
+      "systems"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "concurrent.futures (or threading)",
+      "time (optional, for profiling)"
+    ],
+    "code_snippet": "import time\nfrom concurrent.futures import ThreadPoolExecutor\nimport torch\n\n@torch.inference_mode()\ndef run_pipeline(model, batch_ids_iter, load_fn, device='cuda', bs=32, streams=2):\n    exec_ = ThreadPoolExecutor(max_workers=1)\n    stream_list = [torch.cuda.Stream() for _ in range(streams)] if device.startswith('cuda') else [None]\n\n    def prefetch(ids):\n        x = load_fn(ids)              # CPU I/O + preprocess\n        return x\n\n    ids = next(batch_ids_iter, None)\n    if ids is None: return []\n    x_cpu = prefetch(ids)\n    next_ids = next(batch_ids_iter, None)\n    fut = exec_.submit(prefetch, next_ids) if next_ids is not None else None\n\n    outputs = []\n    while True:\n        sub_batches = torch.chunk(x_cpu, len(stream_list)) if hasattr(x_cpu, 'shape') else [x_cpu]\n        for i, sub in enumerate(sub_batches):\n            s = stream_list[i % len(stream_list)]\n            ctx = torch.cuda.stream(s) if (s is not None) else nullcontext()\n            with ctx:\n                sub_gpu = sub.to(device, non_blocking=True) if hasattr(sub, 'to') else sub\n                outputs.append(model(sub_gpu))\n        if device.startswith('cuda'):\n            torch.cuda.synchronize()\n        if fut is None: break\n        x_cpu = fut.result()\n        next_ids = next(batch_ids_iter, None)\n        fut = exec_.submit(prefetch, next_ids) if next_ids is not None else None\n    return outputs",
+    "usage_example": "outputs = run_pipeline(model, iter(batch_id_list), load_fn=load_and_preprocess, device=device, bs=32, streams=4)",
+    "integration_notes": "Fits in inference-time pipelines at the data_loading and inference stages. Place after data indexing/manifest creation and before final aggregation/postprocessing; ensure postprocessing that must be global (e.g., dataset-wide merging/NMS) runs after all per-batch outputs are collected. Combine with pinned-memory DataLoaders or custom prefetchers; keep synchronization minimal and only at boundaries where outputs are consumed.",
+    "strategy_description": "Pipeline parallelism overlaps CPU-bound work (disk I/O, decoding, preprocessing) with GPU-bound inference by prefetching future batches while the current batch is executing on the GPU. This reduces GPU idle time caused by input stalls and increases throughput without changing model outputs. When paired with CUDA streams (or framework-level async execution), multiple independent GPU tasks can be queued concurrently to better utilize GPU compute and copy engines.",
+    "pseudocode": "1. Initialize model on GPU; enable inference optimizations (eval mode, mixed precision if supported)\n2. Create N GPU streams (N small, e.g., 2–4) and a CPU prefetch executor/thread\n3. Build a list/iterator of input items (e.g., images/tiles)\n4. Define function load_and_preprocess(batch_ids):\n   a. Read files from disk\n   b. Decode/resize/normalize\n   c. Return CPU tensors (optionally pinned memory)\n5. Prime the pipeline:\n   a. current_batch = load_and_preprocess(first_batch_ids)\n   b. future_prefetch = submit(load_and_preprocess(next_batch_ids))\n6. For each step t:\n   a. Optionally split current_batch into sub_batches (one per stream)\n   b. For each stream i:\n      - with stream i:\n        i. async copy sub_batch to GPU (non_blocking if pinned)\n        ii. run model inference\n        iii. enqueue lightweight postprocessing (e.g., confidence filtering)\n   c. While GPU is working, CPU prefetch loads next batch (already running)\n   d. Synchronize only when results are needed (end of step or end of sequence)\n   e. current_batch = future_prefetch.result(); launch prefetch for batch t+2\n7. Finalize:\n   a. Synchronize GPU streams\n   b. Aggregate outputs and run any global postprocessing (e.g., NMS/merging)\n8. (Optional) Insert timers around GPU sections with device synchronization to measure true GPU time",
+    "key_parameters": {
+      "batch_size": "Number of samples per inference call. Increase until GPU is near saturation; limited by VRAM. Typical 4–64 depending on resolution/model.",
+      "num_prefetch_batches": "How far ahead to load (usually 1; sometimes 2 if CPU I/O is very slow). Too high can increase RAM usage.",
+      "num_cpu_workers": "Threads/processes for I/O+decode (1–8). Use more when disk/CPU decoding is the bottleneck; avoid oversubscription.",
+      "num_cuda_streams": "Concurrent GPU queues (typically 2–4). Too many streams can add overhead or increase memory pressure.",
+      "pin_memory": "Whether CPU tensors are page-locked to speed H2D copies (True recommended when using non_blocking transfers).",
+      "non_blocking_transfer": "Enable async host-to-device copies when using pinned memory (True).",
+      "mixed_precision": "FP16/bfloat16 inference to reduce compute/memory (enable when supported and accuracy is acceptable).",
+      "synchronization_points": "Where to call device synchronize (minimize; only before reading results or for accurate profiling)."
+    },
+    "when_to_use": "Use when GPU inference is fast relative to input reading/decoding/preprocessing, causing GPU underutilization; when inputs come from disk/network and decoding is CPU-bound; for large-scale CV inference (detection/segmentation/classification) where throughput matters; when the framework supports async transfers and/or CUDA streams.",
+    "when_not_to_use": "Avoid when the pipeline is already GPU-bound (GPU at high utilization with minimal stalls); when preprocessing is also on GPU (little CPU I/O to hide); when strict determinism/order is required and concurrency complicates reproducibility; when memory is tight (prefetching and multiple streams increase peak RAM/VRAM).",
+    "example_impact": "Not quantified in the source notebook (profiling timers were present, but no before/after throughput numbers were reported)."
+  },
+  "source": {
+    "notebook_id": "77624190",
+    "notebook_title": "Submission Notebook",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/andrewjdarley_submission-notebook/submission-notebook.ipynb",
+    "competition": "BYU - Locating Bacterial Flagellar Motors 2025",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:10:27.676115",
+  "version": "3.0"
+}

@@ -1,0 +1,108 @@
+{
+  "id": "be4d8706adf81771",
+  "meta_tags": [
+    "weighted_blend",
+    "model_diversity",
+    "variance_reduction"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Ensemble",
+    "solution_family": "Blending",
+    "path": "Tabular/Regression/Ensemble/Blending"
+  },
+  "preview_card": {
+    "method_name": "Two-model weighted blending (LightGBM + XGBoost)",
+    "problem_type": "When single models have high variance or capture different patterns, and small consistent gains matter",
+    "applicability": "Works best when (a) you have strong but imperfect base learners, (b) their errors are not perfectly correlated, and (c) you can evaluate blend weights via cross-validation",
+    "risk_warning": "Blending adds complexity and compute; poor weight selection can degrade performance. Ensure weights are tuned on out-of-fold predictions, not on the training fold itself.",
+    "expected_improvement": "0.2-2% relative improvement versus the best single model",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Train diverse boosters (different regularization, sampling, depth) and blend their predictions with CV-tuned weights for stability and small metric gains."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Increases training/inference time; marginal gains may diminish if models are highly correlated.",
+      "expected_improvement": "Often yields small but reliable gains (0.2-2% relative) and reduces fold-to-fold variance"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop",
+      "validation",
+      "ensemble",
+      "inference"
+    ],
+    "quick_tags": [
+      "robust",
+      "low-risk",
+      "cv-driven"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scikit-learn",
+      "lightgbm",
+      "xgboost"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.model_selection import KFold\n\ndef fit_blend(models, X, y, n_splits=5, metric_fn=None, weight_grid=None):\n    kf = KFold(n_splits=n_splits, shuffle=True, random_state=0)\n    oof = [np.zeros(len(y)) for _ in models]\n    fitted = [[] for _ in models]\n\n    for tr_idx, va_idx in kf.split(X, y):\n        X_tr, X_va = X[tr_idx], X[va_idx]\n        y_tr, y_va = y[tr_idx], y[va_idx]\n        for mi, m in enumerate(models):\n            m_k = m.__class__(**m.get_params())\n            m_k.fit(X_tr, y_tr, eval_set=[(X_va, y_va)], verbose=False)\n            oof[mi][va_idx] = m_k.predict(X_va)\n            fitted[mi].append(m_k)\n\n    # simple 2-model grid search for weights\n    if weight_grid is None: weight_grid = np.linspace(0, 1, 101)\n    best_w, best_s = None, -np.inf\n    for w in weight_grid:\n        pred = w * oof[0] + (1 - w) * oof[1]\n        s = metric_fn(y, pred) if metric_fn else -np.mean((y - pred) ** 2)\n        if s > best_s: best_s, best_w = s, w\n\n    def predict(Xt):\n        fold_preds = []\n        for k in range(n_splits):\n            p = best_w * fitted[0][k].predict(Xt) + (1 - best_w) * fitted[1][k].predict(Xt)\n            fold_preds.append(p)\n        return np.mean(fold_preds, axis=0)\n\n    return {\"weight\": best_w, \"models\": fitted, \"predict\": predict}\n",
+    "usage_example": "blend = fit_blend([lgb_model, xgb_model], X_train, y_train, n_splits=5, metric_fn=custom_metric); y_pred = blend[\"predict\"](X_test)",
+    "integration_notes": "Use after feature engineering/selection and basic preprocessing (missing values, categorical handling as required by chosen boosters). Fits in the modeling stage: train base models with identical CV splits → generate OOF predictions → tune blend weights → finalize an inference function that averages fold models and applies the tuned blend; apply any label-space post-processing consistently in validation and inference.",
+    "strategy_description": "Train multiple complementary gradient-boosted tree models (e.g., LightGBM and XGBoost) under the same cross-validation scheme, then blend their predictions using a weighted average. Because different boosting implementations and regularization defaults learn slightly different decision surfaces, a linear blend often reduces variance and improves generalization. Tune the blend weights using out-of-fold predictions to maximize the target metric, then refit models and apply the tuned blend at inference.",
+    "pseudocode": "1. Choose 2+ complementary GBDT model families (e.g., LightGBM, XGBoost, CatBoost) and define hyperparameters + early stopping.\n2. Create K-fold split (stratified by binned target for regression, or by label for classification).\n3. Initialize oof_preds[model_id] as zeros and store fitted_models_per_fold.\n4. For each fold k in 1..K:\n   a. Split: (X_tr, y_tr), (X_va, y_va)\n   b. For each model m:\n      i. Fit m on (X_tr, y_tr) with eval_set=(X_va, y_va) and early stopping using the task metric\n      ii. Predict on X_va -> p_va\n      iii. Save p_va into oof_preds[m] at validation indices\n      iv. Save fitted model instance for this fold\n5. Optimize blend weights w (non-negative, sum to 1) on the full OOF predictions:\n   a. Define blended_oof = sum_m w[m] * oof_preds[m]\n   b. If needed, apply post-processing consistent with the target space (e.g., clipping/rounding for ordinal labels)\n   c. Find w that maximizes CV metric (grid search for 2 models; constrained optimizer for >2)\n6. Inference:\n   a. For each fold k, compute fold_pred = sum_m w[m] * model_mk.predict(X_test)\n   b. Average fold_pred across folds (or concatenate if using bagging) -> final_pred\n   c. Apply the same post-processing as in validation.\n7. Report mean CV metric and keep best weights + models for deployment.",
+    "key_parameters": {
+      "n_splits": "Number of CV folds. Typical: 5-10; use 10-20 for smaller datasets or noisy targets (higher compute).",
+      "cv_strategy": "KFold/StratifiedKFold/GroupKFold. For regression with discrete/ordinal targets, stratify by target bins; for leakage-prone data, use groups/time splits.",
+      "model_families": "Which boosters to blend (e.g., LightGBM + XGBoost). Prefer models with different biases/regularization for diversity.",
+      "early_stopping_rounds": "Patience for early stopping. Common: 30-200 depending on learning_rate and dataset size.",
+      "learning_rate": "Step size for boosting. Typical: 0.01-0.1; smaller often needs more trees.",
+      "max_depth / num_leaves": "Controls tree complexity. Typical max_depth: 4-10; num_leaves: 16-256 (paired with depth).",
+      "subsample / colsample_bytree": "Row/feature sampling to reduce overfit and increase diversity. Typical: 0.5-1.0.",
+      "reg_alpha / reg_lambda": "L1/L2 regularization. Typical: 0-10; tune upward for noisy features.",
+      "n_estimators": "Upper bound on boosting rounds; rely on early stopping to pick best_iteration.",
+      "blend_weights": "Weights for each model in [0,1] summing to 1. Tune on OOF to maximize metric; start with equal weights.",
+      "post_processing": "Optional transformation to match label space (e.g., clipping to range, rounding for ordinal). Must be identical in CV and test."
+    },
+    "when_to_use": "When you have tabular features and tree boosting is strong, but single-model CV performance is near a plateau; when you can afford training 2+ models; when metric is sensitive to calibration/ordinality and different boosters complement each other; when you can generate reliable out-of-fold predictions (enough samples per fold).",
+    "when_not_to_use": "When data is extremely small and CV variance is so high that weight tuning overfits; when models are highly correlated (e.g., same library + nearly identical params), yielding little diversity; when inference latency or memory budget prohibits multi-model ensembles; when the target requires a structured model (e.g., sequence) rather than tabular regression/classification.",
+    "example_impact": "Not explicitly quantified beyond reporting mean CV metrics; the notebook reports mean weighted F1 and mean quadratic Cohen’s kappa across 15 folds and uses a fixed two-model blend weight (0.749/0.251), but no before/after single-model comparison is provided."
+  },
+  "source": {
+    "notebook_id": "57168582",
+    "notebook_title": "AES2: modeling with FB scoring",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/batprem_aes2-modeling-with-fb-scoring/aes2-modeling-with-fb-scoring.ipynb",
+    "competition": "Learning Agency Lab - Automated Essay Scoring 2.0",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:05:56.012657",
+  "version": "3.0"
+}

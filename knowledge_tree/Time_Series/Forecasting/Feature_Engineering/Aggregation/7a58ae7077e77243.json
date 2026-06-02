@@ -1,0 +1,113 @@
+{
+  "id": "7a58ae7077e77243",
+  "meta_tags": [
+    "panel_data",
+    "lag_features",
+    "groupby_means",
+    "hierarchical_aggregation"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Aggregation",
+    "path": "Time_Series/Forecasting/Feature_Engineering/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Panelized time series with lagged target/mean-encoding features",
+    "problem_type": "Forecasting with sparse observations across many entities (e.g., item/store/user) where history exists but is irregular and seasonal",
+    "applicability": "Works well when you can define a discrete time index (day/week/month) and have repeated measurements across multiple categorical entities; especially strong when many entity-time combinations are missing and need to be treated as zeros/absent demand",
+    "risk_warning": "High memory/CPU if you fully expand the panel; leakage risk if lags are computed incorrectly (must shift strictly backward in time); aggregated means can overfit for rare entities without smoothing/min-support rules",
+    "expected_improvement": "5-25% RMSE/MAE improvement vs. using only raw static features",
+    "conditions": {
+      "max_samples": 50000000,
+      "min_samples": 5000,
+      "max_features": 500,
+      "min_features": 5,
+      "requires_gpu": false,
+      "estimated_time_factor": 3.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Create a full entity-time matrix, aggregate target to the time grain, then add lag features for the target and for target means over different grouping levels (global time mean, entity mean, entity-pair mean, hierarchical entity means)."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "mae"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "More features and joins increase training time and memory usage",
+      "expected_improvement": "5-25% reduction in RMSE depending on seasonality and sparsity"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "feature_engineering",
+      "validation"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "scalable_with_care",
+      "leakage_sensitive"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "scikit-learn",
+      "xgboost"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef add_lags(panel, key_cols, time_col, cols, lags):\n    out = panel\n    base = out[key_cols + [time_col] + cols]\n    for c in cols:\n        for l in lags:\n            shifted = base[key_cols + [time_col, c]].copy()\n            shifted[time_col] = shifted[time_col] + l\n            shifted = shifted.rename(columns={c: f\"{c}_lag_{l}\"})\n            out = out.merge(shifted, on=key_cols + [time_col], how=\"left\")\n    return out\n\ndef add_group_lag_mean(panel, time_col, target_col, group_cols, lags):\n    g = panel.groupby([time_col] + group_cols, as_index=False)[target_col].mean()\n    g = g.rename(columns={target_col: \"grp_mean\"})\n    panel = panel.merge(g, on=[time_col] + group_cols, how=\"left\")\n    panel = add_lags(panel, group_cols, time_col, [\"grp_mean\"], lags)\n    return panel.drop(columns=[\"grp_mean\"])\n",
+    "usage_example": "panel = add_group_lag_mean(panel, time_col='t', target_col='y', group_cols=['entity_a'], lags=[1,2,3])",
+    "integration_notes": "Apply after basic cleaning and after aggregating raw events into per-period targets. Build the complete panel before any lag creation so missing periods become explicit. Create lagged raw targets and lagged aggregated statistics before model training; then perform strictly time-based validation (holdout or rolling) to prevent leakage. This feature set is typically fed into a tabular regressor/classifier depending on whether you forecast counts/values or probabilities.",
+    "strategy_description": "Construct a complete, time-indexed panel of all entity combinations (e.g., product×store×month) so that missing observations become explicit zeros, then encode temporal dynamics via lagged targets and lagged aggregated target statistics computed at multiple grouping levels. This works because many time series forecasting problems exhibit autocorrelation and hierarchical/shared patterns (global seasonality, entity-level seasonality, group-level popularity) that are not captured by static features. Using lagged aggregates provides strong priors for sparse entities and reduces overfitting compared to using only raw lags.",
+    "pseudocode": "1. Inputs: raw_events with columns [time, entity_keys..., target], optional metadata tables.\n2. Define discrete time index (e.g., monthly) and map each event to time_index.\n3. Aggregate events to target_per_period:\n   a. grouped = raw_events.groupby([time_index] + entity_keys).sum(target)\n   b. rename aggregated target -> y_period\n4. Build a complete panel (skeleton) to make implicit zeros explicit:\n   a. For each time_index in training horizon:\n      - collect active entities for that period (or union over history)\n      - create Cartesian product of [time_index] × entities\n   b. panel = concat(all periods)\n   c. panel = left_join(panel, grouped) and fill missing y_period with 0\n5. Append future/forecast periods (test horizon) to panel with y_period missing (or 0 placeholder).\n6. Join static metadata (entity attributes) into panel.\n7. Create lag features for y_period:\n   For lag in LAGS:\n     panel['y_lag_l'] = y_period shifted by lag within each entity_keys combination (merge-on time_index+entity_keys).\n8. Create aggregated target statistics at multiple granularities:\n   For each grouping G in GROUPINGS (e.g., [time_index], [time_index]+subset of entity keys, etc.):\n     a. stat = panel.groupby(G).agg(mean_y = mean(y_period)) computed only on known periods\n     b. join stat back to panel on G\n     c. create lagged versions of mean_y using the same shifting approach over time_index (on keys in G excluding time_index)\n     d. drop contemporaneous mean_y to avoid leakage if you plan to predict the same period.\n9. (Optional) Add delta features capturing deviation from long-run averages:\n   a. global_entity_mean = mean(y_period) over time for an entity/group\n   b. delta = (period_mean - global_mean) / (global_mean + eps)\n   c. lag delta features.\n10. Add calendar features derived from time_index (month-of-year, days-in-period, holiday counts, etc.).\n11. Add recency features (time since first observed sale/event per entity/group).\n12. Remove early periods that lack required lags (drop time_index <= max(LAGS)).\n13. Time-based validation:\n   a. split by time_index (train on earlier periods, validate on later period(s))\n   b. fit model on engineered features; clip/transform target if needed.\n14. Predict for forecast periods using same feature set.",
+    "key_parameters": {
+      "time_granularity": "Defines the discrete period (day/week/month). Choose based on business cadence and target definition; common: week or month.",
+      "entity_keys": "Columns that define the prediction entity (e.g., customer_id, item_id, location_id). More keys increase sparsity; consider hierarchical groupings.",
+      "panel_construction_scope": "How to enumerate entity combinations per period: (a) per-period active set, (b) all-time union, or (c) full Cartesian of all entities. Use (a) to reduce size; (b) for stability; avoid (c) if huge.",
+      "target_aggregation": "Sum/mean/count per period depending on task. For demand forecasting, sum is typical; for rates, mean may fit better.",
+      "lags": "List of lag steps for raw target lags (e.g., [1,2,3,6,12]). Include seasonal lag if seasonality exists; too many lags increase dimensionality and missingness.",
+      "groupings_for_aggregates": "List of hierarchical group levels for aggregated stats, from global to fine-grained. Example patterns: [time], [time, entity_A], [time, entity_B], [time, entity_A, entity_B]. Start with 3–8 groupings.",
+      "aggregate_stat": "Usually mean; can add sum, median, std, or quantiles. Mean is most stable for sparse panels.",
+      "leakage_control": "Compute aggregates on the same-period target but only use their lagged versions for prediction. Drop contemporaneous aggregates or ensure they are based solely on past data.",
+      "missing_value_policy": "Fill missing y_period with 0 for non-observed combinations; fill missing lagged features with 0 or a sentinel, and/or add missing indicators.",
+      "dtype_optimization": "Downcast numeric types (int16/float16) for large panels; monitor for overflow/precision issues.",
+      "validation_scheme": "Use time-based holdout or rolling-origin CV; avoid random splits which leak future information."
+    },
+    "when_to_use": "Use when you have transactional/event data that must be forecast at a fixed time granularity, especially with multiple interacting entities (e.g., item×store, user×category) and sparse observations. Particularly effective when target shows autocorrelation and when there are meaningful higher-level group patterns (global trend/seasonality, group popularity) that can be captured by aggregated statistics. Works well with tree-based models (GBDT/XGBoost/LightGBM/CatBoost) and linear models that benefit from rich tabular features.",
+    "when_not_to_use": "Avoid when the number of possible entity combinations is astronomically large and cannot be constrained (panel explosion), or when zeros are not meaningful (missing truly means unknown, not no-activity). Not ideal if the process has weak temporal dependence (target nearly iid), or when you cannot guarantee strict time-ordering (risk of leakage). For very long horizons with regime shifts, simple lag/aggregate features may be insufficient without explicit trend/seasonality modeling.",
+    "example_impact": "Not reported in the source notebook (no baseline-vs-after metric comparison provided)."
+  },
+  "source": {
+    "notebook_id": "10872334",
+    "notebook_title": "Future Sales 3",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/gordotron85_future-sales-xgboost-top-3/future-sales-xgboost-top-3.ipynb",
+    "competition": "Predict Future Sales",
+    "medal": "silver",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Trend_Seasonality",
+    "Non_Stationarity",
+    "High_Cardinality",
+    "Missing_Values"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:05:56.954396",
+  "version": "3.0"
+}

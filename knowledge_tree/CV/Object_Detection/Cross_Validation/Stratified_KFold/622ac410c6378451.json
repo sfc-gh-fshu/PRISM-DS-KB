@@ -1,0 +1,104 @@
+{
+  "id": "622ac410c6378451",
+  "meta_tags": [
+    "distribution_shift",
+    "fold_design",
+    "density_binning"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Object_Detection",
+    "challenge": "Cross_Validation",
+    "solution_family": "Stratified_KFold",
+    "path": "CV/Object_Detection/Cross_Validation/Stratified_KFold"
+  },
+  "preview_card": {
+    "method_name": "Provenance + density stratified K-fold",
+    "problem_type": "Validation leakage/shift when data comes from multiple sub-domains and images have varying numbers of annotations",
+    "applicability": "Works well when object detection data is heterogeneous (different sources/cameras/locations) and per-image label density varies widely; especially when you only have image-level group IDs but want folds that preserve distributional properties",
+    "risk_warning": "If buckets are too granular, some strata may have very few samples causing unstable folds; if too coarse, you may still get distribution shift. Requires reliable metadata/provenance fields (or proxies) and a sensible density statistic.",
+    "expected_improvement": "1-5% relative improvement in public/holdout metric stability (often reduces LB-CV gap more than it raises raw CV score)",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 200,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.05,
+      "compatible_models": [
+        "efficientdet",
+        "faster_rcnn",
+        "yolox",
+        "retinanet"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a stratification label built from (a) data provenance/source and (b) binned per-image annotation count (or other density proxy) to create folds that mimic test distribution."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map"
+      ],
+      "secondary_metrics": [
+        "validation_stability"
+      ],
+      "trade_off_metrics": [],
+      "trade_off_description": "May slightly reduce maximum achievable CV if folds become harder/more representative.",
+      "expected_improvement": "Often reduces fold variance by 10-30% and narrows CV-to-leaderboard gap"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "validation"
+    ],
+    "quick_tags": [
+      "robust",
+      "low_cost",
+      "anti-leakage"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.model_selection import StratifiedKFold\n\ndef make_stratified_folds(ann_df, image_col, provenance_col, n_splits=5,\n                          binning='fixed_width', bucket_size=15, seed=42):\n    # ann_df: one row per object instance\n    img_df = ann_df[[image_col, provenance_col]].copy()\n    img_df['target_count'] = 1\n    img_df = img_df.groupby(image_col).agg(\n        target_count=('target_count', 'sum'),\n        provenance=(provenance_col, 'min')\n    )\n\n    if binning == 'quantile':\n        img_df['density_bucket'] = pd.qcut(img_df['target_count'], q=min(10, img_df.shape[0]), duplicates='drop').astype(str)\n    else:\n        img_df['density_bucket'] = (img_df['target_count'] // bucket_size).astype(str)\n\n    img_df['strat_label'] = img_df['provenance'].astype(str) + '_' + img_df['density_bucket']\n    img_df['fold'] = -1\n\n    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)\n    for f, (_, val_idx) in enumerate(skf.split(img_df.index.values, img_df['strat_label'].values)):\n        img_df.iloc[val_idx, img_df.columns.get_loc('fold')] = f\n\n    return img_df.reset_index()[[image_col, 'fold']]\n",
+    "usage_example": "fold_map = make_stratified_folds(annotations_df, image_col='image_id', provenance_col='source_id', n_splits=5)",
+    "integration_notes": "Apply during data preprocessing before creating train/validation datasets and dataloaders. The split key should be the image (or scene) identifier to prevent object-level leakage. After folds are assigned, filter images by fold to construct per-fold training and validation sets, then proceed with augmentation, batching, and model training/validation.",
+    "strategy_description": "Create cross-validation folds for object detection by stratifying at the image level using (1) dataset provenance (e.g., capture source/domain) and (2) a binned measure of target density (e.g., number of boxes per image). This preserves the distribution of both domain shifts and crowdedness across folds, reducing validation leakage/variance and making fold metrics more predictive of test-time performance. It works especially well when images come from multiple sources or when object counts vary widely across images.",
+    "pseudocode": "1. Start from annotation table with one row per object instance.\n2. Aggregate to image-level table:\n   a. For each image_id, compute target_count = number of objects in that image\n   b. For each image_id, compute provenance_id = domain/source identifier (e.g., dataset name, sensor, site)\n3. Convert target_count into buckets:\n   a. Choose bucket_size (or quantile binning)\n   b. density_bucket = floor(target_count / bucket_size)  (or qcut)\n4. Build stratification label:\n   a. strat_label = concatenate(provenance_id, density_bucket)\n5. Run StratifiedKFold on image_ids using strat_label:\n   a. Initialize folds array for each image_id\n   b. For each fold index, assign validation image_ids from the split to that fold\n6. Use folds to build train/val datasets:\n   a. Train fold: images where fold != k\n   b. Val fold: images where fold == k\n7. (Optional) Verify per-fold balance:\n   a. Compare distributions of provenance_id and target_count across folds\n   b. Adjust bucket_size/binning if some strata are too rare",
+    "key_parameters": {
+      "n_splits": "Number of folds. Typical: 5; use 3–10 depending on dataset size and compute budget.",
+      "shuffle": "Whether to shuffle before splitting. Recommended: true to reduce ordering artifacts.",
+      "random_state": "Seed for reproducibility when shuffle=true.",
+      "density_binning_method": "How to bucket target density: 'fixed_width' (floor(count/bucket_size)) or 'quantile' (qcut). Use quantile when counts are highly skewed.",
+      "bucket_size": "Objects-per-image bucket width for fixed-width binning. Typical: 10–30; choose so each stratum has enough images per fold.",
+      "min_stratum_size": "Minimum images per (provenance, bucket) stratum to allow stratification (should be >= n_splits). If violated, merge buckets or reduce n_splits.",
+      "provenance_granularity": "Level of domain ID (coarse vs fine). Too fine can create rare strata; too coarse may not capture domain shift."
+    },
+    "when_to_use": "Use for object detection/instance segmentation when splitting must be done by image (or scene) and you expect domain shift (multiple collection sources, sites, sensors, time periods) and/or large variability in number of instances per image. Particularly helpful with moderate dataset sizes where fold variance is noticeable and you want robust offline validation.",
+    "when_not_to_use": "Avoid when there is no meaningful provenance/domain signal (single homogeneous source) and target density is nearly constant, since stratification adds complexity without benefit. Also avoid if many strata are rare (stratum size < n_splits), unless you can merge buckets/sources; otherwise stratified splitting becomes unstable or impossible.",
+    "example_impact": "Not reported in the source notebook as an ablation; the notebook reports a best single-model leaderboard score of ~0.7176 after full training, but the isolated contribution of this fold strategy is not quantified."
+  },
+  "source": {
+    "notebook_id": "9568176",
+    "notebook_title": "[Training] EfficientDet",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/shonenkov_training-efficientdet/training-efficientdet.ipynb",
+    "competition": "Global Wheat Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:05:08.438224",
+  "version": "3.0"
+}

@@ -1,0 +1,106 @@
+{
+  "id": "38eb6e8afb4c92ce",
+  "meta_tags": [
+    "target_schema",
+    "collate_fn",
+    "bbox_format"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Object_Detection",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Other",
+    "path": "CV/Object_Detection/Feature_Engineering/Other"
+  },
+  "preview_card": {
+    "method_name": "Robust detection dataloader with variable-length targets",
+    "problem_type": "Training detection models where each image has a variable number of bounding boxes and requires strict target schema (boxes/labels/area/iscrowd)",
+    "applicability": "Any PyTorch/torchvision-style detection training where batching must handle per-image annotations of different lengths. Especially important when using libraries that expect a specific target dictionary structure and tensor dtypes.",
+    "risk_warning": "Silent bugs are common (xywh vs xyxy, dtype mismatches, boxes out of bounds, empty targets). Incorrect collate or target formatting can degrade training without obvious crashes.",
+    "expected_improvement": "Prevents catastrophic training failure; often the difference between non-learning and a competitive baseline",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 50,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.0,
+      "compatible_models": [
+        "torchvision_detection_models",
+        "detectron2",
+        "mmdetection"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Create a Dataset that emits (image_tensor, target_dict) with correct coordinate format, dtypes, and per-image variable box counts; use a collate_fn that returns lists rather than stacked tensors."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_stability"
+      ],
+      "trade_off_description": "More engineering effort and more places to introduce bugs; requires thorough sanity checks/visualization.",
+      "expected_improvement": "Not a marginal gain—enables stable optimization and correct gradients; can move mAP from near-zero to a reasonable baseline"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "robust_pipeline",
+      "bug_prevention",
+      "torchvision_compatible"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "torchvision",
+      "numpy",
+      "opencv-python (or PIL)",
+      "albumentations (optional, for bbox-aware augmentation)"
+    ],
+    "code_snippet": "import torch\nfrom torch.utils.data import Dataset, DataLoader\n\nclass DetectionDataset(Dataset):\n    def __init__(self, index, img_reader, ann_reader, transforms=None):\n        self.ids = index  # list of image identifiers\n        self.img_reader = img_reader\n        self.ann_reader = ann_reader\n        self.transforms = transforms\n\n    def __getitem__(self, i):\n        img = self.img_reader(self.ids[i])  # HxWxC float in [0,1]\n        boxes, labels = self.ann_reader(self.ids[i])  # boxes Nx4 (xyxy), labels N\n        boxes = torch.as_tensor(boxes, dtype=torch.float32)\n        labels = torch.as_tensor(labels, dtype=torch.int64)\n        area = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])\n        target = {\n            \"boxes\": boxes,\n            \"labels\": labels,\n            \"image_id\": torch.tensor([i], dtype=torch.int64),\n            \"area\": area,\n            \"iscrowd\": torch.zeros((len(boxes),), dtype=torch.int64),\n        }\n        if self.transforms:\n            out = self.transforms(image=img, bboxes=target[\"boxes\"].tolist(), labels=labels.tolist())\n            img = out[\"image\"]\n            target[\"boxes\"] = torch.tensor(out[\"bboxes\"], dtype=torch.float32)\n        return img, target\n\n    def __len__(self):\n        return len(self.ids)\n\ndef collate_fn(batch):\n    return tuple(zip(*batch))\n",
+    "usage_example": "train_loader = DataLoader(train_ds, batch_size=B, collate_fn=collate_fn, shuffle=True)",
+    "integration_notes": "Fits in data_loading/data_preprocessing: implement Dataset to emit (image, target_dict) and plug into DataLoader with a custom collate_fn before the training_loop. In training, pass lists of images/targets directly into torchvision detection models; in inference, pass only images and read per-image outputs.",
+    "strategy_description": "Create a PyTorch object-detection Dataset that returns an image tensor plus a per-image target dictionary in the exact format expected by torchvision detection models (e.g., Faster R-CNN). Because each image can have a different number of objects, use a custom collate function so the DataLoader batches variable-length annotations without padding. This works by keeping targets as a list of dicts (one per image), preserving per-sample structure for the model’s forward pass during training and inference.",
+    "pseudocode": "1. Prepare annotation table/structure grouped by image_id (each image has N boxes).\n2. Implement DetectionDataset:\n   a. In __len__, return number of unique images.\n   b. In __getitem__(idx):\n      - Load image from disk\n      - Convert to float tensor (and optionally normalize)\n      - Collect all boxes for this image in [x_min, y_min, x_max, y_max]\n      - Compute auxiliary fields:\n          labels: int64 tensor of class ids (size N)\n          area: float32 tensor (size N)\n          iscrowd: int64 tensor (size N, usually zeros)\n          image_id: int64 tensor (size 1)\n      - target = {boxes, labels, image_id, area, iscrowd}\n      - If using augmentations that affect geometry:\n          apply transforms(image, bboxes, labels)\n          update image and target['boxes'] accordingly\n      - Return (image, target)\n3. Implement collate_fn(batch):\n   - Given batch = [(img1, tgt1), (img2, tgt2), ...]\n   - Return images = [img1, img2, ...], targets = [tgt1, tgt2, ...]\n4. Create DataLoader with collate_fn to prevent default stacking of dicts.\n5. Training loop:\n   - For each batch:\n       images = [img.to(device) for img in images]\n       targets = [{k: v.to(device) for k, v in t.items()} for t in targets]\n       loss_dict = model(images, targets)\n       losses = sum(loss_dict.values())\n       backprop + optimizer step\n6. Validation/inference:\n   - model.eval(); outputs = model(images)  # targets optional in eval\n   - outputs is list of dicts with boxes/scores/labels per image",
+    "key_parameters": {
+      "bbox_format": "Bounding box convention for the model/transforms (typically 'pascal_voc' = [x_min,y_min,x_max,y_max]). Must match augmentation library settings.",
+      "labels_dtype_and_values": "labels must be torch.int64; for single-class detection, labels are usually all 1s (background is implicit). For multi-class, map to contiguous ids starting at 1.",
+      "boxes_dtype_shape": "boxes should be float32 tensor of shape [N, 4]. Ensure x_max>x_min and y_max>y_min; clamp to image bounds if needed.",
+      "area_computation": "area tensor (float32, size N) often used by COCO-style evaluators; compute (xmax-xmin)*(ymax-ymin).",
+      "iscrowd": "int64 tensor (size N), set to 0 unless using crowd annotations; required by some evaluation pipelines.",
+      "collate_fn": "Must return (list_of_images, list_of_targets); avoids default stacking which breaks variable N per image.",
+      "augmentations": "If using geometric transforms, must transform both image and bboxes consistently and preserve label_fields; common ops: flip, scale, crop.",
+      "batch_size_num_workers": "Tune for GPU memory and I/O; detection models are memory-heavy; start small (e.g., 2–8) and increase cautiously."
+    },
+    "when_to_use": "Use when training torchvision-style object detection models (Faster R-CNN/RetinaNet/Mask R-CNN) where each image has a variable number of annotations and the model expects a list of images and list of target dicts. Especially important when applying bbox-aware augmentations and when you want a clean, detection-ready pipeline that supports both training (with targets) and inference (without targets).",
+    "when_not_to_use": "Avoid if using detectors/frameworks that require fixed-size tensors with padded annotations (some custom YOLO pipelines) or if your training code expects a single stacked tensor target. Also unnecessary for pure classification/segmentation tasks where labels have fixed shapes and default collate works.",
+    "example_impact": "Not reported in the source notebook (no metric comparison provided)."
+  },
+  "source": {
+    "notebook_id": "9290523",
+    "notebook_title": "Pytorch Starter - FasterRCNN Train",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/pestipeti_pytorch-starter-fasterrcnn-train/pytorch-starter-fasterrcnn-train.ipynb",
+    "competition": "Global Wheat Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:13:02.881922",
+  "version": "3.0"
+}

@@ -1,0 +1,104 @@
+{
+  "id": "a91015445cc7f2cf",
+  "meta_tags": [
+    "topk",
+    "rank_aggregation",
+    "late_fusion"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Ranking",
+    "challenge": "Ensemble",
+    "solution_family": "Voting",
+    "path": "Tabular/Ranking/Ensemble/Voting"
+  },
+  "preview_card": {
+    "method_name": "Top-K voting ensemble for ranking/retrieval outputs",
+    "problem_type": "Combining multiple ranked prediction lists when individual models have complementary strengths and leaderboard variance is high",
+    "applicability": "Works well when each model outputs a small set of candidate items/labels per query (top-K) and you want a robust aggregate ranking without training a meta-model; especially useful when models are diverse (different features, objectives, negatives, architectures) and errors are partially uncorrelated",
+    "risk_warning": "If base models are highly correlated, gains can be minimal; naive voting can over-promote popular/common items and may hurt tail performance; ensure consistent ID types and careful handling of missing predictions across sources",
+    "expected_improvement": "0.2-1.5% relative improvement on ranking metrics (e.g., MAP/NDCG/Recall@K), sometimes more when models are diverse",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use when you can represent each prediction as (query_id, candidate_id) pairs and want a simple, reliable ensemble by aggregating per-candidate support across models."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map",
+        "ndcg"
+      ],
+      "secondary_metrics": [
+        "recall"
+      ],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May slightly reduce precision@K if voting increases diversity or promotes frequent candidates.",
+      "expected_improvement": "0.1-1.0% absolute gain on Recall@K / MAP@K is common in mature solutions"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "fast",
+      "simple",
+      "robust"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas (or polars)",
+      "numpy"
+    ],
+    "code_snippet": "import pandas as pd\n\ndef vote_ensemble(prediction_files, k_final=20, model_weights=None, vote_shape=\"constant\"):\n    if model_weights is None:\n        model_weights = [1.0] * len(prediction_files)\n\n    rows = []\n    for path, w in zip(prediction_files, model_weights):\n        df = pd.read_csv(path)  # expects: query_id, ranked_items (space- or list-like)\n        for q, items in zip(df[\"query_id\"], df[\"ranked_items\"]):\n            item_list = items.split() if isinstance(items, str) else list(items)\n            seen = set()\n            for r, it in enumerate(item_list, start=1):\n                if it in seen: \n                    continue\n                seen.add(it)\n                if vote_shape == \"reciprocal\":\n                    v = w / r\n                else:\n                    v = w\n                rows.append((q, it, v, r))\n\n    all_votes = pd.DataFrame(rows, columns=[\"query_id\", \"item_id\", \"vote\", \"rank\"])\n    agg = all_votes.groupby([\"query_id\", \"item_id\"], as_index=False).agg(vote_sum=(\"vote\", \"sum\"), best_rank=(\"rank\", \"min\"))\n    agg = agg.sort_values([\"query_id\", \"vote_sum\", \"best_rank\"], ascending=[True, False, True])\n    out = agg.groupby(\"query_id\").head(k_final).groupby(\"query_id\")[\"item_id\"].apply(lambda x: \" \".join(map(str, x))).reset_index()\n    out.columns = [\"query_id\", \"ranked_items\"]\n    return out\n",
+    "usage_example": "final_preds = vote_ensemble(prediction_files=[\"modelA.csv\", \"modelB.csv\", \"modelC.csv\"], k_final=20, model_weights=[1.0, 1.0, 1.0])",
+    "integration_notes": "Fits in the inference/post-processing stage after each individual model produces top-K predictions per query. Run voting to merge candidates and produce the final ranked list, then apply any required formatting/export for submission or serving.",
+    "strategy_description": "This strategy ensembles multiple ranking/recommendation model outputs by converting each model’s top-K predicted items per query into votes and aggregating them (optionally with model-specific weights). Items that are consistently ranked highly across models accumulate more total vote, making the final ranking more robust to any single model’s errors. It works well because rank agreement is often more stable than raw score calibration across heterogeneous models, and voting reduces variance while preserving strong consensus signals.",
+    "pseudocode": "1. Collect predictions from M models; each model provides, for every query_id, an ordered list of up to K items (top-K ranking).\n2. For each model m in 1..M:\n   a. For each query_id:\n      i. Take the ranked list items_m[1..K_m].\n      ii. Assign a vote to each item:\n          - simplest: vote = weight_m (constant per model)\n          - optional: vote = weight_m * f(rank) where f(rank) decreases with rank (e.g., 1/rank)\n      iii. Store tuples (query_id, item_id, vote).\n3. Concatenate all tuples from all models into one table.\n4. Aggregate votes by (query_id, item_id): vote_sum = sum(vote).\n5. For each query_id:\n   a. Sort items by vote_sum descending.\n   b. If ties: break by best (minimum) rank among models, or by average rank, or by a secondary score.\n   c. Keep top K_final items.\n6. Format output as required by downstream evaluation/system (ranked list per query).",
+    "key_parameters": {
+      "K_per_model": "How many top predictions to take from each model before voting. Typical: 20–200 depending on candidate set size and evaluation cutoff; must be >= desired final cutoff.",
+      "K_final": "Number of items to output per query. Set to evaluation cutoff or product requirement (e.g., top-10/top-20).",
+      "model_weights": "Relative influence of each model in the vote sum. Default: all 1.0. Tune using validation; common ranges 0.5–3.0.",
+      "vote_shape": "How votes depend on rank. Options: 'constant' (robust, simplest), 'reciprocal' (1/r), 'linear' (K-r+1), 'exponential' (exp(-alpha*(r-1))). Choose based on whether you trust rank positions within each model.",
+      "rank_discount_alpha": "If using exponential discounting, controls steepness. Typical 0.05–0.5; higher focuses on top ranks.",
+      "tie_breaker": "How to order items with equal vote_sum. Options: best_rank, mean_rank, max_model_score (if available), or deterministic item_id.",
+      "dedup_policy": "How to handle duplicates within a model’s list (usually deduplicate keeping best rank)."
+    },
+    "when_to_use": "Use when you have multiple models that output ranked top-K items per query and their raw scores are not directly comparable (different architectures, losses, or calibrations). Effective when models are diverse (different features/training seeds/objectives) and evaluation depends on top-ranked items (precision@K, recall@K, MAP, NDCG). Works well with large candidate spaces where each model provides a partial, high-quality candidate list.",
+    "when_not_to_use": "Avoid when only one model is available, or when models are nearly identical (highly correlated errors) so voting adds little. Also avoid if you need well-calibrated probabilities/scores (e.g., thresholding decisions) rather than a ranking, unless you add a calibration/score-fusion step. If per-query top-K lists are very short or noisy (low recall), voting may collapse to sparse, unstable outputs.",
+    "example_impact": "Notebook indicates an ensemble submission achieving approximately 0.578 leaderboard score using three inputs around 0.575–0.577 individually."
+  },
+  "source": {
+    "notebook_id": "33911505",
+    "notebook_title": "0.578 | Ensemble of Public Notebooks",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/karakasatarik_0-578-ensemble-of-public-notebooks/0-578-ensemble-of-public-notebooks.ipynb",
+    "competition": "OTTO – Multi-Objective Recommender System",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:07:52.483409",
+  "version": "3.0"
+}

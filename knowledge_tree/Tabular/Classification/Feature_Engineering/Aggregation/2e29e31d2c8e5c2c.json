@@ -1,0 +1,106 @@
+{
+  "id": "2e29e31d2c8e5c2c",
+  "meta_tags": [
+    "event_logs",
+    "sequential_tabular",
+    "asof_features"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Aggregation",
+    "path": "Tabular/Classification/Feature_Engineering/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Prefix-only (history-only) aggregated features for event logs",
+    "problem_type": "Predicting an outcome at a specific time using event-level logs where naive aggregation can leak future information",
+    "applicability": "Works well when data is a sequence of interactions per entity (user/account/device) and labels are attached to specific sessions/events; especially when you must predict the last/next event outcome",
+    "risk_warning": "Easy to introduce subtle leakage (using full-session stats, post-event data, or global aggregates); can be computationally heavy if implemented with slow Python loops—needs careful optimization and memory control",
+    "expected_improvement": "5-20% relative improvement on kappa/F1/AUC depending on how much leakage existed and how informative behavior history is",
+    "conditions": {
+      "max_samples": 50000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when there is a natural entity key and a chronological notion; features should be computed as-of the prediction timestamp (counts, rates, time spent, rolling means) using only prior interactions."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1",
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May overfit if historical aggregates encode entity identity too strongly; can hurt generalization under distribution shift.",
+      "expected_improvement": "Often improves calibration and ranking; 3-10% absolute improvement in macro-F1 is common when history is predictive"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "validation",
+      "inference"
+    ],
+    "quick_tags": [
+      "leakage_safe",
+      "scalable",
+      "high_impact"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "scikit-learn"
+    ],
+    "code_snippet": "def build_leakage_safe_features(events_df, prediction_points_df=None, mode='train'):\n    events_df = events_df.sort_values(['entity_id', 'timestamp', 'row_order'])\n    out_rows = []\n    for entity_id, e in events_df.groupby('entity_id', sort=False):\n        state = {'cum_actions': 0, 'cum_correct': 0, 'cum_incorrect': 0}\n        for session_id, s in e.groupby('session_id', sort=False):\n            is_pred_point = (mode == 'inference') or (\n                prediction_points_df is not None and\n                ((prediction_points_df['entity_id'] == entity_id) &\n                 (prediction_points_df['session_id'] == session_id)).any()\n            )\n            if is_pred_point:\n                feat = dict(state)\n                feat.update({'entity_id': entity_id, 'session_id': session_id})\n                out_rows.append(feat)\n            # update state using current session only AFTER snapshot\n            state['cum_actions'] += len(s)\n            # if you can derive correctness from observable fields:\n            state['cum_correct'] += int(s['is_correct'].sum())\n            state['cum_incorrect'] += int((~s['is_correct']).sum())\n    return pd.DataFrame(out_rows)",
+    "usage_example": "X_train = build_leakage_safe_features(events_df, prediction_points_df=labels_df, mode='train')",
+    "integration_notes": "Feature engineering step performed after basic cleaning/parsing (timestamps, entity/session identifiers) and before model training. For validation, pair with entity-grouped splitting; for inference, run the same builder but emit only the desired prediction point per entity (often the latest). Ensure the feature schema (columns, dtypes, missing handling) is identical between train and inference.",
+    "strategy_description": "Create entity-level aggregate features from event logs by iterating through each entity’s events in time order and updating running statistics only from events that occurred strictly before the prediction point (e.g., before each labeled session/row). This prevents label leakage because features for a given target instance never use future information from the same entity. The approach works well for behavioral logs because cumulative counts, rates, and recency/duration summaries capture user history in a compact tabular form that tree models can exploit.",
+    "pseudocode": "1. Inputs:\n   - events_df: rows of events with (entity_id, time, session_id, event_type, event_code, etc.)\n   - labels_df (train only): rows defining prediction points with (entity_id, prediction_key/session_id, target)\n   - mode in {train, inference}\n\n2. Pre-sort events_df by (entity_id, time, tie_breaker) to ensure deterministic order.\n\n3. For each entity_id group in events_df:\n   a. Initialize running state (all zeros):\n      - counts_by_event_type\n      - counts_by_event_code\n      - time_spent_by_activity (or generic per-category duration)\n      - cumulative_attempts_correct, cumulative_attempts_incorrect\n      - cumulative_actions\n      - rolling/online summary stats (mean duration, last session duration, recency)\n      - optional: historical label-derived counters (e.g., prior predicted/observed classes) ONLY if they are available at prediction time.\n\n   b. Iterate sessions (or any higher-level grouping) in chronological order:\n      i. Derive session_summary from raw events inside the session (duration, event_code histogram, etc.).\n     ii. If this session is a prediction point:\n         - Create feature_row = snapshot(state)  # history up to BEFORE current session is applied\n         - Add current-session identifiers needed for joining (entity_id, prediction_key)\n         - (train) If you need to filter invalid labels, do it WITHOUT using target.\n         - Append feature_row to output.\n    iii. Update running state using session_summary (and optionally session outcomes if they are observable before next prediction point).\n\n4. Output:\n   - Train: one feature row per labeled prediction point.\n   - Inference: typically one feature row per entity for the final prediction point (e.g., last eligible session), using the same snapshot-before-update rule.\n\n5. Validation:\n   - Use grouped splitting by entity_id so no entity history leaks across folds.\n   - Build features independently per fold if your aggregation uses any global statistics (rare here); otherwise entity-local running stats are naturally leakage-safe.\n\n6. Fit a tabular model on engineered features; ensure identical feature schema for train and inference.",
+    "key_parameters": {
+      "prediction_granularity": "What constitutes a prediction point (e.g., session-level vs event-level). Choose the same granularity as labels; common values: per session/per transaction/per visit.",
+      "history_window": "How much history to include. Options: 'all_time' (default), rolling last N sessions, or last T time units. Rolling windows can reduce staleness; N in [5, 200] depending on density.",
+      "state_features": "Which running aggregates to maintain (counts, unique counts, rates, durations, recency). Start with counts/rates + duration stats; add uniques/recency if time-ordered behavior matters.",
+      "tie_breaker_ordering": "How to order events with identical timestamps (e.g., by event_index). Ensures reproducibility; choose a stable column or original row order.",
+      "session_definition": "How to group events into higher-level units before aggregation (e.g., provided session_id or inferred by inactivity gap). Must match the label’s definition of an instance.",
+      "min_events_for_instance": "Filter rule for keeping prediction points (e.g., require at least 1 attempt/action). Use a small integer like 1–5 to reduce noise; must be applicable in both train and inference.",
+      "handle_missing_categories": "Strategy for unseen categories in inference (e.g., keep an 'unknown' bucket or ignore). Default: ignore unseen categories for counts, keep 0.",
+      "grouped_cv_splits": "Use GroupKFold/GroupShuffleSplit by entity_id. Typical folds: 5–10; ensures no entity appears in both train and validation.",
+      "memory_mode": "If events are large: use incremental processing, categorical compression, or sparse structures. Options: 'dense_dict' vs 'sparse_counter' vs 'vectorized_rolling'."
+    },
+    "when_to_use": "Use when you have time-stamped event logs (clickstream, app telemetry, transactions) and targets defined at specific points per entity (session outcome, next action, churn label at time t). Particularly effective with repeated observations per entity, moderate-to-large data, and models that benefit from cumulative behavioral signals (GBDTs, linear models).",
+    "when_not_to_use": "Avoid when labels are not aligned to a clear prediction point in time, when timestamps are unreliable/unordered, or when the target depends on future outcomes that are not observable at prediction time but are mistakenly included in session summaries. Also less useful if each entity has only one or two events (insufficient history) or if leakage-safe grouped validation cannot be used.",
+    "example_impact": "Not reported in the source notebook (no before/after metric comparison for this specific feature engineering step was provided)."
+  },
+  "source": {
+    "notebook_id": "6683668",
+    "notebook_title": "Data Science Bowl 2019 EDA and Baseline",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/erikbruin_data-science-bowl-2019-eda-and-baseline/data-science-bowl-2019-eda-and-baseline.ipynb",
+    "competition": "2019 Data Science Bowl",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:06:34.720525",
+  "version": "3.0"
+}

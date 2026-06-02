@@ -1,0 +1,106 @@
+{
+  "id": "d703aa57d44d3a7a",
+  "meta_tags": [
+    "ordinal_targets",
+    "thresholding",
+    "oof_calibration"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Threshold_Tuning",
+    "solution_family": "Threshold_Tuning",
+    "path": "Tabular/Regression/Threshold_Tuning/Threshold_Tuning"
+  },
+  "preview_card": {
+    "method_name": "Ordinal-as-regression with distribution-matching thresholds",
+    "problem_type": "Ordinal target where the evaluation metric depends on ordered discrete classes (e.g., quadratic weighted kappa) and standard multiclass classification is poorly aligned with the metric",
+    "applicability": "Works well when classes are ordered, the metric is sensitive to distance between classes, and you can post-process continuous predictions into discrete bins; especially useful when class frequencies are skewed and you need calibrated bin boundaries",
+    "risk_warning": "If you tune thresholds on leaked information or on the full training set instead of out-of-fold predictions, you can overfit; matching marginal class distribution can be suboptimal if conditional calibration differs between train and test",
+    "expected_improvement": "1-5% relative improvement in ordinal metrics (often 0.01-0.05 absolute QWK depending on baseline)",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 2000,
+      "max_features": null,
+      "min_features": 5,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost",
+        "catboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Train a regressor on ordinal labels, then learn cutpoints (e.g., via percentiles or optimized search on OOF predictions) to map continuous outputs back to ordered classes."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "auc"
+      ],
+      "trade_off_description": "May slightly hurt probability calibration and metrics assuming well-calibrated class probabilities (e.g., logloss/AUC) because outputs are treated as continuous then discretized.",
+      "expected_improvement": "0.01-0.05 absolute improvement on ordinal agreement metrics (e.g., QWK); modest gains on macro-F1 when thresholds are tuned"
+    },
+    "code_stages": [
+      "model_definition",
+      "validation",
+      "post_processing",
+      "inference"
+    ],
+    "quick_tags": [
+      "metric_aligned",
+      "low_overhead",
+      "robust"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.model_selection import StratifiedKFold\nfrom sklearn.metrics import cohen_kappa_score\nfrom sklearn.ensemble import HistGradientBoostingRegressor\n\ndef fit_regress_then_threshold(X, y, X_test=None, n_splits=5, n_classes=4, random_state=42):\n    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)\n    oof = np.zeros(len(y), dtype=float)\n    test_pred = np.zeros(len(X_test), dtype=float) if X_test is not None else None\n\n    for tr_idx, va_idx in skf.split(X, y):\n        model = HistGradientBoostingRegressor(max_depth=6, learning_rate=0.05)\n        model.fit(X[tr_idx], y[tr_idx])\n        oof[va_idx] = model.predict(X[va_idx])\n        if X_test is not None:\n            test_pred += model.predict(X_test) / n_splits\n\n    # quantile-match thresholds\n    counts = np.bincount(y, minlength=n_classes).astype(float)\n    props = counts / counts.sum()\n    cum = np.cumsum(props)[:-1]\n    thr = np.quantile(oof, cum)\n\n    def apply_thresholds(p):\n        return np.digitize(p, thr, right=True)\n\n    oof_cls = apply_thresholds(oof)\n    score = cohen_kappa_score(y, oof_cls, weights='quadratic')\n    test_cls = apply_thresholds(test_pred) if X_test is not None else None\n    return score, thr, test_cls",
+    "usage_example": "score, thresholds, y_test_pred = fit_regress_then_threshold(X_train, y_train, X_test=X_test, n_classes=K)",
+    "integration_notes": "Fits after standard preprocessing/feature engineering and model training setup. The key addition is a post-processing step that learns thresholds on out-of-fold continuous predictions (validation stage) and applies them during inference to produce discrete ordinal classes optimized for an ordinal metric.",
+    "strategy_description": "Train a regression model to predict a continuous score for an ordinal target (e.g., classes 0..K-1), then convert the continuous predictions back into discrete ordinal classes by learning/tuning decision thresholds that maximize the ordinal evaluation metric (commonly Quadratic Weighted Kappa). This works because regression preserves ordering information and provides a smoother optimization landscape than direct multiclass classification, while threshold tuning aligns the final discrete outputs with the metric and class distribution.",
+    "pseudocode": "1. Inputs: features X, ordinal labels y in {0..K-1}, number of folds F\n2. Define an ordinal regression model (e.g., gradient boosting regressor) to predict y as a float\n3. Create out-of-fold (OOF) predictions:\n   a. Split data using StratifiedKFold on y (or GroupKFold if leakage via groups)\n   b. For each fold:\n      i. Fit regressor on (X_tr, y_tr)\n      ii. Predict continuous scores p_val on X_val; store into oof_pred[val_idx]\n      iii. Optionally accumulate averaged test predictions p_test\n4. Learn thresholds to map continuous scores -> ordinal classes:\n   Option A (distribution-matching / quantile thresholds):\n      a. Compute class proportions pi = P(y=c) from training labels\n      b. Set cumulative sums ci = sum_{c<=i} pi\n      c. Threshold t_i = percentile(oof_pred, 100*ci) for i=0..K-2\n   Option B (metric-optimizing thresholds):\n      a. Initialize thresholds (e.g., from quantiles)\n      b. Optimize thresholds to maximize ordinal metric on (y, oof_pred)\n         - coordinate descent / grid search / Nelder-Mead\n5. Apply thresholds to continuous predictions:\n   classify(p): return 0 if p<=t0; 1 if p<=t1; ...; K-1 otherwise\n6. Evaluate metric on OOF discrete predictions; iterate model/threshold approach if needed\n7. Inference:\n   a. Fit model on full training data (or ensemble fold models)\n   b. Predict continuous scores for test\n   c. Apply learned thresholds to get final ordinal classes",
+    "key_parameters": {
+      "n_classes": "Number of ordinal levels K. Must match label set {0..K-1}.",
+      "cv_strategy": "StratifiedKFold (common) or GroupKFold when multiple rows per entity. Typical folds: 5-10.",
+      "regressor_type": "Tree boosting regressor (LightGBM/XGBoost/CatBoost) often works best on tabular; NN regressor can be used with scaling/encoding.",
+      "objective": "Regression loss (MSE/RMSE/Huber). MSE/RMSE are typical defaults.",
+      "threshold_method": "quantile_match (fast, stable) vs metric_optimize (usually better but can overfit).",
+      "init_thresholds": "If metric_optimize: start from quantiles or evenly spaced values across prediction range.",
+      "threshold_optimizer": "Grid/coordinate descent (robust) or continuous optimizers (Nelder-Mead). Constrain thresholds to be strictly increasing.",
+      "regularization_for_thresholds": "Optional: penalize deviation from quantile thresholds or add minimum gap to reduce overfitting; useful when dataset is small/noisy.",
+      "prediction_clipping": "Optionally clip continuous preds to a plausible range (e.g., [0, K-1]) before thresholding to stabilize optimization."
+    },
+    "when_to_use": "Use when the target is ordinal (ordered categories) and the evaluation metric rewards correct ordering or penalizes larger ordinal mistakes more (e.g., QWK, ordinal MAE). Especially effective on tabular problems with gradient boosting models, moderate class imbalance, and when direct multiclass training does not align well with the metric.",
+    "when_not_to_use": "Avoid when classes are nominal (no natural order), when the metric is standard accuracy/log-loss that already aligns with multiclass probabilities, or when label noise makes ordinal structure unreliable. Also risky when doing aggressive threshold optimization on a very small validation set (can overfit thresholds).",
+    "example_impact": "Local CV QWK improved from ~0.529 to a reported leaderboard score of ~0.456 (not directly comparable), with the approach emphasizing matching prediction distribution to the target distribution via percentile-based thresholds."
+  },
+  "source": {
+    "notebook_id": "6735476",
+    "notebook_title": "Convert to Regression",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/braquino_convert-to-regression/convert-to-regression.ipynb",
+    "competition": "2019 Data Science Bowl",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:05:26.509067",
+  "version": "3.0"
+}

@@ -1,0 +1,106 @@
+{
+  "id": "1272b5fbbc5baa9f",
+  "meta_tags": [
+    "error_handling",
+    "orchestration",
+    "fault_tolerant"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Question_Answering",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Multimodal/Question_Answering/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Robust distributed orchestration for long-running inference",
+    "problem_type": "Preventing silent failures and maximizing completion rate in long, parallel inference runs",
+    "applicability": "Effective in long-running multi-process/multi-GPU jobs where a single worker crash/OOM can waste hours; particularly important when producing a single final submission artifact",
+    "risk_warning": "More engineering complexity; needs careful synchronization and cleanup to avoid deadlocks/zombie processes; shared-state managers can become bottlenecks at very high scale",
+    "expected_improvement": "Higher submission reliability (fewer missing predictions) and reduced wasted runtime; indirect metric gains from more completed tasks",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 1,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.05,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Applies to any workflow where many independent workers produce partial outputs that must be aggregated into a final prediction file."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Slight overhead from monitoring/IPC; worth it when failures are costly.",
+      "expected_improvement": "Indirect: fewer failed tasks and retries; more consistent final inference coverage"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing",
+      "data_loading"
+    ],
+    "quick_tags": [
+      "reliability",
+      "fault_tolerance",
+      "long_runs"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "python>=3.8",
+      "multiprocessing",
+      "time",
+      "json",
+      "numpy",
+      "torch"
+    ],
+    "code_snippet": "import time\nimport multiprocessing as mp\n\ndef worker(task_id, gpu_id, deadline, n_steps, out_dict, err_q):\n    try:\n        # set_device(gpu_id)\n        for _ in range(n_steps):\n            if time.time() > deadline:\n                break\n            # run_one_step(task_id)\n        out_dict[task_id] = {\"status\": \"ok\"}\n    except Exception as e:\n        err_q.put(str(e))\n\ndef run_orchestrator(task_ids, gpu_free_bytes, est_bytes, deadline, n_steps, safety_bytes):\n    mgr = mp.Manager()\n    out = mgr.dict(); err_q = mgr.Queue()\n    quotas = [b - safety_bytes for b in gpu_free_bytes]\n    started, finished = set(), set()\n    procs = {}\n    while len(finished) < len(task_ids):\n        if not err_q.empty():\n            raise RuntimeError(err_q.get())\n        for tid, (p, gid) in list(procs.items()):\n            if not p.is_alive():\n                p.join(); finished.add(tid); quotas[gid] += est_bytes[tid]; del procs[tid]\n        for gid in range(len(quotas)):\n            for tid in task_ids:\n                if tid in started: continue\n                if est_bytes[tid] <= quotas[gid] and len(procs) < mp.cpu_count():\n                    quotas[gid] -= est_bytes[tid]\n                    p = mp.Process(target=worker, args=(tid, gid, deadline, n_steps, out, err_q))\n                    p.start(); procs[tid] = (p, gid); started.add(tid)\n        time.sleep(0.5)\n    return dict(out)\n",
+    "usage_example": "results = run_orchestrator(task_ids, gpu_free_bytes, est_bytes, deadline=time.time()+3600, n_steps=100, safety_bytes=4*(1024**3))",
+    "integration_notes": "Fits primarily at inference-time orchestration and post-processing aggregation. Precede it with a lightweight calibration/data-loading stage to estimate per-job resource usage; follow it with output collation/formatting and optional validation. Worker processes should include robust exception handling and periodic deadline checks, and they should report both outputs and resource metrics back to the central controller.",
+    "strategy_description": "Run many independent inference jobs in parallel across available CPUs/GPUs while enforcing conservative resource quotas (e.g., GPU memory headroom) and fail-fast error propagation. The approach first probes each job’s resource usage with a short calibration run, then greedily schedules jobs to saturate hardware without overcommitting, and continuously monitors workers to reclaim quotas when they finish. Centralized error reporting ensures that any worker exception halts the whole run early, preventing wasted compute and simplifying debugging.",
+    "pseudocode": "1. Discover all work items (task_ids) to process; define a global deadline_time.\n2. Detect resources: n_cpus, n_gpus, and per-GPU free_memory.\n3. Calibration phase:\n   a. For each task_id, run a short probe (k_probe steps) to estimate gpu_mem_used[task_id].\n   b. Sort tasks by decreasing gpu_mem_used (largest first).\n4. Define conservative GPU quotas:\n   a. For each GPU, set gpu_quota_bytes = free_memory_bytes - safety_buffer_bytes.\n   b. Convert to a scheduling quota model (e.g., bytes-remaining per GPU).\n5. Define a central Manager state:\n   a. shared_metrics (dict), shared_outputs (dict), error_queue.\n6. Scheduler loop until all tasks finished or time exceeded:\n   a. If error_queue not empty: raise/stop immediately (fail-fast).\n   b. Poll running processes; for each finished:\n      - mark finished\n      - reclaim its reserved quota on that GPU\n      - persist its outputs/metrics from shared state\n   c. For each GPU, try to start new tasks greedily:\n      - choose next not-started task that fits remaining quota\n      - ensure total_running_processes < n_cpus (or another CPU cap)\n      - reserve quota, spawn worker(task_id, gpu_id, deadline_time, n_steps, shared_outputs, shared_metrics, error_queue)\n   d. Sleep briefly to avoid busy-waiting.\n7. Timing phase (optional but recommended):\n   a. Run a short timed batch (k_timing steps) under the same scheduler.\n   b. Compute time_per_step and infer max steps before deadline.\n8. Main run:\n   a. Run scheduler with computed n_steps until deadline.\n9. Post-processing:\n   a. Aggregate shared_outputs into required final format.\n   b. Write submission/artifacts.\n\nWorker(task_id, gpu_id, ...):\n- Set device context to gpu_id.\n- Run iterative inference/optimization for n_steps or until deadline.\n- Write per-task outputs + peak memory used into shared dicts.\n- On exception: push traceback/error message into error_queue and exit.",
+    "key_parameters": {
+      "safety_buffer_bytes": "GPU memory headroom reserved to prevent OOM from fragmentation/peaks; typically 2–8 GB per GPU depending on model volatility.",
+      "probe_steps (k_probe)": "Short calibration length to estimate per-task memory; 1–5 iterations/steps is usually enough.",
+      "timing_steps (k_timing)": "Short run to estimate throughput under real scheduling; ~10–50 steps depending on step variance.",
+      "quota_model": "How GPU capacity is represented (bytes, tokens, batch slots). Use bytes when memory is the binding constraint; otherwise use a conservative proxy.",
+      "scheduling_policy": "Task ordering and packing method (e.g., greedy largest-first to reduce fragmentation); default: sort by decreasing estimated usage.",
+      "cpu_cap": "Max concurrent processes to avoid CPU oversubscription; default: <= physical cores (or slightly below).",
+      "poll_interval_sec": "Scheduler sleep between polls; 0.2–2.0s balances responsiveness vs overhead.",
+      "deadline_time": "Hard stop time; ensure workers check periodically and exit cleanly before runtime limits.",
+      "fail_fast": "Whether any worker error aborts the whole run; recommended true for reliability and reproducibility."
+    },
+    "when_to_use": "Use when you have many independent jobs (e.g., per-sample inference, per-task search, per-document processing) that can run concurrently and are constrained by GPU memory and/or wall-clock deadlines. Especially effective when per-job memory usage varies substantially and you need high hardware utilization without manual per-job batching.",
+    "when_not_to_use": "Avoid when tasks are tightly coupled (require shared state/communication), when overhead of process spawning dominates (very short jobs), or when GPU memory usage is highly non-stationary/unpredictable such that probe estimates do not bound peak usage (unless you increase safety buffers or add runtime memory backoff). Also avoid fail-fast if partial results are acceptable and errors are expected/benign.",
+    "example_impact": "Not reported numerically in the source notebook; the notebook describes improved utilization to fit a ~12-hour budget via parallel execution and mentions an additional ~5–10% speedup from an internal optimization."
+  },
+  "source": {
+    "notebook_id": "79386721",
+    "notebook_title": "ARC-AGI Without Pretraining",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/iliao2345_arc-agi-without-pretraining/arc-agi-without-pretraining.ipynb",
+    "competition": "ARC Prize 2025",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:58:17.697424",
+  "version": "3.0"
+}

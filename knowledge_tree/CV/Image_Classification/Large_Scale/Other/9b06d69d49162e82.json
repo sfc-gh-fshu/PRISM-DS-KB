@@ -1,0 +1,106 @@
+{
+  "id": "9b06d69d49162e82",
+  "meta_tags": [
+    "io_optimization",
+    "dataset_sharding",
+    "throughput"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Image_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "I/O-optimized dataset packaging (binary/columnar + pre-shaped tensors)",
+    "problem_type": "Training is slowed by expensive CPU I/O and dataset parsing for large image-like arrays",
+    "applicability": "Works well when raw data is stored in slow-to-parse formats (e.g., CSV/parquet with many columns) or when repeated deserialization dominates epoch time; especially useful on hosted notebook environments with limited runtime",
+    "risk_warning": "Requires a preprocessing step and extra storage; can increase memory pressure if you eagerly concatenate everything; ensure ordering/index alignment is preserved when sharding/merging",
+    "expected_improvement": "1.5-10x faster data loading; indirectly enables more augmentation/epochs within fixed time",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.3,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow",
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Preconvert raw training data into fast-to-load binary/columnar shards and load them into pre-shaped arrays/tensors to reduce per-epoch overhead."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy"
+      ],
+      "secondary_metrics": [
+        "logloss"
+      ],
+      "trade_off_metrics": [],
+      "trade_off_description": "Improves throughput rather than model quality; gains come from enabling stronger training regimes.",
+      "expected_improvement": "Often neutral directly, but enables more training/experimentation that can yield 1-5% relative metric lift"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "fast",
+      "scalable",
+      "throughput"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "pyarrow",
+      "torch"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom pathlib import Path\n\n# One-time conversion (run once)\ndef materialize_to_npy(raw_paths, out_x_path, out_y_path=None):\n    arrays = []\n    labels = []\n    for p in raw_paths:\n        df = pd.read_feather(p)  # could be read_parquet/read_csv\n        x = df.iloc[:, 1:].to_numpy(dtype=np.uint8)  # generic: drop id col\n        arrays.append(x)\n        # labels.append(...)\n    X = np.concatenate(arrays, axis=0)\n    np.save(out_x_path, X)\n    if out_y_path and labels:\n        np.save(out_y_path, np.concatenate(labels))\n\n# Training-time fast load\nX = np.load(\"X.npy\", mmap_mode=\"r\")  # memmap for large data\n\ndef get_sample(i):\n    x = X[i]\n    return x  # apply transforms in-memory in your Dataset __getitem__",
+    "usage_example": "X = np.load(\"X.npy\", mmap_mode=\"r\")",
+    "integration_notes": "Fits at the start of the pipeline: perform an offline ‘data materialization’ step after raw data acquisition and before model training. During training, your Dataset should index into the pre-materialized array and apply lightweight in-memory preprocessing/augmentation; this minimizes per-iteration disk I/O and parsing overhead.",
+    "strategy_description": "Convert expensive-to-parse raw data (e.g., CSV/row-wise image tables) into fast columnar/binary on-disk formats (Parquet/Feather/NPY) and load them into pre-materialized contiguous arrays (e.g., NumPy memmaps) before training. This reduces CPU parsing overhead, Python object creation, and per-sample I/O during iteration, which are common bottlenecks in large-scale CV pipelines. The model training loop then reads from memory (or memory-mapped pages) with minimal overhead, improving GPU utilization and end-to-end throughput.",
+    "pseudocode": "Offline (one-time) materialization:\n1. Read raw dataset shards (e.g., CSV/parquet/image folders) in large batches\n2. Convert to a columnar/binary format optimized for fast reads:\n   a. For tabular-like tensors: write Feather/Parquet\n   b. For fixed-shape arrays: write .npy/.npz or chunked stores (e.g., Zarr/HDF5)\n3. Optionally pack into a single contiguous array per split and persist:\n   a. X_array = stack/reshape into (N, H, W[, C]) or (N, D)\n   b. Save X_array as np.memmap or .npy\n   c. Save labels/metadata separately (e.g., .npy/.csv)\n\nOnline (training-time) loading:\n4. At startup, load X_array via memory-mapping (read-only) or load fully into RAM if it fits\n5. Build Dataset that indexes into X_array by integer index\n6. Keep per-sample transforms/augmentation in-memory (no disk access)\n7. Use DataLoader with multiple workers and pinned memory; verify GPU is not waiting on data\n8. (Optional) Cache preprocessed variants if preprocessing is deterministic and expensive",
+    "key_parameters": {
+      "storage_format": "Feather/Parquet for table-like tensors; NPY/memmap or Zarr/HDF5 for fixed-shape arrays. Prefer formats with low overhead and fast sequential reads.",
+      "sharding_strategy": "Number/size of shards to balance file open overhead vs. parallelism (e.g., few large shards for sequential reads; more shards if distributing).",
+      "materialization_dtype": "Use smallest safe dtype (e.g., uint8 for raw pixels, float16/float32 for normalized arrays). Smaller dtype reduces disk and I/O.",
+      "reshape_layout": "Store as contiguous arrays with a consistent layout (e.g., N,H,W,C or N,C,H,W). Match your framework’s expected layout to avoid runtime transposes.",
+      "memory_mapping": "Use np.memmap for datasets larger than RAM; load into RAM for maximum speed if feasible.",
+      "compression": "If using Parquet/Zarr: choose light compression (e.g., snappy) to reduce disk while keeping fast decode; avoid heavy compression if CPU-bound.",
+      "dataloader_num_workers": "Increase until throughput saturates; too high can cause contention. Typical range: 2–16 depending on CPU/IO.",
+      "prefetch_factor": "Controls per-worker prefetching (PyTorch). Increase if GPU still waits; typical 2–8.",
+      "pin_memory": "Enable for CUDA training to speed host→device transfers; usually True."
+    },
+    "when_to_use": "Use when raw data loading/parsing dominates iteration time (GPU underutilized), especially for large datasets, row-wise encoded images, or expensive deserialization formats. Particularly effective when samples are fixed-size tensors that can be stacked into contiguous arrays and reused across epochs. Also useful when running many experiments/folds and you want to amortize preprocessing cost.",
+    "when_not_to_use": "Avoid if the dataset is small (fits easily in RAM and loads quickly), or if preprocessing is highly dynamic and must be computed differently each epoch (materializing would not be reused). Also less helpful when the bottleneck is heavy online augmentation/CPU transforms rather than I/O—then optimize transforms or move them to GPU instead.",
+    "example_impact": "Reported loading time improvement from ~60 seconds to ~2 seconds per shard when switching from Parquet to Feather in the source notebook description."
+  },
+  "source": {
+    "notebook_id": "7249413",
+    "notebook_title": "Bengali: SEResNeXt training with pytorch",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/corochann_bengali-seresnext-training-with-pytorch/bengali-seresnext-training-with-pytorch.ipynb",
+    "competition": "Bengali.AI Handwritten Grapheme Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:57:09.569071",
+  "version": "3.0"
+}

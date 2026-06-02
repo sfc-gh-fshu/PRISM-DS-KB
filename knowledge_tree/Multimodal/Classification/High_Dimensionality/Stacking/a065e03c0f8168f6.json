@@ -1,0 +1,114 @@
+{
+  "id": "a065e03c0f8168f6",
+  "meta_tags": [
+    "stacking",
+    "grouped-data",
+    "sequence-modeling"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Classification",
+    "challenge": "High_Dimensionality",
+    "solution_family": "Stacking",
+    "path": "Multimodal/Classification/High_Dimensionality/Stacking"
+  },
+  "preview_card": {
+    "method_name": "Stage-1 feature distillation + Stage-2 sequence/group classifier",
+    "problem_type": "Grouped or sequential prediction where raw inputs are high-dimensional (e.g., images) but the final label is at group/sequence level",
+    "applicability": "Works well when each entity contains many instances (slices/frames/pages/items) and you need both instance-level and group-level predictions; especially useful when training a full end-to-end 3D/sequence model is too expensive",
+    "risk_warning": "OOF leakage risk if stage-1 predictions are generated on the same folds they were trained on; stage-2 can overfit to stage-1 artifacts; requires careful fold-by-group design and tracking of prediction provenance",
+    "expected_improvement": "1-5% AUC/logloss improvement vs single-stage baselines, with large compute savings vs end-to-end sequence models",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.4,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow",
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Use a strong per-item model to produce compact features/predictions, then train a separate model over the ordered set to predict group-level (and optionally refined item-level) outputs."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "logloss"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "calibration"
+      ],
+      "trade_off_description": "Probabilities may become less calibrated if stage-2 overfits; consider calibration or stronger regularization.",
+      "expected_improvement": "Often improves logloss 1-4% by adding context across items"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "model_definition",
+      "training_loop",
+      "validation",
+      "inference"
+    ],
+    "quick_tags": [
+      "compute_saving",
+      "scalable",
+      "leakage_sensitive"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "torch"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\nfrom sklearn.model_selection import GroupKFold\n\ndef build_oof_stage1_features(X_items, y_item, groups, stage1_fit, stage1_pred, n_splits=5):\n    gkf = GroupKFold(n_splits=n_splits)\n    oof = np.zeros((len(X_items), stage1_pred.output_dim), dtype=np.float32)\n    for tr_idx, va_idx in gkf.split(X_items, y_item, groups):\n        m1 = stage1_fit(X_items[tr_idx], y_item[tr_idx])\n        oof[va_idx] = stage1_pred(m1, X_items[va_idx])  # logits/features\n    return oof\n\ndef train_stage2(seqs, masks, y_group, y_item, stage2_model, loss_fn, optimizer):\n    stage2_model.train()\n    item_logits, group_logits = stage2_model(seqs, masks)\n    loss = loss_fn(item_logits, group_logits, y_item, y_group, masks)\n    loss.backward(); optimizer.step(); optimizer.zero_grad()\n    return loss.item()",
+    "usage_example": "oof_feats = build_oof_stage1_features(X_items, y_item, group_ids, fit_stage1, predict_stage1); stage2_loss = train_stage2(seqs, masks, y_group, y_item, model2, loss_fn, opt)",
+    "integration_notes": "Fits after raw data loading/preprocessing and before final model training: (1) train stage-1 and generate OOF features, (2) construct per-group sequences with ordering + padding/masks, (3) train stage-2 on these sequences, (4) at inference, run stage-1 on test items then stage-2 on assembled sequences. Ensure stage-1 OOF features are generated with group-wise splits to avoid leakage, and ensure stage-2 losses respect padding masks.",
+    "strategy_description": "Train a first-stage model to convert each high-dimensional item (e.g., an image, audio frame, token chunk) into a compact vector of predicted logits/probabilities or embeddings, then train a second-stage model on sequences/groups of these per-item features to predict group-level and/or per-item targets. This works because the stage-1 model learns local, item-level patterns while stage-2 learns dependencies and aggregation rules across items, reducing memory/compute versus end-to-end sequence modeling and enabling stronger supervision at multiple granularities. The approach is a form of stacking where out-of-fold (OOF) stage-1 outputs prevent leakage and provide robust inputs to stage-2.",
+    "pseudocode": "1. Define grouping key (group_id) and item ordering key (order_key) for sequences.\n2. Split data with GroupKFold (or similar) so items from the same group_id never cross folds.\n\n3. Stage 1 (per-item compression):\n   For each fold f:\n     a. Train per-item model M1_f on items in train folds.\n     b. Predict logits/probabilities/features for items in validation fold -> oof_item_features[val_items].\n   Optionally: train final M1_all on all training items.\n\n4. Build stage-2 training sequences:\n   For each group_id:\n     a. Collect item_features = oof_item_features for all items in group.\n     b. Sort item_features by order_key.\n     c. Create auxiliary sequence features (e.g., position deltas, time gaps) if available.\n     d. Pad/truncate to max_len; create mask for real vs padded items.\n     e. Prepare targets: group_target (one per group) and optional item_target (per item).\n\n5. Stage 2 (sequence/group model):\n   a. Train sequence model M2 (e.g., GRU/Transformer/Temporal CNN) on (item_features + aux_features, mask).\n   b. Output per-item predictions (if needed) via a time-distributed head and group-level predictions via pooled sequence representation (mean/max/attention pooling).\n\n6. Validation/inference:\n   a. For validation: generate stage-1 OOF features (already), run M2 to get predictions.\n   b. For test: generate stage-1 test features using M1_all (or ensemble of M1_f), assemble sequences, run M2.\n   c. Apply any generic post-processing constraints only if they are inherent to the label schema (e.g., mutually exclusive labels), not dataset-specific rules.\n\n7. (Optional) Metric-aligned training:\n   a. Use a weighted multi-task loss combining per-item and group-level losses.\n   b. Ensure masks exclude padded timesteps from per-item loss.",
+    "key_parameters": {
+      "stage1_model_type": "Architecture used to compress high-dimensional items (e.g., CNN for images, wav2vec for audio, encoder for text). Choose based on modality; can output logits or embeddings.",
+      "stage1_output_dim": "Number of per-item features passed to stage-2 (e.g., K logits, or embedding size). Typical: 1–256; larger increases stage-2 capacity but may overfit.",
+      "oof_generation_cv": "Group-aware cross-validation strategy for stage-1 OOF (e.g., GroupKFold with 5–10 folds). Must prevent leakage across group_id.",
+      "sequence_model_type": "Model for group/sequence dependencies (GRU/LSTM/Transformer/Temporal CNN). GRU is a strong baseline for variable-length sequences.",
+      "hidden_size": "Sequence model width. Typical: 64–512 depending on dataset size and feature_dim.",
+      "num_layers": "Depth of recurrent/transformer layers. Typical: 1–4; deeper can help if many groups and long sequences.",
+      "bidirectional": "Whether sequence model is bidirectional. Often True for offline inference; False for causal/streaming tasks.",
+      "max_len": "Padding/truncation length for sequences. Choose near the 90–99th percentile of group sizes; alternatively use dynamic batching if supported.",
+      "masking_strategy": "How padded timesteps are excluded from loss/attention. Required for variable-length sequences.",
+      "aux_features": "Optional per-item sequence context (e.g., time gaps/position deltas). Helps when ordering spacing carries signal.",
+      "loss_weights": "Weights for combining item-level vs group-level objectives (e.g., 0.2–0.8 split). Tune to align with evaluation metric.",
+      "stage1_freeze_or_finetune": "Whether stage-1 is frozen when training stage-2. Usually frozen in strict stacking; end-to-end finetuning requires careful leakage control and more compute."
+    },
+    "when_to_use": "Use when (1) inputs are high-dimensional at the item level (images/audio/text chunks) but targets exist at group/sequence level, (2) groups have variable numbers of items, (3) end-to-end sequence modeling is too expensive or unstable, and/or (4) you benefit from multi-granularity supervision (item + group). Especially effective with limited GPU memory, long sequences, and when stage-1 can be trained with strong per-item supervision or self-supervision.",
+    "when_not_to_use": "Avoid when there is no meaningful grouping/ordering, when group sizes are tiny (so stage-2 adds little), when stage-1 OOF generation is infeasible (too few groups for CV), or when leakage risk is high and cannot be controlled (e.g., near-duplicate items across groups). Also less useful if an end-to-end model can be trained efficiently and reliably and you need joint optimization across modalities/timesteps.",
+    "example_impact": "Not reported in the source notebook (no before/after metrics or deltas were provided)."
+  },
+  "source": {
+    "notebook_id": "12359774",
+    "notebook_title": "CNN-GRU Baseline- Stage2 Train+Inference",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/khyeh0719_cnn-gru-baseline-stage2-train-inference/cnn-gru-baseline-stage2-train-inference.ipynb",
+    "competition": "RSNA STR Pulmonary Embolism Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "High_Dimensionality",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:02:49.119327",
+  "version": "3.0"
+}

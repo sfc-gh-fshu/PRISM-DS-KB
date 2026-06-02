@@ -1,0 +1,104 @@
+{
+  "id": "2f7f98fc9ac33368",
+  "meta_tags": [
+    "tracking",
+    "track-by-detection",
+    "temporal"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Object_Detection",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Other",
+    "path": "CV/Object_Detection/Noisy_Labels/Other"
+  },
+  "preview_card": {
+    "method_name": "Lightweight tracking-based post-processing (track-by-detection)",
+    "problem_type": "Frame-by-frame object detection with temporal continuity where detections are noisy and intermittently missing",
+    "applicability": "Works when inputs are consecutive frames (video) or near-duplicate sequences and objects persist across frames; useful when detector produces flicker (misses) and evaluation accepts per-frame boxes",
+    "risk_warning": "Can propagate false positives across frames if the detector is wrong; requires careful distance/association thresholds and track inertia; may fail under fast motion, camera cuts, or heavy occlusion",
+    "expected_improvement": "1-8% F1/mAP improvement in video detection from reducing missed detections",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "yolov5",
+        "yolov8",
+        "detr",
+        "faster_rcnn"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a tracker to associate detections over time, then emit track-based predictions for frames where the detector missed an object (temporal fill-in)."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1",
+        "map"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May reduce precision if tracks keep low-quality detections alive for too long.",
+      "expected_improvement": "3-15% improvement in recall on intermittent-miss regimes"
+    },
+    "code_stages": [
+      "post_processing",
+      "inference"
+    ],
+    "quick_tags": [
+      "video",
+      "temporal-smoothing",
+      "low-compute"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "a detector framework (e.g., PyTorch/TF) for inference",
+      "a tracking library (e.g., norfair) or a custom tracker implementation"
+    ],
+    "code_snippet": "import numpy as np\n\nclass SimpleTracker:\n    def __init__(self, dist_thresh=30, max_missed=3):\n        self.dist_thresh, self.max_missed = dist_thresh, max_missed\n        self.tracks, self.next_id = {}, 0  # id -> dict(state)\n\n    def _center(self, box):\n        x, y, w, h = box\n        return np.array([x + w/2, y + h/2])\n\n    def update(self, detections, frame_idx):\n        # detections: list of dict(box=[x,y,w,h], score=float)\n        assigned = set()\n        for tid, tr in list(self.tracks.items()):\n            tr[\"missed\"] += 1\n            best_j, best_d = None, 1e9\n            for j, det in enumerate(detections):\n                if j in assigned: continue\n                d = np.linalg.norm(self._center(det[\"box\"]) - tr[\"center\"])\n                if d < best_d: best_d, best_j = d, j\n            if best_j is not None and best_d <= self.dist_thresh:\n                det = detections[best_j]\n                tr.update(center=self._center(det[\"box\"]), box=det[\"box\"], score=det[\"score\"], missed=0, last=frame_idx)\n                assigned.add(best_j)\n            if tr[\"missed\"] > self.max_missed:\n                del self.tracks[tid]\n\n        for j, det in enumerate(detections):\n            if j in assigned: continue\n            self.tracks[self.next_id] = {\"center\": self._center(det[\"box\"]), \"box\": det[\"box\"], \"score\": det[\"score\"], \"missed\": 0, \"last\": frame_idx}\n            self.next_id += 1\n\n        return self.tracks\n\ndef track_and_fill(detector, frames, tracker):\n    outputs = []\n    for t, frame in enumerate(frames):\n        dets = detector(frame)  # -> list of (box_xywh, score)\n        detections = [{\"box\": b, \"score\": s} for b, s in dets]\n        tracks = tracker.update(detections, t)\n        pred = list(detections)\n        for tr in tracks.values():\n            if tr[\"last\"] != t:  # missed on this frame\n                pred.append({\"box\": tr[\"box\"], \"score\": tr[\"score\"]})\n        outputs.append(pred)\n    return outputs\n",
+    "usage_example": "outputs = track_and_fill(detector_fn, frame_sequence, SimpleTracker(dist_thresh=40, max_missed=5))",
+    "integration_notes": "Use during inference/post-processing after per-frame detector outputs are produced and before formatting final predictions. The tracker consumes raw detections (boxes + scores) and returns temporally smoothed/filled predictions; optional final NMS/thresholding can be applied after tracking to control duplicates and stale tracks.",
+    "strategy_description": "Apply lightweight multi-object tracking across consecutive frames to stabilize per-frame object detections. The tracker associates detections over time, filters spurious single-frame boxes, and can “carry forward” recently seen objects when the detector misses them for a few frames. This improves temporal consistency and recall in videos/sequential images without retraining the detector.",
+    "pseudocode": "1. Initialize object detector D and tracker T (with a distance/association function).\n2. For each frame t in sequence:\n   a. Run detector: dets_t = D(frame_t) -> list of (bbox, score, class_id)\n   b. Convert dets_t to tracker detections using a state representation:\n      - use bbox center (cx, cy) as points\n      - store (w, h, t, score, class_id) as metadata\n   c. Update tracker: tracks_t = T.update(detections_t)\n   d. Build output predictions for frame t:\n      - include all detector boxes from dets_t\n      - for each track in tracks_t:\n          i. if track was NOT updated by a detection at time t (missed frame):\n             - if track age_since_update <= max_missed_frames:\n               * output a predicted bbox from track state (cx, cy, stored w, h)\n               * use track’s last known score (optionally decay it)\n   e. (Optional) Apply post-filters:\n      - clip boxes to image bounds\n      - drop boxes below output_threshold\n      - class-wise NMS if your tracker can output duplicates\n3. Return per-frame predictions with improved temporal smoothness.",
+    "key_parameters": {
+      "detector_conf_threshold": "Minimum confidence to keep detector outputs before tracking. Typical 0.05–0.4; lower increases recall for tracking but may add false positives.",
+      "association_distance_threshold": "Max allowed distance to match a detection to an existing track (in pixels or normalized units). Tune to expected inter-frame motion; common range: 10–100 px depending on resolution/FPS.",
+      "distance_function": "How track-to-detection similarity is computed. Common: Euclidean distance between centers; better options: IoU distance or Mahalanobis distance with a motion model.",
+      "max_missed_frames (track_inertia)": "How many consecutive frames a track can survive without a detection (used to recover missed objects). Typical 1–10; higher recovers more misses but can create ghosts.",
+      "initialization_delay (min_hits)": "Number of matched detections required before a new track is considered valid. Typical 1–5; higher reduces false tracks from noise.",
+      "score_decay": "Optional multiplicative decay applied to carried-forward predictions (e.g., 0.8–0.99 per missed frame) to reduce stale boxes.",
+      "state_representation": "What you store per track to reconstruct a bbox (e.g., center + width/height, or full bbox). Center+wh is simple but may lag size changes; full bbox or a Kalman filter is more robust."
+    },
+    "when_to_use": "When inference data are sequential (video frames, time-lapse, multi-frame bursts) and objects persist across frames with limited motion. Especially useful when the detector produces occasional false negatives or jittery boxes, and when labels/evaluation tolerate temporal smoothing (per-frame detection metrics).",
+    "when_not_to_use": "Avoid when frames are independent (no temporal continuity), when objects appear only in a single frame, or when motion is very fast/erratic relative to FPS such that association becomes unreliable. Also avoid if evaluation strictly penalizes duplicate/ghost predictions and you cannot constrain max_missed_frames or apply decay/filtering.",
+    "example_impact": "Not reported in the provided notebook (no before/after metric given)."
+  },
+  "source": {
+    "notebook_id": "23863800",
+    "notebook_title": "Yolov5 is all you need and tracking",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/shigengtian_yolov5-is-all-you-need-and-tracking/yolov5-is-all-you-need-and-tracking.ipynb",
+    "competition": "TensorFlow - Help Protect the Great Barrier Reef",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:16:15.950742",
+  "version": "3.0"
+}

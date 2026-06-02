@@ -1,0 +1,102 @@
+{
+  "id": "34ead5c80d76afbd",
+  "meta_tags": [
+    "sequence_generator",
+    "caching",
+    "io_optimization"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Image_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Cached batch generator (I/O-aware training pipeline)",
+    "problem_type": "Training slowed by repeated disk reads/decoding/resizing of images across many epochs",
+    "applicability": "Useful when the dataset fits (or mostly fits) in RAM and preprocessing is deterministic per image; especially helpful for multi-epoch CNN training where each sample is revisited many times",
+    "risk_warning": "RAM-heavy; caching can conflict with multiprocessing/threaded loaders if not designed carefully; caching augmented samples is usually wasteful—cache only the base decoded/resized image",
+    "expected_improvement": "20-200% faster training wall-clock (often no direct metric gain, but enables more iteration/experiments)",
+    "conditions": {
+      "max_samples": 500000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.6,
+      "compatible_models": [
+        "keras",
+        "pytorch"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "When input data loading/decoding dominates step time; caching preprocessed tensors can greatly reduce per-epoch overhead."
+    },
+    "metric_impact": {
+      "primary_metrics": [],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Improves throughput but increases memory footprint; errors in cache indexing can silently corrupt training.",
+      "expected_improvement": "Indirect: more epochs/hyperparameter trials within the same time budget"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "scalable",
+      "throughput",
+      "systems"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "keras or tensorflow (Sequence/fit support)",
+      "an image decoding library (e.g., pillow/opencv/imageio)",
+      "optional: augmentation library (e.g., imgaug/albumentations)"
+    ],
+    "code_snippet": "import numpy as np\nimport tensorflow as tf\n\nclass DataSequence(tf.keras.utils.Sequence):\n    def __init__(self, paths, labels, batch_size, out_shape, preprocess_fn,\n                 augment_fn=None, shuffle=True, use_cache=False, cache_dtype=np.float16):\n        self.paths, self.labels = np.asarray(paths), np.asarray(labels)\n        self.bs, self.out_shape = batch_size, out_shape\n        self.preprocess_fn, self.augment_fn = preprocess_fn, augment_fn\n        self.shuffle, self.use_cache = shuffle, use_cache\n        if use_cache:\n            self.cache = np.empty((len(paths),) + tuple(out_shape), dtype=cache_dtype)\n            self.cached = np.zeros(len(paths), dtype=bool)\n        self.on_epoch_end()\n\n    def __len__(self):\n        return int(np.ceil(len(self.paths) / self.bs))\n\n    def on_epoch_end(self):\n        self.idxs = np.arange(len(self.paths))\n        if self.shuffle:\n            np.random.shuffle(self.idxs)\n\n    def __getitem__(self, i):\n        b = self.idxs[i*self.bs:(i+1)*self.bs]\n        X = np.empty((len(b),) + tuple(self.out_shape), dtype=np.float32)\n        y = self.labels[b]\n        for j, k in enumerate(b):\n            if self.use_cache and self.cached[k]:\n                X[j] = self.cache[k].astype(np.float32)\n            else:\n                x = self.preprocess_fn(self.paths[k])\n                if self.use_cache:\n                    self.cache[k] = x\n                    self.cached[k] = True\n                X[j] = x.astype(np.float32)\n        if self.augment_fn is not None:\n            X, y = self.augment_fn(X, y)\n        return X, y\n",
+    "usage_example": "model.fit(train_seq, validation_data=val_seq, epochs=num_epochs, workers=1, use_multiprocessing=False)",
+    "integration_notes": "Fits in the data_loading stage and should output model-ready tensors after data_preprocessing (resize/normalize/channel construction). It plugs directly into the training_loop via fit/fit_generator-style APIs; enable caching once preprocessing is finalized, and tune workers/multiprocessing based on whether the cache is shared and process-safe.",
+    "strategy_description": "Implement a Sequence-style (indexable) on-the-fly data loader that reads raw samples per batch, applies preprocessing/augmentation, and yields tensors directly to the training loop. Add an optional in-memory cache so that once a sample is decoded and preprocessed the first time, subsequent epochs reuse it without repeating disk I/O and decoding. This reduces input pipeline bottlenecks and stabilizes GPU utilization while keeping memory usage configurable.",
+    "pseudocode": "1. Define a DataSequence class with inputs: file_paths, labels, batch_size, output_shape, shuffle, augment_fn, preprocess_fn, use_cache\n2. In __init__:\n   a. Store inputs\n   b. If use_cache:\n      - Allocate cache_array [N, *output_shape] (optionally float16)\n      - Allocate cached_mask [N] initialized to False\n   c. Call on_epoch_end()\n3. __len__ returns ceil(N / batch_size)\n4. on_epoch_end:\n   a. Create index_array = [0..N-1]\n   b. If shuffle: shuffle index_array\n5. __getitem__(batch_idx):\n   a. batch_indices = index_array[batch_idx*batch_size : (batch_idx+1)*batch_size]\n   b. Initialize X_batch and y_batch\n   c. For each i, sample_idx in batch_indices:\n      - If use_cache and cached_mask[sample_idx] is True:\n          X_batch[i] = cache_array[sample_idx]\n        Else:\n          raw = read_from_disk(file_paths[sample_idx])\n          x = decode(raw)\n          x = preprocess_fn(x) (resize/normalize/channel-stack/etc.)\n          If use_cache:\n             cache_array[sample_idx] = x (maybe cast to float16)\n             cached_mask[sample_idx] = True\n          X_batch[i] = x\n      - y_batch[i] = labels[sample_idx]\n   d. If augment_fn is not None:\n      - X_batch, y_batch = augment_fn(X_batch, y_batch) (can include batch-expansion or per-sample aug)\n   e. Return X_batch, y_batch\n6. Train using model.fit(Sequence, workers=..., use_multiprocessing=...) and tune workers depending on cache usage\n7. (Optional) Add a switch: if use_cache=True then avoid multi-processing or use per-worker caches to prevent duplication/unsafe writes",
+    "key_parameters": {
+      "batch_size": "Number of samples per batch; larger improves throughput but increases RAM/VRAM pressure. Typical range 16–256 depending on model/input size.",
+      "output_shape": "Final tensor shape produced by loader (H, W, C); should match model input. Choose based on compute budget and required resolution.",
+      "shuffle": "Shuffle indices each epoch to reduce ordering bias. Usually True for training, False for validation/test.",
+      "use_cache": "If True, keep decoded+preprocessed samples in RAM after first access to reduce disk I/O. Use when dataset fits (or partially fits) memory.",
+      "cache_dtype": "Data type for cached tensors (e.g., float16 to halve memory). Use float16 for cache, cast to float32 at model input if needed.",
+      "augment_fn": "Augmentation function/pipeline applied on-the-fly (geometric/color/noise). Keep lightweight if CPU-bound; consider disabling when caching is meant to accelerate.",
+      "preprocess_fn": "Deterministic preprocessing (resize, normalization, channel composition). Prefer deterministic steps before caching so cache remains valid.",
+      "workers": "Number of background workers for batch generation. With caching, start with 0–1 to avoid race conditions; without caching, increase (e.g., 2–8) to hide I/O latency.",
+      "use_multiprocessing": "Whether to use multiprocessing in the trainer. Avoid combining with shared mutable cache unless using process-safe design (per-worker cache or read-only cache)."
+    },
+    "when_to_use": "Use for computer vision or other large-sample workloads where reading/decoding files (PNG/JPEG/TIFF/etc.) is a training bottleneck, especially when the same samples are reused across many epochs. Particularly effective when preprocessing is deterministic and the dataset (or a meaningful subset) can fit in RAM, and when GPU utilization is low due to input stalls.",
+    "when_not_to_use": "Avoid full in-memory caching when the dataset is too large for RAM, when preprocessing/augmentation is highly stochastic per epoch (caching would reduce augmentation diversity unless you cache pre-augmentation only), or when using multi-process data loading with a shared writable cache (can cause duplicated memory, race conditions, or inconsistent cache state). Also less useful if data is already in a fast binary format or an optimized pipeline (e.g., TFRecords/WebDataset) is saturating the GPU.",
+    "example_impact": "Not quantified in the notebook; the stated intent is to remove I/O bottlenecks during training and experiment with multiprocessing. Reported model leaderboard score: 0.328."
+  },
+  "source": {
+    "notebook_id": "1916215",
+    "notebook_title": "CNN 128x128x4, Keras from scratch [LB 0.328]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/rejpalcz_cnn-128x128x4-keras-from-scratch-lb-0-328/cnn-128x128x4-keras-from-scratch-lb-0-328.ipynb",
+    "competition": "Human Protein Atlas Image Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:15:10.762340",
+  "version": "3.0"
+}

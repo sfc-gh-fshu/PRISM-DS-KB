@@ -1,0 +1,110 @@
+{
+  "id": "d2804147895aefba",
+  "meta_tags": [
+    "oof",
+    "checkpointing",
+    "ensemble"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Cross_Validation",
+    "solution_family": "Stratified_KFold",
+    "path": "NLP/Question_Answering/Cross_Validation/Stratified_KFold"
+  },
+  "preview_card": {
+    "method_name": "K-fold fine-tuning with best-per-fold checkpointing (OOF-driven)",
+    "problem_type": "Model selection and generalization estimation on small/low-resource datasets where a single split is unstable",
+    "applicability": "Works well when labeled data is limited, heterogeneous (e.g., multiple languages/domains), and leaderboard/generalization variance is high; useful when you can later ensemble multiple fold models",
+    "risk_warning": "Compute cost scales ~Kx; leakage can occur if folds are not grouped/stratified appropriately (e.g., shared documents/users); managing artifacts/checkpoints can be operationally heavy",
+    "expected_improvement": "1-5% relative improvement from reduced variance; 2-8% relative when combined with ensembling",
+    "conditions": {
+      "max_samples": 500000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 5.0,
+      "compatible_models": [
+        "bert",
+        "roberta",
+        "xlm-roberta",
+        "deberta",
+        "electra"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Train K separate fine-tuned models on K-1 folds and validate on the held-out fold, track validation loss/metric, and save the best checkpoint per fold for later ensemble inference."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Training/inference cost increases linearly with number of folds.",
+      "expected_improvement": "More reliable model selection and improved generalization versus a single validation split"
+    },
+    "code_stages": [
+      "validation",
+      "training_loop",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "robust",
+      "variance_reduction",
+      "ensemble_ready"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scikit-learn",
+      "torch",
+      "transformers"
+    ],
+    "code_snippet": "from sklearn.model_selection import StratifiedKFold\nimport numpy as np\nimport torch\n\ndef train_kfold(models_factory, train_fn, eval_fn, X, y, stratify_key, n_splits=5, seed=42, out_dir=\"checkpoints\"):\n    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)\n    best_paths = []\n    oof_pred = np.empty((len(X),), dtype=object)\n\n    for fold, (tr_idx, va_idx) in enumerate(skf.split(X, stratify_key)):\n        model = models_factory()\n        best_metric = float(\"inf\")\n        best_path = f\"{out_dir}/fold_{fold}.pt\"\n\n        for epoch in range(1, 1 + model.epochs):\n            train_fn(model, X[tr_idx], y[tr_idx])\n            metric, pred = eval_fn(model, X[va_idx], y[va_idx])\n            if metric < best_metric:\n                best_metric = metric\n                torch.save(model.state_dict(), best_path)\n                oof_pred[va_idx] = pred\n\n        best_paths.append(best_path)\n\n    return best_paths, oof_pred\n\ndef ensemble_predict(models_factory, checkpoints, predict_fn, X_test):\n    preds = []\n    for p in checkpoints:\n        m = models_factory(); m.load_state_dict(torch.load(p, map_location=\"cpu\"))\n        preds.append(predict_fn(m, X_test))\n    return np.mean(np.stack(preds, axis=0), axis=0)\n",
+    "usage_example": "checkpoints, oof_pred = train_kfold(make_model, train_one_epoch, evaluate, X, y, stratify_key=z, n_splits=5)",
+    "integration_notes": "Apply after defining preprocessing/feature construction and before final training/inference. The saved per-fold checkpoints are consumed at inference time to ensemble predictions; OOF predictions can be used for diagnostics, thresholding, calibration, or stacking with a meta-learner.",
+    "strategy_description": "Train multiple models using K-fold cross-validation where each fold holds out a different validation split, track out-of-fold (OOF) validation performance, and save the best checkpoint per fold. This reduces overfitting risk by ensuring every training example is validated exactly once and enables robust ensembling by averaging predictions from independently trained fold checkpoints. Stratifying the split on a key label/distribution proxy keeps folds statistically similar, which is especially important for low-resource or heterogeneous/multilingual QA settings.",
+    "pseudocode": "1. Choose a stratification key (e.g., class label, language id, source domain) and number_of_folds.\n2. Assign each example a fold_id using StratifiedKFold(shuffle=True, random_state=seed).\n3. For each fold in [0..number_of_folds-1]:\n   a. train_data = all examples where fold_id != fold\n   b. valid_data = all examples where fold_id == fold\n   c. Initialize model/tokenizer/config with same base checkpoint\n   d. Build train/valid datasets with identical preprocessing (tokenization, windowing, label alignment)\n   e. Initialize optimizer + scheduler; optionally enable mixed precision + gradient accumulation\n   f. best_metric = +inf (or -inf depending on metric)\n   g. For epoch in [1..E]:\n      i. Train for one epoch on train_loader\n      ii. Evaluate on valid_loader to get fold_metric\n      iii. If fold_metric improves:\n           - save checkpoint to output_dir/fold_{fold}/\n           - record best_metric and best_epoch\n   h. Optionally store OOF predictions for valid_data from the best checkpoint\n4. After all folds:\n   a. OOF score = metric(all_oof_predictions, all_targets)\n   b. Inference/ensemble:\n      i. For each saved fold checkpoint: load model and predict on test/unlabeled set\n      ii. Combine predictions across folds (mean logits/probabilities, or majority vote)\n      iii. Postprocess combined outputs into final predictions",
+    "key_parameters": {
+      "number_of_folds": "How many CV splits to train; typical 5–10. More folds increases ensemble diversity but costs more compute.",
+      "stratify_key": "Variable used to keep fold distributions similar (e.g., label, domain, language); choose the most important source of distribution shift/imbalance.",
+      "shuffle": "Whether to shuffle before splitting; usually true to avoid ordered artifacts.",
+      "random_state_or_seed": "Controls reproducibility; fix for stable fold assignment and comparable experiments.",
+      "model_selection_metric": "Metric used to decide 'best checkpoint' per fold (e.g., validation loss, F1, EM); must correlate with leaderboard/objective.",
+      "save_best_only": "If true, keep only best checkpoint per fold to save space; if false, keep per-epoch checkpoints for analysis.",
+      "epochs": "Training epochs per fold; often 1–5 for large transformers, more for smaller models.",
+      "batch_size_and_gradient_accumulation": "Effective batch size influences stability; tune to fit memory while keeping effective batch size reasonable.",
+      "ensemble_method": "How to combine fold predictions: mean of logits (common), mean of probabilities, rank averaging, or majority vote.",
+      "oof_predictions": "Whether to store OOF predictions for diagnostics/calibration; recommended when doing model selection or stacking."
+    },
+    "when_to_use": "Use when the dataset is small-to-medium, noisy, or heterogeneous (multiple languages/domains/sources), when overfitting is a concern, or when you want a strong ensemble without separate models/hyperparameter sweeps. Particularly effective for NLP/QA where validation variance is high and stratification can preserve key distribution properties across folds.",
+    "when_not_to_use": "Avoid when training cost is prohibitive (very large models or long sequences) and you cannot afford multiple full trainings, or when data is time-dependent and random K-fold would leak future information (use time-series splits instead). Also less helpful if you already have a very large dataset where a single train/valid split is stable and ensembling gains are marginal.",
+    "example_impact": "Not reported in the source notebook; only validation loss tracking and best-checkpoint saving per fold were shown without before/after numeric improvements."
+  },
+  "source": {
+    "notebook_id": "19815095",
+    "notebook_title": "chaii QA - 5 Fold XLMRoberta Torch | FIT",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/rhtsingh_chaii-qa-5-fold-xlmroberta-torch-fit/chaii-qa-5-fold-xlmroberta-torch-fit.ipynb",
+    "competition": "chaii - Hindi and Tamil Question Answering",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:03:14.166699",
+  "version": "3.0"
+}

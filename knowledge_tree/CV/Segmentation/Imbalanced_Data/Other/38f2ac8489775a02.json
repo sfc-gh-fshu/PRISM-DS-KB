@@ -1,0 +1,112 @@
+{
+  "id": "38f2ac8489775a02",
+  "meta_tags": [
+    "roi_sampling",
+    "auxiliary_labels",
+    "mask_harmonization"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Imbalanced_Data",
+    "solution_family": "Other",
+    "path": "CV/Segmentation/Imbalanced_Data/Other"
+  },
+  "preview_card": {
+    "method_name": "ROI-aware training via auxiliary masks",
+    "problem_type": "Weak supervision with class imbalance where discriminative regions occupy a small fraction of each image",
+    "applicability": "Works when you have coarse labels for the main task (image-level) but also some form of localization signal (masks, boxes, scribbles, saliency proxies) that can guide patch extraction or weighting.",
+    "risk_warning": "Mask schemas can differ by source; incorrect harmonization can introduce label noise. Overfitting to mask availability can hurt generalization if masks are missing at inference.",
+    "expected_improvement": "2-10% improvement in F1/recall on minority classes (task-dependent)",
+    "conditions": {
+      "max_samples": 200000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": 3,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when positives are sparse within images and auxiliary annotations can identify where signal is likely to be."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [
+        "auc"
+      ],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Precision may drop if ROI heuristics are noisy or if sampling becomes too narrow.",
+      "expected_improvement": "5-15% improvement in minority class recall when ROI sampling increases positive patch frequency"
+    },
+    "code_stages": [
+      "eda",
+      "feature_engineering",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "imbalance",
+      "weak_supervision",
+      "signal_boosting"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "Pillow",
+      "matplotlib",
+      "opencv-python (optional, for tissue detection)",
+      "openslide-python (or an equivalent large-image reader)",
+      "torch (or tensorflow) (for training pipeline, optional)"
+    ],
+    "code_snippet": "def sample_patch_coords(slide_thumb, mask_thumb=None, patch_size=256, n_patches=32,\n                        roi_ratio=0.5, min_roi_cov=0.1, stride=32):\n    # slide_thumb: low-res RGB array; mask_thumb: low-res int label map or None\n    tissue_map = build_tissue_map(slide_thumb)  # boolean\n    coords = generate_candidate_centers(tissue_map, patch_size, stride)\n\n    if mask_thumb is None:\n        return random_choice(coords, n_patches)\n\n    roi_map = build_roi_map(mask_thumb)  # boolean ROI, e.g., lesion pixels\n    scored = []\n    for (x, y) in coords:\n        cov = roi_coverage(roi_map, x, y, patch_size)\n        scored.append((cov, (x, y)))\n\n    roi_coords = [c for cov, c in scored if cov >= min_roi_cov]\n    ctx_coords = [c for cov, c in scored if cov < min_roi_cov]\n\n    n_roi = int(n_patches * roi_ratio)\n    n_ctx = n_patches - n_roi\n    return random_choice(roi_coords, n_roi) + random_choice(ctx_coords, n_ctx)\n\n# Helper functions (build_tissue_map, generate_candidate_centers, roi_coverage, random_choice)\n# are task-specific but straightforward to implement.",
+    "usage_example": "coords = sample_patch_coords(slide_thumb, mask_thumb, patch_size=256, n_patches=32, roi_ratio=0.6)",
+    "integration_notes": "Fits in data_preprocessing/feature_engineering: build tissue/ROI maps and a coordinate sampler before the dataloader. Use it during training-time patch extraction (and optionally validation/inference with tissue-only sampling). If doing MIL, integrate as the bag/instance generator; if doing patch-then-aggregate, integrate as the patch selection stage.",
+    "strategy_description": "Use available pixel-level (or region-level) annotations to guide how you sample patches/ROIs from large images even when the prediction target is only slide/image-level. By preferentially sampling informative tissue (e.g., lesion regions) and controlling the ratio of positive/negative/tissue/background patches, you reduce label noise from weak supervision, mitigate class imbalance at the patch level, and present the model with higher-signal training examples, typically improving convergence and final performance.",
+    "pseudocode": "1. Inputs: image_files, slide_labels y_slide, optional annotation_masks (pixel/region labels), patch_size, level/downsample.\n2. For each slide:\n   a. Load a low-resolution view (thumbnail) of the image.\n   b. If masks exist:\n      i. Load the mask at a matching level.\n      ii. Convert mask to a single-channel label map (e.g., use the channel containing class ids).\n      iii. Build boolean maps for regions of interest: tissue_map, benign_map, lesion_map (and optionally per-grade maps).\n   c. If masks do NOT exist:\n      i. Build tissue_map using simple heuristics (color thresholding / Otsu / saturation).\n3. Create a sampling policy:\n   a. Define per-slide quotas: n_patches_per_slide.\n   b. Define per-region sampling ratios (e.g., lesion:tissue:background).\n   c. Optionally oversample slides from rare slide-level classes.\n4. Patch coordinate generation (per slide):\n   a. Candidate coordinates = all patch centers within tissue_map (or entire slide if no tissue map).\n   b. Score candidates using mask coverage:\n      score = fraction_of_patch_pixels_in(lesion_map) (or other ROI map).\n   c. Sample coordinates:\n      - Draw some patches from high-score candidates (lesion-focused).\n      - Draw some patches from moderate-score candidates (tissue context).\n      - Optionally draw a small number from low-score/background for robustness.\n   d. Optionally enforce minimum ROI coverage thresholds for each bucket.\n5. Training dataset creation:\n   a. For each sampled coordinate, read the patch from the high-res slide.\n   b. Assign training target:\n      - Primary: slide-level label for classification.\n      - Optional auxiliary: patch-level label derived from mask (multi-task or curriculum).\n6. Model training:\n   a. Train using patches with slide-level supervision (MIL pooling or patch classifier + aggregation).\n   b. Optionally add auxiliary losses for segmentation/patch classification when mask available.\n7. Inference:\n   a. Use the same tissue/ROI proposal method (without masks) to sample patches.\n   b. Aggregate patch predictions to slide prediction.\n8. Monitor:\n   a. Track patch sampling distributions, ROI coverage, and per-class slide sampling to avoid bias/leakage.\n   b. Validate that performance improves compared to uniform/random tissue sampling.",
+    "key_parameters": {
+      "patch_size": "Spatial size of extracted crops; common values 128–512 depending on resolution and GPU memory.",
+      "downsample_level": "Resolution level used for generating masks/tissue maps and candidate coordinates; use low-res for speed, but ensure alignment with patch extraction.",
+      "n_patches_per_slide": "How many patches to sample per image per epoch; typical 8–64 (higher for MIL).",
+      "roi_sampling_ratio": "Proportion of patches drawn from lesion/ROI vs generic tissue vs background; e.g., (0.5, 0.45, 0.05) as a starting point.",
+      "min_roi_coverage": "Minimum fraction of ROI pixels in a patch to qualify as ROI-focused; e.g., 0.05–0.3 depending on annotation granularity.",
+      "candidate_stride": "Step size when scanning candidate patch centers at low-res; larger stride speeds up but may miss small lesions (e.g., 16–128 px at thumbnail scale).",
+      "tissue_thresholding_method": "Heuristic to exclude background (Otsu, HSV saturation threshold, simple intensity threshold); choose based on staining/background consistency.",
+      "class_balanced_slide_sampler": "Whether to oversample rare slide-level classes; use when slide-label distribution is imbalanced.",
+      "use_auxiliary_loss": "Enable multi-task learning with patch-level labels from masks when available; can improve representation learning.",
+      "augmentation_strength": "Augmentation level for patches; stronger when ROI sampling is aggressive to reduce overfitting to limited regions."
+    },
+    "when_to_use": "When images are very large (WSI, satellite, radiology mosaics) and labels are weak/global (image-level), but you also have pixel/region annotations for some or all training images. Especially useful when informative regions occupy a small fraction of the image (small lesions) and naive random sampling yields mostly background/benign tissue, creating severe effective imbalance and noisy supervision.",
+    "when_not_to_use": "Avoid when pixel-level annotations are unreliable, inconsistent across sources, or not aligned with the image (registration issues), as ROI-biased sampling can amplify annotation errors. Also less helpful when the target truly depends on global context (not localized) or when images are already tightly cropped around the relevant content so random sampling is sufficient.",
+    "example_impact": "Not reported in the source notebook (notebook focuses on EDA/visualization of masks rather than model metrics)."
+  },
+  "source": {
+    "notebook_id": "9099852",
+    "notebook_title": "Prostate Cancer: In Depth Understanding,EDA ,Model",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/tanulsingh077_prostate-cancer-in-depth-understanding-eda-model/prostate-cancer-in-depth-understanding-eda-model.ipynb",
+    "competition": "Prostate cANcer graDe Assessment (PANDA) Challenge",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Imbalanced_Data",
+    "Noisy_Labels"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:02:21.640296",
+  "version": "3.0"
+}

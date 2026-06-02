@@ -1,0 +1,102 @@
+{
+  "id": "7b9ddc6db2ec046a",
+  "meta_tags": [
+    "dtype_downcasting",
+    "partial_read",
+    "iteration_speed"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Tabular/Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Resource-aware data ingestion (dtypes + partial reads)",
+    "problem_type": "Training on datasets too large to fit in memory or to iterate quickly during prototyping",
+    "applicability": "When raw tabular logs have tens/hundreds of millions of rows; when a recent time window or subset is representative enough to prototype models and features",
+    "risk_warning": "Subsampling/time-windowing can introduce distribution shift and harm generalization; overly aggressive downcasting can overflow counts; always validate representativeness and value ranges",
+    "expected_improvement": "5-50x faster iteration and 2-10x lower memory usage (indirectly enabling better features/models)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 1000000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.3,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm",
+        "catboost",
+        "logistic_regression",
+        "keras",
+        "pytorch"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use explicit low-precision dtypes for IDs/flags and read only a strategically chosen subset (e.g., recent window) to make feature engineering and modeling feasible."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Main trade-off is potential bias from non-representative sampling; mitigate with careful validation.",
+      "expected_improvement": "Indirect: enables multiple modeling/feature iterations that often translate to +0.001 to +0.02 AUC vs. stalled baselines"
+    },
+    "code_stages": [
+      "data_loading"
+    ],
+    "quick_tags": [
+      "fast",
+      "memory_efficient",
+      "scalable"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "gc"
+    ],
+    "code_snippet": "import pandas as pd\nimport numpy as np\nimport gc\n\ndef load_large_csv(path, feature_cols, dtype_map, *, chunksize=None,\n                   time_col=None, start_time=None, end_time=None,\n                   row_fraction=None, random_state=42):\n    if chunksize is None:\n        df = pd.read_csv(path, usecols=feature_cols, dtype=dtype_map)\n        if time_col and (start_time or end_time):\n            t = pd.to_datetime(df[time_col])\n            if start_time: df = df[t >= start_time]\n            if end_time:   df = df[t <= end_time]\n        if row_fraction is not None:\n            df = df.sample(frac=row_fraction, random_state=random_state)\n        return df\n\n    out = []\n    for chunk in pd.read_csv(path, usecols=feature_cols, dtype=dtype_map, chunksize=chunksize):\n        if time_col and (start_time or end_time):\n            t = pd.to_datetime(chunk[time_col])\n            if start_time: chunk = chunk[t >= start_time]\n            if end_time:   chunk = chunk[t <= end_time]\n        if row_fraction is not None and len(chunk):\n            chunk = chunk.sample(frac=row_fraction, random_state=random_state)\n        out.append(chunk)\n    df = pd.concat(out, ignore_index=True)\n    del out; gc.collect()\n    return df\n",
+    "usage_example": "df = load_large_csv('train.csv', feature_cols, dtype_map, time_col='timestamp', start_time='2024-01-01', end_time='2024-01-07', chunksize=1_000_000)",
+    "integration_notes": "Use at the start of the pipeline (data_loading) before feature engineering and model training. Pair with early column pruning, chunk-wise aggregation/feature computation, and explicit cleanup (del/gc) to keep peak memory low.",
+    "strategy_description": "Control RAM usage when loading very large tabular datasets by explicitly setting compact dtypes for each column, limiting loaded columns, and reading only a relevant subset of rows (e.g., a time window or stratified slice). This works because CSV parsing otherwise defaults to larger dtypes (e.g., int64/float64/object) and because many large-scale problems do not require the entire history to train a strong baseline. Subsampling/time-windowing reduces both memory footprint and feature-engineering cost, enabling faster iteration and model training on constrained hardware.",
+    "pseudocode": "1. Inspect schema (or sample N rows) to estimate ranges/cardinality for each column.\n2. Build a dtype_map:\n   a. For integer ID-like columns: choose smallest unsigned int that fits max value.\n   b. For binary target/flags: uint8.\n   c. For low-precision continuous values: float32 (or float16 if safe).\n   d. For categoricals: consider pandas 'category' or integer codes (later encoding).\n3. Decide subset policy:\n   a. Time-windowing: choose [start_time, end_time] and load only that interval, OR\n   b. Row subsampling: sample a fraction of rows (optionally stratified by target), OR\n   c. Tail/head slicing: load last/first K rows for recency-based problems.\n4. Read data with constraints:\n   a. Specify usecols to load only needed columns.\n   b. Apply dtype_map in read_csv/read_parquet.\n   c. Apply row filtering during/after load (chunksize for streaming if needed).\n5. If using streaming:\n   a. Iterate over chunks, filter rows to subset policy, append/store.\n   b. Optionally compute aggregate statistics per chunk (feature engineering) and merge later.\n6. Downcast any remaining columns post-load (pd.to_numeric(..., downcast=...)).\n7. Delete intermediate objects and run garbage collection when finished with large frames.",
+    "key_parameters": {
+      "dtype_map": "Dict of column->dtype; choose smallest safe types (e.g., uint8/uint16/uint32, float32) to minimize RAM. Validate no overflow; adjust upward if max exceeds type range.",
+      "usecols": "List of columns to load; drop unused columns early to reduce memory and parse time.",
+      "subset_policy": "One of {'time_window', 'row_fraction', 'fixed_k_rows', 'stratified_sample'} depending on problem structure and leakage risk.",
+      "time_window": "Start/end boundaries for time-based filtering; pick windows that preserve label availability and concept drift (e.g., recent period).",
+      "row_fraction": "Fraction of rows to sample (common 0.05–0.5). Use smaller for quick iteration; increase for final training.",
+      "chunksize": "Rows per chunk for streaming reads (e.g., 1e5–5e6 depending on RAM). Larger improves speed but uses more memory.",
+      "downcast_after_load": "Boolean; if true, attempt to downcast numeric columns post-load to further shrink memory (ensure no precision/overflow issues)."
+    },
+    "when_to_use": "When the raw tabular file is too large for available RAM, when iteration speed is critical, when features are mostly integer IDs/categoricals that can be stored compactly, and when the task permits training on a representative subset (e.g., recent time window, large redundant logs, or weak dependence on long history).",
+    "when_not_to_use": "Avoid aggressive subsampling/time-windowing when rare classes/events require full coverage, when long-term temporal patterns are essential, when the evaluation period differs substantially from the sampled window (risking distribution shift), or when dtype downcasting could overflow/lose precision (e.g., large integers, high-precision monetary values).",
+    "example_impact": "Notebook reports score approximately 0.9663 (public metric in title) while using dtype control and loading only a subset of rows to fit memory constraints."
+  },
+  "source": {
+    "notebook_id": "744581",
+    "notebook_title": "Deep learning support [.9663]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/alexanderkireev_deep-learning-support-9663/deep-learning-support-9663.py",
+    "competition": "TalkingData AdTracking Fraud Detection Challenge",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:17:49.302331",
+  "version": "3.0"
+}

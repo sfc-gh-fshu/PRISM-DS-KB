@@ -1,0 +1,90 @@
+{
+  "id": "d681ed0c1dbde958",
+  "meta_tags": [
+    "streaming_inference",
+    "delayed_feedback",
+    "evaluation_robustness"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Non_Stationarity",
+    "solution_family": "Other",
+    "path": "Time_Series/Classification/Non_Stationarity/Other"
+  },
+  "preview_card": {
+    "method_name": "Stateful batch-wise inference with delayed label updates",
+    "problem_type": "Inference interfaces where labels for recent events arrive later (or in groups), requiring correct synchronization between predictions and feature state",
+    "applicability": "When using an iterative/streaming evaluation API or real-time serving where you receive a batch to score and only later receive outcomes for the previous batch; common in click/response prediction and online decision systems",
+    "risk_warning": "Off-by-one/batch synchronization bugs can silently destroy performance; must carefully handle non-target rows/events and ensure updates only use valid labeled records; testing with an emulator/unit tests is recommended",
+    "expected_improvement": "Prevents catastrophic evaluation errors; often 1-5% AUC gain vs. leaky or mis-synced updates",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "In each iteration: (1) if available, ingest the revealed labels from the previous batch and update running stats; (2) compute features for the current batch using the current state without updating; (3) predict; (4) store current batch to be updated when its labels are revealed."
+    },
+    "metric_impact": {
+      "primary_metrics": [],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "",
+      "expected_improvement": ""
+    },
+    "code_stages": [],
+    "quick_tags": []
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas"
+    ],
+    "code_snippet": "def stream_predict(stream_iter, model, state, featurize_wo_update, update_state, target_col):\n    prev_raw = None\n    for raw_batch, pred_frame in stream_iter:\n        if prev_raw is not None:\n            delayed = parse_delayed_labels(raw_batch)  # returns 1D array aligned to prev_raw\n            prev_raw[target_col] = delayed\n            state = update_state(prev_raw, state)\n\n        cur = select_predict_rows(raw_batch)  # optional filtering\n        X = featurize_wo_update(cur, state)\n        yhat = model.predict(X)\n\n        out = pred_frame.copy()\n        out[target_col] = yhat\n        yield out\n\n        prev_raw = raw_batch.copy()",
+    "usage_example": "for pred_df in stream_predict(stream_iter, model, state, featurize_wo_update, update_state, target_col='y'): submit(pred_df)",
+    "integration_notes": "Fits in the inference/deployment stage for online or time-series APIs. Requires: (1) training-time creation of the same state variables from historical training data, (2) consistent feature computation code shared between offline validation and online inference, and (3) strict separation between feature generation (no update) and state update (only with delayed labels).",
+    "strategy_description": "In streaming/batch-wise inference where labels arrive with a delay, maintain a mutable state (e.g., per-entity aggregates) that is updated only using labels from the previous batch, not the current one. For each incoming batch, first compute features from the current state without mutating it (to avoid leaking future information), make predictions, then update the state using the delayed ground-truth labels provided for the prior batch. This mirrors online production constraints, prevents target leakage, and keeps historical features consistent with what would be known at prediction time.",
+    "pseudocode": "1. Initialize mutable_state (e.g., dictionaries/arrays keyed by entity_id) from training history only\n2. prev_batch_raw <- None\n3. For each (batch_raw, batch_pred_template) from streaming_iterator:\n   a. If prev_batch_raw is not None:\n      i. delayed_labels <- parse_delayed_labels(batch_raw)  # labels for prev batch\n      ii. prev_batch_raw[target_col] <- delayed_labels\n      iii. mutable_state <- update_state(prev_batch_raw, mutable_state)  # update ONLY with known labels\n   b. cur_batch <- filter_predictable_rows(batch_raw)  # optional: drop rows that must not be predicted\n   c. cur_features <- featurize_without_update(cur_batch, mutable_state)\n   d. cur_features <- join_static_features(cur_features)  # optional: item metadata, etc.\n   e. preds <- model.predict(cur_features)\n   f. emit_predictions(batch_pred_template, preds)\n   g. prev_batch_raw <- batch_raw.copy()\n4. End\n\nHelper: featurize_without_update(df, state)\n- For each row:\n    read aggregates from state (counts, sums, recency, etc.)\n    write them as feature columns\n- Do NOT modify state\n\nHelper: update_state(df_with_labels, state)\n- For each labeled row:\n    state[key].count += 1\n    state[key].sum += label\n    (optionally update other aggregates)\n- Return state",
+    "key_parameters": {
+      "state_key_granularity": "What entity the online stats are keyed by (e.g., user, device, session). Choose the smallest unit that captures behavior; common choices are user-level or user-item-level.",
+      "state_features": "Which aggregates to maintain (count, sum, mean, EWMA, last_timestamp, streak). Start with count+mean; add recency/EWMA if concept drift is strong.",
+      "update_scope_filter": "Which events should update state (e.g., only events with valid labels, exclude non-target event types). Default: update only where target label is defined.",
+      "batch_size_constraints": "Max rows/users per batch from the API; affects memory/time. Ensure O(batch_size) feature generation and updates.",
+      "cold_start_defaults": "Default values when an entity is unseen (e.g., count=0, mean=global_prior). Use a global prior and optionally smoothing.",
+      "smoothing_strength": "If using smoothed means: prior_weight in [10, 1000] depending on frequency; higher reduces noise for low-count entities.",
+      "label_parsing_method": "How delayed labels are encoded (e.g., JSON-like string). Must robustly parse and align to previous batch rows."
+    },
+    "when_to_use": "Use when inference is performed in a streaming or micro-batch API and you need history-based features (entity aggregates, rolling stats) but labels are revealed only after predictions (delayed feedback). Especially effective for non-stationary settings where recent behavior matters and for high-cardinality entities where per-entity statistics add signal.",
+    "when_not_to_use": "Avoid when all features can be computed from current-row static data (no need for mutable history), or when labels are not provided back (no way to update state), or when leakage-safe aggregates require future context (e.g., full-session outcomes). Also less useful if entities are mostly one-off (extreme cold-start) and historical stats remain sparse.",
+    "example_impact": "Not reported numerically in the source notebook (no before/after metric for this specific inference strategy)."
+  },
+  "source": {
+    "notebook_id": "12740569",
+    "notebook_title": "LGBM with Loop Feature Engineering",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/its7171_lgbm-with-loop-feature-engineering/lgbm-with-loop-feature-engineering.ipynb",
+    "competition": "Riiid Answer Correctness Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Non_Stationarity",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:01:34.600423",
+  "version": "3.0"
+}

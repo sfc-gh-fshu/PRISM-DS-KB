@@ -1,0 +1,105 @@
+{
+  "id": "3fa1b270a8e7c164",
+  "meta_tags": [
+    "amp",
+    "fp16",
+    "throughput"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Neural_Network",
+    "path": "CV/Image_Classification/Large_Scale/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "AMP/FP16 inference optimization",
+    "problem_type": "GPU memory and latency bottlenecks during inference (especially with ensembles or large inputs)",
+    "applicability": "Works well on modern GPUs with Tensor Cores; especially useful when batch size is constrained (e.g., large images, many channels, multi-model ensembles)",
+    "risk_warning": "Potential numerical instability in extreme logits or poorly conditioned models; verify outputs match FP32 within tolerance; some ops/models may not be safe in FP16",
+    "expected_improvement": "1.3-2.5x throughput or ability to fit 1.5-2x larger models/batches in memory",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.6,
+      "compatible_models": [
+        "timm_cnn",
+        "vit",
+        "transformers"
+      ],
+      "incompatible_models": [
+        "some_custom_cuda_ops_without_fp16_support"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use autocast mixed precision during inference and store model weights in FP16 to reduce VRAM and speed up ensembling; keep final probability computation in FP32 if needed."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "logloss",
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "numerical_stability"
+      ],
+      "trade_off_description": "Rarely, FP16 can slightly worsen calibration; mitigate by casting logits to FP32 before softmax.",
+      "expected_improvement": "Usually metric-neutral (<0.1% change) but enables larger ensembles/models that can improve metrics indirectly"
+    },
+    "code_stages": [
+      "inference",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "fast",
+      "memory_efficient",
+      "gpu_only"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "numpy"
+    ],
+    "code_snippet": "import torch\n\n@torch.no_grad()\ndef ensemble_predict_fp16(models, dataloader, device, num_classes, amp_dtype=torch.float16):\n    for m in models:\n        m.eval().to(device)\n        m.half() if amp_dtype == torch.float16 else m.to(dtype=amp_dtype)\n\n    autocast_ctx = torch.cuda.amp.autocast(enabled=(device.type == 'cuda'), dtype=amp_dtype)\n    all_probs = []\n\n    for inputs in dataloader:\n        inputs = inputs.to(device, non_blocking=True)\n        logits_sum = torch.zeros((inputs.size(0), num_classes), device=device, dtype=torch.float32)\n\n        with autocast_ctx:\n            for m in models:\n                logits = m(inputs)\n                logits_sum += logits.float()  # accumulate in FP32\n\n        logits_avg = logits_sum / len(models)\n        probs = torch.softmax(logits_avg, dim=1)\n        all_probs.append(probs.cpu())\n\n    return torch.cat(all_probs, dim=0)\n",
+    "usage_example": "probs = ensemble_predict_fp16(model_list, test_loader, device=torch.device('cuda'), num_classes=C)",
+    "integration_notes": "Applies at inference time after training/checkpointing and after building the inference DataLoader. If ensembling, load all checkpoints first (or stream them one-by-one if VRAM is tight), then run prediction with autocast enabled and FP16/BF16 weights; finalize probabilities in FP32 before writing outputs or computing metrics.",
+    "strategy_description": "Run neural network inference in mixed precision by storing model weights in half precision (FP16) and executing forward passes under an AMP autocast context. This reduces GPU memory footprint and increases throughput (especially on Tensor Core–enabled GPUs) while keeping numerically sensitive steps (e.g., softmax/logits-to-probabilities) in FP32 to preserve stability. The saved memory can be reinvested to ensemble more checkpoints or use larger input batches at inference time.",
+    "pseudocode": "1. Load K trained model checkpoints\n2. For each model:\n   a. Create model architecture\n   b. Load checkpoint weights\n   c. Set eval() mode\n   d. Move model to GPU\n   e. Convert model weights to FP16 (or BF16) for inference\n3. Create an autocast context for inference (enabled=True, dtype=FP16 or BF16)\n4. For each batch from inference DataLoader:\n   a. Move inputs to GPU (optionally keep inputs in FP32; autocast will downcast as needed)\n   b. Initialize ensemble accumulator (e.g., zeros for logits or probabilities)\n   c. With no_grad():\n      i. With autocast:\n         - For each model in ensemble:\n            * Compute logits = model(inputs)\n            * (Option A) Accumulate logits in FP32\n      ii. Convert accumulated logits to FP32\n      iii. Compute probabilities in FP32 (softmax/sigmoid)\n   d. Store probabilities for submission/metrics\n5. (Optional) Free memory between folds/models; clear cache if needed",
+    "key_parameters": {
+      "amp_enabled": "Whether to use automatic mixed precision during inference. Values: {true,false}. Typically true on GPU.",
+      "amp_dtype": "Autocast compute type. Values: {torch.float16, torch.bfloat16}. FP16 is fastest on many GPUs; BF16 is often more stable if supported.",
+      "weights_dtype": "Precision for stored weights during inference. Values: {FP16, BF16, FP32}. FP16/BF16 reduce memory; FP32 is most stable.",
+      "accumulation_space": "Where ensemble aggregation happens. Recommended: accumulate logits/probabilities in FP32 to reduce rounding error.",
+      "ensemble_method": "How to combine models. Options: average_logits (recommended), average_probabilities (ok), weighted_average (when models have known performance differences).",
+      "batch_size": "Inference batch size. Increase until GPU memory limit; mixed precision usually allows larger batches.",
+      "num_workers_pin_memory": "DataLoader throughput controls. Use multiple workers and pin_memory on CUDA for faster input pipeline."
+    },
+    "when_to_use": "Use when running inference for deep learning vision models on GPU, especially with limited VRAM or when ensembling multiple checkpoints/models. Most beneficial on modern NVIDIA GPUs (Tensor Cores) and when inference is the bottleneck (large images, many models, or large test sets).",
+    "when_not_to_use": "Avoid when running only on CPU (AMP provides little/no benefit), on very old GPUs without fast FP16/BF16 support, or when the model is numerically fragile in half precision (e.g., certain normalization/softmax-heavy architectures) and you cannot keep sensitive ops in FP32. Also less helpful if I/O (data loading/decoding) dominates runtime.",
+    "example_impact": "Not reported in the source notebook (no throughput, latency, memory, or metric deltas were provided)."
+  },
+  "source": {
+    "notebook_id": "59786633",
+    "notebook_title": "RSNA2024 LSDC Submission Baseline",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/itsuki9180_rsna2024-lsdc-submission-baseline/rsna2024-lsdc-submission-baseline.ipynb",
+    "competition": "RSNA 2024 Lumbar Spine Degenerative Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Ensemble"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:06:07.324492",
+  "version": "3.0"
+}

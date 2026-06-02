@@ -1,0 +1,105 @@
+{
+  "id": "a1d7d7c3bf071044",
+  "meta_tags": [
+    "spatial-cv",
+    "leakage-prevention",
+    "correlation"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Cross_Validation",
+    "solution_family": "Other",
+    "path": "CV/Segmentation/Cross_Validation/Other"
+  },
+  "preview_card": {
+    "method_name": "Region-based (spatial) validation split",
+    "problem_type": "Over-optimistic validation caused by spatial correlation when training and validation patches are sampled from the same image/scene",
+    "applicability": "Use when data are images/tiles/patches with strong local correlation (remote sensing, medical imaging, document scans, microscopy) and you sample many patches per source image; especially important when inference is performed on contiguous regions",
+    "risk_warning": "Validation region may not be representative (domain shift across regions); too small a holdout yields high variance; too large reduces training data",
+    "expected_improvement": "Primarily improves reliability of model selection (prevents false gains); commonly avoids 3-15% validation inflation",
+    "conditions": {
+      "max_samples": 100000000,
+      "min_samples": 1,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.0,
+      "compatible_models": [
+        "unet",
+        "deeplab",
+        "fpn",
+        "segformer",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Define validation as disjoint spatial blocks (or whole scenes) rather than random patches so the model is evaluated on genuinely unseen areas."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "iou",
+        "dice",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_data_size"
+      ],
+      "trade_off_description": "May reduce apparent validation score while improving real generalization.",
+      "expected_improvement": "Better leaderboard transfer; fewer regressions due to leakage"
+    },
+    "code_stages": [
+      "validation",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "anti-leakage",
+      "robust-validation"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "tensorflow (or equivalent deep learning framework)"
+    ],
+    "code_snippet": "import numpy as np\nimport tensorflow as tf\n\ndef make_spatial_holdout_datasets(X, y, valid_mask, val_xywh, R, stride, batch_size):\n    H, W = X.shape[:2]\n    x0, y0, h, w = val_xywh\n\n    def in_mask(loc):\n        x, y = loc\n        return valid_mask[x, y]\n\n    def in_val(loc):\n        x, y = loc\n        return (x0 - R <= x <= x0 + h + R) and (y0 - R <= y <= y0 + w + R)\n\n    def extract(loc):\n        x, y = loc\n        Xp = X[x-R:x+R, y-R:y+R, ...].astype(\"float32\")\n        yp = y[x-R:x+R, y-R:y+R, ...].astype(\"float32\")\n        return Xp, yp\n\n    def train_gen():\n        rng = np.random.default_rng()\n        while True:\n            x = rng.integers(R, H - R)\n            y_ = rng.integers(R, W - R)\n            if in_mask((x, y_)) and (not in_val((x, y_))):\n                yield extract((x, y_))\n\n    val_locs = [(x, y_) for x in range(x0, x0 + h, stride)\n                        for y_ in range(y0, y0 + w, stride)\n                        if in_mask((x, y_))]\n\n    train_ds = tf.data.Dataset.from_generator(train_gen, output_signature=(\n        tf.TensorSpec(shape=(2*R, 2*R) + X.shape[2:], dtype=tf.float32),\n        tf.TensorSpec(shape=(2*R, 2*R) + y.shape[2:], dtype=tf.float32),\n    )).batch(batch_size).prefetch(tf.data.AUTOTUNE)\n\n    val_ds = tf.data.Dataset.from_tensor_slices(val_locs).map(\n        lambda loc: tf.numpy_function(lambda a: extract(tuple(a)), [loc], [tf.float32, tf.float32]),\n        num_parallel_calls=tf.data.AUTOTUNE\n    ).batch(batch_size).prefetch(tf.data.AUTOTUNE)\n\n    return train_ds, val_ds",
+    "usage_example": "train_ds, val_ds = make_spatial_holdout_datasets(X, y, valid_mask, val_xywh=(x0,y0,h,w), R=64, stride=32, batch_size=16)",
+    "integration_notes": "Fits at the validation-splitting stage before model training. Requires that you first load/prepare the full spatial tensor(s) and (optionally) a validity mask, then define a spatial region to reserve for validation. After datasets are built, proceed with standard augmentation (train only), model fitting, and evaluation; for final training you may retrain on all regions or use blocked K-fold to select hyperparameters.",
+    "strategy_description": "Spatial holdout validation splits data by contiguous spatial regions (e.g., tiles/blocks) instead of random pixels/patches, so that training and validation samples are geographically separated. This reduces leakage in dense prediction tasks where neighboring pixels/patches are highly correlated, which can otherwise inflate validation metrics. The approach typically trains on patches sampled outside a reserved validation region and evaluates on patches sampled within that region (optionally with a stride/grid), approximating generalization to unseen areas.",
+    "pseudocode": "1. Inputs: full_image_or_volume X, dense_labels y, optional valid_mask M (where labels are trusted), patch_radius R, val_region (top_left + size)\n2. Define helper: in_mask(loc) -> M[loc] is valid\n3. Define helper: in_val_region(loc) -> loc within (val_region expanded by R)  # add margin so patches don't overlap across boundary\n4. Build training sampler:\n   a. Repeat indefinitely:\n      i. Sample random center location loc within image bounds [R, H-R) x [R, W-R)\n      ii. If in_mask(loc) and NOT in_val_region(loc): accept loc else resample\n   b. Map accepted loc -> (extract_patch(X, loc, R), extract_patch(y, loc, R))\n   c. Batch + prefetch\n5. Build validation sampler:\n   a. Create a grid of center locations within val_region using stride S (often S=R or R/2)\n   b. Filter to locations where in_mask(loc)\n   c. Map loc -> (extract_patch(X, loc, R), extract_patch(y, loc, R))\n   d. Batch + prefetch\n6. Train model with train_ds and evaluate with val_ds\n7. (Optional) Repeat with multiple spatial regions or blocked K-fold to reduce sensitivity to the chosen holdout area.",
+    "key_parameters": {
+      "val_region_definition": "How the holdout area is chosen (rectangle/polygon/tiles). Prefer a contiguous region representative of the test domain; avoid tiny or unrepresentative regions.",
+      "patch_size_or_radius": "Patch width/height used for training (e.g., 64–512 pixels depending on GPU/memory). Larger patches increase context but raise compute/memory.",
+      "boundary_margin": "Expand val_region by ~patch_radius so no training patch overlaps validation pixels; set to at least half the patch size (>= R).",
+      "validation_stride": "Spacing between validation patch centers (e.g., R for non-overlapping, R/2 for denser evaluation). Smaller stride reduces variance but increases compute.",
+      "train_sampling_strategy": "Random uniform sampling vs. balanced/weighted sampling (e.g., oversample rare positives). Use weighting if strong class imbalance.",
+      "masking_rule": "Whether to require center-in-mask, full-patch-in-mask, or fraction-in-mask. Center-in-mask is fastest; fraction/full-patch reduces noisy/invalid pixels.",
+      "steps_per_epoch": "Number of sampled training batches per epoch (e.g., 200–5000 depending on dataset size and augmentation). Controls how much of the space is explored per epoch."
+    },
+    "when_to_use": "Use for segmentation/dense prediction on spatially continuous data (2D images, 3D volumes, remote sensing, medical scans, microscopy) where adjacent pixels/patches are strongly correlated and random patch splits would leak near-duplicates into validation. Especially helpful when training is patch-based but inference is over large images/volumes, and when there is a known valid/invalid region mask or untrusted label areas.",
+    "when_not_to_use": "Avoid when samples are already independent units (e.g., per-image classification with no tiling) or when there is no spatial autocorrelation. Also avoid if the holdout region is not representative (e.g., different acquisition settings), unless that shift is the intended evaluation; otherwise metrics may be pessimistic and unstable. If the dataset is very small, a single spatial holdout may have high variance—prefer blocked K-fold or multiple holdout regions.",
+    "example_impact": "Not reported in the source notebook (no before/after metric comparison; validation computed using the spatial holdout only)."
+  },
+  "source": {
+    "notebook_id": "36161714",
+    "notebook_title": "Keras starter kit: UNet + train on full dataset",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/fchollet_keras-starter-kit-unet-train-on-full-dataset/keras-starter-kit-unet-train-on-full-dataset.ipynb",
+    "competition": "Vesuvius Challenge - Ink Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:05:55.523139",
+  "version": "3.0"
+}

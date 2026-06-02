@@ -1,0 +1,103 @@
+{
+  "id": "829f8d2555f59c1b",
+  "meta_tags": [
+    "weighted_ensemble",
+    "model_diversity",
+    "multi_resolution"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Ensemble",
+    "solution_family": "Voting",
+    "path": "CV/Segmentation/Ensemble/Voting"
+  },
+  "preview_card": {
+    "method_name": "Weighted probability ensemble across complementary models",
+    "problem_type": "Generalization gap and model uncertainty in segmentation",
+    "applicability": "Works when you have multiple strong-but-different models (different input resolutions, augmentations, backbones, folds) whose errors are not perfectly correlated; weights can be tuned on a validation set.",
+    "risk_warning": "Ensembles increase inference cost and operational complexity; poor weighting can degrade performance; ensure outputs are calibrated/compatible (same post-sigmoid/softmax space).",
+    "expected_improvement": "1-6% relative improvement in Dice/IoU depending on diversity",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "unet",
+        "deeplabv3",
+        "transformer_segmentation_models"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Average predicted probabilities (or logits) from multiple models; assign higher weights to better-validated models while retaining some weight for diverse models (e.g., different resolutions) to capture complementary signals."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "dice",
+        "iou"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Increased inference time proportional to number of models.",
+      "expected_improvement": "More stable predictions; fewer catastrophic misses"
+    },
+    "code_stages": [
+      "inference",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "robust",
+      "compute_heavy"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\n\ndef weighted_ensemble(prob_maps, weights, eps=1e-12):\n    # prob_maps: list[Tensor(H,W)] or list[Tensor(B,1,H,W)] aligned to same space\n    w = torch.tensor(weights, dtype=prob_maps[0].dtype, device=prob_maps[0].device)\n    w = w / (w.sum() + eps)\n    stacked = torch.stack(prob_maps, dim=0)  # (N, ...)\n    return (w.view(-1, *([1] * (stacked.ndim - 1))) * stacked).sum(dim=0)\n\ndef ensemble_predict(model_probs_by_view, model_weights, view_weights, threshold):\n    # model_probs_by_view: dict(view -> list[prob_map_per_model])\n    view_ps = []\n    for view, probs in model_probs_by_view.items():\n        view_ps.append(weighted_ensemble(probs, model_weights))\n    p = weighted_ensemble(view_ps, view_weights)\n    return (p > threshold).to(torch.uint8)\n",
+    "usage_example": "mask = ensemble_predict(model_probs_by_view, model_weights=[0.7,0.3], view_weights=[0.34,0.33,0.33], threshold=0.5)",
+    "integration_notes": "Integrate at inference time after each model produces aligned probability maps (after any TTA inverse-transform and after stitching tiled outputs). Apply weighted averaging before thresholding/post-processing; tune weights and threshold using a held-out validation set or cross-validation.",
+    "strategy_description": "Weighted probability ensembling combines the predicted probability maps from multiple segmentation models (often trained with different backbones, resolutions, or augmentations) using a weighted average, then thresholds the result to form the final mask. This works because different models/resolutions make partially uncorrelated errors; averaging reduces variance and improves calibration, while weights let stronger or more reliable models contribute more. The same principle applies across multi-view inference (e.g., different orientations) where axis-wise probabilities are merged with learned or tuned weights.",
+    "pseudocode": "1. Train or obtain N segmentation models with diverse settings (e.g., different input resolutions/backbones/augmentations).\n2. For each input volume/image:\n   a. (Optional) For each view v in V (e.g., rotations/flips/orientations):\n      i. Transform input to view v.\n      ii. Run tiled/sliding-window inference to get per-pixel probability map P_{n,v} for each model n.\n      iii. Invert the transform to align P_{n,v} back to the original coordinates.\n   b. For each view v, compute model-weighted probability:\n      P_v = sum_n (w_model[n] * P_{n,v]) / sum_n w_model[n]\n   c. Combine views with view/axis weights:\n      P = sum_v (w_view[v] * P_v) / sum_v w_view[v]\n3. Choose a decision threshold T (fixed, tuned on validation, or percentile-based over all predicted probabilities).\n4. Output binary mask M = (P > T).\n5. (Optional) Post-process M (remove tiny components, fill holes) if appropriate for the task.",
+    "key_parameters": {
+      "w_model": "Weights per model in the probability average (non-negative; typically sum to 1). Start with equal weights; then tune via validation grid search (e.g., step 0.05) or optimize to maximize Dice/IoU.",
+      "w_view": "Weights per view/orientation/axis (non-negative; typically sum to 1). Useful when some views are systematically more reliable; tune on validation.",
+      "threshold_T": "Probability cutoff to binarize predictions. Common defaults: 0.3–0.7; tune on validation for Dice/IoU. If calibration is uncertain, select T via percentile over predictions (e.g., top 0.05%–1%) and validate.",
+      "tile_size": "Inference crop size for sliding-window prediction. Larger improves context but costs memory; common 256–2048 depending on GPU and resolution.",
+      "stride": "Step size between tiles (overlap). Typical: tile_size/2 to tile_size/8; more overlap reduces seams but increases compute.",
+      "tta_transforms": "Set of test-time augmentations (e.g., rotations/flips). More transforms improve robustness but linearly increase inference time.",
+      "aggregation": "How to combine overlapping tiles (mean of probabilities is standard). Optionally use gaussian weighting to reduce edge artifacts."
+    },
+    "when_to_use": "Use when you can run multiple reasonably strong segmentation models and expect complementary errors (different architectures, input resolutions, training seeds, losses, or data augmentations). Especially effective for noisy labels, small structures, class imbalance, and cases where model calibration varies; also helpful when inference uses tiling and seam artifacts need averaging.",
+    "when_not_to_use": "Avoid when inference budget is very tight (latency/compute constraints) or when all candidate models are highly correlated (same architecture, same resolution, same training recipe), since gains may be minimal. Also be cautious if probabilities are badly miscalibrated and you cannot tune threshold/weights—then averaging may not improve the final binary mask.",
+    "example_impact": "Not reported quantitatively in the source notebook (no before/after metric values provided)."
+  },
+  "source": {
+    "notebook_id": "49942976",
+    "notebook_title": "Clean Code 📚| Weighted Ensemble [Inference]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/bhavyadhingra00020_clean-code-weighted-ensemble-inference/clean-code-weighted-ensemble-inference.ipynb",
+    "competition": "SenNet + HOA - Hacking the Human Vasculature in 3D",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:04:07.524525",
+  "version": "3.0"
+}

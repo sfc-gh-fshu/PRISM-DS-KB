@@ -1,0 +1,114 @@
+{
+  "id": "477a59a10ed43dfe",
+  "meta_tags": [
+    "out_of_core",
+    "cache_to_disk",
+    "chunking"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Time_Series/Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Chunk → transform → persist pipeline (cache-to-disk features)",
+    "problem_type": "Training on datasets too large to fit into RAM/VRAM during preprocessing and model iteration",
+    "applicability": "Works well when raw data is huge (multi-GB), preprocessing is expensive, and you expect many modeling iterations; especially useful for sequence/tabular datasets where you can deterministically transform raw rows into fixed-shape tensors per entity",
+    "risk_warning": "Cache invalidation is easy to get wrong (feature changes require full reprocess); disk I/O can become bottleneck; ensure consistent ordering/index alignment between cached tensors and labels/IDs",
+    "expected_improvement": "Often 3-10x faster iteration time; indirect but material leaderboard gains from enabling more experiments",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.3,
+      "compatible_models": [
+        "tensorflow",
+        "pytorch",
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when you can split data by entity or by contiguous row blocks, preprocess each chunk independently, and later concatenate/stream cached arrays for training/inference."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Primarily improves throughput and stability rather than single-run accuracy.",
+      "expected_improvement": "0-2% direct metric lift; larger gains via enabling better validation, more feature/model experiments"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "feature_engineering",
+      "training_loop",
+      "inference"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "scalable",
+      "iteration_speed"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "tensorflow",
+      "pyarrow (optional, for parquet)",
+      "fastparquet (optional)",
+      "gc (stdlib)"
+    ],
+    "code_snippet": "import os, gc\nimport numpy as np\nimport pandas as pd\nimport tensorflow as tf\n\n\ndef preprocess_in_chunks(raw_reader, chunk_ids, cache_dir, fe_fn):\n    os.makedirs(cache_dir, exist_ok=True)\n    for cid in chunk_ids:\n        df = raw_reader(cid)                 # user-implemented: loads raw chunk\n        X, y, idx = fe_fn(df)                # user-implemented: returns tensors + index\n        np.save(f\"{cache_dir}/X_{cid}.npy\", X.astype(np.float32))\n        if y is not None:\n            pd.DataFrame({\"y\": y, \"idx\": idx}).to_parquet(f\"{cache_dir}/y_{cid}.parquet\")\n        else:\n            np.save(f\"{cache_dir}/idx_{cid}.npy\", idx)\n        del df, X, y, idx\n        gc.collect()\n\n\ndef train_from_cache(build_model, train_cids, valid_cids, cache_dir, epochs=5, bs=512):\n    X_tr = np.concatenate([np.load(f\"{cache_dir}/X_{c}.npy\") for c in train_cids])\n    y_tr = np.concatenate([pd.read_parquet(f\"{cache_dir}/y_{c}.parquet\")[\"y\"].values for c in train_cids])\n    X_va = np.concatenate([np.load(f\"{cache_dir}/X_{c}.npy\") for c in valid_cids])\n    y_va = np.concatenate([pd.read_parquet(f\"{cache_dir}/y_{c}.parquet\")[\"y\"].values for c in valid_cids])\n\n    tf.keras.backend.clear_session()\n    model = build_model()\n    model.fit(X_tr, y_tr, validation_data=(X_va, y_va), batch_size=bs, epochs=epochs, verbose=2)\n    return model\n",
+    "usage_example": "model = train_from_cache(build_model, train_chunk_ids, valid_chunk_ids, cache_dir=\"./cache\", epochs=8, bs=512)",
+    "integration_notes": "Fits after raw data access and before model training: first run an out-of-core preprocessing stage that writes model-ready tensors to disk; then training/inference stages consume only cached tensors. In CV, ensure any global transforms (e.g., scalers, encoders) are fit on training data only and either stored per-fold or computed in a leakage-safe two-pass pipeline. For inference, store and reuse an index mapping so predictions can be written back in the correct original order.",
+    "strategy_description": "This strategy preprocesses very large datasets in manageable chunks, writes intermediate results (e.g., fixed-shape tensors/arrays and labels) to disk, and then trains/inferes by streaming those cached artifacts rather than repeatedly re-reading and transforming raw files. It works by decoupling expensive feature engineering from model training, preventing RAM/VRAM exhaustion, enabling restartability, and allowing multiple training iterations (architectures, folds, hyperparameters) to reuse identical preprocessed tensors. The approach is especially effective for sequence/time-series or wide tabular data where converting raw rows into model-ready tensors is the bottleneck.",
+    "pseudocode": "1. Define configuration:\n   - num_chunks_train, num_chunks_test\n   - cache_dir_data, cache_dir_labels, cache_dir_index\n   - sequence_length (optional), feature_schema (categorical vs numeric)\n   - process_data_flag, train_flag, infer_flag\n\n2. Discover schema and chunking plan:\n   a. Read only header/metadata to get column dtypes and required columns.\n   b. Determine chunk boundaries (by row counts or by grouping key so records for an entity stay together).\n\n3. Preprocessing pass (out-of-core):\n   For each chunk_id in [1..num_chunks_train]:\n     a. Load raw rows for this chunk (stream from CSV/Parquet).\n     b. Apply feature engineering:\n        - type casting / dtype downcast\n        - categorical encoding (integer ids, reserve 0 for padding, 1 for unknown/NaN)\n        - numeric imputation\n        - optional scaling/normalization (fit on train only; store stats)\n        - optional sequence packing (group by entity, sort by time, pad/truncate to fixed length)\n     c. Split into tensors:\n        - X_chunk: float/ints shaped for model (e.g., [n_entities, T, F] or [n_rows, F])\n        - y_chunk (if train)\n        - index_chunk (entity ids/order mapping)\n     d. Persist to disk: save X_chunk as .npy/.npz, labels/index as parquet/csv/npy.\n\n4. Training loop (reuse cached tensors):\n   For each fold in CV_splits:\n     a. Select train_chunk_ids and valid_chunk_ids.\n     b. Load cached X/y for train chunks (either concatenate if fits, or stream with a generator).\n     c. Build model; train with callbacks (LR schedule, early stopping).\n     d. Save fold weights/checkpoints.\n     e. Predict on validation cached tensors; compute metric.\n     f. Free memory (delete arrays, clear framework session, run GC).\n\n5. Test preprocessing (out-of-core) and caching:\n   Repeat Step 3 for test chunks (no labels), and store a global index mapping that records the final output order.\n\n6. Inference (stream cached test tensors):\n   a. Load submission template/output container.\n   b. Reorder output rows using saved test index mapping.\n   c. For each test_chunk_id:\n        - load X_test_chunk\n        - for each fold model: load weights, predict, accumulate\n        - average predictions\n        - write into correct slice of output\n   d. Export predictions.\n\n7. Optional: Once cached artifacts are created, set process_data_flag=False for future runs to iterate quickly on modeling only.",
+    "key_parameters": {
+      "num_chunks_train": "Number of partitions for train preprocessing. Higher reduces peak memory but increases I/O overhead. Typical: 5–50 depending on dataset size and disk speed.",
+      "num_chunks_test": "Same as above for test/inference streaming. Typical: 10–100 (often more chunks than train if test is larger).",
+      "chunking_strategy": "How to split data: by row-count (simple) or by group key (safer for entity/sequence data). Prefer group-aware chunking when sequences must not be split across files.",
+      "cache_format": "Artifact format for cached tensors: .npy (fast, simple), .npz (compressed), TFRecords (streaming-friendly). Choose based on speed vs disk constraints.",
+      "cache_dir": "Directory for cached intermediate artifacts. Use separate subfolders for features, labels, and index mapping for clarity.",
+      "sequence_length": "Fixed length for sequence models; controls padding/truncation. Common: 10–200 depending on domain; must match model input.",
+      "pad_value_numeric": "Numeric padding constant for missing timesteps (e.g., 0, -1). Should be consistent with model expectations and masking strategy.",
+      "pad_value_categorical": "Categorical padding id (commonly 0). Reserve 1 for unknown/NaN to keep padding distinct.",
+      "dtype_numeric": "Downcast numeric tensors to float32 (or float16/bfloat16 if stable) to reduce memory and speed up GPU training.",
+      "embedding_cardinality_cap": "Max vocabulary size for categorical integer ids (if remapping). Helps bound embedding tables; typical 1e3–1e6 depending on memory.",
+      "batch_size": "Training/inference batch size, bounded by GPU/CPU RAM. Typical: 256–4096 for dense tensors; tune for throughput.",
+      "prefetch_buffer / num_workers": "For generator-based streaming: number of batches prefetched and loader workers. Typical: prefetch 1–10, workers 2–8.",
+      "process_data_flag": "Whether to regenerate cached tensors. Set to False once artifacts are stable to iterate quickly on modeling.",
+      "memory_budget": "Optional explicit cap (VRAM/RAM) to avoid OOM; use to decide chunk sizes and whether to concatenate or stream."
+    },
+    "when_to_use": "Use when raw data is too large to fit in memory, preprocessing is expensive (type conversions, encoding, aggregation, sequence packing), or you need to iterate on model architecture/folds multiple times. Particularly effective for (a) sequence/time-series classification where you must group by entity and pad/truncate, (b) wide tabular problems with heavy dtype optimization, and (c) GPU training pipelines where preprocessing and training compete for limited VRAM.",
+    "when_not_to_use": "Avoid when the dataset comfortably fits in memory and preprocessing is cheap (chunking adds needless I/O complexity), when disk I/O is extremely slow or storage is limited, or when feature engineering depends on global statistics that are hard to compute incrementally without careful leakage control (unless you implement a proper two-pass or streaming estimator). Also avoid if your model requires random access to individual rows with complex on-the-fly augmentations better handled by a dataset pipeline than cached tensors.",
+    "example_impact": "Achieved cross-validation score around 0.787 (reported as ~0.787–0.790) using cached chunked preprocessing plus a GRU training pipeline."
+  },
+  "source": {
+    "notebook_id": "27459520",
+    "notebook_title": "TensorFlow GRU Starter - [0.790]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/cdeotte_tensorflow-gru-starter-0-790/tensorflow-gru-starter-0-790.ipynb",
+    "competition": "American Express - Default Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:06:14.911547",
+  "version": "3.0"
+}

@@ -1,0 +1,111 @@
+{
+  "id": "1dfa68e5d5a24d0f",
+  "meta_tags": [
+    "padding_mask",
+    "cls_token",
+    "positional_encoding",
+    "truncation_tradeoff"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "High_Dimensionality",
+    "solution_family": "Neural_Network",
+    "path": "Time_Series/Classification/High_Dimensionality/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Padded sequence batching + key padding masks for transformers",
+    "problem_type": "Classification on variable-length sequences where models require fixed-shape batches and must ignore padded timesteps",
+    "applicability": "Works well for event streams, sensor signals, click sequences, token/embedding sequences, and any variable-length temporal/spatial sequence where transformers are a good fit",
+    "risk_warning": "Long max lengths increase O(L^2) attention cost and can cause out-of-memory; choosing max_length too small can truncate critical information",
+    "expected_improvement": "Commonly 1-5% absolute accuracy/top-1 improvement vs. naive truncation-only or pooling-only baselines, depending on task",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 5000,
+      "max_features": 100000,
+      "min_features": 8,
+      "requires_gpu": true,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow"
+      ],
+      "incompatible_models": [
+        "linear_model_without_sequence_handling"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Pad sequences to a chosen max length and pass an attention mask so the transformer ignores padding; aggregate with a CLS token or pooled representation."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy",
+        "top_k_accuracy"
+      ],
+      "secondary_metrics": [
+        "logloss"
+      ],
+      "trade_off_metrics": [
+        "latency",
+        "memory"
+      ],
+      "trade_off_description": "Higher compute/memory vs. RNN/CNN/pooling; requires tuning max_length, embed_dim, number of heads/blocks.",
+      "expected_improvement": "Often improves top-1/top-k by better temporal modeling; gains depend on whether order and long-range interactions matter"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "model_definition",
+      "training_loop",
+      "inference"
+    ],
+    "quick_tags": [
+      "sequence_modeling",
+      "variable_length",
+      "transformer"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch"
+    ],
+    "code_snippet": "import torch\nimport torch.nn as nn\n\nclass SeqClassifier(nn.Module):\n    def __init__(self, input_dim, num_classes, max_len=128, embed_dim=256, heads=4, layers=2, use_cls=True):\n        super().__init__()\n        self.max_len, self.use_cls = max_len, use_cls\n        self.in_proj = nn.Linear(input_dim, embed_dim)\n        self.pos = nn.Parameter(torch.zeros(max_len, embed_dim))\n        self.cls = nn.Parameter(torch.zeros(1, 1, embed_dim)) if use_cls else None\n        enc_layer = nn.TransformerEncoderLayer(d_model=embed_dim, nhead=heads, batch_first=True)\n        self.enc = nn.TransformerEncoder(enc_layer, num_layers=layers)\n        self.head = nn.Linear(embed_dim, num_classes)\n\n    def forward(self, x, key_padding_mask):\n        # x: (B,L,D), key_padding_mask: (B,L) where True=pad\n        B, L, _ = x.shape\n        h = self.in_proj(x) + self.pos[:L].unsqueeze(0)\n        if self.use_cls:\n            h = torch.cat([self.cls.expand(B, -1, -1), h], dim=1)\n            key_padding_mask = torch.cat([torch.zeros(B, 1, dtype=torch.bool, device=x.device), key_padding_mask], dim=1)\n        h = self.enc(h, src_key_padding_mask=key_padding_mask)\n        pooled = h[:, 0] if self.use_cls else (h.masked_fill(key_padding_mask.unsqueeze(-1), 0).sum(1) / (~key_padding_mask).sum(1).clamp_min(1).unsqueeze(-1))\n        return self.head(pooled)\n",
+    "usage_example": "logits = model(X_padded, pad_mask)",
+    "integration_notes": "Fits in the data_preprocessing stage (sequence normalization, truncation) and the dataloader/collate stage (padding + mask creation). The mask must be passed into the model_definition (Transformer attention) during training_loop and inference so padded timesteps do not affect attention or pooling.",
+    "strategy_description": "Convert variable-length sequences into fixed-shape tensors by padding shorter sequences and providing an attention mask so a Transformer can ignore padded timesteps. Optionally prepend a learnable [CLS] token so classification can be performed from a single pooled embedding, avoiding ad-hoc temporal pooling. This works because self-attention can model long-range dependencies while the mask prevents learning artifacts from padding and stabilizes batching/training.",
+    "pseudocode": "1. Input: list/array of sequences S = {s_i}, labels y (classification)\n2. Preprocess each sequence:\n   a. Normalize per-sequence (e.g., z-score over valid timesteps/features)\n   b. Replace missing values with 0 after normalization\n   c. Optionally truncate to max_len\n3. Batch collation (for each mini-batch):\n   a. Compute lengths = [len(s_i)]\n   b. Let L = min(max(lengths), max_len)\n   c. Create padded tensor X of shape (B, L, D) filled with 0\n   d. Create key_padding_mask M of shape (B, L) where M[b,t]=True if t >= lengths[b] else False\n   e. Copy each sequence into X[b, :lengths[b]]\n4. Model definition:\n   a. Project input features: E = Linear(D -> embed_dim)(X)\n   b. Add positional encoding: E = E + PosEmbed[:L]\n   c. If using CLS:\n      - Prepend learnable cls token to sequence: E = concat(cls.repeat(B,1,1), E) -> (B, L+1, embed_dim)\n      - Prepend False to mask: M = concat(False, M) -> (B, L+1)\n   d. Pass through N Transformer encoder blocks using key_padding_mask=M\n   e. Pool:\n      - If CLS: h = E[:,0]\n      - Else: masked mean/max over time\n   f. Classifier head: logits = Linear(embed_dim -> num_classes)(h)\n5. Training loop:\n   a. Use cross-entropy loss (optionally label smoothing)\n   b. Backprop + optimizer step; apply dropout in encoder/head\n6. Inference:\n   a. Apply same preprocessing + padding/mask\n   b. Return softmax probabilities or argmax class\n",
+    "key_parameters": {
+      "max_len": "Maximum timesteps kept per sequence (truncate longer). Typical: 32–512 depending on memory/latency; choose near high percentile of lengths.",
+      "pad_value": "Value used for padding (commonly 0). Ensure preprocessing makes 0 a neutral value (e.g., after standardization + NaN-to-0).",
+      "key_padding_mask_convention": "In PyTorch MultiheadAttention, mask=True means 'ignore'. Ensure mask matches your framework semantics.",
+      "use_cls_token": "If true, add learnable CLS for classification pooling. Often improves stability vs. naive pooling; default: true.",
+      "embed_dim": "Transformer embedding size. Typical: 128–1024; larger improves capacity but increases memory O(L^2 * embed_dim).",
+      "num_heads": "Attention heads. Typical: 2–16; must divide embed_dim.",
+      "num_layers": "Transformer encoder blocks. Typical: 1–6 for small/medium data; deeper for large data.",
+      "dropout": "Regularization for embeddings/encoder/head. Typical: 0.1–0.5 depending on overfitting.",
+      "positional_encoding_type": "Sinusoidal (fixed) or learnable. Learnable often works well for bounded max_len; sinusoidal generalizes to unseen lengths."
+    },
+    "when_to_use": "Use when inputs are sequential/time-series with variable length (events, frames, sensor windows) and you want mini-batching on GPU/TPU. Particularly helpful when temporal order matters and relationships across distant timesteps are important, and when you need a single sequence-level classification output.",
+    "when_not_to_use": "Avoid if sequences are extremely long (e.g., tens of thousands of steps) where full self-attention is infeasible without efficient attention variants, or if your model is inherently length-invariant (e.g., classical feature aggregation) and padding/masking overhead adds complexity without benefit. Also be careful when length itself is a strong signal; masking is fine, but aggressive truncation can remove key information.",
+    "example_impact": "Reported local validation top-1 accuracy around 0.588 with top-5 around 0.803, and inference latency roughly 30–60 ms per sequence depending on max_len/width settings."
+  },
+  "source": {
+    "notebook_id": "35746317",
+    "notebook_title": "[LB 0.67] one pytorch transformer solution",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/hengck23_lb-0-67-one-pytorch-transformer-solution/lb-0-67-one-pytorch-transformer-solution.ipynb",
+    "competition": "Google - Isolated Sign Language Recognition",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "High_Dimensionality",
+    "Missing_Values"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:57:36.777117",
+  "version": "3.0"
+}

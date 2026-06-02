@@ -1,0 +1,105 @@
+{
+  "id": "36900e3311ecb9a1",
+  "meta_tags": [
+    "leakage_prevention",
+    "time_alignment",
+    "multi_source"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "Cross_Validation",
+    "solution_family": "Datetime_Features",
+    "path": "Time_Series/Forecasting/Cross_Validation/Datetime_Features"
+  },
+  "preview_card": {
+    "method_name": "Information-set aligned feature construction",
+    "problem_type": "Time series forecasting with multiple data sources that arrive with different delays (risk of target leakage)",
+    "applicability": "Works well when you have exogenous tables (prices, weather, client metadata, events) whose timestamps represent when they are observed vs when they are effective; especially in rolling/online evaluation setups",
+    "risk_warning": "Easy to introduce subtle leakage by joining on the wrong timestamp or forgetting data latency; shifting creates missing values that must be handled; more joins increase compute/memory",
+    "expected_improvement": "3-15% MAE reduction vs naive joins that leak or misalign signals",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.6,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost",
+        "catboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Construct features using only what would be known at prediction time by shifting effective timestamps (e.g., t-1d, t-7d) and joining on those shifted keys."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "mae"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "More complex pipelines and heavier join operations increase training/inference latency.",
+      "expected_improvement": "Often prevents large offline-online gap; typical 3-15% MAE improvement in online/rolling benchmarks"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "leakage_safe",
+      "online_ready",
+      "robust"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "polars (optional, for fast joins/aggregations)"
+    ],
+    "code_snippet": "import pandas as pd\nimport numpy as np\n\ndef build_leakage_safe_features(base_df, target_hist, exog_tables, delays, lags, time_col,\n                               key_cols, calendar=True):\n    df = base_df.copy()\n\n    # Target lags: shift history forward so past value aligns with prediction timestamp\n    for L in lags:\n        lag = target_hist[key_cols + [time_col, 'y']].copy()\n        lag[time_col] = lag[time_col] + pd.Timedelta(L)\n        lag = lag.rename(columns={'y': f'y_lag_{L}'})\n        df = df.merge(lag, on=key_cols + [time_col], how='left')\n\n    # Delayed exogenous: shift forward by availability delay\n    for name, exog in exog_tables.items():\n        ex = exog.copy()\n        ex[time_col] = ex[time_col] + pd.Timedelta(delays.get(name, '0H'))\n        df = df.merge(ex, on=key_cols + [time_col], how='left')\n\n    if calendar:\n        t = pd.to_datetime(df[time_col])\n        df['hour'] = t.dt.hour\n        df['dow'] = t.dt.weekday\n        df['sin_hour'] = np.sin(2*np.pi*df['hour']/24)\n        df['cos_hour'] = np.cos(2*np.pi*df['hour']/24)\n\n    return df\n",
+    "usage_example": "X_feat = build_leakage_safe_features(X_base, y_history, exog_tables, delays, lags, time_col='timestamp', key_cols=['entity_id'])",
+    "integration_notes": "Use in feature_engineering/data_preprocessing before model fitting, and reuse the identical function in inference to generate features for future timestamps. Pair with time-based cross-validation (rolling or blocked) so train folds precede validation folds, and ensure any fold-specific feature computation only uses data available up to the fold cutoff.",
+    "strategy_description": "This strategy builds leakage-safe training examples for time-series forecasting by ensuring every feature value is aligned to the moment it would have been known at prediction time. It works by shifting each auxiliary signal (targets for lags, exogenous sources with publication delays, and forecasts with lead times) onto the prediction timestamp before joining, so the model never sees future information. The result is a training table that faithfully simulates real-time inference conditions and therefore produces more reliable validation and live performance.",
+    "pseudocode": "1. Define prediction timeline\n   a. Choose forecast issuance time (e.g., once per day) and forecast horizon (e.g., next 24 hours)\n   b. For every feature source, document its availability delay (D days/hours) relative to event time\n\n2. Standardize timestamps\n   a. Parse all timestamps to a common timezone / naive representation\n   b. Create helper keys: event_time, event_date, segment_id keys (entity identifiers)\n\n3. Build leakage-safe feature tables\n   a. Target lags:\n      - For each lag L in lag_list:\n          lag_table_L = target_table with time shifted forward by L (time := time + L)\n          rename target -> target_lag_L\n   b. Delayed exogenous signals:\n      - For each exogenous table E with known availability delay D:\n          E_shifted = E with its timestamp shifted forward by D (t := t + D)\n          (If E is daily and X is hourly, shift and join on date; otherwise join on datetime)\n   c. Forecast signals:\n      - Filter forecasts to only those that would be available at issuance time (e.g., lead_time >= min_lead)\n      - Optionally aggregate across locations/sensors to entity-level and global-level summaries\n      - Align forecast features by joining on the forecasted event_time (not on the origin/issue time)\n\n4. Join features onto the main supervised table\n   a. Start from the label frame indexed by (segment_keys, event_time)\n   b. Left-join each shifted/aggregated feature table using the appropriate keys\n   c. Add calendar features derived from event_time (hour, weekday, month, etc.)\n   d. Add cyclical encodings for periodic fields (sin/cos transforms)\n\n5. Prevent accidental leakage\n   a. Drop raw timestamps/keys that might let the model infer future availability incorrectly\n   b. Ensure any rolling/statistical features are computed using only past data (window closed='left')\n\n6. Train/validation consistency\n   a. In CV, split by time (blocked/rolling) so validation times occur strictly after training times\n   b. Recompute features per fold using only data up to each fold’s cutoff time (or ensure shifts enforce this)\n\n7. Inference loop (streaming or batch)\n   a. Maintain a feature store of the latest known exogenous/target history\n   b. Append new observations as they become available\n   c. Generate features for the next prediction timestamps using the same shift-and-join logic\n   d. Predict and post-process (e.g., enforce non-negativity if required)",
+    "key_parameters": {
+      "availability_delays": "Mapping from each feature source to its publication/availability delay relative to event time (e.g., {exog_daily: +1 day, client_like: +2 days}). Must match real-world data release; most important parameter.",
+      "lag_list": "Which target lags to include (e.g., [24h, 48h, 72h, 168h]); choose based on autocorrelation, seasonality, and horizon.",
+      "min_forecast_lead": "Minimum lead time allowed for forecast features to ensure they were available at issuance (e.g., >= horizon start).",
+      "join_keys": "Entity/segment identifiers used to join features (e.g., customer/site/product group). Must be stable and consistent across sources.",
+      "time_granularity": "Primary prediction frequency (hourly/daily). Determines whether to join on datetime vs date and how to shift.",
+      "aggregation_level": "How to aggregate multi-sensor/location exogenous data (e.g., global mean, entity-local mean, quantiles).",
+      "timezone_policy": "Rule for converting all timestamps (e.g., convert to UTC then drop tz). Prevents subtle misalignment/leakage.",
+      "cv_scheme": "Time-series CV type (blocked K-fold, rolling-origin) and gap (embargo) to avoid overlap leakage."
+    },
+    "when_to_use": "Use when forecasting with multiple data sources that arrive on different schedules (delays, day-ahead markets, forecasts, sensor feeds) and the model is trained in a supervised tabular format. Especially important when evaluation mimics production (predict at fixed issuance times for future horizons) and when you want validation metrics to reflect real deployment behavior.",
+    "when_not_to_use": "Avoid if your task is not time-ordered or if all features are contemporaneously available at event time with no delays (simple i.i.d. tabular problems). Also avoid naive shifting if availability rules are unknown—mis-specified delays can harm performance more than simpler baselines. If you cannot enforce time-aware CV, leakage-safe features alone may not prevent optimistic validation.",
+    "example_impact": "Not reported in the source notebook (no before/after metric comparison provided)."
+  },
+  "source": {
+    "notebook_id": "47674333",
+    "notebook_title": "Explain Dataset and Baseline",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/vitalykudelya_explain-dataset-and-baseline/explain-dataset-and-baseline.ipynb",
+    "competition": "Enefit - Predict Energy Behavior of Prosumers",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation",
+    "Non_Stationarity"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:59:20.429287",
+  "version": "3.0"
+}

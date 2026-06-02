@@ -1,0 +1,111 @@
+{
+  "id": "5233190feada12c8",
+  "meta_tags": [
+    "custom_objective",
+    "ordinal_regression",
+    "early_stopping"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Regression",
+    "challenge": "Cross_Validation",
+    "solution_family": "Gradient_Boosting",
+    "path": "NLP/Regression/Cross_Validation/Gradient_Boosting"
+  },
+  "preview_card": {
+    "method_name": "Surrogate objective for ordinal metrics (e.g., QWK) in GBDTs",
+    "problem_type": "Ordinal prediction where the leaderboard metric depends on rounded/clipped discrete labels (non-standard metric misalignment)",
+    "applicability": "Works well when labels are ordered (ratings/grades) and you can model them as continuous during training, then clip/round at evaluation/inference; especially useful when MSE/MAE optimization does not correlate well with the target metric",
+    "risk_warning": "Surrogate objectives can be numerically unstable or poorly calibrated; you must validate that surrogate improvements translate to the true metric; rounding/clipping can hide overfitting—use strong CV and early stopping",
+    "expected_improvement": "1-5% relative improvement in metric-aligned scores (often larger vs. pure MSE on ordinal targets)",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 2000,
+      "max_features": null,
+      "min_features": 10,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.3,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Train a regressor with a custom objective approximating the leaderboard metric; evaluate by clipping/rounding to valid classes and using the true metric in callbacks."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May reduce probability calibration and can slightly hurt strict accuracy/precision after rounding if over-optimized.",
+      "expected_improvement": "1-4% improvement in metric that depends on ordinal agreement (often improves near-miss penalties)"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop",
+      "validation",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "metric_aligned",
+      "ordinal",
+      "gbdt"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scikit-learn",
+      "lightgbm",
+      "xgboost"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.model_selection import StratifiedKFold\nfrom sklearn.metrics import cohen_kappa_score\nimport lightgbm as lgb\n\ndef ordinal_metric(y_true, y_pred_cls):\n    return cohen_kappa_score(y_true, y_pred_cls, weights=\"quadratic\")\n\ndef make_qwk_surrogate(min_c, max_c, s):\n    def obj(y_true_reg, y_pred_reg):\n        y_true = y_true_reg + s\n        p = np.clip(y_pred_reg + s, min_c, max_c)\n        # Smooth proxy (example structure; replace with your proven surrogate)\n        f = 0.5 * np.sum((p - y_true) ** 2)\n        g = 0.5 * np.sum((p - s) ** 2) + 1.0\n        grad = ((p - y_true) / g - f * (p - s) / (g ** 2)) * len(y_true)\n        hess = np.ones_like(grad)\n        return grad, hess\n    return obj\n\ndef feval_qwk(min_c, max_c, s):\n    def _feval(y_pred_reg, dataset):\n        y_true_reg = dataset.get_label()\n        y_true = (y_true_reg + s).round().astype(int)\n        y_pred = np.clip(y_pred_reg + s, min_c, max_c)\n        y_cls = np.rint(y_pred).astype(int)\n        return \"QWK\", ordinal_metric(y_true, y_cls), True\n    return _feval\n\ndef fit_cv_gbdt(X, y_cls, min_c, max_c, n_splits=5):\n    s = float(np.mean([min_c, max_c]))\n    y_reg = y_cls.astype(np.float32) - s\n    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=42)\n    models = []\n    for tr, va in skf.split(X, y_cls):\n        dtr = lgb.Dataset(X[tr], label=y_reg[tr])\n        dva = lgb.Dataset(X[va], label=y_reg[va])\n        model = lgb.train(\n            params={\"learning_rate\": 0.05, \"num_leaves\": 63, \"verbosity\": -1},\n            train_set=dtr,\n            valid_sets=[dva],\n            fobj=make_qwk_surrogate(min_c, max_c, s),\n            feval=feval_qwk(min_c, max_c, s),\n            callbacks=[lgb.early_stopping(100)]\n        )\n        models.append((model, s))\n    return models\n",
+    "usage_example": "models = fit_cv_gbdt(X_train, y_train, min_c=1, max_c=K, n_splits=5)",
+    "integration_notes": "Fit after feature construction and train/validation splitting. The custom objective is used inside the booster training loop; the custom evaluation metric drives early stopping. Post-processing (clip + round) happens during validation scoring and final inference to convert continuous predictions into ordinal classes. If ensembling multiple boosters, blend continuous outputs before rounding.",
+    "strategy_description": "Train gradient-boosted tree regressors to optimize a smooth surrogate objective that approximates a non-differentiable ordinal metric (e.g., quadratic weighted kappa), then evaluate by clipping and rounding predictions to discrete ordinal classes. This works because tree boosters require gradients/hessians, so a differentiable proxy enables direct optimization toward the ordinal goal while the final rounding step aligns outputs with the discrete label space. Cross-validation with metric-based early stopping keeps the surrogate from overfitting and ensures the chosen iteration maximizes the true ordinal metric.",
+    "pseudocode": "1. Define ordinal label range: min_class, max_class (integers).\n2. Convert labels to a centered/shifted regression target:\n   a. Choose a shift constant s (e.g., near the center of the label range).\n   b. y_reg = y_class - s\n3. Implement a smooth surrogate objective for the ordinal metric:\n   a. Given y_reg and preds (raw reg output), compute preds_shift = clip(preds + s, min_class, max_class)\n   b. Compute surrogate loss L(preds_shift, y_class) that is differentiable\n   c. Return gradient and (approx) hessian for the booster\n4. Implement an evaluation function for the true ordinal metric:\n   a. preds_class = round(clip(preds + s, min_class, max_class))\n   b. metric = ordinal_metric(y_class, preds_class)\n5. Run stratified K-fold CV (stratify by y_class):\n   For each fold:\n     a. Fit a tree regressor using the custom surrogate objective\n     b. Use early stopping based on the custom evaluation metric\n     c. Store the fold model and out-of-fold predictions (rounded classes)\n6. (Optional) Train multiple boosters (e.g., LightGBM + XGBoost) with the same surrogate objective and blend their continuous predictions before rounding.\n7. At inference:\n   a. Predict continuous outputs from each fold model\n   b. Average/blend continuous predictions\n   c. Convert to ordinal classes via clip + round\n8. Report CV ordinal metric on OOF predictions; output final rounded predictions.",
+    "key_parameters": {
+      "min_class / max_class": "Defines the valid ordinal label range used for clipping and rounding (e.g., 1..K). Must match the task label set.",
+      "shift_constant_s": "Shift applied so the regressor predicts around 0; typically near the midpoint of the class range or label mean. Tune lightly; stable values reduce bias in clipping.",
+      "surrogate_objective_form": "Differentiable proxy for the ordinal metric. Common choices: kappa-inspired ratio surrogate, smoothed pairwise ranking loss, or differentiable expected-kappa approximations. Must return (grad, hess) per sample.",
+      "hessian_approximation": "Many custom objectives use a constant hessian (e.g., ones) for stability. If using a true second derivative, ensure it is non-negative and numerically stable.",
+      "learning_rate": "Controls step size; typical 0.01–0.1. Smaller rates often help when optimizing a proxy of a discrete metric.",
+      "n_estimators / num_boost_round": "Max boosting iterations; set high (e.g., 500–5000) and rely on early stopping.",
+      "early_stopping_rounds": "Stop if ordinal metric on validation does not improve; typical 50–200 depending on dataset size/noise.",
+      "max_depth / num_leaves": "Tree complexity; tune to avoid overfitting (depth 4–10, leaves 16–256 depending on data).",
+      "subsample / colsample_bytree": "Row/feature sampling for generalization; typical 0.5–1.0.",
+      "reg_alpha / reg_lambda": "L1/L2 regularization; typical 0–10 (alpha) and 0–5 (lambda).",
+      "n_splits (CV folds)": "More folds reduce variance but increase runtime; typical 5–10, higher if dataset is small and stable.",
+      "stratify_for_cv": "Use stratification on the ordinal class labels to keep class proportions consistent across folds.",
+      "blend_weights (if ensembling)": "Weights for combining continuous predictions across models; start with equal weights, then tune via CV."
+    },
+    "when_to_use": "Use when the target is ordinal (ordered discrete classes) and the leaderboard/production metric is non-differentiable and rounding-based (e.g., QWK, weighted kappa, ordinal agreement). Effective for tabular features or engineered text features with gradient boosting, especially when direct classification objectives underperform on the ordinal metric or produce off-by-one errors. Works well when you can afford cross-validation and early stopping to tune for the true metric.",
+    "when_not_to_use": "Avoid when the target is continuous (true regression) or purely nominal (unordered classes), where rounding/clipping is inappropriate. Also avoid if you cannot implement/validate a stable custom objective (risk of divergence), or if the metric is extremely sensitive to calibration and you lack sufficient validation data. For very small datasets with few samples per class, the surrogate may overfit and rounding can amplify noise.",
+    "example_impact": "Not reported in the source notebook (no before/after metric deltas or final CV aggregate provided)."
+  },
+  "source": {
+    "notebook_id": "55591012",
+    "notebook_title": "AES2: XGBoost LightBoost share the same loss",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/batprem_aes2-xgboost-lightboost-share-the-same-loss/aes2-xgboost-lightboost-share-the-same-loss.ipynb",
+    "competition": "Learning Agency Lab - Automated Essay Scoring 2.0",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:12:11.052499",
+  "version": "3.0"
+}

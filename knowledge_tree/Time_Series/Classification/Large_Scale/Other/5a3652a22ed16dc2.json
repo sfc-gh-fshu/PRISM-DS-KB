@@ -1,0 +1,118 @@
+{
+  "id": "5a3652a22ed16dc2",
+  "meta_tags": [
+    "constraint_optimization",
+    "export_pipeline",
+    "architecture_surgery",
+    "throughput"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Time_Series/Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Constraint-aware modeling + export-oriented architecture simplification",
+    "problem_type": "Need to run fast, memory-bounded inference at scale (tight per-sample latency and model size limits) without large accuracy loss",
+    "applicability": "Works well for competitions/products with explicit inference budgets (edge/mobile, serverless, real-time ranking/classification) and any setting requiring portable formats (ONNX/TFLite)",
+    "risk_warning": "Export toolchains can fail on unsupported ops/dynamic shapes; simplifying attention (e.g., restricting queries, removing masks/loops) may reduce accuracy if not validated carefully",
+    "expected_improvement": "Often enables 2-10x faster inference or 2-5x smaller models with small accuracy loss (<1-3% absolute), depending on how aggressively simplified/quantized",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.5,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow"
+      ],
+      "incompatible_models": [
+        "models_requiring_custom_cuda_ops"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Treat latency/memory as first-class objectives: tune sequence length, width, depth; prefer exportable ops; validate post-export correctness and speed."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "latency",
+        "memory"
+      ],
+      "secondary_metrics": [
+        "accuracy",
+        "top_k_accuracy"
+      ],
+      "trade_off_metrics": [
+        "accuracy"
+      ],
+      "trade_off_description": "Potential small accuracy degradation from truncation, reduced width/depth, or export-friendly approximations.",
+      "expected_improvement": "Meets hard inference constraints while keeping performance competitive; avoids disqualification/timeouts"
+    },
+    "code_stages": [
+      "model_definition",
+      "hyperparameter_tuning",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "deployment",
+      "tflite",
+      "onnx",
+      "latency_aware"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "onnx",
+      "onnxsim",
+      "onnx-tf",
+      "tensorflow (for TFLite conversion)",
+      "tflite-runtime (for lightweight benchmarking)"
+    ],
+    "code_snippet": "def make_exportable_attention(x, Wq, Wk, Wv, Wo, num_heads):\n    # x: [L, D] (fixed or bounded L)\n    D = x.shape[-1]\n    head_dim = D // num_heads\n    q = x[:1] @ Wq              # compute only CLS query (optional)\n    k = x @ Wk\n    v = x @ Wv\n    q = q.reshape(1, num_heads, head_dim).transpose(0, 1)        # [H, 1, Hd]\n    k = k.reshape(-1, num_heads, head_dim).transpose(1, 2)       # [H, Hd, L]\n    v = v.reshape(-1, num_heads, head_dim).transpose(0, 1)       # [H, L, Hd]\n    attn = softmax((q @ k) * (head_dim ** -0.5), axis=-1)         # [H, 1, L]\n    out = (attn @ v).transpose(0, 1).reshape(1, D) @ Wo           # [1, D]\n    return out\n\n# Pipeline idea:\n# 1) preprocess -> fixed MAX_LEN\n# 2) export_model.forward(x_fixed) uses only matmul/softmax/reshape/concat\n# 3) export via ONNX then convert to TFLite",
+    "usage_example": "tflite_path = export_to_tflite(preprocess_module, export_model, sample_input_shape=(MAX_LEN, feature_dim))",
+    "integration_notes": "Applies at model_definition (choose constrained architecture + exportable ops), hyperparameter_tuning (Pareto search over size/latency/accuracy), inference (use the converted runtime and benchmark), and post_processing (keep output formatting minimal and runtime-friendly, e.g., softmax on-device only if needed). Place after data preprocessing is defined and before final training/export; validate equivalence after export and before submission/deployment.",
+    "strategy_description": "Design models with deployment constraints (memory/latency) in mind by jointly tuning accuracy vs. compute and rewriting the architecture to use export-friendly operations. The core idea is to (1) cap sequence/feature sizes and choose lightweight transformer settings, then (2) replace dynamic, runtime-dependent constructs (padding masks, variable loops, unsupported attention ops) with fixed-shape, traceable computations that convert cleanly to ONNX/TFLite. This reduces conversion friction and ensures the final runtime meets strict inference budgets without a large accuracy drop.",
+    "pseudocode": "1. Define deployment constraints\n   - max_model_size_mb, max_latency_ms, target_runtime (e.g., mobile/edge), supported_ops\n2. Build a baseline sequence model\n   - encoder with attention/transformer blocks\n   - simple pooling (CLS token or mean) + linear classifier\n3. Add an export-aware preprocessing module\n   a. Normalize per-sample using numerically stable ops\n   b. Select/compose required sub-features\n   c. Truncate/pad sequence to MAX_LEN (fixed upper bound)\n4. Co-optimize accuracy vs. compute\n   For each candidate config in search space:\n     - embed_dim, num_heads, num_layers, MAX_LEN, dropout\n     - train/validate\n     - estimate params, peak activation memory, and latency proxy (FLOPs)\n     - keep Pareto-optimal configs (accuracy vs size/latency)\n5. Make an export version of the model (architecture adaptation)\n   a. Remove/avoid dynamic control flow (Python loops over layers/time)\n   b. Use fixed-shape tensors where possible (static MAX_LEN)\n   c. Replace attention with ONNX/TFLite-friendly ops:\n      - explicit Q/K/V projections\n      - matmul + scale + softmax + matmul\n      - avoid key_padding_mask if unsupported; prefer truncation or fixed masking via arithmetic masks\n   d. If using CLS pooling, optionally compute attention only for CLS query to reduce compute\n6. Export pipeline\n   a. Export preprocessing module -> ONNX\n   b. Export inference model -> ONNX\n   c. Simplify ONNX graph\n   d. Convert ONNX -> TF SavedModel -> TFLite\n7. Validate equivalence and performance\n   - Compare outputs (max/mean absolute diff) between PyTorch and TFLite\n   - Benchmark end-to-end latency on representative inputs\n   - If constraints not met: reduce MAX_LEN / embed_dim / heads / layers, or enable quantization\n8. Optional: quantize\n   - post-training dynamic or full-int8 quantization with a small calibration set\n   - re-benchmark and re-check accuracy",
+    "key_parameters": {
+      "MAX_LEN": "Fixed maximum sequence length after truncation/padding; primary latency/memory lever. Typical ranges: 32–256 depending on frame rate and constraints.",
+      "embed_dim": "Transformer embedding width; scales parameters and compute roughly quadratically with width. Typical: 128–1024; for edge often 128–512.",
+      "num_heads": "Attention heads; must divide embed_dim. Typical: 2–16; fewer heads reduces overhead.",
+      "num_layers": "Number of encoder blocks; linear scaling of latency/memory. Typical: 1–6 for constrained deployment.",
+      "cls_pooling_vs_mean_pooling": "CLS pooling enables computing attention primarily for a single query in export variant; mean pooling is simpler but may require full-sequence features.",
+      "dropout": "Regularization during training; set to 0 for export/inference. Typical: 0.0–0.5.",
+      "use_padding_mask": "If runtime/export does not support key padding masks well, prefer fixed MAX_LEN with truncation or arithmetic masking; masks can complicate ONNX/TFLite conversion.",
+      "attention_export_mode": "Choose between native framework attention (training) vs explicit matmul-softmax attention (export). Explicit mode improves portability.",
+      "quantization": "None / dynamic range / full int8. Use int8 when model size/latency is tight; requires representative calibration data for best results.",
+      "opset_version": "ONNX opset for export; commonly 12–17. Choose the highest supported by the conversion toolchain to reduce unsupported op issues."
+    },
+    "when_to_use": "Use when you must deploy a sequence/time-series classifier under strict memory and latency limits (edge/mobile/serverless) and need a reliable conversion path (ONNX/TFLite). Especially helpful when standard transformer layers or masking create export incompatibilities, and when you can trade small accuracy for large speed/size gains by shrinking width/length/layers.",
+    "when_not_to_use": "Avoid when deployment is not required or when the target runtime fully supports your training-time ops (then extra export rewrites add complexity). Also avoid if your task critically depends on long-context modeling and aggressive truncation would remove essential signal, or if exact variable-length handling with masks is mandatory and cannot be approximated safely.",
+    "example_impact": "Observed throughput around ~30–59 ms per sample depending on max sequence length and model width, with top-1 accuracy about ~0.575–0.589 and leaderboard score reported around 0.62–0.67."
+  },
+  "source": {
+    "notebook_id": "35746317",
+    "notebook_title": "[LB 0.67] one pytorch transformer solution",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/hengck23_lb-0-67-one-pytorch-transformer-solution/lb-0-67-one-pytorch-transformer-solution.ipynb",
+    "competition": "Google - Isolated Sign Language Recognition",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Hyperparameter_Tuning"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:58:13.266077",
+  "version": "3.0"
+}

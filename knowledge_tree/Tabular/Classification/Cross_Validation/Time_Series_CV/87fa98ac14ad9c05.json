@@ -1,0 +1,102 @@
+{
+  "id": "87fa98ac14ad9c05",
+  "meta_tags": [
+    "temporal_split",
+    "leakage_prevention",
+    "offline_online_alignment"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Cross_Validation",
+    "solution_family": "Time_Series_CV",
+    "path": "Tabular/Classification/Cross_Validation/Time_Series_CV"
+  },
+  "preview_card": {
+    "method_name": "Temporal holdout / rolling split to match deployment",
+    "problem_type": "Distribution shift and leakage when the real evaluation is time-ordered but validation is randomly split",
+    "applicability": "When samples arrive over time and the leaderboard/test set represents later time periods; especially common in event logs, user behavior, transactional streams, and any setting with non-stationarity",
+    "risk_warning": "If timestamps are user-relative or partially missing, naive sorting can be wrong; strict time splits can create many unseen entities (users/items) and under-estimate achievable performance if the test doesn’t have the same cold-start rate",
+    "expected_improvement": "1-5% relative improvement in offline-to-online correlation (often more reliable CV than higher raw CV score)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 50000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a holdout window from the end of the timeline (and optionally multiple sequential folds) to ensure validation reflects future prediction conditions."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "More realistic splits can lower offline scores because the task becomes harder (future drift/cold start), but reduces overfitting to an unrealistic CV protocol.",
+      "expected_improvement": "Typically improves leaderboard alignment; raw offline metric may decrease while online/test improves"
+    },
+    "code_stages": [
+      "validation"
+    ],
+    "quick_tags": [
+      "robust",
+      "leakage_safe",
+      "deployment_aligned"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef time_aligned_cv(df, entity_col, time_col, n_folds=5, val_size=100000,\n                    seed=1, filter_mask=None, tie_breaker_col=None):\n    rng = np.random.default_rng(seed)\n    d = df if filter_mask is None else df.loc[filter_mask].copy()\n    if tie_breaker_col is None:\n        d = d.reset_index(drop=False).rename(columns={'index': '_row_id'})\n        tie_breaker_col = '_row_id'\n\n    max_t = d.groupby(entity_col)[time_col].max()\n    global_max = max_t.max()\n    allowable = (global_max - max_t).clip(lower=0)\n    shifts = allowable.apply(lambda a: int(rng.integers(0, a + 1)))\n\n    d['_pseudo_time'] = d[time_col].to_numpy() + d[entity_col].map(shifts).to_numpy()\n    d = d.sort_values(['_pseudo_time', tie_breaker_col]).reset_index(drop=True)\n\n    folds = []\n    cur = d\n    for _ in range(n_folds):\n        valid = cur.iloc[-val_size:]\n        train = cur.iloc[:-val_size]\n        folds.append((train.drop(columns=['_pseudo_time']), valid.drop(columns=['_pseudo_time'])))\n        cur = train\n    return folds\n",
+    "usage_example": "folds = time_aligned_cv(df, entity_col='entity_id', time_col='relative_time', n_folds=5, val_size=200000, seed=42)",
+    "integration_notes": "Use at the validation stage after basic cleaning and (optionally) filtering to supervised events, but before any feature engineering that could leak future information. Any aggregations/encodings must be computed within each fold using only the training portion (and, if applicable, respecting entity-time order within the fold).",
+    "strategy_description": "This strategy builds cross-validation folds by creating a global, pseudo-absolute timeline across independent entities (e.g., users/devices/accounts) and then performing sequential time-based splits. It works by aligning each entity’s relative event times to a randomized global origin so the combined dataset can be sorted and split the same way a production/test temporal cutoff would occur. The resulting validation folds better reflect real-world deployment where training precedes validation in time, while still preserving each entity’s within-entity temporal order.",
+    "pseudocode": "1. Inputs: dataframe df with columns [entity_id, relative_time, target, optional event_type], and desired K folds.\n2. (Optional) Filter to the event subset that represents supervised training examples (e.g., exclude non-target events).\n3. For each entity_id:\n   a. Compute entity_max_time = max(relative_time within entity)\n4. Compute global_max_time = max(entity_max_time over entities)\n5. For each entity_id:\n   a. Compute allowable_shift = global_max_time - entity_max_time\n   b. Sample random_shift ~ UniformInteger(0, allowable_shift)  (or UniformReal)\n6. Create pseudo_time for each row:\n   pseudo_time = relative_time + random_shift(entity_id)\n7. Sort df by [pseudo_time, tie_breaker] where tie_breaker is a stable unique row index.\n8. Choose a time-based validation block size (or cutoff timestamps).\n9. For fold = 1..K:\n   a. valid_df = last val_block of current df (most recent pseudo_time)\n   b. train_df = remaining earlier rows\n   c. (Optional) Evaluate fold diagnostics:\n      - fraction of entities in valid not seen in train\n      - fraction of categorical ids in valid not seen in train\n      - train/valid target mean or metric\n   d. Save/return (train_df, valid_df)\n   e. Remove valid_df from df (walk backward in time) or move cutoff earlier.\n10. Train models using each (train_df, valid_df) split without shuffling; ensure all feature engineering respects temporal direction (no leakage).",
+    "key_parameters": {
+      "n_folds": "Number of sequential validation windows. Typical: 3-10; higher increases compute and reduces train size per fold.",
+      "val_block_size": "Number of most-recent rows (or time duration) used for validation in each fold. Use ~1-10% of data per fold, or a duration that matches deployment cadence.",
+      "shift_distribution": "How to sample the entity-level origin shift. Uniform(0, allowable_shift) is common; fixed (no shift) if timestamps are already absolute.",
+      "time_col_is_relative": "Boolean indicating whether per-entity times start at zero/first event. If false (already absolute), skip shifting and just sort/split by time.",
+      "tie_breaker": "Stable ordering key to break equal timestamps (e.g., unique row index). Prevents nondeterministic splits.",
+      "event_filtering": "Rule to keep only rows that represent supervised examples (recommended when logs include multiple event types).",
+      "min_history_in_train": "Optional constraint ensuring each entity has at least N prior events in train before appearing in valid; helps avoid cold-start leakage/instability (typical N: 1-20).",
+      "random_seed": "Seed for reproducible random shifts and folds."
+    },
+    "when_to_use": "Use when the production/test split is temporal and you need validation that mimics “train on past, predict future,” especially for event logs with repeated interactions per entity and per-entity relative timestamps. Effective for tabular classification/regression with strong temporal drift, user/item feedback loops, or session-based behavior where random CV would leak future information.",
+    "when_not_to_use": "Avoid when data is IID with no temporal ordering, when there is no meaningful notion of time in deployment, or when timestamps are already unreliable/noisy such that ordering adds more variance than signal. Also avoid if random per-entity shifting breaks a known global temporal structure you must preserve (e.g., true absolute time effects like holidays) or if strict group-level holdout (entire entities never seen in training) is the requirement.",
+    "example_impact": "Observed fold target-rate alignment improved: train mean ~0.658 with validation means ~0.642–0.655 across folds, versus a per-entity-last-N split that produced lower validation correctness (exact baseline numbers not provided)."
+  },
+  "source": {
+    "notebook_id": "12645778",
+    "notebook_title": "CV Strategy",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/its7171_cv-strategy/cv-strategy.ipynb",
+    "competition": "Riiid Answer Correctness Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation",
+    "Non_Stationarity"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:03:41.119847",
+  "version": "3.0"
+}

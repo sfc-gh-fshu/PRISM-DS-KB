@@ -1,0 +1,102 @@
+{
+  "id": "a091d80685b289cf",
+  "meta_tags": [
+    "regex",
+    "normalization",
+    "fallbacks"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Aggregation",
+    "path": "NLP/Question_Answering/Noisy_Labels/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Multi-strategy answer parsing with normalization",
+    "problem_type": "LLM QA where final answers appear in inconsistent formats (boxed, plain text, trailing numbers) and must be converted into a strict submission schema",
+    "applicability": "Useful whenever evaluation expects a constrained output type (integer/class id/JSON) and the generator may produce verbose text or malformed formatting",
+    "risk_warning": "Naive regex/heuristics can extract the wrong number from the rationale; normalization (rounding/modulo/clamping) must match task rules; needs careful unit tests",
+    "expected_improvement": "1-10% absolute accuracy improvement by reducing avoidable formatting/parsing failures",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when outputs must be strictly parsed and small formatting deviations otherwise cause total failure."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "If heuristics are too permissive, may extract a wrong-but-valid value (precision risk)",
+      "expected_improvement": "Reduces invalid submissions and increases exact-match; minimal impact on compute"
+    },
+    "code_stages": [
+      "post_processing",
+      "inference"
+    ],
+    "quick_tags": [
+      "robust-parsing",
+      "schema-enforcement",
+      "low-cost"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "re",
+      "collections (Counter)"
+    ],
+    "code_snippet": "import re\nfrom collections import Counter\n\nBOX_PAT = re.compile(r\"\\\\boxed\\{\\s*([^}]+)\\s*\\}\")\nNUM_PAT = re.compile(r\"[-+]?\\d+(?:\\.\\d+)?(?:/\\d+(?:\\.\\d+)?)?\")\n\ndef _safe_eval(expr):\n    expr = expr.replace('^', '**')\n    if not re.fullmatch(r\"[\\d\\s\\+\\-\\*\\/\\(\\)\\.\\*\\*]+\", expr):\n        raise ValueError(\"unsafe\")\n    return eval(expr, {\"__builtins__\": {}}, {})\n\ndef parse_numeric_answer(text, require_int=True, modulo=None):\n    text = (text or \"\").strip()\n    cands = BOX_PAT.findall(text)\n    if not cands:\n        tail = text[-1000:]\n        cands = NUM_PAT.findall(tail)\n        cands = cands[-3:]  # try a few last candidates\n    for c in reversed(cands):\n        try:\n            val = _safe_eval(c)\n            if require_int:\n                val = int(round(float(val)))\n                if modulo is not None:\n                    val %= int(modulo)\n            return val\n        except Exception:\n            continue\n    return None\n\ndef aggregate_answers(generations):\n    vals = [parse_numeric_answer(t) for t in generations]\n    vals = [v for v in vals if v is not None]\n    return Counter(vals).most_common(1)[0][0] if vals else None\n",
+    "usage_example": "final_answer = aggregate_answers(list_of_model_outputs)",
+    "integration_notes": "Place in post-processing right after inference generation (and optionally after tool/code execution). Run per-sample extraction + normalization first, then perform aggregation across multiple sampled generations, then map INVALID to a task-appropriate default only at submission/output time.",
+    "strategy_description": "Implement a robust final-answer extractor that normalizes model outputs and uses layered fallback parsing to recover a single reliable numeric answer even when generations include extra text, formatting, code blocks, or partial failures. It works by prioritizing high-precision patterns (e.g., explicit boxed/final markers), then progressively relaxing to tolerant heuristics (e.g., last numeric span), while validating and normalizing the extracted value into a canonical form. This reduces silent parsing failures and stabilizes downstream aggregation (e.g., majority vote) by ensuring each sample produces either a valid normalized answer or an explicit missing value.",
+    "pseudocode": "1. Define normalize_answer(x):\n   a. If x is None/empty: return INVALID\n   b. Trim whitespace, remove thousands separators, standardize unicode minus, strip trailing punctuation\n   c. If task requires integer: convert to int (optionally round), else keep float/decimal\n   d. If task uses modulo: apply modulo after conversion\n   e. Return normalized scalar\n\n2. Define extract_candidates(text):\n   a. candidates = []\n   b. If regex finds explicit final markers (highest priority):\n      - e.g., \\boxed{...}, \"Final answer:\", \"Answer:\" etc.\n      - append captured groups in order of appearance\n   c. Else, search for standalone numeric expressions near the end (medium priority):\n      - last line numbers, trailing math, etc.\n      - append matches\n   d. Else, fallback heuristic (lowest priority):\n      - scan from end and collect last contiguous digit span (optionally allow sign/decimal)\n      - append if non-empty\n   e. Return candidates (most recent/last is usually best)\n\n3. Define parse_final_answer(generation_text):\n   a. candidates = extract_candidates(generation_text)\n   b. For candidate in candidates from highest-priority to lowest (or last-to-first for same priority):\n      - Try safe evaluation if expressions allowed (e.g., \"3/2\", \"2^10\") using a restricted evaluator\n      - normalized = normalize_answer(evaluated_value)\n      - If normalized is valid and passes sanity checks (range/type): return normalized\n   c. Return INVALID\n\n4. (Optional for tool-augmented pipelines) If code execution output exists:\n   a. Attempt parse_final_answer(code_stdout)\n   b. If valid, prefer it or add as another candidate to ensemble\n\n5. For self-consistency / multiple samples:\n   a. Run parse_final_answer for each sample\n   b. Drop INVALID\n   c. Aggregate (mode/majority vote; tie-break by highest-confidence priority source)\n   d. Output aggregated normalized answer",
+    "key_parameters": {
+      "primary_patterns": "Ordered list of high-precision regex patterns to capture final answers (e.g., boxed/final markers). Start strict (explicit markers) then add looser ones. Typical: 2–10 patterns.",
+      "fallback_numeric_regex": "Regex used to capture generic numbers/expressions when no explicit marker exists. Recommended to support optional sign, decimals, fractions; keep conservative to avoid grabbing problem statement numbers.",
+      "end_scan_window": "How much of the tail of the output to search more aggressively (e.g., last 200–2000 characters). Larger increases recall but risks false positives.",
+      "allow_expression_eval": "Whether to evaluate simple numeric expressions (fractions, powers). Use a safe restricted evaluator; default true for math tasks, false for general QA.",
+      "integer_casting": "Rule for converting to integer when required: {\"round\", \"floor\", \"ceil\", \"strict_int_only\"}. Common default: round.",
+      "modulo": "Optional integer modulo to apply after normalization (e.g., 1000). Set null/None if not needed.",
+      "sanity_checks": "Optional constraints (type, min/max range, non-negativity) to reject spurious parses; recommended for preventing accidental extraction of unrelated numbers.",
+      "invalid_sentinel": "Value representing parse failure (e.g., None or -1). Prefer None internally; map to task-required default at the very end."
+    },
+    "when_to_use": "Use when LLM outputs are noisy or semi-structured (chain-of-thought, LaTeX, mixed prose+code, tool outputs) and you must reliably extract a single scalar answer for scoring or downstream automation. Especially effective when sampling multiple generations and aggregating, because consistent normalization and explicit invalid handling make the vote stable. Also useful when models sometimes omit the final marker or produce multiple candidate numbers.",
+    "when_not_to_use": "Avoid overly aggressive fallback parsing when the output or prompt contains many unrelated numbers (tables, citations, multiple-choice with numeric labels) unless you add strong final markers or tighter sanity checks. Not ideal when the answer is non-numeric, multi-span, or requires structured output (JSON) where a strict schema validator would be better. Do not use unsafe eval on untrusted text; always restrict expression evaluation or disable it.",
+    "example_impact": "Not quantitatively reported in the source notebook; the notebook applies boxed-regex parsing plus a last-digit fallback and normalizes to an integer (optionally modulo) to reduce extraction failures and support majority-vote aggregation across repeated samples."
+  },
+  "source": {
+    "notebook_id": "56376481",
+    "notebook_title": "Updated Code Interpretation-n_repetitions=17",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/yuanwangzhang_updated-code-interpretation-n-repetitions-17/updated-code-interpretation-n-repetitions-17.ipynb",
+    "competition": "AI Mathematical Olympiad - Progress Prize 1",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:56:09.698886",
+  "version": "3.0"
+}

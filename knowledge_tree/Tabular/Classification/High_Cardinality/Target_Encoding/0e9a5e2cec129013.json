@@ -1,0 +1,107 @@
+{
+  "id": "0e9a5e2cec129013",
+  "meta_tags": [
+    "target-encoding",
+    "oof-encoding",
+    "smoothing",
+    "unknown-flag"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "High_Cardinality",
+    "solution_family": "Target_Encoding",
+    "path": "Tabular/Classification/High_Cardinality/Target_Encoding"
+  },
+  "preview_card": {
+    "method_name": "Out-of-fold target encoding with fallback + availability indicator",
+    "problem_type": "High-cardinality categorical/group identifiers where one-hot encoding is sparse and weak, but category-level target propensity is predictive",
+    "applicability": "Best when there exist repeated groups (IDs, accounts, products, households, sessions) and historical outcomes differ by group. Particularly strong in small datasets where learning per-category effects directly is hard.",
+    "risk_warning": "High leakage risk if encoding is computed on full training data instead of out-of-fold. Must smooth/regularize for rare categories and provide a robust fallback (global prior). Distribution shift can break encodings; add an ‘encoding available/unknown’ indicator and consider time-aware CV when applicable.",
+    "expected_improvement": "1-6% AUC improvement (sometimes more on ID-heavy data)",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": 5,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.3,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Encode high-cardinality categories as smoothed out-of-fold target means; add an indicator for categories not seen (or too rare) in the fold/training."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "If not regularized, can inflate false positives and reduce precision.",
+      "expected_improvement": "Often boosts recall/ROC-AUC by improving ranking of ambiguous cases; 1-6% AUC typical"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "validation",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "leakage_sensitive",
+      "needs_cv"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.model_selection import StratifiedKFold\n\ndef cv_target_encode(X_train, y_train, X_test, col, n_splits=5, min_count=2, m=10, seed=42):\n    X_tr = X_train.copy(); X_te = X_test.copy()\n    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)\n    oof = np.zeros(len(X_tr)); oof_unk = np.zeros(len(X_tr), dtype=int)\n    for tr_idx, va_idx in skf.split(X_tr, y_train):\n        prior = y_train[tr_idx].mean()\n        s = pd.DataFrame({col: X_tr.iloc[tr_idx][col], 'y': y_train[tr_idx]})\n        agg = s.groupby(col)['y'].agg(['mean', 'count'])\n        smooth = (agg['count'] * agg['mean'] + m * prior) / (agg['count'] + m)\n        valid = agg['count'] >= min_count\n        mapping = smooth[valid].to_dict()\n        vals = X_tr.iloc[va_idx][col].map(mapping)\n        oof[va_idx] = vals.fillna(prior).to_numpy()\n        oof_unk[va_idx] = vals.isna().astype(int).to_numpy()\n    prior_full = y_train.mean()\n    s_full = pd.DataFrame({col: X_tr[col], 'y': y_train})\n    agg = s_full.groupby(col)['y'].agg(['mean', 'count'])\n    smooth = (agg['count'] * agg['mean'] + m * prior_full) / (agg['count'] + m)\n    mapping = smooth[agg['count'] >= min_count].to_dict()\n    te = X_te[col].map(mapping)\n    te_unk = te.isna().astype(int).to_numpy()\n    return oof, oof_unk, te.fillna(prior_full).to_numpy(), te_unk\n",
+    "usage_example": "X_train['enc'], X_train['enc_unk'], X_test['enc'], X_test['enc_unk'] = cv_target_encode(X_train, y_train, X_test, col='high_card_cat')",
+    "integration_notes": "Apply during feature engineering, after basic cleaning/imputation and before model training. The encoding must be computed within the same cross-validation scheme used for model evaluation to avoid leakage; for final training/inference, fit the mapping on the full training set and apply to the test/production data, emitting both the encoded value and an unknown/NA flag. This pairs well with ensembling/stacking where out-of-fold encoded features can be used as inputs to downstream models.",
+    "strategy_description": "Cross-validated target encoding replaces high-cardinality categorical identifiers with statistics derived from the target (e.g., per-category target mean), while preventing target leakage by computing encodings only on out-of-fold data. This captures signal from groups/IDs that correlate with the label (such as repeated entities) in a compact numeric form that many models can use effectively. Adding explicit “unknown/NA” indicator flags helps the model distinguish between categories with truly average behavior and categories whose encoding fell back to the global prior due to being unseen or too-rare.",
+    "pseudocode": "1. Select candidate categorical columns with high cardinality (e.g., nunique > threshold) and/or ID-like behavior.\n2. Split data using K-fold stratified CV (for classification).\n3. For each selected column c:\n   a. Initialize encoded_train[c] as empty vector length n_train.\n   b. For each fold (train_idx, val_idx):\n      i. Compute global prior = mean(y_train[train_idx]).\n      ii. On X_train[train_idx], compute per-category stats: count_k and mean_k of y.\n      iii. Optionally apply smoothing/shrinkage to mean_k toward global prior.\n      iv. Encode X_train[val_idx][c] by mapping category -> smoothed_mean_k; if unseen/rare, use global prior.\n      v. Create flag_unknown[val_idx] = 1 if category unseen/rare in fold-train; else 0.\n   c. Fit final mapping on full training data for column c (same smoothing rules).\n   d. Encode X_test[c] using final mapping; unknown -> global prior.\n   e. Create flag_unknown_test = 1 if category unseen/rare in full training; else 0.\n4. Add encoded numeric feature(s) and the unknown/NA flag(s) to the feature matrix.\n5. (Optional) Drop the original high-cardinality column(s) or keep them if the downstream model can handle them.\n6. Train model using the encoded features; evaluate with CV consistent with the encoding procedure.",
+    "key_parameters": {
+      "cv_folds": "Number of folds for out-of-fold encoding; typical 5–10. More folds reduce bias but increase variance and compute.",
+      "cardinality_threshold": "Minimum unique values to consider a feature high-cardinality; common 30–100+, depending on sample size.",
+      "min_samples_leaf": "Minimum category frequency required to use category-specific encoding; common 1–20. Higher values reduce overfitting on rare categories.",
+      "smoothing_strength": "Shrinkage toward global prior (e.g., m in m-estimate or Bayesian prior weight); common 1–50. Increase for smaller datasets/noisier targets.",
+      "unknown_policy": "How to encode unseen/rare categories: usually global target mean (prior).",
+      "add_unknown_flag": "Boolean; whether to add an explicit indicator for fallback-to-prior. Recommended: true for ID/group encodings.",
+      "noise_std": "Optional Gaussian noise added to encoded training values to regularize (0–0.05 typical). Usually omit for tree models; consider for linear/NN models.",
+      "statistic": "Target statistic to encode; for binary classification commonly mean(y). For multiclass: one-vs-rest means or class-conditional probabilities."
+    },
+    "when_to_use": "Use when you have one or more categorical features with many unique values (IDs, groups, tokens) and repeated categories across rows, especially when one-hot encoding would explode dimensionality. Particularly effective when category membership is informative of the label (group effects) and when you can evaluate with cross-validation to avoid leakage. Works well with most tabular models (trees, linear models, boosting), and is valuable when train/test share some categories but also contain unseen categories.",
+    "when_not_to_use": "Avoid when categories are almost all unique (near-identifier per row) with little repetition, because the encoding becomes mostly noise and/or collapses to the prior. Avoid computing encodings on the full dataset before validation (leakage). Be cautious on very small datasets or extremely rare categories unless strong smoothing and min-frequency thresholds are used. If the categorical feature has no relationship to the target, target encoding can add overfitting risk without benefit.",
+    "example_impact": "Not explicitly quantified in the source notebook (no before/after metric reported specifically for target encoding), but the final cross-validated model achieved a public leaderboard accuracy of approximately 0.83732."
+  },
+  "source": {
+    "notebook_id": "2725427",
+    "notebook_title": "Titanic - Advanced Feature Engineering Tutorial",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/gunesevitan_titanic-advanced-feature-engineering-tutorial/titanic-advanced-feature-engineering-tutorial.ipynb",
+    "competition": "Titanic - Machine Learning from Disaster",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "High_Cardinality",
+    "Overfitting",
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:12:24.334479",
+  "version": "3.0"
+}

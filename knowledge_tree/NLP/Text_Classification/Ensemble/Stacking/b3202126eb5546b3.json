@@ -1,0 +1,114 @@
+{
+  "id": "b3202126eb5546b3",
+  "meta_tags": [
+    "stacking",
+    "oof_predictions",
+    "meta_model"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Ensemble",
+    "solution_family": "Stacking",
+    "path": "NLP/Text_Classification/Ensemble/Stacking"
+  },
+  "preview_card": {
+    "method_name": "Transformer-to-GBDT stacking via out-of-fold (OOF) predictions",
+    "problem_type": "Improving generalization on text problems where a single model family underfits certain patterns (semantic vs. surface/structural signals)",
+    "applicability": "Works well when you can train (or obtain) a high-capacity neural text model and also have complementary engineered/text-vector features that tree/linear models exploit; especially effective when target is ordinal or noisy and benefits from ensembling different inductive biases",
+    "risk_warning": "OOF protocol must be leakage-free (OOF preds generated with CV, never in-fold); stacking can overfit if meta-model is too flexible or if you include in-fold neural predictions; training transformers is compute-heavy and may require careful memory management",
+    "expected_improvement": "0.5-3% relative metric gain (often larger when base models are diverse)",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 2000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.5,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Train a neural text model with CV, save OOF class probabilities/logits, then use them as additional features for a meta-model (often GBDT) alongside other features."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Can slightly reduce calibration or precision if the meta-model over-weights a noisy base model.",
+      "expected_improvement": "1-5% improvement in overall discriminative performance from model diversity"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "validation",
+      "training_loop",
+      "ensemble",
+      "inference"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "model_diversity",
+      "robust"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "lightgbm",
+      "transformers",
+      "datasets",
+      "torch"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.model_selection import StratifiedKFold\nimport lightgbm as lgb\n\ndef stack_text_into_gbdt(X_text, X_tab, y, text_fit_predict_fn, gbdt_params, n_folds=5):\n    skf = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=42)\n    meta_oof = None\n    gbdt_models = []\n\n    for tr_idx, va_idx in skf.split(X_tab, y):\n        # OOF meta-features from text model\n        m_va, meta_dim = text_fit_predict_fn(X_text[tr_idx], y[tr_idx], X_text[va_idx])\n        if meta_oof is None:\n            meta_oof = np.zeros((len(y), meta_dim), dtype=np.float32)\n        meta_oof[va_idx] = m_va\n\n    X2 = np.hstack([X_tab, meta_oof])\n\n    for tr_idx, va_idx in skf.split(X2, y):\n        model = lgb.LGBMModel(**gbdt_params)\n        model.fit(X2[tr_idx], y[tr_idx], eval_set=[(X2[va_idx], y[va_idx])], verbose=False)\n        gbdt_models.append(model)\n\n    return gbdt_models, meta_oof\n",
+    "usage_example": "gbdt_models, meta_oof = stack_text_into_gbdt(X_text, X_tab, y, text_fit_predict_fn, gbdt_params, n_folds=5)",
+    "integration_notes": "Feature_engineering: generate tabular features and define the text model meta-feature extractor. Validation: produce OOF text meta-features using fold training to prevent leakage. Training_loop: train the tabular/GBDT model on concatenated (tabular + meta) features with CV and early stopping. Ensemble: average predictions across folds for both text meta-feature generation (test) and tabular models. Inference: compute test meta-features (fold-ensemble or refit) then run tabular ensemble and apply any calibration/post-processing.",
+    "strategy_description": "Train a strong pretrained text model (e.g., Transformer) and use its out-of-fold (OOF) predictions or intermediate representations as additional numeric meta-features for a tabular/GBDT model. This works because the text model captures high-level semantic signals from raw text, while the tabular model can efficiently combine these signals with engineered/statistical features and learn non-linear interactions. Using OOF meta-features avoids target leakage and makes the second-stage model generalize similarly to test-time behavior.",
+    "pseudocode": "1. Choose a pretrained text model and define what to extract as meta-features (e.g., class probabilities, regression outputs, embeddings).\n2. Create K-fold splits appropriate for the task (stratified for classification; grouped if leakage by entity is possible).\n3. Initialize an empty matrix META_OOF with shape (n_train, meta_dim).\n4. For each fold k in 1..K:\n   a. Fit/fine-tune the text model on (X_text_train_fold, y_train_fold).\n   b. Predict on X_text_valid_fold to produce meta-features M_valid (e.g., softmax probabilities).\n   c. Store M_valid into META_OOF at the valid indices.\n   d. (Optional) Also store fold-specific text model for test-time ensembling.\n5. Train (or compute) additional tabular features from the raw data (length stats, vectorizers, counts, etc.) using fold-safe fitting where applicable.\n6. Concatenate features: X_tab_train_meta = concat(X_tab_train, META_OOF).\n7. Train a tabular model (e.g., LightGBM/XGBoost/CatBoost) using CV; optionally tune and/or perform feature selection.\n8. Test-time:\n   a. Predict meta-features for test text by averaging predictions across the K text models (or refit one text model on full training and predict test).\n   b. Build X_tab_test_meta = concat(X_tab_test, META_test).\n   c. Predict with the K tabular models and average (or median) predictions.\n9. If the task is ordinal/discrete, apply a final calibration/post-process step (e.g., clip + round, or optimize thresholds on OOF predictions).",
+    "key_parameters": {
+      "meta_feature_type": "What to feed into the tabular model: class probabilities/logits (classification), raw predictions (regression), or pooled embeddings. Probabilities are most common; embeddings add capacity but increase dimensionality.",
+      "n_folds_text": "Number of folds to generate OOF meta-features (typically 5-10). More folds reduce variance but increase training cost.",
+      "n_folds_tabular": "CV folds for the second-stage model (typically 5-20). More folds can stabilize ensembling but increases runtime.",
+      "text_max_length": "Tokenizer truncation length; set based on typical text length and GPU memory (commonly 256-1024).",
+      "text_inference_batch_size": "Batch size for generating meta-features; tune to GPU memory (often 1-32 depending on max_length/model size).",
+      "meta_dim": "Dimensionality of meta-features (e.g., number of classes for probabilities). Keep small when possible to avoid overfitting.",
+      "gbdt_objective": "Match task type: regression, multiclass, or custom loss for ordinal metrics. If optimizing a specialized metric, consider a custom objective/eval.",
+      "gbdt_learning_rate": "Typical 0.01-0.1; smaller values often help when many features including meta-features are present.",
+      "gbdt_num_leaves/max_depth": "Controls tree complexity; start conservative to reduce overfitting (e.g., max_depth 3-8).",
+      "feature_selection": "Optional: use importance-based selection or L1/SHAP filtering; helpful when adding high-dimensional sparse features or embeddings.",
+      "leakage_control": "Any feature learner (vectorizer/normalizer/target encoding) should be fit within folds, not on full data, to avoid optimistic CV."
+    },
+    "when_to_use": "When you have raw text as a major signal and enough compute to run a pretrained language model, but also benefit from tabular-style modeling (engineered stats, metadata, sparse n-grams, etc.). Especially effective with medium-sized labeled datasets where a pure Transformer may overfit/underutilize auxiliary features, and when the evaluation rewards calibrated/ordinally consistent predictions.",
+    "when_not_to_use": "Avoid if you cannot generate OOF meta-features (risking leakage), or if the dataset is extremely small such that fold-wise text training is unstable. Also less useful when the second-stage model has no additional information beyond the text model outputs (stacking may collapse to a monotonic transform), or when latency/compute constraints prohibit multi-model inference.",
+    "example_impact": "In the source notebook, adding the pretrained text model predictions as features into the GBDT stack improved leaderboard score from ~0.810 (GBDT + CountVectorizer) to ~0.811 (GBDT + text predictions as features + CountVectorizer), and further feature engineering/selection increased it to 0.818."
+  },
+  "source": {
+    "notebook_id": "54483747",
+    "notebook_title": "☀️ (0.818) Deberta-v3-large + LGBM Baseline ☀️",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/yongsukprasertsuk_0-818-deberta-v3-large-lgbm-baseline/0-818-deberta-v3-large-lgbm-baseline.ipynb",
+    "competition": "Learning Agency Lab - Automated Essay Scoring 2.0",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:55:16.905331",
+  "version": "3.0"
+}

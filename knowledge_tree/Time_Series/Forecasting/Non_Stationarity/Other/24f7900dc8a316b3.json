@@ -1,0 +1,106 @@
+{
+  "id": "24f7900dc8a316b3",
+  "meta_tags": [
+    "online_inference",
+    "lag_features",
+    "stateful_cache"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "Non_Stationarity",
+    "solution_family": "Other",
+    "path": "Time_Series/Forecasting/Non_Stationarity/Other"
+  },
+  "preview_card": {
+    "method_name": "Streaming-safe lag feature stitching with persistent history",
+    "problem_type": "Online/streaming prediction where each batch lacks full historical context but lagged signals are predictive",
+    "applicability": "Useful when the evaluation/inference API provides partial history (or occasional snapshots) and you must maintain an internal cache keyed by entity/time to build lag/rolling features consistently across batches",
+    "risk_warning": "Easy to introduce subtle leakage (using future info) or misalignment (joining wrong keys/time); bugs can silently degrade score; memory grows if cache eviction is not handled",
+    "expected_improvement": "Often essential for viability; 5-30% relative improvement when lag context is a major signal",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm",
+        "catboost",
+        "ridge",
+        "pytorch"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Maintain a per-entity history store (e.g., last observation per entity) and join it into the current batch; use forward-fill and null-safe defaults to ensure stable behavior at sequence boundaries."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "r2"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency",
+        "memory"
+      ],
+      "trade_off_description": "Slight increase in memory and inference complexity due to caching/joining",
+      "expected_improvement": "Can be the difference between near-random and competitive performance when temporal dependencies exist"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "streaming",
+      "leakage_safe",
+      "production_like"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas or polars",
+      "numpy"
+    ],
+    "code_snippet": "from typing import Optional\n\nclass StreamingLagState:\n    def __init__(self, key_cols, lag_cols, time_cols=None, fill_value=0.0):\n        self.key_cols = key_cols\n        self.lag_cols = lag_cols\n        self.time_cols = time_cols or []\n        self.fill_value = fill_value\n        self._state = None\n\n    def attach_lags(self, X_batch, history: Optional[object] = None):\n        if history is not None:\n            self._state = history.copy()\n        if self._state is None:\n            X = X_batch.copy()\n            for c in self.lag_cols:\n                X[c] = self.fill_value\n            return X\n\n        # last-known per entity\n        H = (self._state.sort_values(self.time_cols) if self.time_cols else self._state)\n        H = H.groupby(self.key_cols, as_index=False).tail(1)\n\n        X = X_batch.merge(H[self.key_cols + self.lag_cols], on=self.key_cols, how=\"left\")\n        X[self.lag_cols] = X[self.lag_cols].ffill().fillna(self.fill_value)\n        return X",
+    "usage_example": "X_enriched = state.attach_lags(X_batch, history_df_if_provided)",
+    "integration_notes": "Fits in inference after receiving the current batch but before preprocessing/model forward pass. Use it within feature engineering to materialize lag/context features, then run the same encoders/scalers as training, and finally model prediction. If ensembling, share the same state-enriched batch across models to keep features consistent and deterministic.",
+    "strategy_description": "Maintain deterministic, leak-free state during test-time inference on streaming/temporal tabular data by persisting and updating the latest known lag/context features across incoming batches. The method caches the most recent per-entity history (e.g., previous targets or engineered lagged signals), joins it onto the current batch to build the same feature space used in training, and applies safe missing-value handling (forward-fill within batch, then default fill). This works because streaming test data often arrives without full history; explicit state management prevents unstable behavior and accidental use of future information while keeping inference consistent across runs.",
+    "pseudocode": "1. Initialize global_state = empty (e.g., None)\n2. Define predict(batch_df, provided_history_df_or_none):\n   a. If provided_history_df_or_none is not None:\n        i. Cast key columns to stable dtypes\n       ii. Store a copy in global_state (do not mutate input in-place)\n   b. Build history_snapshot from global_state:\n        i. For each entity_key (and optionally session/day key), keep the last available record\n       ii. (Optional) If multiple granularities exist, ensure you select the correct \"previous\" context only\n   c. Join batch_df with history_snapshot on entity_key (and relevant temporal key if needed)\n   d. Within the joined result:\n        i. Forward-fill lag/context columns to propagate last known values inside the batch order\n       ii. Fill remaining missing lag/context values with a deterministic default (e.g., 0)\n   e. Apply the same preprocessing as training (encoding, scaling) using frozen artifacts\n   f. Run model inference to get y_pred\n   g. Clip/post-process predictions if required by training target constraints\n   h. Return DataFrame with [row_id, y_pred]\n3. (Optional) At end of batch, update global_state with newly observed information if and only if it is allowed by the evaluation protocol (e.g., once the platform provides new lags/labels).",
+    "key_parameters": {
+      "entity_key_cols": "Columns that identify an entity whose history should persist (e.g., instrument_id, user_id). Required; typically 1-3 columns.",
+      "time_key_cols": "Columns defining temporal grouping/ordering (e.g., timestamp, step_id, day_id). Use to select the correct 'last' history and to forward-fill deterministically.",
+      "history_retention_rule": "How to compress stored history into features (e.g., last row per entity, rolling window, exponential decay). Start with 'last row' for simplicity; use windows if model expects more lags.",
+      "state_update_trigger": "When to overwrite global_state (e.g., only when non-null history is provided, or at boundary events). Recommended: update only when the platform provides official history to avoid leakage.",
+      "missing_fill_strategy": "Order of imputations for lag features: forward-fill within batch then fill remaining nulls with constant. Defaults: ffill then 0; consider using training-time defaults.",
+      "dtype_normalization": "Enforce stable dtypes for join keys to avoid join mismatches. Recommended: integer types for ids/steps; consistent across state and batch.",
+      "max_state_size": "Bound memory by storing only required columns and applying last-per-entity compression. Recommended: keep only lag feature columns + keys."
+    },
+    "when_to_use": "Use when inference is performed on sequential/streaming batches where current rows depend on prior observations (lag features, rolling statistics, last-known values) and the evaluation system provides partial history intermittently. Especially helpful when you need deterministic behavior across batches, multiple models share the same lag features, or when missing lag values are common at sequence boundaries.",
+    "when_not_to_use": "Avoid when each inference row is IID with no temporal dependency, when full historical context is always provided per row (no missing lag/context), or when the evaluation protocol forbids carrying any state across calls (stateless requirement). Also avoid updating state using current-batch predictions unless the training/evaluation explicitly supports self-feeding (can cause drift and leakage-like behavior).",
+    "example_impact": "Not explicitly quantified in the notebook (no before/after metric reported); used to ensure correct and stable streaming inference with lag features."
+  },
+  "source": {
+    "notebook_id": "73610854",
+    "notebook_title": "JS-2024 v15-04-01 RMF-NN+Starter+TabM+Ridge",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/konstantinboyko_js-2024-v15-04-01-rmf-nn-starter-tabm-ridge/js-2024-v15-04-01-rmf-nn-starter-tabm-ridge.ipynb",
+    "competition": "Jane Street Real-Time Market Data Forecasting",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Non_Stationarity",
+    "Missing_Values"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:14:17.633152",
+  "version": "3.0"
+}

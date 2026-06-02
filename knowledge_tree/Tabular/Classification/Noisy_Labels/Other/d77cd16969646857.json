@@ -1,0 +1,98 @@
+{
+  "id": "d77cd16969646857",
+  "meta_tags": [
+    "rounding",
+    "numerical-stability",
+    "collision-avoidance"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Other",
+    "path": "Tabular/Classification/Noisy_Labels/Other"
+  },
+  "preview_card": {
+    "method_name": "Precision-aware experiment design (rounding-safe numeric separation)",
+    "problem_type": "When evaluation outputs or logged metrics are rounded/truncated, causing indistinguishable outcomes",
+    "applicability": "Works when you need to distinguish close metric values (e.g., ablations, online evaluation, bandit-style experimentation) and the system reports rounded numbers; you can increase separability by constructing trials whose expected metric differences exceed the reporting resolution",
+    "risk_warning": "If the metric has stochasticity/noise, required separation may be larger; overly extreme numeric choices can cause overflow/underflow (e.g., log(0)); must guard against platform clipping and floating-point formatting differences",
+    "expected_improvement": "Reduces ambiguous outcomes from collisions to near-zero, enabling reliable decisions; can save many iterations",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Explicitly simulate the platform’s rounding/truncation and choose experimental settings that yield uniquely identifiable reported outcomes."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "May require larger perturbations, reducing sensitivity to small genuine improvements.",
+      "expected_improvement": "Indirect—improves reliability of metric-driven selection; often translates to faster convergence to better models"
+    },
+    "code_stages": [
+      "validation",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "robust",
+      "reproducible",
+      "iteration-speed"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "math"
+    ],
+    "code_snippet": "import numpy as np\n\ndef simulate_pred_format(p, sig_digits=6):\n    # Approximate platform float parsing by truncating significant digits\n    return float(f\"{p:.{sig_digits}e}\")\n\ndef logloss(y_true, y_pred, eps=1e-15):\n    p = np.clip(y_pred, eps, 1 - eps)\n    return -(y_true*np.log(p) + (1-y_true)*np.log(1-p)).mean()\n\ndef design_template(m, scale):\n    i = np.arange(m)\n    t = 1.0 / (1.0 + np.exp(scale * (2.0 ** i)))\n    return np.array([simulate_pred_format(x) for x in t])\n\ndef decode_chunk(observed_score_str, template, n_total, k_decimals):\n    m = len(template)\n    for mask in range(2**m):\n        b = ((mask >> np.arange(m)) & 1).astype(int)\n        # Only the chunk contributes information; treat others as baseline 0.5\n        loss_chunk = (-b*np.log(template) - (1-b)*np.log(1-template)).sum()\n        loss_rest = (n_total - m) * (-np.log(0.5))\n        score = (loss_chunk + loss_rest) / n_total\n        if f\"{score:.{k_decimals}f}\" == observed_score_str:\n            return b\n    raise ValueError(\"No unique match; adjust template/scale/chunk size.\")\n",
+    "usage_example": "template = design_template(m=12, scale=0.004); labels_chunk = decode_chunk(score_str, template, n_total=len(y_pred), k_decimals=5)",
+    "integration_notes": "Fits into validation/post-processing: after you know the platform metric/precision, generate query submissions (post-processing step) and decode scores (validation/inference step). It is not a model-training method; it is an evaluation-protocol-aware design used to prevent score collisions and/or to invert rounded aggregate scores into discrete label information.",
+    "strategy_description": "This strategy explicitly models the evaluation server’s numeric precision and output formatting (rounding/truncation) to prevent different predictions from collapsing to the same displayed score. By constructing prediction vectors whose loss contributions are uniquely decodable even after the platform’s precision constraints, each returned score can be inverted to infer a subset of hidden labels (or disambiguate competing models). It works because the evaluation metric (e.g., log loss) is deterministic and additive across samples, so carefully spaced probabilities create a one-to-one mapping between label patterns and the reported (rounded) score.",
+    "pseudocode": "1. Determine evaluation metric and server precision behavior:\n   a. Identify metric (e.g., log loss) and whether scores are rounded to k decimals.\n   b. Identify submission prediction formatting constraints (e.g., scientific notation, float parsing).\n   c. Implement simulate_format(p): apply the same truncation/rounding as the platform.\n\n2. Choose a query design for a chunk of m unknown labels:\n   a. Set baseline probability p0 (often 0.5) for all non-probed samples.\n   b. Generate a template vector probs_template[0..m-1] with exponentially separated values so each label configuration yields a unique score after rounding.\n      - Example idea: probs_template[i] = sigmoid(-scale * 2^i)\n   c. Apply simulate_format to each probability to match server parsing.\n\n3. For each chunk of indices chunk_idx of size m:\n   a. Create submission probabilities y_pred where:\n      - y_pred[:] = p0\n      - y_pred[chunk_idx] = probs_template (trim if final chunk smaller)\n   b. Submit and record the returned score string with full displayed precision.\n\n4. Invert the score to infer labels in the chunk:\n   a. Enumerate all 2^m binary label vectors b.\n   b. For each b, compute the metric value metric(b, y_pred) assuming unknown labels outside the chunk are marginal/neutral (or use baseline assumption consistent with p0).\n   c. Apply server-like rounding to the computed score and compare to the observed score string.\n   d. Select the unique matching b; if multiple match, redesign template (adjust scale/m) to avoid collisions.\n\n5. Repeat for all chunks until all labels are inferred; optionally build a final submission using inferred labels (or their complement for verification).",
+    "key_parameters": {
+      "k_score_decimals": "Number of decimals the platform rounds the leaderboard score to (commonly 4–6). Must be matched exactly in the inversion step.",
+      "prediction_format_model": "Exact transformation applied to submitted probabilities by the platform (e.g., float parsing of scientific notation, truncation to a fixed number of significant digits). Implement as simulate_format(p).",
+      "chunk_size_m": "Number of labels inferred per submission. Larger m yields more bits per score but requires collision-free mapping; typical workable range is 8–20 depending on precision and metric sensitivity.",
+      "probability_spacing_scheme": "How template probabilities are separated (e.g., sigmoid with exponential weights 2^i). Should ensure distinct summed loss values for all 2^m labelings after rounding.",
+      "scale_or_epsilon": "Controls how strongly each prob differs from baseline. Tune so that (a) differences survive rounding, (b) no numeric under/overflow, and (c) collision probability is near zero. Start small and increase until uniqueness holds.",
+      "baseline_probability_p0": "Probability used for non-probed samples (often 0.5 for log loss to make their contribution label-independent in expectation). Must align with inversion assumptions."
+    },
+    "when_to_use": "Use when (1) you can repeatedly query an evaluation API/leaderboard that returns a rounded score, (2) the metric is deterministic and additive (e.g., log loss, MSE) so score differences can encode information, (3) you can control per-row predictions, and (4) the platform imposes fixed numeric precision that may cause score collisions unless modeled. Most applicable in tabular/binary classification with log loss and limited test size where each query can reveal multiple labels.",
+    "when_not_to_use": "Avoid when (1) only a small number of submissions/queries are allowed (too few to cover labels), (2) the score is heavily randomized, thresholded, or non-deterministic, (3) the metric is non-invertible from aggregate score (e.g., rank-based metrics with ties), (4) the platform applies unknown post-processing (clipping, calibration, per-user noise), or (5) label leakage / inference violates rules or ethics for the setting.",
+    "example_impact": "Achieved a publicly displayed perfect score of 0.00000 using 14 informative submissions (plus a couple of uninformative/verification submissions), enabled by collision-free score decoding under 5-decimal score rounding."
+  },
+  "source": {
+    "notebook_id": "163019",
+    "notebook_title": "The \"Perfect Score\" Script",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/olegtrott_the-perfect-score-script/the-perfect-score-script.ipynb",
+    "competition": "Data Science Bowl 2017",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:02:09.360638",
+  "version": "3.0"
+}

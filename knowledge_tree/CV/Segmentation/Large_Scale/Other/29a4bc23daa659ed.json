@@ -1,0 +1,105 @@
+{
+  "id": "29a4bc23daa659ed",
+  "meta_tags": [
+    "tiling",
+    "stitching",
+    "padding"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Segmentation/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Tiled inference for memory-constrained dense prediction",
+    "problem_type": "Inference on images too large for GPU/CPU memory in a single forward pass",
+    "applicability": "Use when test images are larger than the model’s input size or hardware limits; split into tiles (optionally with overlap), run inference per tile, and stitch back to full-resolution predictions.",
+    "risk_warning": "Seams/artifacts at tile boundaries if no overlap or blending; coordinate handling errors can silently corrupt outputs; overlapping tiles increase compute cost.",
+    "expected_improvement": "Enables full-resolution inference; 0-5% IoU gain if overlap/blending reduces boundary artifacts",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "unet",
+        "deeplabv3+",
+        "segformer",
+        "any_fully_convolutional_model"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Run model on fixed-size tiles over the full image (optionally pad to a multiple of tile size), then stitch predictions into a single mask; consider overlap + averaging to reduce edge artifacts."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "iou",
+        "dice"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Higher inference time proportional to number of tiles and overlap.",
+      "expected_improvement": "0-5% improvement from reduced boundary errors; primary benefit is feasibility of inference"
+    },
+    "code_stages": [
+      "inference",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "memory-safe",
+      "production-friendly"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "tensorflow or pytorch (model inference)",
+      "opencv-python (optional for postprocessing)",
+      "scipy (optional for blending windows)"
+    ],
+    "code_snippet": "def tiled_inference(image, model, tile_size=256, stride=256, preprocess=lambda x: x,\n                   blend_window=None, batch_tiles=8, eps=1e-8):\n    import numpy as np\n    H, W, C = image.shape\n    H_pad = int(np.ceil((H - tile_size) / stride) * stride + tile_size)\n    W_pad = int(np.ceil((W - tile_size) / stride) * stride + tile_size)\n    pad_h, pad_w = H_pad - H, W_pad - W\n    img = np.pad(image, ((0, pad_h), (0, pad_w), (0, 0)), mode='reflect')\n\n    # infer num_classes from a dummy forward on one tile\n    dummy = model.predict(preprocess(img[:tile_size, :tile_size])[None, ...])\n    K = dummy.shape[-1]\n    pred_sum = np.zeros((H_pad, W_pad, K), np.float32)\n    pred_w = np.zeros((H_pad, W_pad, 1), np.float32)\n\n    w = np.ones((tile_size, tile_size, 1), np.float32) if blend_window is None else blend_window(tile_size)\n\n    tiles, locs = [], []\n    for top in range(0, H_pad - tile_size + 1, stride):\n        for left in range(0, W_pad - tile_size + 1, stride):\n            tiles.append(preprocess(img[top:top+tile_size, left:left+tile_size]))\n            locs.append((top, left))\n            if len(tiles) == batch_tiles:\n                preds = model.predict(np.stack(tiles, 0))\n                for (t, l), p in zip(locs, preds):\n                    pred_sum[t:t+tile_size, l:l+tile_size] += p * w\n                    pred_w[t:t+tile_size, l:l+tile_size] += w\n                tiles, locs = [], []\n    if tiles:\n        preds = model.predict(np.stack(tiles, 0))\n        for (t, l), p in zip(locs, preds):\n            pred_sum[t:t+tile_size, l:l+tile_size] += p * w\n            pred_w[t:t+tile_size, l:l+tile_size] += w\n\n    full = pred_sum / np.maximum(pred_w, eps)\n    return full[:H, :W]\n",
+    "usage_example": "pred_mask = tiled_inference(large_image, trained_model, tile_size=256, stride=128)",
+    "integration_notes": "Use during inference after loading the trained segmentation model and applying the same preprocessing used in training. Stitching happens before thresholding/argmax and before any vectorization or downstream metric computation. If you tune thresholds, do it on a validation set using the stitched full-image predictions (not only patch-level predictions).",
+    "strategy_description": "Sliding-window (tiling) inference runs a segmentation model on smaller fixed-size crops of a large image, then stitches the crop predictions back into a full-resolution mask. It works because most CNN/UNet-style models have limited input size due to GPU memory, while tiling preserves native resolution and lets you process arbitrarily large images. Stitching (optionally with overlap and blending) reduces boundary artifacts and produces a seamless final prediction.",
+    "pseudocode": "1. Inputs: large_image (H x W x C), trained_model, tile_size, stride, optional padding_mode\n2. Pad image so (H_pad, W_pad) cover an integer grid of tiles:\n   a. H_pad = ceil((H - tile_size)/stride)*stride + tile_size\n   b. W_pad = ceil((W - tile_size)/stride)*stride + tile_size\n   c. padded_image = pad(large_image, to=(H_pad, W_pad), mode=padding_mode)\n3. Initialize accumulators:\n   a. pred_sum = zeros((H_pad, W_pad, num_classes))\n   b. pred_weight = zeros((H_pad, W_pad, 1))\n4. For top in range(0, H_pad - tile_size + 1, stride):\n     For left in range(0, W_pad - tile_size + 1, stride):\n       a. tile = padded_image[top:top+tile_size, left:left+tile_size, :]\n       b. tile_input = preprocess(tile)  # normalization, channel order, etc.\n       c. tile_pred = trained_model.predict(tile_input)\n       d. w = blending_window(tile_size)  # ones if no blending; e.g., cosine/Gaussian if overlap\n       e. pred_sum[top:top+tile_size, left:left+tile_size, :] += tile_pred * w\n       f. pred_weight[top:top+tile_size, left:left+tile_size, :] += w\n5. full_pred = pred_sum / max(pred_weight, eps)\n6. Crop back to original size: full_pred = full_pred[:H, :W, :]\n7. Postprocess:\n   a. If binary/multi-label: apply per-class thresholds\n   b. If multi-class: argmax over classes\n   c. Optional: morphological cleanup, small-object removal\n8. Return stitched prediction mask(s).",
+    "key_parameters": {
+      "tile_size": "Side length (or HxW) of each crop fed to the model. Typically matches training crop size; common values 128–1024 depending on GPU memory.",
+      "stride": "Step between tiles. Use stride == tile_size for non-overlapping tiling; use smaller stride (e.g., 0.5–0.75 * tile_size) for overlap to reduce seam artifacts (more compute).",
+      "padding_mode": "How to pad borders so all tiles are valid: 'reflect' or 'edge' usually reduces border artifacts vs 'constant' zeros.",
+      "blending_window": "Weighting used when overlap exists. 'uniform' (all ones) is simplest; cosine/Gaussian reduces edge seams by down-weighting tile borders.",
+      "batch_tiles": "Number of tiles predicted at once for throughput. Set to fit GPU memory (e.g., 4–64).",
+      "preprocess_fn": "Must match training preprocessing (normalization, channel order, scaling). Mismatch causes large accuracy drop.",
+      "thresholds": "For sigmoid multi-label outputs, per-class thresholds (often 0.1–0.7). Can be tuned on validation to maximize IoU/Jaccard."
+    },
+    "when_to_use": "Use when images are higher resolution than the model’s allowable input size, when you need full-resolution segmentation outputs, or when downscaling would remove small structures. Especially effective for fully-convolutional models (e.g., UNet/FCN/DeepLab) trained on patches.",
+    "when_not_to_use": "Avoid when the target requires global context larger than the tile receptive field (e.g., very large-scale structures) unless you increase tile size or use multi-scale/context modules. Also less helpful if the model is not translation-invariant (heavy position encodings) or if stitching without overlap causes unacceptable seam artifacts.",
+    "example_impact": "Not explicitly quantified in the notebook; the approach enables full-image inference by stitching 160×160 tiles into a full-size prediction and then thresholding per class."
+  },
+  "source": {
+    "notebook_id": "172175",
+    "notebook_title": "End-to-end baseline with U-net (keras)",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/drn01z3_end-to-end-baseline-with-u-net-keras/end-to-end-baseline-with-u-net-keras.py",
+    "competition": "Dstl Satellite Imagery Feature Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:19:08.099400",
+  "version": "3.0"
+}

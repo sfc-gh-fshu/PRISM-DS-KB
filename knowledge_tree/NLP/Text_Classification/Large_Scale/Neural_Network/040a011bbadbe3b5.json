@@ -1,0 +1,114 @@
+{
+  "id": "040a011bbadbe3b5",
+  "meta_tags": [
+    "bf16",
+    "warmup",
+    "cosine_schedule"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Neural_Network",
+    "path": "NLP/Text_Classification/Large_Scale/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Mixed-precision stability recipe for accelerator fine-tuning",
+    "problem_type": "Unstable training (loss spikes, divergence, poor convergence) when fine-tuning large transformers in mixed precision on accelerators",
+    "applicability": "Works when training large transformer models on TPU/GPU with mixed precision; especially important with small batch sizes, long sequences, and adapter-based fine-tuning",
+    "risk_warning": "If you keep loss/logits in low precision, gradients can become noisy; too-long warmup wastes steps, too-short warmup can destabilize early training. Scheduler/optimizer misconfiguration can silently degrade results.",
+    "expected_improvement": "Often 10-50% fewer divergence events and 0.5-2% absolute metric improvement from better convergence",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.0,
+      "compatible_models": [
+        "transformers",
+        "torch_xla",
+        "pytorch"
+      ],
+      "incompatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Run model weights/activations in bf16/fp16 but cast logits and loss computation to fp32; use warmup + cosine decay; ensure correct accelerator stepping/synchronization."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "log_loss",
+        "accuracy"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "Casting to fp32 for loss/logits adds minor overhead but usually pays off in stability.",
+      "expected_improvement": "0.5-2% absolute gain via improved convergence; large reduction in training instability"
+    },
+    "code_stages": [
+      "training_loop",
+      "hyperparameter_tuning"
+    ],
+    "quick_tags": [
+      "stable_training",
+      "mixed_precision",
+      "accelerator_ready"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "transformers",
+      "torch_xla (for TPU/XLA step barriers and device handling)",
+      "accelerate (optional)",
+      "peft (optional, for LoRA/PEFT)"
+    ],
+    "code_snippet": "def train(model, dataloader, optimizer, scheduler, loss_fn, device, mark_step=None):\n    model.train()\n    for step, batch in enumerate(dataloader):\n        optimizer.zero_grad(set_to_none=True)\n        inputs, targets = batch\n        inputs = {k: v.to(device) for k, v in inputs.items()}\n        targets = targets.to(device)\n\n        outputs = model(**inputs)  # compute in bf16 if model loaded that way\n        logits_fp32 = outputs.logits.float()\n        loss = loss_fn(logits_fp32, targets)\n        loss.backward()\n\n        optimizer.step()\n        if mark_step is not None:  # XLA/TPU flush barrier\n            mark_step()\n        scheduler.step()\n\n        if step % 100 == 0:\n            print({\"step\": step, \"loss\": float(loss), \"lr\": optimizer.param_groups[0][\"lr\"]})\n",
+    "usage_example": "train(model_bf16, train_loader, optimizer, scheduler, torch.nn.CrossEntropyLoss().float(), device, mark_step=xm.mark_step)",
+    "integration_notes": "Applies in the training_loop stage after model/optimizer/scheduler initialization. Configure model compute dtype (bf16) at load time, ensure loss/logits are float32 inside the loop, and place the device step barrier immediately after optimizer.step() (or after backward+step, depending on accelerator guidance). Warmup+cosine scheduling is part of hyperparameter_tuning: tune warmup proportion, peak LR, and effective batch size together.",
+    "strategy_description": "Stabilize large-model accelerator training by running most computation in bfloat16 (fast and memory-efficient) while keeping numerically sensitive parts (logits and loss) in float32 to avoid overflow/underflow and improve convergence. Combine a warmup phase with cosine decay to prevent early training divergence and to smoothly anneal learning rate. On XLA/TPU-style accelerators, insert explicit device step barriers so queued ops are flushed deterministically, reducing stalls and hard-to-debug training instability.",
+    "pseudocode": "1. Initialize accelerator runtime (e.g., XLA/TPU) and select device\n2. Set global seeds (Python, NumPy, framework, and accelerator RNG) for reproducibility\n3. Build tokenizer/preprocessing and create a batched dataset/iterator\n4. Load a pretrained transformer classifier with compute dtype = bfloat16\n5. (Optional) Enable parameter-efficient finetuning (e.g., LoRA) and freeze base weights\n6. Create optimizer (AdamW) over trainable parameters\n7. Create LR schedule: linear warmup for W steps, then cosine decay for remaining steps\n8. Define loss function in float32\n9. For each epoch:\n   For each step:\n     a. optimizer.zero_grad()\n     b. Move batch tensors to device (and shard if using SPMD)\n     c. Forward pass in bf16\n     d. Cast model logits to float32\n     e. Compute loss in float32 (and cast labels as needed)\n     f. Backpropagate\n     g. optimizer.step()\n     h. Call device step barrier (e.g., mark_step) to flush queued ops\n     i. scheduler.step()\n     j. Log metrics; occasionally force sync for accurate timing/printing\n10. Periodically save trainable weights and optimizer state (move tensors to host before saving when required)",
+    "key_parameters": {
+      "compute_dtype": "Main model compute dtype; use bfloat16 on TPUs / bf16-capable GPUs. Typical: bfloat16.",
+      "logits_dtype": "Cast logits to float32 before loss for stability. Typical: float32.",
+      "loss_dtype": "Loss computation dtype; float32 recommended for CE/BCE losses with large vocab/long seqs.",
+      "optimizer": "AdamW is standard for transformers; tune betas/eps if instability persists. Typical: lr 1e-5 to 5e-4, betas (0.9, 0.999), eps 1e-8 to 1e-6.",
+      "weight_decay": "Regularization; common 0.0 to 0.1 (often 0.01).",
+      "num_warmup_steps": "Warmup length to prevent early divergence; often 1% to 10% of total steps (or a fixed few hundred steps for large batches).",
+      "lr_max": "Peak LR at end of warmup; depends on batch size and number of trainable params. Typical: 1e-5 to 2e-4 for PEFT; lower for full finetune.",
+      "scheduler": "Warmup + cosine decay works well for transformer finetuning; alternatives: linear decay, constant-with-warmup.",
+      "global_batch_size": "Effective batch size (per-device batch * num_devices * grad_accum). Larger batch often needs larger warmup and careful LR scaling.",
+      "grad_accum_steps": "Accumulate gradients to reach target global batch size without OOM; typical 1 to 16.",
+      "device_step_barrier": "Explicit accelerator sync/flush (e.g., xm.mark_step()); usually once per optimizer step; more frequent can reduce throughput.",
+      "seed": "Reproducibility control across host and accelerator; typical any fixed int."
+    },
+    "when_to_use": "When training/finetuning large neural NLP classifiers on accelerators (TPU/XLA or bf16 GPUs) where mixed precision improves speed/memory but naive fp16/bf16 loss can cause NaNs, divergence, or unstable metrics. Especially useful with long sequences, large logits magnitudes, small/imbalanced batches, parameter-efficient finetuning, and distributed/SPMD execution where asynchronous execution can hide errors without explicit step barriers.",
+    "when_not_to_use": "Avoid if you are CPU-only (bf16 may not help and can be slower) or if your framework already enforces stable mixed-precision with correct loss scaling/sync semantics. Also less beneficial for small models/batches where fp32 training is already stable and throughput is not limited by precision/memory.",
+    "example_impact": "Not quantified in the source notebook (no before/after metric reported)."
+  },
+  "source": {
+    "notebook_id": "59933843",
+    "notebook_title": "LMSYS - Llama-3 [TPU train]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/kishanvavdara_lmsys-llama-3-tpu-train/lmsys-llama-3-tpu-train.ipynb",
+    "competition": "LMSYS - Chatbot Arena Human Preference Predictions",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:56:08.907202",
+  "version": "3.0"
+}

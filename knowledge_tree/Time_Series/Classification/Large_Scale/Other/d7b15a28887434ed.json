@@ -1,0 +1,110 @@
+{
+  "id": "d7b15a28887434ed",
+  "meta_tags": [
+    "streaming",
+    "input_pipeline",
+    "on_the_fly_augmentation"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Time_Series/Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Generator-driven input pipeline with consistent feature dictionaries",
+    "problem_type": "Training/inference on large collections of variable-length files or records where full in-memory loading is impractical",
+    "applicability": "Works well when examples are expensive to preprocess (e.g., decoding files, feature extraction) and you need the same data contract for train/eval/predict; especially useful for on-the-fly augmentation and class rebalancing via sampling",
+    "risk_warning": "Bugs are harder to debug than static datasets; can become CPU/I/O bound; must ensure deterministic evaluation (no shuffling/augmentation) and correct dtypes/shapes; padding/last-batch artifacts can leak into outputs if not handled",
+    "expected_improvement": "Often enables 1.5-5x larger effective training throughput or dataset size (feasibility improvement); metric gains typically indirect (0-3%) via better augmentation and more training steps",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "tensorflow_estimator",
+        "pytorch_dataloader",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when you need streaming preprocessing/augmentation and a single, reusable input contract across training, evaluation, and batch prediction."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "May increase per-step latency if preprocessing is not parallelized or cached.",
+      "expected_improvement": "0-3% absolute improvement from better augmentation/more steps; larger gains are typically from enabling more data/epochs"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "training_loop",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "memory_efficient",
+      "production_friendly"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "tensorflow",
+      "scipy (optional, for file decoding in generator)",
+      "tqdm (optional, for progress display)"
+    ],
+    "code_snippet": "import numpy as np\nimport tensorflow as tf\n\ndef make_generator(index, mode=\"train\"):\n    def gen():\n        if mode == \"train\":\n            np.random.shuffle(index)\n        for item in index:\n            x = load_example(item)          # user-defined: read/decode from disk\n            y = load_label(item) if mode != \"predict\" else None\n            x = preprocess(x, mode=mode)    # user-defined: normalize/augment\n            feat = {\"x\": x, \"id\": get_id(item)}\n            if mode == \"predict\":\n                yield feat\n            else:\n                yield feat, np.int32(y)\n    return gen\n\ndef make_dataset(index, mode, batch_size):\n    ds = tf.data.Dataset.from_generator(\n        make_generator(index, mode),\n        output_signature=(\n            {\"x\": tf.TensorSpec(shape=(None,), dtype=tf.float32),\n             \"id\": tf.TensorSpec(shape=(), dtype=tf.string)},\n            tf.TensorSpec(shape=(), dtype=tf.int32),\n        ) if mode != \"predict\" else (\n            {\"x\": tf.TensorSpec(shape=(None,), dtype=tf.float32),\n             \"id\": tf.TensorSpec(shape=(), dtype=tf.string)},\n        )\n    if mode == \"train\":\n        ds = ds.shuffle(buffer_size=8 * batch_size)\n    ds = ds.padded_batch(batch_size).prefetch(tf.data.AUTOTUNE)\n    return ds",
+    "usage_example": "train_ds = make_dataset(train_index, mode=\"train\", batch_size=64)",
+    "integration_notes": "Fits at data_loading/data_preprocessing to create streaming input pipelines; the model consumes batches in training_loop and inference. Add lightweight decoding/augmentation in the generator (CPU-side) and heavier differentiable transforms inside the model (graph-side) when beneficial. Post_processing happens after predict by aggregating predicted labels/probabilities keyed by an emitted sample identifier.",
+    "strategy_description": "Stream samples from disk (or another source) using a Python generator and connect it to a unified train/eval/predict pipeline via an input function. This avoids loading the full dataset into memory, enables on-the-fly preprocessing/augmentation, and keeps the model API consistent across training, evaluation, and inference. It works well for large-scale or variable-length data because batching and shuffling happen incrementally while the model continuously consumes produced examples.",
+    "pseudocode": "1. Build an index of examples (e.g., list of (path, label) for train/val and list of paths for test)\n2. Define generator(mode):\n   a. If mode==train: shuffle the index\n   b. For each example in index:\n      i. Load raw sample from source (e.g., read file)\n      ii. Apply lightweight preprocessing (decode, normalize, crop/pad, basic augmentation)\n      iii. Yield a dict of numpy values {\"features\": ..., \"label\": ...} (label optional for predict)\n3. Wrap generator with an input_fn that:\n   a. Specifies batch_size, num_epochs, shuffle behavior\n   b. Prefetches with a bounded queue/buffer (controls memory)\n   c. Produces (features, labels) for train/eval and features only for predict\n4. Implement model_fn (or equivalent):\n   a. Parse feature dict into tensors\n   b. Apply in-graph feature transforms if beneficial (e.g., signal transforms)\n   c. Build network -> logits\n   d. If TRAIN: define loss + optimizer/train_op\n   e. If EVAL: define loss + metrics\n   f. If PREDICT: return predictions (and optionally pass-through IDs)\n5. Run unified loop:\n   a. Train with train_input_fn\n   b. Periodically evaluate with eval_input_fn\n   c. Predict with predict_input_fn; aggregate outputs and write results",
+    "key_parameters": {
+      "batch_size": "Examples per batch; increase for throughput until you hit GPU/TPU RAM (common: 16–512).",
+      "shuffle_buffer_or_queue_capacity": "How many examples can be buffered for shuffling/prefetch; larger improves randomness/throughput but uses more RAM (often 2–10× batch_size or more for better shuffles).",
+      "num_epochs": "Number of passes through data; use None/indefinite for streaming training loops, 1 for deterministic prediction.",
+      "num_threads_or_workers": "Parallelism for data loading/preprocessing; start with 1–8 depending on I/O/CPU cost.",
+      "prefetch_factor": "How far ahead to prepare batches; 1–4 is typical; higher can improve GPU utilization.",
+      "error_handling_policy": "Skip/break/log on corrupted samples; for large corpora, 'skip with logging' is common.",
+      "augmentation_probability_and_strength": "Controls on-the-fly augmentation; tune to reduce overfitting without harming label fidelity.",
+      "padding_cropping_policy": "How to handle variable-length inputs (pad, crop, sliding windows); choose to match model’s expected shapes.",
+      "seed": "Reproducibility for shuffling/augmentation; fix for experiments, vary for robustness checks.",
+      "output_keys_schema": "Names/dtypes/shapes emitted by the generator; must match what the model expects."
+    },
+    "when_to_use": "Use when the dataset is too large to fit in RAM, when examples are stored as individual files/records, when preprocessing is expensive and benefits from streaming, or when inputs are variable-length (audio, text, time-series segments, images). Especially helpful when you want a single training/evaluation/inference API with consistent feature handling and minimal memory footprint.",
+    "when_not_to_use": "Avoid when the dataset is small and fits comfortably in memory (in-memory arrays will be simpler and often faster), when your framework’s Python-generator bridge becomes a bottleneck (GIL/serialization overhead), or when you require strict deterministic ordering with complex distributed training unless you implement careful sharding and seeding.",
+    "example_impact": "Reported leaderboard score: 0.72."
+  },
+  "source": {
+    "notebook_id": "438759",
+    "notebook_title": "End-to-end baseline TF Estimator LB 0.72",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/alexozerin_end-to-end-baseline-tf-estimator-lb-0-72/end-to-end-baseline-tf-estimator-lb-0-72.ipynb",
+    "competition": "TensorFlow Speech Recognition Challenge",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:58:52.017483",
+  "version": "3.0"
+}

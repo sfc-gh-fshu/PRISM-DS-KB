@@ -1,0 +1,102 @@
+{
+  "id": "5e063597cec4929c",
+  "meta_tags": [
+    "entity_time_grid",
+    "aggregation_grain",
+    "sparse_events"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "Missing_Values",
+    "solution_family": "Aggregation",
+    "path": "Time_Series/Forecasting/Missing_Values/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Entity-time grid construction + aggregation to target grain",
+    "problem_type": "Sparse event data where the target is defined at a coarser temporal grain and many entity-time combinations are absent in raw logs",
+    "applicability": "Works well when raw data are transactional (events) but prediction is required at fixed intervals (daily/weekly/monthly) for entity pairs (e.g., store×product, user×item), and zero-activity periods must be represented explicitly",
+    "risk_warning": "Grid expansion can explode rows (memory/time). If the grid includes all global entity combinations rather than only those plausible per time period, it can become infeasible. Must ensure aggregation windows and joins do not leak future information.",
+    "expected_improvement": "Often 5-20% RMSE/MAE reduction vs. naive aggregation or ignoring missing combinations (problem-dependent)",
+    "conditions": {
+      "max_samples": 50000000,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Create the full set of entity-time keys at the prediction grain, aggregate raw events to that grain, left-join into the grid, and fill absent targets/features with sensible defaults (often zeros) to match how evaluation expects 'no activity'."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "mae"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "Higher memory and preprocessing time due to grid materialization",
+      "expected_improvement": "Improves error metrics by correctly modeling zeros and preventing biased training samples"
+    },
+    "code_stages": [
+      "data_cleaning",
+      "feature_engineering",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "foundational",
+      "leakage_safe_if_done_right",
+      "memory_sensitive"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom itertools import product\n\ndef build_entity_time_panel(events, time_col, entity_cols, target_col,\n                            agg_map=None, grid_scope='per_time', fill_value=0):\n    if agg_map is None:\n        agg_map = {target_col: 'sum'}\n\n    times = np.sort(events[time_col].unique())\n    grids = []\n    if grid_scope == 'global':\n        entities = events[entity_cols].drop_duplicates().to_numpy()\n        for t in times:\n            g = np.column_stack([np.repeat(entities, 1, axis=0), np.full(len(entities), t)])\n            grids.append(g)\n        grid = pd.DataFrame(np.vstack(grids), columns=entity_cols + [time_col])\n    else:\n        for t in times:\n            ent_t = events.loc[events[time_col] == t, entity_cols].drop_duplicates().to_numpy()\n            g = np.column_stack([ent_t, np.full(len(ent_t), t)])\n            grids.append(g)\n        grid = pd.DataFrame(np.vstack(grids), columns=entity_cols + [time_col])\n\n    agg = events.groupby(entity_cols + [time_col], as_index=False).agg(agg_map)\n    panel = grid.merge(agg, on=entity_cols + [time_col], how='left')\n    panel[target_col] = panel[target_col].fillna(fill_value)\n    return panel\n",
+    "usage_example": "panel = build_entity_time_panel(events=df, time_col='t', entity_cols=['e1','e2'], target_col='y')",
+    "integration_notes": "Place this in data_cleaning/data_preprocessing immediately after loading raw event logs and before feature_engineering (especially before creating lag/rolling features). After the panel is built, join static entity attributes, generate time-based features, then perform time-based splits and model training.",
+    "strategy_description": "Construct a complete grid of all entity combinations for each time period (or for the full entity universe) and then aggregate raw event-level data to the model’s prediction grain (e.g., entity-by-time). This ensures that “no-activity” periods are explicitly represented as zero (instead of missing), which stabilizes training, enables correct lag feature creation, and prevents accidental leakage caused by aggregating across mismatched granularities. After merging aggregates onto the grid, fill missing targets/features with appropriate defaults (typically zero for counts) and apply any domain-appropriate clipping/winsorization to reduce the impact of outliers.",
+    "pseudocode": "1. Inputs: raw_events df with {time_col, entity_cols..., target_event_col, optional_value_cols...}\n2. Define modeling grain: keys = entity_cols + [time_col]\n3. Create entity-time grid:\n   a. For each time t in sorted(unique(df[time_col])):\n      i. entities_t = unique combinations of entity_cols observed in df where time_col == t (or global unique entities)\n      ii. grid_t = cartesian_product(entities_t, [t])\n      iii. append grid_t\n   b. grid = concat(all grid_t)\n4. Aggregate raw events to modeling grain:\n   a. df_clean = clean target_event_col (e.g., remove negatives, cap extreme daily values)\n   b. agg = groupby(df_clean, keys).aggregate({\n        target_event_col: sum (or mean),\n        each optional_value_col: mean/median/etc.\n      })\n   c. rename aggregated target to target_grain_col (e.g., monthly_total)\n5. Merge aggregates onto grid:\n   a. panel = left_join(grid, agg, on=keys)\n6. Handle missingness created by the grid:\n   a. panel[target_grain_col] = fillna(panel[target_grain_col], 0)\n   b. For other aggregated numeric features: fillna with 0 or group/global statistic depending on meaning\n7. (Optional) Clip/winsorize target and/or key features to a plausible range to reduce outlier impact\n8. Continue pipeline: add static attributes via joins, then create lag/rolling features using the now-complete panel\n9. Split train/validation/test strictly by time to avoid leakage",
+    "key_parameters": {
+      "grid_scope": "Whether to build per-time grids from entities observed at that time (smaller, closer to observed support) vs. global cartesian product across all times (larger, ensures full support). Values: {'per_time', 'global'}; default 'per_time' unless you need full universe support.",
+      "time_frequency": "Granularity of the time index used for modeling (day/week/month). Must match target definition and lag features. Choose based on forecast horizon and sparsity.",
+      "aggregation_map": "Dict mapping columns to aggregation functions (e.g., target: 'sum', price/value: 'mean'). Use functions consistent with the prediction target and feature semantics.",
+      "missing_target_fill_value": "Value used for absent entity-time combinations. For count/volume targets, typically 0; for rates, may require NaN + imputation later.",
+      "outlier_clipping_range": "Lower/upper bounds for target (and sometimes event-level values) to stabilize training. Use domain limits or quantiles; common choices include [0, cap] or winsorization at 0.5–99.5 percentiles.",
+      "entity_universe_definition": "How entity IDs are sourced (from events only vs. union with external reference tables). Use union with reference tables when test/production may contain unseen entities."
+    },
+    "when_to_use": "Use when forecasting or supervised learning requires a fixed entity-by-time panel (e.g., demand/usage counts) and the raw data is event-level and sparse (many entity-time periods have zero activity). Especially effective when you plan to create lag/rolling features, need consistent training rows across time, or must ensure the model learns that “missing means zero” rather than “missing means unknown.”",
+    "when_not_to_use": "Avoid when the target is undefined for non-events (e.g., only modeling conditional outcomes given an event) or when expanding to a full grid creates an unmanageably large dataset (very high-cardinality entities with long time spans) without downstream sampling/compression. Also avoid filling with zero when zeros are not semantically correct (e.g., price levels, ratios) unless you explicitly model missingness.",
+    "example_impact": "In the source notebook, correct grid-building + monthly aggregation + filling missing with zero reproduced a public score of ~1.16777 for a previous-period benchmark; later feature engineering on the aggregated panel achieved ~0.89874 public RMSE and ~0.88 private RMSE."
+  },
+  "source": {
+    "notebook_id": "1284799",
+    "notebook_title": "Predict Future Sales Top 11 Solution",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/szhou42_predict-future-sales-top-11-solution/predict-future-sales-top-11-solution.ipynb",
+    "competition": "Predict Future Sales",
+    "medal": "silver",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Missing_Values",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:11:21.130201",
+  "version": "3.0"
+}

@@ -1,0 +1,103 @@
+{
+  "id": "e322ac98b9ddd408",
+  "meta_tags": [
+    "data_parallel",
+    "throughput_optimization",
+    "systems"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "NLP/Text_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Manual multi-GPU inference sharding",
+    "problem_type": "Inference throughput bottleneck on large test sets when a single GPU cannot finish within runtime limits",
+    "applicability": "Works well for embarrassingly parallel inference workloads (classification/scoring) where each example is independent and you have 2+ GPUs. Particularly helpful when distributed inference frameworks are unavailable and you need a simple, reliable approach.",
+    "risk_warning": "You must ensure deterministic ordering when concatenating shards (track indices). CPU-side threading/process management can become a bottleneck if tokenization or tensor materialization is done on the fly. GPU memory fragmentation and per-thread CUDA context issues can appear; processes are often safer than threads in some environments.",
+    "expected_improvement": "Near-linear speedup with number of GPUs (e.g., ~1.7-1.95x with 2 GPUs) if input pipeline isn’t CPU-bound",
+    "conditions": {
+      "max_samples": 100000000,
+      "min_samples": 5000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.6,
+      "compatible_models": [
+        "transformers_llm_sequence_classification",
+        "pytorch_models"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Split the dataset into N shards, load one model replica per GPU, run inference independently, then merge predictions back in original order."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "logloss",
+        "accuracy"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "runtime"
+      ],
+      "trade_off_description": "Faster runtime may allow using longer max_length or ensembling, which can indirectly improve metrics.",
+      "expected_improvement": "0% direct metric gain; 40-100% runtime reduction enabling higher-quality models/context/batch sizes"
+    },
+    "code_stages": [
+      "inference"
+    ],
+    "quick_tags": [
+      "scalable",
+      "throughput",
+      "multi_gpu"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "transformers",
+      "numpy",
+      "pandas"
+    ],
+    "code_snippet": "def multi_gpu_infer(dataset, build_model, tokenize_fn, num_gpus, batch_size):\n    import torch\n    from threading import Thread\n\n    dataset = dataset.copy()\n    dataset[\"_idx\"] = range(len(dataset))\n\n    models = [build_model(gpu_id=i).eval() for i in range(num_gpus)]\n\n    shards = [dataset.iloc[i::num_gpus].copy() for i in range(num_gpus)]  # round-robin\n\n    results = [None] * num_gpus\n\n    def worker(k):\n        device = torch.device(f\"cuda:{k}\")\n        shard = tokenize_fn(shards[k])\n        preds = []\n        with torch.no_grad():\n            for b in range(0, len(shard), batch_size):\n                batch = shard.iloc[b:b+batch_size]\n                inputs = {name: torch.tensor(batch[name].tolist()).to(device)\n                          for name in (\"input_ids\", \"attention_mask\")}\n                logits = models[k](**inputs).logits\n                preds.append(torch.softmax(logits, -1).cpu())\n        results[k] = (shard[\"_idx\"].to_numpy(), torch.cat(preds, 0).numpy())\n\n    threads = [Thread(target=worker, args=(k,)) for k in range(num_gpus)]\n    [t.start() for t in threads]\n    [t.join() for t in threads]\n\n    idx = torch.tensor([i for r in results for i in r[0]])\n    pred = torch.tensor([p for r in results for p in r[1]])\n    order = torch.argsort(idx)\n    return pred[order].numpy()",
+    "usage_example": "probs = multi_gpu_infer(dataset=df_inputs, build_model=make_model, tokenize_fn=tokenize_table, num_gpus=2, batch_size=8)",
+    "integration_notes": "Fits in the inference stage after preprocessing/tokenization design is decided and after model weights are loaded. For best performance, combine with efficient tokenization (batched, parallel CPU workers), mixed precision, and per-GPU batching; finalize by reordering predictions to match the original sample order before writing outputs.",
+    "strategy_description": "Run faster inference on a single machine with multiple GPUs by splitting (sharding) the input dataset into N disjoint chunks and running one independent model replica per GPU. Each replica processes its shard in batches and produces predictions; the shards are then concatenated back in the original order. This works because inference is embarrassingly parallel across samples, so throughput scales roughly with the number of GPUs as long as I/O and CPU-side preprocessing don’t become the bottleneck.",
+    "pseudocode": "1. Detect available GPUs: num_gpus = count_cuda_devices()\n2. Load/configure tokenizer and model settings (dtype/quantization/max_length/batch_size)\n3. For each gpu_id in [0..num_gpus-1]:\n   a. Load a separate model replica on that GPU (optionally with quantization)\n   b. Set model to eval mode\n4. Preprocess and tokenize all inputs (or stream-tokenize per shard)\n5. Create shards:\n   a. Attach an index column idx = [0..N-1]\n   b. Split dataset into num_gpus shards (equal sizes; keep idx)\n6. Define inference_worker(shard, model, device):\n   a. For batches in shard:\n      - Move batch tensors to device\n      - Run forward pass under no_grad (and autocast if using mixed precision)\n      - Convert logits to probabilities/scores on CPU\n      - Store (idx, prediction)\n   b. Return list/table of (idx, prediction)\n7. Run workers concurrently (one thread/process per GPU)\n8. Collect all worker outputs and concatenate\n9. Reorder predictions by idx to match original sample order\n10. Write predictions to output format",
+    "key_parameters": {
+      "num_gpus": "Number of GPUs to use (1..available). More GPUs increases throughput if CPU/tokenization and disk I/O can keep up.",
+      "shard_strategy": "How to split data: 'contiguous' (simple slices) or 'round_robin' (better load balance if sequence lengths vary).",
+      "batch_size_per_gpu": "Batch size on each GPU; tune to maximize throughput without OOM. Typical range: 1–64 depending on model/VRAM/sequence length.",
+      "max_sequence_length": "Truncation length for tokenization; larger improves fidelity but increases compute/memory. Common: 256–4096+ depending on model/task.",
+      "precision_mode": "FP16/BF16 autocast vs FP32. Mixed precision is usually faster and uses less memory on modern GPUs.",
+      "quantization": "Optional 8-bit/4-bit loading for replicas to fit into VRAM and speed memory-bound inference; verify minimal accuracy loss for your model.",
+      "num_workers_cpu": "CPU workers for tokenization/data loading; increase if GPU is underutilized due to preprocessing bottlenecks.",
+      "output_activation": "Post-processing for logits (e.g., softmax for multiclass, sigmoid for multilabel, raw logits for ranking/calibration)."
+    },
+    "when_to_use": "Use when inference must be performed over many independent samples (e.g., large text classification/scoring sets) on a single multi-GPU machine, and the model fits on each GPU as a full replica (possibly with quantization). Especially effective when per-sample compute is non-trivial and GPU utilization is high after batching.",
+    "when_not_to_use": "Avoid when the model cannot fit as a full replica on each GPU (consider tensor/model parallel instead), when the dataset is small (overhead dominates), or when CPU preprocessing/tokenization is the primary bottleneck (adding GPUs won’t help unless you speed up preprocessing). Also avoid naive contiguous sharding if sequence lengths are highly skewed and you need balanced runtimes—use round-robin or length-aware bucketing.",
+    "example_impact": "Inference completed in ~4.5 hours on 2 GPUs for a large test set (tens of thousands of samples), using data-parallel sharding with independent replicas."
+  },
+  "source": {
+    "notebook_id": "57500335",
+    "notebook_title": "Inference - llama-3 8b",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/kishanvavdara_inference-llama-3-8b/inference-llama-3-8b.ipynb",
+    "competition": "LMSYS - Chatbot Arena Human Preference Predictions",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:00:22.005499",
+  "version": "3.0"
+}

@@ -1,0 +1,104 @@
+{
+  "id": "d6126ac922575139",
+  "meta_tags": [
+    "pruning",
+    "restart_policy",
+    "output_contract"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Other",
+    "path": "NLP/Question_Answering/Noisy_Labels/Other"
+  },
+  "preview_card": {
+    "method_name": "Trace Health Checks + Prune/Restart Policy",
+    "problem_type": "Multi-step generation pipelines where some candidates fail due to malformed tool calls, incomplete outputs, or inconsistent final answer formatting",
+    "applicability": "Useful whenever generation is iterative (depth>1) and downstream aggregation assumes well-formed candidates; especially when models sometimes hallucinate tool outputs or omit required delimiters",
+    "risk_warning": "Over-aggressive pruning can remove valid-but-unconventional solutions; restarts can reduce diversity if the prompt stays unchanged; needs carefully chosen health checks aligned with the task’s output contract",
+    "expected_improvement": "2-10% accuracy improvement via better use of inference budget and fewer invalid candidates",
+    "conditions": {
+      "max_samples": 200000,
+      "min_samples": 5,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "llm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Add structural validation (e.g., tool block present, execution completed, final answer marker present). Prune invalid traces early or restart generation to reallocate compute to promising candidates."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "coverage"
+      ],
+      "trade_off_description": "May reduce solution diversity if many candidates are restarted from the same state.",
+      "expected_improvement": "Reduction of invalid/empty predictions by 20-80%, often translating to several points accuracy gain"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "budget_allocation",
+      "robust_inference",
+      "validation_checks"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "a chat-capable LLM inference stack (any provider or engine)",
+      "optional: a tool execution sandbox (e.g., Python subprocess, restricted interpreter)",
+      "regex/string parsing utilities"
+    ],
+    "code_snippet": "def generate_with_pruning(prompt, llm, tool_exec, M=16, N=4, restart_on_fail=True):\n    cands = [{\"ctx\": prompt, \"alive\": True, \"ans\": None, \"restarts\": 0} for _ in range(M)]\n\n    def has_tool_block(t):\n        return \"```\" in t  # replace with your tool-call signature\n\n    def final_hint(t):\n        tail = t[-200:]\n        return (\"\\\\boxed\" in tail) or (\"answer is\" in tail.lower())\n\n    for _ in range(N):\n        for c in cands:\n            if not c[\"alive\"] or c[\"ans\"] is not None:\n                continue\n            c[\"ctx\"] += llm.generate(c[\"ctx\"], stop=[\"<STEP_END>\"])\n\n        for c in cands:\n            if not c[\"alive\"] or c[\"ans\"] is not None:\n                continue\n            if not has_tool_block(c[\"ctx\"]):\n                if restart_on_fail:\n                    c[\"ctx\"], c[\"restarts\"] = prompt, c[\"restarts\"] + 1\n                else:\n                    c[\"alive\"] = False\n                continue\n            if final_hint(c[\"ctx\"]) and \"tool_output\" not in c[\"ctx\"]:\n                c[\"alive\"] = False\n                continue\n            ok, out = tool_exec(c[\"ctx\"])  # execute latest tool call inside ctx\n            c[\"ctx\"] += f\"\\n<tool_output>\\n{out}\\n</tool_output>\\n\"\n            if final_hint(c[\"ctx\"]):\n                c[\"ans\"] = extract_answer(c[\"ctx\"])  # implement task-specific parsing\n\n    answers = [normalize(a) for a in (c[\"ans\"] for c in cands) if a is not None]\n    answers = [a for a in answers if is_valid(a)]\n    return majority_vote(answers) if answers else None\n",
+    "usage_example": "final_answer = generate_with_pruning(prompt_text, llm, tool_executor, M=32, N=5, restart_on_fail=True)",
+    "integration_notes": "Inference-time control strategy used during decoding for multi-step/tool-augmented generation; sits after prompt construction and before final answer selection. Post-processing includes (1) executing tool calls, (2) pruning/restarting invalid traces, (3) extracting/normalizing candidate answers, then (4) aggregating candidates (e.g., majority vote) to produce the final prediction.",
+    "strategy_description": "During multi-step generation (e.g., chain-of-thought with tool/code execution), maintain many candidate traces but aggressively stop spending tokens on candidates that are clearly broken (missing required structure, failing tool calls, hallucinating final answers, or producing malformed intermediate markers). Optionally restart a broken candidate from the original prompt (controlled restarts) rather than continuing a corrupted context. This works by reallocating limited inference budget toward candidates that remain executable/consistent, increasing the fraction of valid end-to-end traces and improving final voting/selection reliability.",
+    "pseudocode": "Inputs: prompt, LLM, tool_executor, width M, depth N, stop_marker, restart_on_fail\n\n1. Initialize candidates = [ {context = format_prompt(prompt), status='alive', answer=None} for i in 1..M ]\n2. For step = 1..N:\n   a. For each candidate with status='alive':\n      i. Generate next_chunk = LLM.generate(candidate.context, stop=stop_marker)\n      ii. candidate.context += next_chunk\n   b. For each candidate with status='alive':\n      i. if required_structure_missing(candidate.context):\n            if restart_on_fail: candidate.context = format_prompt(prompt); continue\n            else: candidate.status='pruned'; continue\n      ii. if indicates_final_answer(candidate.context) AND tool_output_missing(candidate.context):\n            candidate.status='pruned'; continue   # hallucinated answer without tool evidence\n      iii. if tool_ready_to_run(candidate.context):\n            success, tool_out = tool_executor(extract_latest_tool_block(candidate.context))\n            candidate.context += wrap_tool_output(tool_out)\n            if not success and strict_mode: candidate.status='pruned'\n      iv. if final_answer_detected(candidate.context):\n            candidate.answer = extract_and_normalize_answer(candidate.context)\n            candidate.status='completed'\n   c. If all candidates are pruned or completed: break\n3. Collect answers from candidates where answer is not None\n4. Validate/normalize answers (e.g., numeric parse, constraints); discard invalid\n5. Select final answer via robust aggregation (e.g., majority vote / best-scoring)\n6. Return final answer and optional trace metadata (prune reasons, restart counts, tool errors)",
+    "key_parameters": {
+      "width_num_candidates (M)": "Number of parallel traces sampled per input; larger increases diversity/robustness but costs more. Typical: 8–64 depending on budget.",
+      "depth_num_steps (N)": "How many generate→execute cycles to allow; higher supports longer reasoning but risks drift. Typical: 2–8.",
+      "restart_on_fail": "If true, reset a failing candidate back to the initial prompt instead of pruning; useful when failures are often formatting-related. Values: {true,false}.",
+      "stop_marker / step_delimiter": "Token/sequence that ends a generation step (e.g., end of tool-call block). Must match the model’s tool-format. Choose a marker that reliably appears when the model finishes a tool request.",
+      "required_structure_check": "Heuristics defining a 'valid' intermediate state (e.g., presence of a tool/code block, correct fence closure, presence of an output fence before continuing). Tune to be permissive enough to avoid false prunes.",
+      "hallucination_guard_window": "How much recent context to scan for 'final answer' indicators without corresponding tool evidence. Typical: last 50–300 chars/tokens.",
+      "tool_timeout": "Max runtime per tool call to prevent stalling. Typical: 1–10 seconds for lightweight tools.",
+      "last_tool_block_only": "If true, execute only the most recent tool block to avoid re-running old code/actions and compounding cost/errors. Values: {true,false}.",
+      "prune_on_tool_error": "Whether any tool error immediately prunes the candidate or allows it to continue with error text appended. Values: {strict, lenient}.",
+      "answer_normalization_rules": "Canonicalization for extracted answers (strip formatting, parse numeric, reduce mod/constraints, etc.). Must match task’s evaluation format.",
+      "aggregation_method": "How to pick final answer from candidates (majority vote, weighted vote by trace quality, confidence-based). Typical: majority for discrete answers."
+    },
+    "when_to_use": "Effective for generative QA or reasoning tasks where (a) the model is expected to follow a structured multi-step protocol (tool calls, code fences, function calls), (b) a significant fraction of samples fail due to formatting/tool errors, and (c) you have a fixed token/time budget and benefit from parallel self-consistency. Especially useful when intermediate execution/verification can cheaply detect broken traces early.",
+    "when_not_to_use": "Avoid when the task does not have reliable intermediate validity signals (no tool execution, no strict format), when pruning heuristics would frequently produce false negatives (creative writing), or when budget is so small that restarts waste more than they save. Also risky if the model’s output format is highly unstable—then pruning may eliminate too many candidates and reduce coverage.",
+    "example_impact": "Not quantitatively reported in the source notebook (no before/after metrics for pruning/restarts)."
+  },
+  "source": {
+    "notebook_id": "61827961",
+    "notebook_title": "Numina 1st Place Solution",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/lewtun_numina-1st-place-solution/numina-1st-place-solution.ipynb",
+    "competition": "AI Mathematical Olympiad - Progress Prize 1",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:08:36.136852",
+  "version": "3.0"
+}

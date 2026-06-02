@@ -1,0 +1,118 @@
+{
+  "id": "2b203708f385ebeb",
+  "meta_tags": [
+    "debug_subset",
+    "end_to_end_metric",
+    "ablation"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Object_Detection",
+    "challenge": "Hyperparameter_Tuning",
+    "solution_family": "Other",
+    "path": "Multimodal/Object_Detection/Hyperparameter_Tuning/Other"
+  },
+  "preview_card": {
+    "method_name": "Debug-mode pipeline for iterative experimentation",
+    "problem_type": "Slow iteration cycles when inference is expensive (video, large images) and post-processing has multiple sensitive hyperparameters",
+    "applicability": "Works whenever full inference is costly; especially helpful for pipelines with multiple stages (detector → association/tracking → rules/constraints) where you need quick feedback on score deltas",
+    "risk_warning": "Debug subsets can mislead if not representative; must keep code paths identical to full run to avoid deployment-time surprises",
+    "expected_improvement": "Indirect but substantial (often enables 20-50% more experiments in same time, leading to meaningful leaderboard gains)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 1,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.3,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm",
+        "pytorch",
+        "tensorflow",
+        "yolov5",
+        "detectron2"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Any competition workflow where you can create a small, deterministic subset and compute the official metric (or a proxy) end-to-end to guide tuning."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "No direct metric trade-off; risk is overfitting to the debug subset.",
+      "expected_improvement": "Enables faster identification of high-impact changes; improvements depend on search space"
+    },
+    "code_stages": [
+      "validation",
+      "hyperparameter_tuning",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "iteration_speed",
+      "reproducible",
+      "ablation_friendly"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "tqdm",
+      "multiprocessing (optional)",
+      "opencv-python (for frame I/O/visualization)",
+      "matplotlib (optional)",
+      "scikit-learn (optional, for metrics/utility)"
+    ],
+    "code_snippet": "def run_pipeline(data, model, postproc_fn, scorer=None, cfg=None):\n    # cfg: dict-like config with debug + postproc knobs\n    if cfg.get('debug_enabled', False):\n        data = sample_groups(data,\n                             group_key=cfg['group_key'],\n                             n_groups=cfg.get('debug_num_sequences', 1),\n                             seed=cfg.get('debug_random_seed', 0))\n\n    preds = []\n    for group_id, group_df in iterate_groups(data, cfg['group_key']):\n        det = model_infer(group_df, model, cfg)\n        det = filter_and_cap(det,\n                             conf_th=cfg.get('detection_conf_threshold', 0.3),\n                             max_k=cfg.get('max_candidates_per_frame', None))\n        out = postproc_fn(det, cfg)  # tracking/matching/smoothing/dedup\n        if cfg.get('plot_enabled', False):\n            visualize_subset(out, group_df, cfg)\n        preds.append(out)\n\n    preds = concat_predictions(preds)\n    preds = enforce_output_constraints(preds, cfg)\n\n    metrics = None\n    if cfg.get('debug_enabled', False) and scorer is not None and cfg.get('score_in_debug', True):\n        metrics = scorer(preds)\n\n    return preds, metrics\n",
+    "usage_example": "preds, metrics = run_pipeline(data=val_data, model=detector, postproc_fn=postprocess, scorer=score_fn, cfg=config)",
+    "integration_notes": "Fits across validation, inference, and post_processing stages. Implement the debug switch at the top of the pipeline so the exact same inference and post-processing code runs in both modes; only the data subset, visualization, and scoring hooks should differ. Use it before hyperparameter_tuning to enable fast ablations, then re-run the identical pipeline with debug disabled for final inference/export.",
+    "strategy_description": "Create a lightweight “debug/validation mode” that runs a small, representative slice of the full inference pipeline end-to-end (including post-processing) and scores it quickly. This mimics test-time behavior while enabling rapid iteration on post-processing and tracking/matching knobs by reducing runtime, adding targeted visualizations, and keeping the same data flow as production. It works because most performance gains (or regressions) in detection+tracking pipelines come from post-processing choices, and tight feedback loops make ablation practical and reliable.",
+    "pseudocode": "1. Detect execution context (debug vs full run):\n   a. If running locally/interactive or a small known evaluation split is available, set DEBUG=true\n   b. Else set DEBUG=false (full inference)\n\n2. Define a centralized config object with:\n   - Debug sampling controls (num_sequences, random_seed)\n   - Post-processing knobs (thresholds, window sizes, tracking params)\n   - Visualization toggles (plot_frames, save_video)\n   - Performance controls (num_workers, max_candidates)\n\n3. Load inputs:\n   a. If DEBUG: load labeled/validation data needed for scoring\n   b. Load model predictions or run detector to generate candidate boxes\n   c. Load any auxiliary signals needed for post-processing (e.g., motion, tracking priors)\n\n4. If DEBUG:\n   a. Subsample a small set of sequences/groups using stable randomness\n   b. Filter all inputs to the same subset to preserve alignment\n\n5. Run the exact test-time pipeline:\n   a. For each sequence:\n      i. Generate per-frame candidate detections\n      ii. Apply matching/mapping step (if applicable)\n      iii. Apply tracking/smoothing/post-processing (e.g., association across frames)\n      iv. Apply deduplication/constraints required by the submission format\n      v. Optionally visualize a few frames to sanity-check IDs/associations\n\n6. If DEBUG:\n   a. Compute validation metrics with the same output schema as inference\n   b. Log per-sequence metrics and aggregate score\n   c. (Optional) print before/after scores for each ablation knob\n\n7. Hyperparameter tuning loop (manual grid/random or automated):\n   a. For each config variant:\n      i. Run steps 4–6\n      ii. Record metrics + runtime + failure counts (e.g., invalid/duplicate assignments)\n   b. Select best config; re-run full inference with DEBUG=false\n\n8. Export final predictions:\n   a. Run pipeline with chosen config on full test data\n   b. Validate output integrity (schema, duplicates, missing values)\n   c. Write submission/artifact",
+    "key_parameters": {
+      "debug_enabled": "Switch between fast debug/validation and full inference. Values: {true,false}. Default: auto-detect based on environment.",
+      "debug_num_sequences": "How many independent sequences/videos/groups to sample for fast iteration. Typical: 1–10 depending on sequence length.",
+      "debug_random_seed": "Ensures reproducible sampling and comparable ablations. Typical: fixed integer (e.g., 0–1000).",
+      "score_in_debug": "Whether to compute metrics in debug mode. Enable when labels/GT are available. Values: {true,false}.",
+      "plot_enabled": "Whether to visualize intermediate results (tracks/IDs/boxes). Values: {true,false}. Use sparingly for speed.",
+      "plot_frame_indices": "Which timesteps to visualize for sanity checks. Typical: a few early/mid/late frames per sequence.",
+      "num_workers": "Parallelism for per-frame/per-sequence processing. Typical: 2–8 locally; tune to avoid overhead.",
+      "detection_conf_threshold": "Filters low-confidence detections before post-processing. Typical range: 0.1–0.7; tune for precision/recall balance.",
+      "max_candidates_per_frame": "Caps detections per frame to control runtime and reduce noisy associations. Typical: 10–300 depending on density.",
+      "tracking_max_age": "How long to keep tracks without matches (in frames). Typical: 5–100; higher for occlusions, lower for fast scenes.",
+      "tracking_init_frames": "Minimum confirmations before emitting a track/ID. Typical: 1–5; higher reduces ID noise but increases latency.",
+      "association_iou_threshold": "Match threshold for association/suppression. Typical: 0.1–0.7 depending on detector jitter.",
+      "dedup_strategy": "Rule to enforce per-frame uniqueness/constraints (e.g., keep highest confidence, keep most frequent ID). Options: {by_confidence, by_track_consensus, by_size, by_score_proxy}.",
+      "ablation_budget": "Number of configs to test in tuning loop. Typical: 10–200 (debug mode), 1–10 (full mode spot-check)."
+    },
+    "when_to_use": "Use when you have an expensive inference pipeline (e.g., video/sequence processing) and performance is sensitive to post-processing (tracking, smoothing, matching, deduplication). Especially effective when you can score against labels on a small validation subset and when iteration speed is the bottleneck for exploring thresholds and association parameters.",
+    "when_not_to_use": "Avoid when you cannot create a representative debug subset (high distribution shift across sequences) or when the dominant errors come from the base model rather than post-processing. Also less useful if ground-truth labels are unavailable and you cannot define reliable proxy metrics or sanity checks; in that case, debug mode may optimize for the wrong behavior.",
+    "example_impact": "In the source notebook, adding post-processing with tracking and validating in debug mode showed scores around ~0.30 before post-processing (roughly public leaderboard level), enabling rapid before/after comparisons during ablation."
+  },
+  "source": {
+    "notebook_id": "20453497",
+    "notebook_title": "\bTuning DeepSort + Helmet Mapping_high_score",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/jianghanhan_tuning-deepsort-helmet-mapping-high-score/tuning-deepsort-helmet-mapping-high-score.ipynb",
+    "competition": "NFL Health & Safety - Helmet Assignment",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Hyperparameter_Tuning",
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:57:54.676717",
+  "version": "3.0"
+}

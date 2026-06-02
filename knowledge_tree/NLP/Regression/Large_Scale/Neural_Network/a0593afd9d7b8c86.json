@@ -1,0 +1,105 @@
+{
+  "id": "a0593afd9d7b8c86",
+  "meta_tags": [
+    "effective_batch_size",
+    "loss_scaling",
+    "optimizer_step_frequency"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Regression",
+    "challenge": "Large_Scale",
+    "solution_family": "Neural_Network",
+    "path": "NLP/Regression/Large_Scale/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Gradient accumulation (effective batch size scaling)",
+    "problem_type": "Transformer training is memory-limited (OOM) so desired batch size does not fit on GPU",
+    "applicability": "Works when you need a larger effective batch for stability/performance but are constrained by GPU memory; common in fine-tuning large Transformers on long sequences",
+    "risk_warning": "Must divide loss by accumulation steps to keep gradient scale consistent; learning rate and scheduler often need to be tuned for the effective batch size; validation frequency/logging must be adjusted to reflect fewer optimizer steps",
+    "expected_improvement": "Often 0.2-2.0% relative metric improvement from improved stability; can enable training that otherwise OOMs",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "transformers",
+        "pytorch"
+      ],
+      "incompatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use when batch size is constrained by sequence length/model size but you still want large-batch optimization behavior."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "mae"
+      ],
+      "secondary_metrics": [
+        "spearman"
+      ],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "More forward/backward passes per optimizer step increases wall-clock time per epoch and can require scheduler adjustments.",
+      "expected_improvement": "0-2% relative improvement from more stable optimization; may be the difference between OOM vs trainable"
+    },
+    "code_stages": [
+      "training_loop",
+      "validation"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "scalable",
+      "stability"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch"
+    ],
+    "code_snippet": "def train_one_epoch(model, train_loader, optimizer, loss_fn, device,\n                    gradient_accumulation_steps=4, max_grad_norm=1.0,\n                    validate_fn=None, validation_interval_updates=100):\n    model.train()\n    optimizer.zero_grad(set_to_none=True)\n\n    steps = len(train_loader)\n    validation_interval_steps = validation_interval_updates * gradient_accumulation_steps\n\n    for step, batch in enumerate(train_loader, start=1):\n        inputs, targets = batch\n        inputs = {k: v.to(device) for k, v in inputs.items()} if isinstance(inputs, dict) else inputs.to(device)\n        targets = targets.to(device)\n\n        outputs = model(inputs)\n        loss = loss_fn(outputs, targets) / gradient_accumulation_steps\n        loss.backward()\n\n        do_update = (step % gradient_accumulation_steps == 0) or (step == steps)\n        if do_update:\n            torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)\n            optimizer.step()\n            optimizer.zero_grad(set_to_none=True)\n\n        if validate_fn and (step % validation_interval_steps == 0):\n            validate_fn(model)\n            model.train()",
+    "usage_example": "train_one_epoch(model, train_loader, optimizer, loss_fn, device, gradient_accumulation_steps=8, validate_fn=run_validation)",
+    "integration_notes": "Applies inside the training loop between forward/backward and optimizer stepping. Ensure loss scaling happens before backward(), and only call optimizer.step()/zero_grad() on accumulation boundaries. If you perform periodic validation, schedule it relative to optimizer updates (not micro-steps) and switch model.eval()/model.train() appropriately.",
+    "strategy_description": "Gradient accumulation simulates training with a larger effective batch size by splitting it into multiple smaller micro-batches, accumulating gradients across several forward/backward passes, and only then performing an optimizer update. To keep optimizer semantics consistent with true large-batch training, the per-step loss is scaled (typically divided) by the number of accumulation steps so that the final accumulated gradient matches the gradient of the combined batch. This enables stable optimization and larger effective batch sizes under GPU memory constraints while preserving learning-rate/optimizer behavior more closely than simply updating every micro-batch.",
+    "pseudocode": "1. Choose micro_batch_size that fits memory and set gradient_accumulation_steps so: effective_batch_size = micro_batch_size * gradient_accumulation_steps\n2. Compute total_steps_in_epoch = len(train_loader)\n3. Set validation_interval_steps = base_validation_interval * gradient_accumulation_steps (so validation frequency aligns with optimizer updates)\n4. Set model.train(); optimizer.zero_grad()\n5. For step, batch in enumerate(train_loader, start=1):\n   a. inputs, targets = batch\n   b. outputs = model(inputs)\n   c. loss = loss_fn(outputs, targets)\n   d. loss = loss / gradient_accumulation_steps\n   e. loss.backward()\n   f. If step % gradient_accumulation_steps == 0 OR step == total_steps_in_epoch:\n        i.   clip_grad_norm_(model.parameters(), max_norm)\n        ii.  optimizer.step()\n        iii. optimizer.zero_grad()\n   g. If step % validation_interval_steps == 0:\n        i. run validation_loop() (model.eval() + no_grad), then model.train()",
+    "key_parameters": {
+      "gradient_accumulation_steps": "Number of micro-batches to accumulate before an optimizer step. Typical: 2–32. Set to reach a desired effective batch size without OOM.",
+      "micro_batch_size": "Per-step batch size that fits on device. Effective batch = micro_batch_size * gradient_accumulation_steps.",
+      "loss_scaling_divisor": "Usually equal to gradient_accumulation_steps (loss /= steps) to preserve gradient magnitude as if using a single large batch.",
+      "max_grad_norm": "Gradient clipping threshold to stabilize training, especially with large effective batches. Common: 0.5–5.0.",
+      "validation_interval_updates": "How often to validate in terms of optimizer updates; convert to raw steps via * gradient_accumulation_steps to keep cadence consistent.",
+      "optimizer_step_condition": "Update on (step % gradient_accumulation_steps == 0) or last step in epoch to not drop remaining gradients."
+    },
+    "when_to_use": "Use when the desired batch size for stable training or better convergence does not fit in memory (large models, long sequences, high-resolution inputs). Especially useful when training time would be acceptable but memory is the primary bottleneck, and when you want optimizer behavior closer to true large-batch training than simply shrinking batch size.",
+    "when_not_to_use": "Avoid when per-step overhead dominates (very small models where accumulation adds unnecessary latency), or when your training setup is already throughput-limited by dataloading/CPU and increasing steps per update significantly slows wall-clock time. Also be careful with layers that depend on batch statistics (e.g., BatchNorm): accumulation does not reproduce true large-batch batch-statistics behavior.",
+    "example_impact": "Not reported quantitatively in the source notebook (educational/illustrative code only)."
+  },
+  "source": {
+    "notebook_id": "28014302",
+    "notebook_title": "Optimization approaches for Transformers",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/vad13irt_optimization-approaches-for-transformers/optimization-approaches-for-transformers.ipynb",
+    "competition": "Feedback Prize - English Language Learning",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Hyperparameter_Tuning"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:04:42.154968",
+  "version": "3.0"
+}

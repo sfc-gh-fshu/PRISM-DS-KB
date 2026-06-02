@@ -1,0 +1,108 @@
+{
+  "id": "7aa51d6b7c129270",
+  "meta_tags": [
+    "sample_weighting",
+    "label_quality",
+    "robust_training"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Cost_Sensitive",
+    "path": "Tabular/Regression/Noisy_Labels/Cost_Sensitive"
+  },
+  "preview_card": {
+    "method_name": "Reliability-aware training (filtering or weighting)",
+    "problem_type": "Regression with heterogeneous label quality (some observations are much noisier than others)",
+    "applicability": "Works when the dataset provides explicit quality signals (confidence scores, error bars, human agreement, sensor SNR) or when you can estimate reliability; useful in large-scale datasets where noisy labels can dominate gradients",
+    "risk_warning": "Hard filtering reduces data diversity and can overfit to “clean” subset; may hurt distribution coverage if reliability correlates with important subpopulations; weighting requires careful scaling to avoid vanishing gradients",
+    "expected_improvement": "1-10% relative error reduction; larger gains when noisy portion is substantial and truly uninformative",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 50000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm",
+        "transformers",
+        "mlp"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use provided reliability indicators to filter low-quality samples for a strong baseline, then iterate toward soft weighting (e.g., inverse-variance weights) to leverage all data."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "mae",
+        "rmse"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "generalization"
+      ],
+      "trade_off_description": "May worsen robustness if the clean subset is not representative; mitigate with weighting instead of filtering and check performance across key slices.",
+      "expected_improvement": "2-8% reduction in validation error when noisy labels were previously degrading training"
+    },
+    "code_stages": [
+      "data_cleaning",
+      "training_loop",
+      "validation"
+    ],
+    "quick_tags": [
+      "robust",
+      "noise_aware",
+      "high_impact"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "torch"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\nimport torch.nn.functional as F\n\nclass WeightedMSELoss(torch.nn.Module):\n    def __init__(self, eps=1e-8, clip=(0.1, 10.0)):\n        super().__init__()\n        self.eps = eps\n        self.clip = clip\n\n    def forward(self, y_hat, y, reliability=None, is_flag=True):\n        if reliability is None:\n            w = torch.ones_like(y, dtype=y_hat.dtype)\n        elif is_flag:\n            w = reliability.to(y_hat.dtype)  # 1=good, 0=bad\n            w = 0.2 + 0.8 * w               # w_low=0.2 for bad\n        else:\n            sigma = reliability.to(y_hat.dtype)\n            w = 1.0 / (sigma * sigma + self.eps)\n        w = torch.clamp(w, self.clip[0], self.clip[1])\n        loss_per = (y_hat - y) ** 2\n        return (w * loss_per).sum() / w.sum().clamp_min(self.eps)\n",
+    "usage_example": "loss = WeightedMSELoss()(y_pred, y_true, reliability=batch_r, is_flag=True)",
+    "integration_notes": "Integrate after data loading/cleaning once reliability metadata is available. Apply selection/weighting inside the training loss computation and ensure validation follows the same policy (reliable-only or weighted). This fits within the training loop and validation metric computation; it does not require changing model architecture, only how examples contribute to optimization and evaluation.",
+    "strategy_description": "When labels have known reliability information (e.g., quality flags, estimated measurement error, rater confidence), incorporate that information during training and evaluation by filtering, down-weighting, or robustly reweighting uncertain samples. This reduces the influence of noisy targets on gradient updates and aligns optimization with how trustworthy labels are, typically improving generalization and stabilizing training. The same reliability signals should be used consistently in validation (either by filtering to “trusted” labels or by computing a reliability-weighted metric) so model selection matches the intended deployment/benchmark conditions.",
+    "pseudocode": "1. Inputs: features X, targets y, reliability signals r (flags, variances/SEs, confidence scores), CV splitter.\n2. Define a reliability-to-weight mapping:\n   a. If r is a binary flag: w_i = 1 for reliable, w_i = w_low (0..1) for unreliable OR drop unreliable samples.\n   b. If r is a continuous uncertainty (e.g., std/SE): w_i = 1 / (r_i^2 + eps) and optionally clip to [w_min, w_max].\n   c. Optionally normalize weights so mean(w)=1 to keep loss scale stable.\n3. (Optional) Build a sample-selection rule:\n   - Keep all, but weight; OR\n   - Train warm-up on reliable only, then include unreliable with small weights.\n4. For each fold in K-Fold CV:\n   a. Split into train/val.\n   b. Construct w_train using reliability signals from the train fold.\n   c. Train loop:\n      - For each batch: compute predictions y_hat.\n      - Compute per-sample (or per-element) loss_i = base_loss(y_hat_i, y_i).\n      - Apply weights: loss = sum(w_i * loss_i) / sum(w_i).\n      - Backprop + optimizer step.\n   d. Validation:\n      - Option 1 (selection): evaluate only on reliable val examples.\n      - Option 2 (weighting): compute weighted metric using w_val.\n5. Model selection: choose checkpoint maximizing the reliable/weighted validation metric.\n6. (Optional) Calibrate weights/hyperparameters by monitoring performance on reliable-only validation.",
+    "key_parameters": {
+      "reliability_mode": "How reliability is represented: {'binary_flag','continuous_uncertainty','score'}. Choose based on available metadata.",
+      "drop_unreliable": "Whether to exclude unreliable samples entirely. Use True when unreliable labels are extremely corrupt. Typical: False (prefer weighting) or True for strict benchmarks.",
+      "w_low": "Weight assigned to unreliable samples when using binary flags. Range: 0.0–0.5 (0 drops them; 0.1–0.3 often a good start).",
+      "uncertainty_to_weight": "Mapping for continuous uncertainty, commonly w=1/(sigma^2+eps) (inverse-variance weighting) or w=exp(-k*sigma).",
+      "eps": "Numerical stability constant for inverse-variance weights. Typical: 1e-8–1e-3 depending on scale of sigma.",
+      "weight_clip": "Clip weights to avoid domination by a few samples. Typical: w_min=0.05–0.2, w_max=5–50.",
+      "normalize_weights": "If True, rescale weights to mean 1 per batch or per epoch to stabilize learning rate/loss magnitude.",
+      "warmup_reliable_epochs": "Train first on reliable-only subset, then introduce unreliable with weights. Typical: 0–5 epochs or 5–20% of total training.",
+      "eval_policy": "Validation policy: {'reliable_only','weighted_all'}. Use 'reliable_only' if leaderboard/deployment uses filtered labels; otherwise 'weighted_all'."
+    },
+    "when_to_use": "Use when your dataset includes explicit label quality indicators (flags, rater confidence), repeated-measurement uncertainty (standard errors/variances), or known subsets of labels that are significantly noisier. Especially effective in regression with heteroscedastic noise, weak supervision pipelines, human-annotated targets, or sensor/assay data where some measurements fail QC. Also helpful when the benchmark metric is computed on a high-quality subset and training on all labels equally degrades validation.",
+    "when_not_to_use": "Avoid when reliability signals are missing, uninformative, or strongly correlated with the target in a way that would bias learning (e.g., the model can exploit the reliability proxy rather than the true relationship). Also be cautious when the “unreliable” subset contains important rare cases (dropping may harm coverage) or when reliability metadata is itself noisy/incorrect. If label noise is symmetric and mild, simpler robust losses (Huber) may be sufficient without explicit weighting.",
+    "example_impact": "Not quantified in the notebook. It reports a noticeable CV improvement when training only on reliable samples compared to including unreliable ones, but no numeric delta is provided."
+  },
+  "source": {
+    "notebook_id": "43006564",
+    "notebook_title": "RNA starter",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/iafoss_rna-starter-0-186-lb/rna-starter-0-186-lb.ipynb",
+    "competition": "Stanford Ribonanza RNA Folding",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:59:40.556935",
+  "version": "3.0"
+}

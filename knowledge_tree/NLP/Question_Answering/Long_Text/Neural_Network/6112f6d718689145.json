@@ -1,0 +1,113 @@
+{
+  "id": "6112f6d718689145",
+  "meta_tags": [
+    "multi_head",
+    "extractive_qa",
+    "no_answer_handling"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Long_Text",
+    "solution_family": "Neural_Network",
+    "path": "NLP/Question_Answering/Long_Text/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Multi-head transformer for span QA (start/end) plus answer-type routing",
+    "problem_type": "Extractive QA where some questions may be unanswerable or require predicting an answer category in addition to a text span",
+    "applicability": "Works well when using pretrained transformers for extractive QA, especially when the task includes 'no answer' or multiple answer modes (e.g., yes/no/unknown/span) and long contexts split into multiple windows",
+    "risk_warning": "Adds calibration complexity across heads; answer-type logits and span logits can disagree without careful scoring; requires enough data or strong pretraining to avoid unstable multi-task behavior",
+    "expected_improvement": "1-5% absolute improvement in task-specific QA metrics vs span-only modeling (commonly larger gains when many questions are unanswerable)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "transformers",
+        "tf_keras_transformer"
+      ],
+      "incompatible_models": [
+        "linear_model",
+        "tree_based"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best for extractive QA with pretrained encoders when predicting span boundaries and a discrete answer mode jointly improves decision-making."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "If not calibrated, may increase false negatives (predicting no-answer too often) and slightly reduce recall.",
+      "expected_improvement": "Improves exact match/F1 by reducing false positive spans on unanswerable cases"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop",
+      "inference"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "transformer",
+      "multi_task"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "tensorflow>=2.x",
+      "numpy",
+      "pandas",
+      "transformers or an equivalent BERT/Transformer implementation"
+    ],
+    "code_snippet": "import tensorflow as tf\n\nclass JointQAModel(tf.keras.Model):\n    def __init__(self, encoder, num_answer_types):\n        super().__init__()\n        self.encoder = encoder\n        self.span_head = tf.keras.layers.Dense(2)          # token-level\n        self.type_head = tf.keras.layers.Dense(num_answer_types)  # pooled\n\n    def call(self, inputs, training=False):\n        enc = self.encoder(inputs, training=training)\n        seq = enc[0]     # [B, L, H]\n        pooled = enc[1]  # [B, H]\n        span = self.span_head(seq)  # [B, L, 2]\n        start = span[..., 0]\n        end = span[..., 1]\n        ans_type = self.type_head(pooled)\n        return start, end, ans_type\n\ndef joint_loss(y_true, y_pred, type_w=1.0):\n    (y_start, y_end, y_type) = y_true\n    (p_start, p_end, p_type) = y_pred\n    ce = tf.keras.losses.SparseCategoricalCrossentropy(from_logits=True)\n    return ce(y_start, p_start) + ce(y_end, p_end) + type_w * ce(y_type, p_type)\n",
+    "usage_example": "loss = joint_loss((y_start, y_end, y_type), model(batch_inputs), type_w=1.0)",
+    "integration_notes": "Fits after tokenization and (if needed) long-context windowing with token-to-original mapping. Training uses joint supervision for span boundaries and answer type; inference requires n-best span search with constraints and a calibrated no-answer decision, followed by mapping token indices back to original text.",
+    "strategy_description": "Fine-tune a pretrained transformer encoder with two heads: (1) token-level start/end span extraction to locate an answer substring in the context, and (2) a pooled-sequence answer-type classifier to predict whether the question is answerable and/or the kind of answer expected (e.g., span vs yes/no vs no-answer). Joint training encourages the shared encoder to learn representations that are simultaneously good for localization and global decision-making, improving robustness on long or noisy contexts. At inference, combine span logits with a no-answer/CLS baseline and the answer-type probabilities to select the best span or abstain.",
+    "pseudocode": "1. Prepare training examples:\n   a. For each (question, context, label) create tokenized features with special tokens.\n   b. If context is long, split into overlapping windows (doc_stride) and keep a token-to-original mapping.\n   c. Create targets: start_index, end_index (token positions in the window) and answer_type_id.\n2. Build model:\n   a. encoder = PretrainedTransformer(max_seq_len)\n   b. sequence_output, pooled_output = encoder(input_ids, attention_mask, token_type_ids)\n   c. span_logits = Linear(sequence_output) -> shape [B, L, 2]\n   d. start_logits, end_logits = split(span_logits)\n   e. type_logits = Linear(pooled_output) -> shape [B, num_answer_types]\n3. Define losses:\n   a. span_loss = CE(start_logits, start_index) + CE(end_logits, end_index)\n   b. type_loss = CE(type_logits, answer_type_id)\n   c. total_loss = span_loss + type_loss_weight * type_loss\n4. Train loop:\n   a. Use AdamW with warmup + linear decay; gradient clipping.\n   b. Optionally freeze lower encoder layers early, then unfreeze.\n   c. Validate by computing best span and answer-type; early stop if needed.\n5. Inference on long contexts:\n   a. Generate overlapping windows per example; run model to get logits per window.\n   b. For each window:\n      i. Take top-k start and end indices (excluding invalid token_map positions).\n      ii. Form candidate spans with constraints (start < end, length <= max_answer_length).\n      iii. Score span = (start_logit + end_logit) - (cls_start + cls_end) (no-answer baseline).\n      iv. Keep type_logits for the window (or aggregate across windows).\n   c. Aggregate candidates across windows; pick best-scoring span.\n   d. If predicted answer_type indicates no-answer/other non-span types (or score below threshold), output empty/abstain.\n6. Postprocess:\n   a. Map chosen token span back to original text offsets using token_map.\n   b. Return final answer string and optional long-span container if task requires it.",
+    "key_parameters": {
+      "pretrained_model_name_or_path": "Which transformer checkpoint to start from (e.g., base/large). Larger usually improves accuracy but costs memory/latency.",
+      "max_seq_length": "Maximum token length per window (commonly 256–512). Higher captures more context but increases compute quadratically.",
+      "doc_stride": "Overlap between windows when context is longer than max_seq_length (commonly 64–256). Larger overlap reduces boundary misses but increases inference cost.",
+      "max_query_length": "Cap on question tokens (commonly 32–128). Prevents long questions from crowding context.",
+      "num_answer_types": "Number of answer-type classes (e.g., {span, yes, no, no-answer, other}). Must match labeling scheme.",
+      "type_loss_weight": "Relative weight of answer-type loss vs span loss (typical 0.5–2.0). Increase if model predicts wrong answerability/type.",
+      "learning_rate": "Fine-tuning LR (typical 1e-5 to 5e-5). Lower for large models/small data.",
+      "warmup_ratio_or_steps": "Warmup portion of training (typical 0.05–0.15). Stabilizes early fine-tuning.",
+      "weight_decay": "AdamW decay (typical 0.01). Helps generalization.",
+      "batch_size": "Per-device batch size (typical 4–64 depending on model/seq_len). Use gradient accumulation if needed.",
+      "n_best_size": "Top-k start/end positions to consider (typical 5–50). Higher may improve recall but slows inference.",
+      "max_answer_length": "Maximum token length of predicted span (typical 15–50). Prevents overly long spans.",
+      "null_score_threshold": "Threshold on (best_span_score - cls_score) to decide no-answer (tune on validation).",
+      "dropout_rate": "Dropout in encoder/head (typical 0.1). Useful for smaller datasets."
+    },
+    "when_to_use": "Use for extractive or semi-extractive QA where answers are spans in a provided context, especially when contexts are long and require windowing. Works well when you also need global decisions like answerability, yes/no, or other answer categories. Most effective with moderate-to-large training data or strong pretrained checkpoints, and when evaluation rewards correct abstention/no-answer handling.",
+    "when_not_to_use": "Avoid if answers are purely generative (not present as a span), if contexts are extremely long beyond feasible windowing without retrieval/summarization, or if you lack reliable supervision for span boundaries/answer types. Also less helpful when the task is simple short-context QA where answerability is always guaranteed and a type head adds little.",
+    "example_impact": "Not reported in the source notebook (no validation metric or before/after comparison provided)."
+  },
+  "source": {
+    "notebook_id": "7360641",
+    "notebook_title": "BERT Joint",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/mmmarchetti_bert-joint/bert-joint.ipynb",
+    "competition": "TensorFlow 2.0 Question Answering",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:12:02.379418",
+  "version": "3.0"
+}

@@ -1,0 +1,103 @@
+{
+  "id": "52ee51846c485f82",
+  "meta_tags": [
+    "metric_alignment",
+    "local_scorer",
+    "submission_safety"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Ranking",
+    "challenge": "Cross_Validation",
+    "solution_family": "Other",
+    "path": "Time_Series/Ranking/Cross_Validation/Other"
+  },
+  "preview_card": {
+    "method_name": "Local metric reimplementation for iterative validation",
+    "problem_type": "Custom/indirect leaderboard metrics where the prediction target differs from what is directly optimized (e.g., predicting ranks but scoring uses a portfolio/utility function)",
+    "applicability": "Works best when the competition metric is non-standard (ranking/utility/Sharpe-like) and can be reconstructed from public descriptions; especially helpful when submission format requires transformations (e.g., ranks per group/date).",
+    "risk_warning": "Easy to introduce subtle mismatches (ties, sorting stability, group sizes, dtype constraints); can lead to overfitting to an incorrect local scorer if not cross-checked on known examples.",
+    "expected_improvement": "Often enables 10-50% faster iteration cycles and prevents major submission-format/metric mistakes; leaderboard uplift can range from 0.01-0.10 in metric units depending on baseline errors.",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Most useful when you need to debug grouping, ranking, weighting, and any post-processing required by the metric or submission format."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Adds engineering time and compute for repeated scoring.",
+      "expected_improvement": "Reduces metric implementation/submission errors; indirect gains via correct optimization target"
+    },
+    "code_stages": [
+      "validation",
+      "post_processing",
+      "inference"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "debugging",
+      "prevents_format_errors"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef local_rank_metric(df, group_col, target_col, rank_col=None,\n                      pred_col=None, K=200, top_weight_ratio=2.0,\n                      higher_is_better=True):\n    def per_group(g):\n        if rank_col is None:\n            s = g[pred_col]\n            g = g.assign(_rank=s.rank(ascending=not higher_is_better, method=\"first\") - 1)\n            r = g[\"_rank\"].astype(int)\n        else:\n            r = g[rank_col].astype(int)\n        n = len(g)\n        assert r.min() == 0 and r.max() == n - 1\n        assert n >= 2 * K\n        w = np.linspace(top_weight_ratio, 1.0, K)\n        g2 = g.assign(_r=r).sort_values(\"_r\")\n        long_leg = (g2[target_col].iloc[:K].to_numpy() * w).sum() / w.mean()\n        short_leg = (g2[target_col].iloc[-K:].to_numpy()[::-1] * w).sum() / w.mean()\n        return long_leg - short_leg\n\n    daily = df.groupby(group_col, sort=False).apply(per_group)\n    return float(daily.mean() / daily.std())\n",
+    "usage_example": "score = local_rank_metric(valid_df, group_col='group_id', target_col='y_true', pred_col='y_pred', K=K, top_weight_ratio=ratio)",
+    "integration_notes": "Fits in validation + post-processing: after generating fold predictions, convert predictions to per-group ranks exactly as required, then evaluate with the local scorer. Also useful during inference to ensure your submission generator produces valid ranks (0..n-1) per group before writing output.",
+    "strategy_description": "Reverse-engineer the online evaluation metric into a local scoring function that exactly matches ranking, weighting, and aggregation rules, then use it inside your validation loop to test the entire pipeline end-to-end. This works because small mismatches in rank handling, ties, grouping, weighting, or time aggregation can dominate leaderboard performance; a faithful local scorer lets you iterate safely and detect leakage or post-processing bugs early. The technique is especially important for time-series ranking tasks where the submission is a per-timestamp ranking and the metric is a multi-step aggregation (e.g., weighted long-short return, Sharpe-like ratio).",
+    "pseudocode": "1. Read the competition metric description and identify:\n   a. Required submission fields (e.g., group key + item id + rank/score)\n   b. How ranks are computed (ascending/descending, tie-breaking)\n   c. Portfolio construction (top-K, bottom-K)\n   d. Weight schedule across ranks (linear/exponential, max/min)\n   e. Per-group metric (e.g., spread return)\n   f. Global aggregation across groups (mean/std, sum, etc.)\n2. Implement local_metric(pred_df):\n   a. For each group (e.g., each timestamp):\n      i. Verify rank validity (min=0, max=n-1) or compute rank from predictions with specified tie-break\n      ii. Select top-K and bottom-K items by rank\n      iii. Compute weights for positions 1..K according to spec\n      iv. Compute long_leg = weighted_sum(target_or_return_of_topK) / normalization\n      v. Compute short_leg = weighted_sum(target_or_return_of_bottomK) / normalization\n      vi. group_score = long_leg - short_leg\n   b. Aggregate group_score across groups per spec (e.g., mean(group_score)/std(group_score))\n   c. Return final_score\n3. Build time-aware validation:\n   a. Split data into chronological folds (no shuffling)\n   b. For each fold:\n      i. Train model on past data\n      ii. Predict on the next time window\n      iii. Post-process predictions into valid ranks per group (strictly 0..n-1, deterministic ties)\n      iv. Compute fold_score = local_metric(fold_predictions_with_true_targets)\n4. End-to-end checks:\n   a. Unit test local_metric on small synthetic data where you can compute expected values by hand\n   b. Assert constraints (rank coverage, group sizes >= K, no NaNs)\n   c. Optionally compare local score for a naive baseline to a known public baseline behavior\n5. Use local_metric inside hyperparameter tuning / pipeline iteration and only then generate submission ranks for inference.",
+    "key_parameters": {
+      "portfolio_size_K": "Number of items selected for each leg (top-K and bottom-K). Typical: 50–500 depending on spec; must match the metric exactly.",
+      "top_weight_ratio": "Relative weight of rank-1 vs rank-K within the selected portfolio. Common: 1 (uniform) to 3 (strong emphasis). Must match spec if fixed.",
+      "weight_schedule": "How weights decay across positions (e.g., linear from top_weight_ratio to 1, exponential, or custom). Must match the official definition.",
+      "rank_direction": "Whether higher predictions imply better rank (descending) or worse rank (ascending). Must match spec.",
+      "tie_break_method": "Deterministic tie-breaking method (e.g., 'first' after stable sort, average, min). Wrong tie handling can change ranks and score materially.",
+      "group_key": "Column(s) defining independent ranking groups (often time buckets). Controls per-group ranking and aggregation.",
+      "aggregation": "How per-group scores are combined (mean, mean/std, sum, etc.). For Sharpe-like metrics, ensure the same ddof and handling of zero std.",
+      "min_group_size_handling": "Rule when a group has fewer than 2*K items (skip, pad, smaller K). Prefer matching official behavior; otherwise enforce filtering to valid groups."
+    },
+    "when_to_use": "Use when the evaluation metric is not a simple pointwise loss (e.g., involves ranking, grouping by time/user/query, top-K selection, weighting, or a Sharpe/ratio-style aggregation). Especially effective in time-series forecasting framed as daily/periodic ranking, where inference requires producing valid ranks per period and post-processing determines much of the score.",
+    "when_not_to_use": "Avoid spending heavy effort if the metric is a standard library metric (RMSE, logloss, AUC) with no grouping/ranking constraints, or if the official metric is already provided as a reference implementation. Also less useful when you cannot reproduce required inputs locally (e.g., metric depends on hidden features or future-dependent adjustments).",
+    "example_impact": "Notebook demonstrates constructing a faithful local scorer and obtaining a local Sharpe-like score of ~0.097 on a filtered evaluation period using true ranks derived from targets (sanity check of metric reproduction)."
+  },
+  "source": {
+    "notebook_id": "26023445",
+    "notebook_title": "Easy to understand the competition",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/chumajin_easy-to-understand-the-competition/easy-to-understand-the-competition.ipynb",
+    "competition": "JPX Tokyo Stock Exchange Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:11:04.361615",
+  "version": "3.0"
+}

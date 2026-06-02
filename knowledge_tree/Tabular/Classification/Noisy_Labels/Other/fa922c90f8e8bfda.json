@@ -1,0 +1,101 @@
+{
+  "id": "fa922c90f8e8bfda",
+  "meta_tags": [
+    "label-audit",
+    "weak-supervision",
+    "data-quality"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Other",
+    "path": "Tabular/Classification/Noisy_Labels/Other"
+  },
+  "preview_card": {
+    "method_name": "Derived-target auditing + ambiguity filtering",
+    "problem_type": "Supervised learning where the label is computed from multiple inputs and some of those inputs are missing or inconsistently recorded",
+    "applicability": "Works well when labels are deterministic functions of other fields (rule-based bins, sums, thresholds) and you can recompute bounds or alternative plausible labels under missingness",
+    "risk_warning": "Dropping/marking labels as missing reduces effective sample size and may introduce bias if missingness is not random; must avoid leaking information not available at inference",
+    "expected_improvement": "1-5% improvement in validation metric stability and 0.5-3% lift from reduced label noise",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": 5,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when you can recompute the label from constituent parts or compute bounds to detect label ambiguity under missing inputs."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "auc"
+      ],
+      "trade_off_description": "May slightly reduce overall AUC if too many training points are excluded.",
+      "expected_improvement": "Lower variance across folds; often improves macro-F1 by reducing mislabeled minority examples"
+    },
+    "code_stages": [
+      "data_cleaning",
+      "validation"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "robustness",
+      "label_quality"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef quarantine_derived_labels(df, source_cols, y_col,\n                             derive_fn,\n                             min_val=0, max_val=1,\n                             quarantine_action=\"set_missing\",\n                             overwrite_mismatches=True,\n                             downweight=0.1):\n    y = df[y_col].copy()\n\n    def bounds_possible_labels(row):\n        s = row[source_cols]\n        if s.isna().sum() == 0:\n            return {derive_fn(s)}\n        s_min = s.fillna(min_val)\n        s_max = s.fillna(max_val)\n        return {derive_fn(s_min), derive_fn(s_max)}\n\n    possible = df.apply(bounds_possible_labels, axis=1)\n    ambiguous = possible.apply(lambda s: len(s) > 1)\n\n    y_recalc = df[source_cols].apply(lambda s: derive_fn(s) if s.isna().sum() == 0 else np.nan, axis=1)\n    mismatch = y.notna() & y_recalc.notna() & (y != y_recalc)\n\n    y_clean = y.copy()\n    if overwrite_mismatches:\n        y_clean.loc[mismatch] = y_recalc.loc[mismatch]\n    y_clean.loc[ambiguous] = np.nan\n\n    sample_weight = pd.Series(1.0, index=df.index)\n    if quarantine_action == \"downweight\":\n        sample_weight.loc[ambiguous | mismatch] = downweight\n    elif quarantine_action in {\"drop\", \"set_missing\"}:\n        sample_weight.loc[ambiguous | mismatch] = 0.0\n\n    return y_clean, ambiguous, mismatch, sample_weight\n",
+    "usage_example": "y_clean, amb_mask, mis_mask, w = quarantine_derived_labels(df, source_cols, 'y', derive_fn, min_val=0, max_val=5)",
+    "integration_notes": "Run during data cleaning/validation immediately after loading data and before any train/validation split or cross-validation. The cleaned target (and optional sample weights) should be the only labels used for model training; keep ambiguity/mismatch masks for diagnostics and to ensure consistent preprocessing across folds.",
+    "strategy_description": "This strategy validates labels that were derived from one or more source signals (e.g., summed items, rule-based thresholds, or partially observed assessments) to ensure internal consistency. It recomputes the label from the underlying signals and detects cases where missing/partial inputs make the true class ambiguous, then quarantines these rows (set label to missing, drop, or downweight) instead of forcing a potentially wrong class. This reduces label noise, improving model calibration and generalization by preventing the learner from fitting contradictions.",
+    "pseudocode": "1. Inputs: dataframe df with feature columns X, observed target y (possibly derived), and a set of source signal columns S used to derive y.\n2. Define a function derive_label(s_row) that reproduces the intended label derivation logic from the source signals.\n3. Define a function label_is_ambiguous(s_row):\n   a. If no missing in S: return False\n   b. Compute lower_bound and upper_bound of the derived score/decision given missing S values (e.g., assume min/max plausible values for missing signals).\n   c. Convert bounds into possible label set Y_possible.\n   d. Return True if |Y_possible| > 1 (more than one label could be correct).\n4. For each row i:\n   a. y_recalc[i] = derive_label(df[S].iloc[i]) if enough info else NA\n   b. amb[i] = label_is_ambiguous(df[S].iloc[i])\n5. Consistency checks:\n   a. mismatch = rows where y is not missing AND y_recalc is not missing AND y != y_recalc\n   b. ambiguous = rows where amb == True\n6. Quarantine policy:\n   a. If ambiguous: set y_clean = NA (or mark as 'unknown')\n   b. Else if mismatch: either overwrite with y_recalc OR set y_clean = NA, depending on trust in original labels\n   c. Else: keep original y\n7. (Optional) Create additional artifacts:\n   a. y_clean (for training)\n   b. sample_weight (downweight ambiguous/mismatch instead of dropping)\n   c. diagnostics report: counts of ambiguous/mismatch by subgroup\n8. Train models only on rows with non-missing y_clean (or include unknown with semi-supervised methods).",
+    "key_parameters": {
+      "missing_value_min": "Minimum plausible value to impute for missing source signals when computing the lower bound. Use domain minimum; common defaults: 0 or 1 depending on scale.",
+      "missing_value_max": "Maximum plausible value to impute for missing source signals when computing the upper bound. Use domain maximum (e.g., 1, 5, 10).",
+      "quarantine_action": "How to handle ambiguous/inconsistent labels: {'drop', 'set_missing', 'downweight', 'separate_class'}. Default: 'set_missing' or 'drop' for supervised learning.",
+      "overwrite_mismatches": "Whether to replace inconsistent labels with recomputed labels when inputs are complete and derivation logic is trusted. {true,false}. Default: true if derivation is deterministic and verified.",
+      "ambiguity_threshold": "Rule for ambiguity, e.g., number of feasible classes > 1, or probability of class change > p. Default: >1 feasible class.",
+      "min_complete_signals": "Minimum number/percentage of source signals required to attempt recomputation. Default: all required signals for deterministic derivation.",
+      "weight_ambiguous": "If using downweighting, weight assigned to ambiguous rows (0 to 0.5 typical). Default: 0 (equivalent to drop) or 0.1."
+    },
+    "when_to_use": "Use when the target is programmatically derived from multiple inputs (rules, thresholds, sums, composite scores) and those inputs can be missing, partially filled, or corrupted. Particularly helpful when you suspect label noise from data-entry issues or derivation performed with different assumptions than the documented logic. Works well in tabular classification with moderate sample sizes where removing a small fraction of noisy labels is preferable to training on contradictions.",
+    "when_not_to_use": "Avoid when the target is a directly observed ground-truth label (not derived) and the derivation logic cannot be reliably reproduced. Also avoid if quarantining removes a large share of the training set (e.g., >20–30%) and no alternative learning approach (semi-supervised, PU learning, or robust losses) is planned. Not useful if missing source signals have no defined plausible bounds or the label is inherently subjective without a deterministic mapping.",
+    "example_impact": "Identified 17 training rows with internally inconsistent derived labels and quarantined ambiguous labels created by partial source signals (set to missing), reducing target noise for downstream modeling/EDA."
+  },
+  "source": {
+    "notebook_id": "66150984",
+    "notebook_title": "CMI-PIU: Features EDA",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/antoninadolgorukova_cmi-piu-features-eda/cmi-piu-features-eda.ipynb",
+    "competition": "Child Mind Institute — Problematic Internet Use",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels",
+    "Missing_Values"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:55:41.404187",
+  "version": "3.0"
+}

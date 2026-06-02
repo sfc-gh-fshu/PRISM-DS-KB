@@ -1,0 +1,105 @@
+{
+  "id": "68ae095cb66b8a82",
+  "meta_tags": [
+    "drift_detection",
+    "sanity_checks",
+    "single_feature_models"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Feature_Selection",
+    "solution_family": "Model_Based",
+    "path": "Tabular/Classification/Feature_Selection/Model_Based"
+  },
+  "preview_card": {
+    "method_name": "Time-consistency feature filtering",
+    "problem_type": "Feature set contains unstable proxies/leaky signals that do not generalize across time",
+    "applicability": "Useful when you suspect covariate shift or feature drift; train simple models per feature on an early period and evaluate on a later period to detect features that fail to generalize",
+    "risk_warning": "May discard features that are only predictive in combination; computationally expensive if done naively on very wide data; ensure the split mirrors the real deployment time direction",
+    "expected_improvement": "0.2-1.0% AUC improvement (and reduced overfit)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 50000,
+      "max_features": 5000,
+      "min_features": 50,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "For each candidate feature, fit a lightweight model using only that feature on an earlier time window and score on a later window; drop features with near-random or inconsistent performance."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Can slightly reduce peak offline AUC if interactions are important; mitigated by using the test as a filter rather than absolute truth.",
+      "expected_improvement": "Improves robustness by removing features that collapse under drift; reduces variance across folds"
+    },
+    "code_stages": [
+      "feature_selection",
+      "validation"
+    ],
+    "quick_tags": [
+      "robustness",
+      "drift",
+      "feature_pruning"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.metrics import roc_auc_score\nfrom sklearn.linear_model import LogisticRegression\n\n\ndef temporal_single_feature_screen(X_train, y_train, time_col, feature_cols,\n                                   train_fraction=0.75, thr_train=0.52, thr_valid=0.52,\n                                   max_gap=0.20, symmetric_auc=True):\n    order = np.argsort(time_col.values)\n    n = len(order)\n    cut = int(train_fraction * n)\n    idx_tr = order[:cut]\n    idx_va = order[cut:]\n\n    kept, dropped, report = [], [], {}\n    for f in feature_cols:\n        xtr = X_train[[f]].iloc[idx_tr].replace([np.inf, -np.inf], np.nan).fillna(-1)\n        xva = X_train[[f]].iloc[idx_va].replace([np.inf, -np.inf], np.nan).fillna(-1)\n        model = LogisticRegression(max_iter=200)\n        model.fit(xtr, y_train.iloc[idx_tr])\n        p_tr = model.predict_proba(xtr)[:, 1]\n        p_va = model.predict_proba(xva)[:, 1]\n        auc_tr = roc_auc_score(y_train.iloc[idx_tr], p_tr)\n        auc_va = roc_auc_score(y_train.iloc[idx_va], p_va)\n        if symmetric_auc:\n            auc_tr, auc_va = max(auc_tr, 1 - auc_tr), max(auc_va, 1 - auc_va)\n        report[f] = (auc_tr, auc_va)\n        if (auc_tr < thr_train) or (auc_va < thr_valid) or (abs(auc_tr - auc_va) > max_gap):\n            dropped.append(f)\n        else:\n            kept.append(f)\n    return kept, dropped, report\n",
+    "usage_example": "kept_features, dropped_features, diagnostics = temporal_single_feature_screen(X_train, y_train, time_col=X_train_time, feature_cols=feature_cols)",
+    "integration_notes": "Place this after basic cleaning/encoding (so features are numeric and comparable) and before final model training. Use a strictly time-aware split for screening (earlier train, later validation), then train the full model using the retained features and evaluate with a time-blocked or grouped-by-period CV to confirm generalization.",
+    "strategy_description": "This strategy screens individual features for temporal stability by training a simple single-feature model on an earlier time window and evaluating it on a later time window. Features whose predictive signal collapses or flips across time are flagged as unstable, often indicating leakage, non-stationarity, or train-only artifacts. Removing these features tends to improve real-world generalization when deployment/test data is later in time than training.",
+    "pseudocode": "Inputs: X_train (DataFrame), y_train (Series), time_col (Series or array), feature_cols (list)\nOutput: kept_features, dropped_features, diagnostics\n\n1. Create a time-based split scheme:\n   a. Sort rows by time_col.\n   b. Define early_period indices (train_time_idx) and late_period indices (valid_time_idx), using a gap if needed.\n2. For each feature f in feature_cols:\n   a. Fit a lightweight classifier using only feature f on X_train[train_time_idx, [f]].\n   b. Compute AUC_train on early_period.\n   c. Compute AUC_valid on late_period.\n   d. Optionally compute direction-invariant score: auc_sym = max(auc, 1-auc).\n   e. If AUC_train < threshold_train OR AUC_valid < threshold_valid OR |AUC_train - AUC_valid| > max_gap:\n        mark f as dropped (unstable/leaky)\n      else:\n        keep f\n3. (Optional) Repeat step 2 with multiple time splits (rolling/blocked CV) and drop features that fail in >= fail_fraction splits.\n4. Train the full model using only kept_features and evaluate with time-aware validation (e.g., grouped by time blocks).",
+    "key_parameters": {
+      "time_split_method": "How to define earlier vs later data. Options: 'first_last_fraction' (e.g., first 70% train, last 30% validate), 'blocked_cv' (multiple contiguous blocks), or 'grouped_by_period' (e.g., weeks/months). Use blocked/grouped for robustness.",
+      "train_fraction": "For 'first_last_fraction', proportion of earliest data used to fit single-feature models. Typical: 0.6–0.8.",
+      "gap_size": "Optional number of rows or time units to exclude between train and validation windows to reduce temporal leakage. Typical: 0 to one period length (e.g., 0–1 week).",
+      "base_model": "Lightweight model for per-feature scoring (e.g., logistic regression for numeric, decision stump/tree, or small GBDT). Prefer fast + monotonic enough to detect signal; keep consistent across features.",
+      "metric": "Ranking metric suited for classification screening (often ROC-AUC). Use PR-AUC if extreme imbalance and positive class is rare.",
+      "threshold_train": "Minimum acceptable in-window performance. If using symmetric AUC, recommended 0.52–0.55; if raw AUC, 0.50–0.55.",
+      "threshold_valid": "Minimum acceptable out-of-time performance. Recommended 0.52–0.55 (symmetric).",
+      "max_gap": "Maximum allowed performance drop between train and valid (e.g., 0.10–0.25). Helps catch features that work only early.",
+      "use_symmetric_auc": "If true, use max(AUC, 1-AUC) to treat inverted-direction signal as still predictive. Recommended: true when direction flips are acceptable; false when sign consistency is required for interpretability.",
+      "fail_fraction": "When using multiple time splits, fraction of splits a feature may fail before being dropped. Typical: 0.3–0.5.",
+      "min_non_null_rate": "Drop features with excessive missingness before screening (e.g., require >= 0.05–0.2 non-null). Prevents noisy AUC estimates."
+    },
+    "when_to_use": "Use when the problem is time-dependent (training data precedes evaluation/deployment), and you suspect covariate shift, leakage, or unstable engineered features. Especially helpful with many engineered/aggregated features, high-dimensional tabular sets, and when leaderboard/online evaluation is future-dated relative to training. Works well when you can define meaningful temporal blocks (days/weeks/months) and have enough samples per block for reliable AUC estimates.",
+    "when_not_to_use": "Avoid when the task is not time-ordered (i.i.d. sampling) or when time is unrelated to deployment distribution. Also avoid when each time block is too small (high-variance AUC), when labels are heavily delayed/missing in later periods (label shift confounds), or when you expect genuine concept drift that must be modeled rather than filtered (dropping features could remove real evolving signal).",
+    "example_impact": "In the source notebook, applying time-consistency screening removed 19 unstable features (plus additional highly-missing time-delta features) before training, contributing to a strong time-based CV around 0.936 without additional \"magic\" features and around 0.947 with additional engineered features."
+  },
+  "source": {
+    "notebook_id": "6087563",
+    "notebook_title": "XGB Fraud with Magic - [0.9600]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/cdeotte_xgb-fraud-with-magic-0-9600/xgb-fraud-with-magic-0-9600.ipynb",
+    "competition": "IEEE-CIS Fraud Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Selection",
+    "Non_Stationarity"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:02:29.701926",
+  "version": "3.0"
+}

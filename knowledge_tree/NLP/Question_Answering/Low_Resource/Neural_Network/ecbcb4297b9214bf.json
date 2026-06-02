@@ -1,0 +1,110 @@
+{
+  "id": "ecbcb4297b9214bf",
+  "meta_tags": [
+    "transfer_learning",
+    "checkpoint_selection",
+    "qa_head"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Low_Resource",
+    "solution_family": "Neural_Network",
+    "path": "NLP/Question_Answering/Low_Resource/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Warm-start from QA-finetuned checkpoints",
+    "problem_type": "Limited labeled data for extractive QA/span prediction leading to overfitting and slow training from generic LM weights",
+    "applicability": "Best when your downstream task is structurally similar to extractive QA (predicting start/end indices) and you have relatively small/medium training sets",
+    "risk_warning": "Domain mismatch can still hurt (e.g., very different language, formatting, or answer styles); can lock you into the pretrained head assumptions (span must exist); may require careful max_seq_length and doc_stride settings for longer contexts",
+    "expected_improvement": "Typical: 2-15% relative improvement or faster convergence (fewer epochs) compared to starting from base LM without QA tuning",
+    "conditions": {
+      "max_samples": 200000,
+      "min_samples": 200,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.0,
+      "compatible_models": [
+        "bert",
+        "roberta",
+        "distilbert",
+        "deberta"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a checkpoint already tuned on extractive QA to transfer the span-finding inductive bias."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "domain_robustness"
+      ],
+      "trade_off_description": "If the domain is far from the pretraining QA domain, gains may be smaller and require additional regularization.",
+      "expected_improvement": "Improves span localization accuracy and stability with fewer training steps"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop",
+      "validation"
+    ],
+    "quick_tags": [
+      "strong_baseline",
+      "fast_to_train",
+      "low_resource"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "transformers",
+      "torch",
+      "numpy",
+      "pandas"
+    ],
+    "code_snippet": "from transformers import AutoTokenizer, AutoModelForQuestionAnswering, TrainingArguments, Trainer\n\nqa_checkpoint = \"<qa_squad_tuned_checkpoint>\"\n\ntokenizer = AutoTokenizer.from_pretrained(qa_checkpoint)\nmodel = AutoModelForQuestionAnswering.from_pretrained(qa_checkpoint)\n\ndef preprocess(examples):\n    # examples: dict with keys: question, context, answer_text, answer_start\n    enc = tokenizer(\n        examples[\"question\"], examples[\"context\"],\n        truncation=True, max_length=384, stride=128,\n        return_overflowing_tokens=False, return_offsets_mapping=True,\n        padding=\"max_length\"\n    )\n    # Map character answer span to token start/end using offsets\n    offsets = enc[\"offset_mapping\"]\n    s_char = examples[\"answer_start\"]\n    e_char = s_char + len(examples[\"answer_text\"])\n    start = end = 0\n    for i, (a, b) in enumerate(offsets):\n        if a <= s_char < b: start = i\n        if a < e_char <= b: end = i\n    enc[\"start_positions\"] = start\n    enc[\"end_positions\"] = end\n    enc.pop(\"offset_mapping\")\n    return enc\n\nargs = TrainingArguments(output_dir=\"./qa_out\", learning_rate=3e-5, per_device_train_batch_size=16,\n                         num_train_epochs=3, weight_decay=0.01, evaluation_strategy=\"steps\")\ntrainer = Trainer(model=model, args=args, train_dataset=train_ds, eval_dataset=val_ds)\ntrainer.train()",
+    "usage_example": "model = AutoModelForQuestionAnswering.from_pretrained(qa_checkpoint)  # then fine-tune on (question, context, span) data",
+    "integration_notes": "Fits after raw-text cleaning and before any task-specific postprocessing. You first convert labels/targets into QA-format spans, then tokenize with QA offset mappings, then fine-tune a QA-pretrained checkpoint using start/end position supervision. Validation/inference requires a decoding step to convert start/end logits into extracted spans; optional constraints (max_answer_length, n-best decoding) belong in this stage.",
+    "strategy_description": "Reframe span extraction (or extractive summarization) as an extractive question-answering (QA) task by providing a “question” (e.g., a label, intent, or query) and a “context” (the source text), and training the model to predict the answer span start/end indices. Initialize from a transformer checkpoint already fine-tuned for QA (e.g., SQuAD-tuned DistilBERT/BERT/RoBERTa) to leverage strong span-prediction heads and priors, yielding better out-of-the-box performance and faster convergence when labeled data is limited. This works because the model already learned alignment between question tokens and context spans and has a calibrated span-selection objective. Fine-tuning then mostly adapts domain vocabulary and task-specific span conventions.",
+    "pseudocode": "1. Define task as extractive QA:\n   - question = query representation (label/intent/user question/etc.)\n   - context  = raw text passage\n   - answer   = target substring within context (extractive span)\n2. Preprocess dataset:\n   a. For each training example:\n      - Find character-level answer_start for the answer substring in context\n      - Store QA example: {id, context, question, answers:[{text, answer_start}]}\n   b. Split into train/validation (or K-fold CV)\n3. Tokenize with a QA tokenizer:\n   - Encode (question, context) with truncation/stride for long contexts\n   - Create token-level start_positions/end_positions from answer_start and answer text\n4. Load a QA-pretrained checkpoint:\n   - model = AutoModelForQuestionAnswering.from_pretrained(qa_checkpoint)\n   - tokenizer = AutoTokenizer.from_pretrained(qa_checkpoint)\n5. Train (fine-tune):\n   a. Use QA loss on start/end positions (sum of cross-entropies)\n   b. Optimize with AdamW + linear warmup/decay\n   c. Use gradient clipping; mixed precision if available\n6. Validate:\n   a. Predict start/end logits\n   b. Decode best span (optionally n-best and max_answer_length constraints)\n   c. Compute span-level metric (e.g., exact match / token F1 / task-specific score)\n7. Inference:\n   - For each example, run QA model, decode span, and output extracted text\n8. Optional robustness steps:\n   - If question is categorical, test prompt variants\n   - Handle cases where answer not found during training by skipping or mapping to null span if supported",
+    "key_parameters": {
+      "qa_checkpoint": "Which QA-tuned model to start from (e.g., 'distilbert-*-distilled-squad', 'bert-*-squad', 'roberta-*-squad2'). Prefer smaller models for speed; prefer larger for peak accuracy when compute allows.",
+      "max_seq_length": "Maximum tokenized length for (question+context). Typical 256–512; increase if contexts are long but watch GPU memory.",
+      "doc_stride": "Sliding-window stride for long contexts (overlap). Typical 64–128; higher overlap improves recall on long contexts but increases compute.",
+      "max_answer_length": "Maximum decoded span length in tokens. Typical 10–40; tune to expected span size to reduce nonsensical long spans.",
+      "learning_rate": "Fine-tuning LR. Typical 1e-5 to 5e-5 (smaller for larger models or noisy labels).",
+      "batch_size": "Per-device batch size. Typical 8–32 depending on sequence length and GPU RAM; use gradient_accumulation_steps to simulate larger batches.",
+      "num_epochs": "Typical 2–5; QA checkpoints often converge quickly on small datasets.",
+      "warmup_ratio": "Warmup proportion for scheduler. Typical 0.0–0.1; helps stabilize early training.",
+      "weight_decay": "Regularization for AdamW. Typical 0.0–0.1.",
+      "n_best_size": "How many top start/end candidates to consider in decoding. Typical 5–20; improves decoding quality slightly.",
+      "seed": "Random seed for reproducibility; set across libraries."
+    },
+    "when_to_use": "Use when the target output is best expressed as a substring/span of an input text (extractive tasks), especially with limited labeled data or when you need strong baseline performance quickly. Particularly effective when you can convert supervision into (question, context, answer span) triples (e.g., label-as-question, query-as-question, instruction prompt as question). Also useful when training time is constrained and you want faster convergence than starting from a generic LM checkpoint.",
+    "when_not_to_use": "Avoid when the desired output is not a contiguous span (abstractive generation, multi-span answers, heavy rewriting/paraphrasing) unless you redesign the formulation. Not ideal when answers frequently do not appear in the context (needs unanswerable modeling like SQuAD2-style) or when context lengths routinely exceed feasible transformer limits and sliding windows are too expensive. Also less helpful if your domain is extremely different and requires substantial continued pretraining (e.g., specialized jargon) without enough fine-tuning budget.",
+    "example_impact": "Reported out-of-the-box leaderboard score of approximately 0.666 using a SQuAD-tuned DistilBERT QA checkpoint."
+  },
+  "source": {
+    "notebook_id": "8638246",
+    "notebook_title": "📝🤗 Question-Answering Starter pack",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/jonathanbesomi_question-answering-starter-pack/question-answering-starter-pack.ipynb",
+    "competition": "Tweet Sentiment Extraction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Low_Resource",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:00:37.173114",
+  "version": "3.0"
+}

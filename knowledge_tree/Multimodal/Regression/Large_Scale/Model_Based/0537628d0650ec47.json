@@ -1,0 +1,105 @@
+{
+  "id": "0537628d0650ec47",
+  "meta_tags": [
+    "dynamic-config",
+    "fallback",
+    "try-except"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Regression",
+    "challenge": "Large_Scale",
+    "solution_family": "Model_Based",
+    "path": "Multimodal/Regression/Large_Scale/Model_Based"
+  },
+  "preview_card": {
+    "method_name": "Per-sample adaptive inference with fail-safe output",
+    "problem_type": "Test-time instability where some samples fail due to size/shape constraints, OOM, or edge cases; any missing/invalid rows break submission scoring",
+    "applicability": "Useful when inputs vary widely in size/length and the model needs dynamic settings (batching, window sizes, token limits), and when production-style reliability is required (every ID must have an output).",
+    "risk_warning": "Fallback outputs can hurt metric if too frequent; track failure rate and fix root causes. Dynamic reconfiguration can introduce non-determinism if not carefully seeded.",
+    "expected_improvement": "Prevents catastrophic score drops (often from 'submission invalid' to 'scored'), typically 0.5-5% metric gain from avoiding missing/broken predictions",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "When test samples are heterogeneous and some will fail unless you adapt config per sample and provide safe defaults."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "inference_time"
+      ],
+      "trade_off_description": "Slightly slower inference due to per-sample config updates and try/except handling",
+      "expected_improvement": "Often converts pipeline failures into valid predictions; reduces variance from rare edge-case crashes"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "reliable",
+      "productionized",
+      "edge-cases"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "torch"
+    ],
+    "code_snippet": "def robust_inference(dataset, runner, base_config, postprocess_fn, fallback_fn, validate_fn, out_path):\n    import csv\n    with open(out_path, \"w\", newline=\"\") as f:\n        writer = None\n        for i, sample in enumerate(dataset):\n            sample_id = sample[\"id\"]\n            try:\n                model_input, meta = sample[\"model_input\"], sample.get(\"meta\", {})\n                cfg = adapt_config(base_config, meta)\n                runner.update_config(cfg)\n                raw_pred = runner.predict(model_input)\n                pred_rows = postprocess_fn(raw_pred, sample)\n            except Exception:\n                pred_rows = fallback_fn(sample)\n            if not validate_fn(pred_rows, sample):\n                pred_rows = fallback_fn(sample)\n            if writer is None:\n                writer = csv.DictWriter(f, fieldnames=list(pred_rows[0].keys()))\n                writer.writeheader()\n            writer.writerows(pred_rows)\n            try:\n                import torch\n                torch.cuda.empty_cache()\n            except Exception:\n                pass\n\ndef adapt_config(base_config, meta):\n    cfg = dict(base_config)\n    n = int(meta.get(\"size\", 0))\n    if n > 0 and n > cfg.get(\"large_threshold\", 0):\n        cfg[\"num_samples\"] = max(1, cfg.get(\"num_samples\", 1) // 2)\n        cfg[\"num_steps\"] = max(10, cfg.get(\"num_steps\", 50) // 2)\n    return cfg\n",
+    "usage_example": "robust_inference(test_dataset, runner, base_config, postprocess_fn, fallback_fn, validate_fn, \"predictions.csv\")",
+    "integration_notes": "Fits in the inference and post-processing stages: after loading the trained model and building an inference dataset, but before final artifact/submission creation. Use incremental writing during inference, then run a final end-to-end schema validation pass before uploading/deploying.",
+    "strategy_description": "Dynamically adapt inference-time configuration on a per-sample basis (e.g., sequence length, image size, token count) to avoid out-of-memory errors and invalid model calls, then enforce strict fallbacks so every input produces a valid, schema-compliant prediction. This works because many multimodal/regression pipelines fail only for certain edge-case inputs (too long, malformed, missing features), and robust inference requires isolating those failures while still emitting well-formed outputs. The approach combines proactive per-sample reconfiguration with defensive exception handling and deterministic placeholder generation to guarantee a complete submission/artifact file.",
+    "pseudocode": "1. Load trained model and a base inference_config\n2. Load test inputs into an iterable dataset (with sample_id and raw_input)\n3. Initialize output_writer (writes rows incrementally to avoid losing progress)\n4. For each sample in dataset:\n   a. Try:\n      i. Preprocess sample -> model_input, meta (e.g., token_count)\n      ii. Derive per-sample config = adapt_config(inference_config, meta)\n      iii. Update model/runner with per-sample config\n      iv. Run model inference -> raw_pred\n      v. Post-process raw_pred into required output schema (multi-hypothesis if needed)\n   b. Except any error:\n      i. Log sample_id + error_type\n      ii. Create fallback_pred that matches output schema exactly\n          - correct number of rows/entries\n          - correct data types\n          - safe default values (e.g., zeros or NaNs replaced with sentinel)\n   c. Validate prediction schema (shape, required fields, finite values)\n      - If invalid, replace with fallback_pred\n   d. Write prediction for this sample to output_writer (append mode)\n   e. Optionally free GPU/CPU cache to reduce fragmentation\n5. Finalize output file and run a final schema check over the full file\n\nHelper: adapt_config(base_config, meta)\n- Copy base_config\n- Set size-dependent parameters (e.g., batch_size, chunk_size, num_steps, num_samples)\n- Optionally reduce compute for large samples (fewer iterations/samples)\n- Return updated config\n\nHelper: make_fallback(sample)\n- Use sample metadata (e.g., length N)\n- Return a prediction with N rows and required hypothesis columns filled with defaults",
+    "key_parameters": {
+      "size_proxy (e.g., token_count/sequence_length/image_pixels)": "What drives per-sample adaptation; choose the quantity most correlated with memory/compute. Typical: token_count or number of patches.",
+      "max_size_thresholds": "Cutoffs that trigger more conservative settings (e.g., reduce steps/samples, smaller batch). Use a few tiers (small/medium/large) based on profiling.",
+      "num_hypotheses / num_samples": "How many stochastic samples to generate per input; increase for quality but reduce for large inputs. Typical 1–10.",
+      "inference_steps / iterations": "Compute budget per sample (diffusion steps, refinement cycles, beam steps). Typical 50–500; reduce for large/slow samples.",
+      "batch_size / chunk_size": "Controls memory usage; typical 1–16 depending on modality. For variable-length inputs, prefer chunking over large batches.",
+      "timeout_per_sample (optional)": "Abort and fallback if inference exceeds wall-clock budget; typical 5–120s depending on environment.",
+      "fallback_value_policy": "Defaults for invalid predictions (zeros, mean prior, sentinel). Must be valid under metric/file rules; keep deterministic.",
+      "schema_validator_strictness": "Checks to enforce (required fields, row counts, finite values, ranges). Stricter is safer for submissions.",
+      "logging_verbosity": "How much to log per failure; keep lightweight in production to avoid slowdowns.",
+      "write_mode": "Incremental append vs. in-memory then save; append recommended for long runs to preserve partial progress."
+    },
+    "when_to_use": "Use when inference inputs vary widely in size/quality and some samples may cause runtime errors (OOM, preprocessing failures, numerical issues), especially in large-scale multimodal or sequence models. Particularly effective when you must produce a complete, schema-valid prediction file/artifact and partial failure is unacceptable (batch scoring systems, competitions, production pipelines).",
+    "when_not_to_use": "Avoid if fallbacks would violate evaluation rules (e.g., missing predictions not allowed but placeholders heavily penalized) and you can instead fix root causes reliably. Also less useful when inputs are uniform and the model is already stable, or when strict determinism is required and per-sample adaptation changes model behavior in unacceptable ways (unless carefully controlled).",
+    "example_impact": "Not quantified in the source notebook; the impact is functional robustness: guarantees a valid, complete submission file even when some samples fail inference."
+  },
+  "source": {
+    "notebook_id": "80419563",
+    "notebook_title": "Randomness",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/adamlogman_randomness/randomness.ipynb",
+    "competition": "Stanford RNA 3D Folding",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Missing_Values"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:03:21.813026",
+  "version": "3.0"
+}

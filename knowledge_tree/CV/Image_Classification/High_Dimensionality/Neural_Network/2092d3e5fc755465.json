@@ -1,0 +1,95 @@
+{
+  "id": "2092d3e5fc755465",
+  "meta_tags": [
+    "pretrained_backbone",
+    "attention_pooling",
+    "weakly_supervised_localization"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "High_Dimensionality",
+    "solution_family": "Neural_Network",
+    "path": "CV/Image_Classification/High_Dimensionality/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Pretrained backbone + attention-weighted global pooling (learned spatial mask)",
+    "problem_type": "High-resolution images where only small regions determine the label and global average pooling dilutes the signal",
+    "applicability": "Useful when labels are image-level (not pixel-level), discriminative patterns are localized, and you want segmentation-like benefits without dense supervision",
+    "risk_warning": "Adds complexity and can overfit; attention masks may collapse (all-ones/all-zeros) without proper regularization and normalization; higher compute/memory cost",
+    "expected_improvement": "Often 1-4% absolute accuracy / 0.01-0.05 AUC depending on localization difficulty and baseline strength",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 2000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use an ImageNet-pretrained CNN/ViT encoder, freeze initially, and replace GAP with a learned spatial attention mask; normalize pooling by mask mass to keep scale stable."
+    },
+    "metric_impact": {
+      "primary_metrics": [],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "",
+      "expected_improvement": ""
+    },
+    "code_stages": [],
+    "quick_tags": []
+  },
+  "implementation": {
+    "dependencies": [
+      "tensorflow",
+      "keras",
+      "numpy"
+    ],
+    "code_snippet": "import tensorflow as tf\nfrom tensorflow.keras import layers, Model\n\ndef build_attention_pooling_model(input_shape, num_classes, backbone):\n    inp = layers.Input(shape=input_shape)\n    x = backbone(inp, training=False)\n    x = layers.BatchNormalization()(x)\n\n    a = layers.Dropout(0.5)(x)\n    a = layers.Conv2D(64, 1, padding='same', activation='relu')(a)\n    a = layers.Conv2D(16, 1, padding='same', activation='relu')(a)\n    a = layers.Conv2D(1,  1, padding='same', activation='sigmoid')(a)\n    a = layers.Lambda(lambda t: tf.tile(t, [1, 1, 1, tf.shape(x)[-1]]))(a)\n\n    masked = layers.Multiply()([x, a])\n    feat = layers.GlobalAveragePooling2D()(masked)\n    mavg = layers.GlobalAveragePooling2D()(a)\n    feat = layers.Lambda(lambda t: t[0] / (t[1] + 1e-6))([feat, mavg])\n\n    feat = layers.Dropout(0.25)(feat)\n    feat = layers.Dense(128, activation='relu')(feat)\n    feat = layers.Dropout(0.25)(feat)\n    out = layers.Dense(num_classes, activation='softmax')(feat)\n    return Model(inp, out)\n",
+    "usage_example": "model = build_attention_pooling_model(input_shape=(H, W, 3), num_classes=K, backbone=tf.keras.applications.InceptionV3(include_top=False, weights='imagenet'))",
+    "integration_notes": "Use after basic dataset preparation and train/validation splitting. Insert the attention pooling block between the pretrained backbone feature map output and the classification head (replacing plain GlobalAveragePooling). Train the head+attention first with the backbone frozen, then optionally unfreeze upper backbone layers for fine-tuning with a smaller learning rate; evaluate on a non-augmented validation pipeline and optionally visualize attention for debugging.",
+    "strategy_description": "Use a pretrained CNN backbone (transfer learning) to extract rich visual features, then add a lightweight, trainable spatial attention mask that reweights feature maps before global pooling. This turns standard Global Average Pooling into a learned weighted pooling, helping the model focus on discriminative regions when only image-level labels are available (weak supervision). Freezing the backbone initially stabilizes training and reduces overfitting, while attention pooling improves signal-to-noise by down-weighting irrelevant background.",
+    "pseudocode": "1. Split data into train/validation with leakage-safe grouping if multiple images per entity exist\n2. Build input pipeline:\n   a. Read image file -> decode -> resize\n   b. Apply augmentations on train only (flip/color/rotation)\n   c. Apply model-specific preprocessing (e.g., normalization)\n3. Create model:\n   a. backbone = pretrained_CNN(include_top=False, weights='imagenet')\n   b. Freeze backbone initially\n   c. features = BatchNorm(backbone(inputs))\n   d. attention_mask = Conv1x1(ReLU)(Dropout(features)) repeated a few times\n   e. attention_mask = Conv1x1(sigmoid)(attention_mask)   # 1-channel spatial mask\n   f. attention_mask = broadcast_to_channels(attention_mask, channels=features.C)\n   g. masked_features = features * attention_mask\n   h. pooled_feat = GAP(masked_features)\n   i. pooled_mask = GAP(attention_mask)\n   j. pooled_feat = pooled_feat / (pooled_mask + eps)      # rescale to avoid shrinkage when mask is sparse\n   k. head = Dense/ReLU + Dropout -> Dense(num_classes, softmax or sigmoid)\n4. Train with callbacks:\n   a. checkpoint best validation metric\n   b. reduce LR on plateau\n   c. early stopping\n5. (Optional) Fine-tune:\n   a. Unfreeze top N backbone blocks\n   b. Train with smaller LR\n6. Inspect attention:\n   a. Extract attention_mask output for sample images\n   b. Visualize as heatmap over input (for debugging/interpretability)\n7. Evaluate on a fixed, non-augmented validation set",
+    "key_parameters": {
+      "backbone_name": "Choice of pretrained CNN (e.g., InceptionV3/ResNet/EfficientNet). Larger backbones help on complex images but cost memory/latency.",
+      "input_resolution": "Training image size. Higher resolution (e.g., 384–768) can improve small-lesion tasks but increases VRAM; pick the largest that fits batch size.",
+      "freeze_backbone_epochs": "How long to train only the attention+head before fine-tuning. Common: 1–10 epochs depending on dataset size.",
+      "attention_conv_channels": "Width of attention subnetwork (e.g., [64,16,8,1]). Too small may underfit; too large may overfit.",
+      "attention_activation": "Sigmoid for [0,1] mask is typical; consider softplus for strictly positive masks.",
+      "mask_rescale_epsilon": "Small constant to avoid division by zero in pooled_feat/(pooled_mask+eps). Typical: 1e-6 to 1e-3.",
+      "dropout_rates": "Regularization in attention branch and head (commonly 0.2–0.6). Increase when weak labels/noisy data.",
+      "optimizer_and_lr": "Adam/AdamW commonly works; start ~1e-3 for head-only, ~1e-5 to 1e-4 for fine-tuning.",
+      "augmentations": "Spatial flips/rotations + color jitter; keep validation/test deterministic. Strength depends on domain shift and label noise.",
+      "loss_function": "Categorical cross-entropy for single-label multiclass; binary cross-entropy for multilabel; optionally label smoothing (0.05–0.2).",
+      "class_imbalance_handling": "Use class weights, focal loss, or balanced sampling when long-tail labels exist."
+    },
+    "when_to_use": "Image classification with weak (image-level) labels where only parts of the image are predictive (small objects/lesions, cluttered backgrounds, multiple instances). Especially useful when global pooling over the entire feature map dilutes signal, and when you want some interpretability via attention heatmaps. Works well with limited labeled data by leveraging pretrained backbones.",
+    "when_not_to_use": "Tasks requiring precise localization/segmentation supervision (a proper detection/segmentation model may outperform). Also less helpful when the entire image is uniformly informative (e.g., centered single object on clean background) or when images are extremely low resolution such that spatial attention cannot meaningfully separate regions. Avoid very aggressive attention capacity on tiny datasets due to overfitting.",
+    "example_impact": "Not reported in the source notebook (no before/after metric comparison provided)."
+  },
+  "source": {
+    "notebook_id": "1446757",
+    "notebook_title": "InceptionV3 for Retinopathy (GPU-HR)",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/manifoldix_inceptionv3-for-retinopathy-gpu-hr/inceptionv3-for-retinopathy-gpu-hr.ipynb",
+    "competition": "Diabetic Retinopathy Detection",
+    "medal": "gold",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "High_Dimensionality",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:00:08.855064",
+  "version": "3.0"
+}

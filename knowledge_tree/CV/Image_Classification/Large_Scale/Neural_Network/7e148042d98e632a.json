@@ -1,0 +1,112 @@
+{
+  "id": "7e148042d98e632a",
+  "meta_tags": [
+    "tiling",
+    "MIL",
+    "patch_selection"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Neural_Network",
+    "path": "CV/Image_Classification/Large_Scale/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Top-K informative tiling + grid aggregation",
+    "problem_type": "Image classification when each sample is too large to process end-to-end (e.g., ultra-high-resolution images) and the signal is localized",
+    "applicability": "Works well when images contain large background regions and only some patches are predictive; common in medical, satellite, and document imagery. Useful when GPU memory limits prevent full-resolution inference/training.",
+    "risk_warning": "Tile selection heuristics can drop rare but important regions; increasing number/size of tiles increases compute and memory. Tiling can introduce positional bias unless augmentation/TTA is used.",
+    "expected_improvement": "3-15% relative improvement vs naive downsampling (metric-dependent)",
+    "conditions": {
+      "max_samples": 200000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "pytorch_cnn",
+        "timm_backbones",
+        "efficientnet",
+        "vit"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Split each high-res image into fixed-size tiles, score/select the most informative tiles (e.g., lowest background/whitespace), and aggregate them into a single tensor for a standard CNN/ViT."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "accuracy"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Inference/training time increases roughly linearly with number of tiles",
+      "expected_improvement": "Often improves ranking/classification metrics by focusing compute on informative regions"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "feature_engineering",
+      "inference"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "scalable",
+      "large_images"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "torchvision (optional for transforms)",
+      "tqdm",
+      "imageio or skimage (for large image IO / multi-resolution reading)",
+      "efficientnet-pytorch (or any CNN backbone library)"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\n\ndef make_tile_collage(img, tile_size=256, n_tiles=36, pad_shift=0):\n    h, w, c = img.shape\n    pad_h = (tile_size - h % tile_size) % tile_size + pad_shift\n    pad_w = (tile_size - w % tile_size) % tile_size + pad_shift\n    img = np.pad(img,\n                 ((pad_h//2, pad_h-pad_h//2), (pad_w//2, pad_w-pad_w//2), (0,0)),\n                 constant_values=255)\n    tiles = img.reshape(img.shape[0]//tile_size, tile_size, img.shape[1]//tile_size, tile_size, c)\n    tiles = tiles.transpose(0,2,1,3,4).reshape(-1, tile_size, tile_size, c)\n    scores = tiles.reshape(len(tiles), -1).sum(1)  # background heuristic for bright backgrounds\n    idx = np.argsort(scores)[:n_tiles]\n    sel = tiles[idx]\n    g = int(np.sqrt(n_tiles))\n    collage = np.zeros((g*tile_size, g*tile_size, c), dtype=np.float32)\n    for i, t in enumerate(sel):\n        r, col = divmod(i, g)\n        collage[r*tile_size:(r+1)*tile_size, col*tile_size:(col+1)*tile_size] = (255 - t) / 255.0\n    return torch.from_numpy(collage.transpose(2,0,1)).float()\n\ndef predict_with_tta(model, images, tta_shifts=(0, 128)):\n    probs = 0\n    for s in tta_shifts:\n        batch = torch.stack([make_tile_collage(im, pad_shift=s) for im in images]).to(next(model.parameters()).device)\n        probs = probs + torch.sigmoid(model(batch))\n    return probs / len(tta_shifts)\n",
+    "usage_example": "probs = predict_with_tta(model, list_of_large_images, tta_shifts=(0, tile_size//2))",
+    "integration_notes": "Data preprocessing: read large image at an appropriate resolution and pad for tiling. Feature engineering: select informative tiles and compose a fixed-size collage tensor. Inference: run CNN on collages, apply TTA by varying tiling offsets, then aggregate predictions (average across TTAs and optional model ensemble) before decoding to final labels.",
+    "strategy_description": "For very large images that cannot be processed at full resolution, split each image into a fixed number of smaller tiles and build a single model input by selecting the most informative tiles (e.g., least background). Run a standard image classifier on the resulting tile-grid collage to obtain an image-level prediction. This works because many large-format images contain sparse informative regions; selecting and aggregating tiles approximates multiple-instance learning while keeping computation bounded. Optional test-time augmentation (TTA) is done by changing the tiling offset (via padding/shift) and averaging predictions for robustness.",
+    "pseudocode": "1. Define tile_size, n_tiles, and grid_size = sqrt(n_tiles) (assume perfect square).\n2. For each image:\n   a. Load a suitable resolution level (downsample level) to balance detail vs speed.\n   b. Pad the image so height/width are divisible by tile_size; optionally add extra padding to shift the tile grid (TTA modes).\n   c. Reshape/slice into non-overlapping tiles of shape (tile_size, tile_size, channels).\n   d. Score each tile by an \"information\" metric (e.g., sum of pixel intensities for bright background => higher score; choose lowest scores).\n   e. Select top n_tiles most-informative tiles.\n   f. Arrange selected tiles into a (grid_size x grid_size) collage tensor.\n   g. Normalize and convert to model input (C,H,W).\n3. Inference:\n   a. For each TTA tiling mode:\n      i. Create dataset/dataloader that outputs collages.\n      ii. Run model forward pass to get logits.\n      iii. Convert logits to probabilities (sigmoid/softmax depending on training).\n   b. Average probabilities across TTA modes (and across multiple models if ensembling).\n4. Convert probabilities to final label:\n   - If single-label: argmax of averaged softmax probabilities.\n   - If ordinal/multi-label head: apply task-appropriate decoding (e.g., thresholding then summation).\n5. Export predictions.",
+    "key_parameters": {
+      "tile_size": "Spatial size of each tile in pixels. Typical: 128–512. Larger preserves context but increases compute/memory.",
+      "n_tiles": "Number of tiles to keep per image. Typical: 16–64. Must balance coverage vs model input size. Often use a perfect square to form a grid collage.",
+      "resolution_level": "Which pyramid/downsample level to read for large multi-resolution images. Higher level = more downsampled (faster, less detail). Choose based on GPU budget and smallest structures of interest.",
+      "tile_selection_metric": "How to rank tiles by informativeness (e.g., background intensity sum, tissue mask area, edge energy). Background-heavy datasets often work well with 'lowest brightness sum' selection.",
+      "tile_mode / tta_offsets": "How much extra padding/shift to change the tiling grid for TTA. Use 2–4 modes; too many increases latency.",
+      "grid_layout": "How tiles are arranged (sqrt(n_tiles) x sqrt(n_tiles) grid). Keeps a fixed-size tensor for standard CNN backbones.",
+      "normalization": "Scaling/standardization for model input (e.g., divide by 255, optional mean/std). Must match training preprocessing.",
+      "batch_size": "Inference batch size constrained by collage size and backbone. Tune for throughput without OOM.",
+      "aggregation_across_tta": "Averaging probabilities is default; can also use logit-averaging for stability.",
+      "output_decoding": "Mapping from model outputs to final label (softmax argmax, sigmoid thresholds, ordinal decoding). Must match training target formulation."
+    },
+    "when_to_use": "Use when inputs are extremely large images (e.g., gigapixel slides, satellite imagery, high-res scans) where only small regions contain signal and full-image CNN inference is infeasible. Especially effective when background dominates and informative content can be detected via simple heuristics, and when you can tolerate a fixed-size approximation of the full image via selected tiles.",
+    "when_not_to_use": "Avoid when class evidence requires global spatial relationships across the entire image (tile collage can scramble spatial context), when signal is uniformly distributed (tile selection adds little), or when background/tissue separation by simple heuristics is unreliable (selection may drop key regions). Also less suitable if n_tiles must be very high to capture signal, making collage too large for the model.",
+    "example_impact": "Reported leaderboard performance for a single EfficientNet-B0 with 36 tiles of size 256: ~0.87 (competition metric)."
+  },
+  "source": {
+    "notebook_id": "9847551",
+    "notebook_title": "PANDA Inference w/ 36 tiles_256",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/haqishen_panda-inference-w-36-tiles-256/panda-inference-w-36-tiles-256.ipynb",
+    "competition": "Prostate cANcer graDe Assessment (PANDA) Challenge",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "High_Dimensionality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:02:53.843923",
+  "version": "3.0"
+}

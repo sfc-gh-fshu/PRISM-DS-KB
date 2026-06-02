@@ -1,0 +1,106 @@
+{
+  "id": "d632da4486c2bd2a",
+  "meta_tags": [
+    "grid_completion",
+    "zero_fill",
+    "locf"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "Missing_Values",
+    "solution_family": "Imputation",
+    "path": "Time_Series/Forecasting/Missing_Values/Imputation"
+  },
+  "preview_card": {
+    "method_name": "Grid completion + domain-consistent imputation (zeros + carry/nearest for stateful features)",
+    "problem_type": "Sparse panel time series where many entity-time combinations are absent, causing inconsistent sequence lengths and biased training",
+    "applicability": "Best when the absence of a record implies a meaningful default for the target (often zero activity) and when some covariates are stateful over time (e.g., last known price/sensor state) requiring carry-forward/nearest imputation",
+    "risk_warning": "Zero-filling can be wrong when missing means 'unobserved' rather than 'none'; carry-forward can leak future if not strictly using past-only imputation; imputation policy must respect causality",
+    "expected_improvement": "2-10% RMSE/MAE improvement from reducing sparsity artifacts and stabilizing sequence learning",
+    "conditions": {
+      "max_samples": 50000000,
+      "min_samples": 1000,
+      "max_features": 10000,
+      "min_features": 2,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost",
+        "keras_lstm",
+        "pytorch_rnn"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Create a full (entity × time) panel, fill missing targets with a meaningful default (often 0), and fill covariates with past-only nearest/last-observation-carried-forward to maintain realistic histories."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "mae"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "calibration"
+      ],
+      "trade_off_description": "If defaults are incorrect, predictions can become systematically biased low/high.",
+      "expected_improvement": "Often 2-8% error reduction by preventing the model from interpreting missingness as irregular sampling"
+    },
+    "code_stages": [
+      "data_cleaning",
+      "feature_engineering",
+      "data_preprocessing",
+      "validation"
+    ],
+    "quick_tags": [
+      "panel_data",
+      "missingness",
+      "causal_imputation"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef complete_panel(df, entity_cols, time_col, target_col, aux_cols=None,\n                   time_min=None, time_max=None, target_missing_policy=\"zero_if_no_event\"):\n    aux_cols = aux_cols or []\n    # 1) aggregate to regular frequency\n    agg = {target_col: \"sum\"}\n    for c in aux_cols:\n        agg[c] = \"mean\"\n    obs = df.groupby(entity_cols + [time_col], as_index=False).agg(agg)\n\n    # 2) full grid\n    if time_min is None: time_min = obs[time_col].min()\n    if time_max is None: time_max = obs[time_col].max()\n    times = pd.DataFrame({time_col: np.arange(time_min, time_max + 1)})\n    entities = obs[entity_cols].drop_duplicates()\n    grid = entities.merge(times, how=\"cross\")\n\n    # 3) join + impute\n    panel = grid.merge(obs, on=entity_cols + [time_col], how=\"left\")\n    panel[\"was_missing_target\"] = panel[target_col].isna().astype(\"int8\")\n    if target_missing_policy == \"zero_if_no_event\":\n        panel[target_col] = panel[target_col].fillna(0)\n\n    panel = panel.sort_values(entity_cols + [time_col])\n    for c in aux_cols:\n        panel[f\"was_missing_{c}\"] = panel[c].isna().astype(\"int8\")\n        panel[c] = panel.groupby(entity_cols, sort=False)[c].ffill().bfill()\n        panel[c] = panel[c].fillna(panel[c].median())\n\n    return panel\n",
+    "usage_example": "panel_df = complete_panel(df, entity_cols=['entity_id'], time_col='time_idx', target_col='y', aux_cols=['x1','x2'])",
+    "integration_notes": "Use in data_cleaning/data_preprocessing right after aggregating raw events to a regular time frequency and before any lag/rolling feature_engineering or sequence tensorization. Keep the imputation rules identical between training, validation (time-based), and inference to avoid train–test mismatch.",
+    "strategy_description": "Create a complete panel of all entity–time combinations for the forecasting horizon, then fill missing historical observations with principled defaults so sequence models and lag features see consistent, fixed-length histories. This works because many forecasting pipelines implicitly assume regular time steps; explicitly adding missing rows prevents leakage from irregular sampling, stabilizes feature engineering (lags/rolling stats), and makes “no activity” vs. “unknown” an explicit modeling choice. For auxiliary signals that should persist (e.g., last known attribute), impute using the nearest known value (typically last observation carried forward), while imputing the target as zero when absence truly means no events.",
+    "pseudocode": "1. Define:\n   - entity_keys = one or more identifiers (e.g., store, product, user)\n   - time_key = discrete time index (e.g., month number) with fixed frequency\n   - target_key and optional auxiliary feature keys\n2. Aggregate raw events to regular frequency:\n   panel_obs = aggregate(raw_data, by=entity_keys+[time_key], metrics={target: sum/mean, aux: last/mean})\n3. Build the full entity-time grid:\n   entities = unique(panel_obs[entity_keys])  (optionally restrict to entities needed for inference)\n   times = complete_range(min_time, max_time, step=1)\n   grid = cartesian_product(entities, times)\n4. Left-join observed data onto grid:\n   panel = grid LEFT JOIN panel_obs ON (entity_keys, time_key)\n5. Impute missingness with principled defaults:\n   a) Target (event count / sales / demand):\n      - if \"no record\" implies \"no events\", set missing target to 0\n      - else keep NaN and add missingness indicators\n   b) Time-varying auxiliary numeric features:\n      - apply per-entity forward-fill (optionally backward-fill for leading gaps)\n      - if still missing, fill with global statistic (median) + indicator\n   c) Time-varying categorical features:\n      - forward-fill per entity; else fill with \"unknown\"\n   d) Static entity attributes:\n      - join once and do not impute by time\n6. Add optional missingness flags:\n   - was_missing_target, was_missing_aux_feature\n7. Proceed with feature engineering:\n   - create lags/rolling windows on the completed panel\n   - train/validate using time-based splits\n8. At inference time, construct the same complete grid up to forecast origin and apply identical imputation rules.",
+    "key_parameters": {
+      "time_frequency": "Granularity of the panel (e.g., day/week/month). Must match how you aggregate and how the model expects sequences; choose the coarsest frequency that preserves signal.",
+      "entity_scope": "Which entities to include in the grid (all seen historically vs only those needed for prediction). Restricting can reduce memory; including all can help learn negative examples.",
+      "target_missing_policy": "How to treat missing target: 'zero_if_no_event' (common for event counts) vs 'keep_nan_with_indicator' (when missing means unobserved).",
+      "aux_imputation_method": "For auxiliary numeric features: 'ffill'/'bfill'/'nearest' per entity; fallback to 'global_median'/'global_mean'.",
+      "max_gap_fill": "Optional cap on how far to carry values forward (e.g., only fill up to K time steps) to avoid propagating stale info; typical 1–12 depending on frequency.",
+      "add_missing_indicators": "Whether to add binary flags for imputed values; usually beneficial for tree models and sometimes for neural nets.",
+      "aggregation_function": "How to aggregate raw events into the panel (sum for counts, mean for rates, last for attributes)."
+    },
+    "when_to_use": "Use when working with panel/time-series data where entities have irregular observations, sparse event data, or you need fixed-length sequences for models (RNN/LSTM/Transformers) or lag/rolling features for ML models. Especially effective for event-count or sales/demand style targets where absence of a record generally implies zero activity, and for auxiliary attributes that evolve slowly and can be carried forward.",
+    "when_not_to_use": "Avoid (or change the missing policy) when missing records mean data collection gaps rather than true zeros, when time is continuous/irregular and forcing a grid would distort reality, or when the entity-time space is so large that a full cartesian grid is infeasible without pruning. Also be cautious when forward-filling fast-changing auxiliary signals (may introduce bias) or when long gaps make nearest/ffill misleading.",
+    "example_impact": "Not quantified in the source notebook; the notebook uses this strategy to enable fixed-length LSTM sequences and to impute missing target values as 0 and auxiliary values via nearest-known, but no before/after metric is reported."
+  },
+  "source": {
+    "notebook_id": "710973",
+    "notebook_title": "A beginner guide for sale data prediction",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/minhtriet_a-beginner-guide-for-sale-data-prediction/a-beginner-guide-for-sale-data-prediction.ipynb",
+    "competition": "Predict Future Sales",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Missing_Values",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:08:19.872552",
+  "version": "3.0"
+}

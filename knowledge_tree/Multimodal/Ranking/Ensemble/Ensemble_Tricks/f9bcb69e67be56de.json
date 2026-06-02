@@ -1,0 +1,106 @@
+{
+  "id": "f9bcb69e67be56de",
+  "meta_tags": [
+    "retrieval",
+    "candidate_generation",
+    "dedup_union"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Ranking",
+    "challenge": "Ensemble",
+    "solution_family": "Ensemble_Tricks",
+    "path": "Multimodal/Ranking/Ensemble/Ensemble_Tricks"
+  },
+  "preview_card": {
+    "method_name": "Multi-retriever candidate union for matching",
+    "problem_type": "Entity/product/item matching where true matches must be retrieved from a large pool using heterogeneous signals",
+    "applicability": "Works well when you can build multiple weak-to-strong retrieval signals (e.g., image embeddings, text embeddings, sparse lexical similarity, perceptual hashes/metadata) and the metric rewards recall of all true matches (F1/Jaccard-style set metrics).",
+    "risk_warning": "Naive union can explode candidate set size, hurting precision and runtime; you often need per-retriever caps (top-K), similarity thresholds, and/or a later reranker/dedup step.",
+    "expected_improvement": "3-15% relative improvement in F1/recall-oriented metrics vs single-retriever baselines",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use multiple retrieval methods to generate candidate match sets per item, then deduplicate/union them before optional reranking or thresholding."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Precision can drop if candidate sets are not constrained; downstream reranking or tighter thresholds may be needed.",
+      "expected_improvement": "5-20% improvement in recall at similar K; 1-10% improvement in F1 after tuning thresholds/caps"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "recall_boost",
+      "robust",
+      "model_agnostic"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn (NearestNeighbors or similar)",
+      "optional: faiss / hnswlib / annoy / cuml for fast ANN",
+      "optional: sentence-transformers / transformers / tensorflow / pytorch for embeddings"
+    ],
+    "code_snippet": "def multiview_union_candidates(reprs, index_builders, topk, thresholds, metric='cosine'):\n    # reprs: dict view_name -> (N x D) array or sparse matrix\n    # index_builders: dict view_name -> function that returns an index with knn(query, k)\n    N = next(iter(reprs.values())).shape[0]\n    candidates = [set() for _ in range(N)]\n\n    for view, X in reprs.items():\n        index = index_builders[view](X)\n        for i in range(N):\n            nbr_ids, nbr_dist = index.knn(i, k=topk[view])  # includes self optionally\n            for j, d in zip(nbr_ids, nbr_dist):\n                if d <= thresholds[view]:\n                    candidates[i].add(j)\n        # optional: del index to save memory\n\n    # union already done by set add; ensure self included\n    for i in range(N):\n        candidates[i].add(i)\n\n    return [sorted(list(s)) for s in candidates]\n",
+    "usage_example": "candidate_lists = multiview_union_candidates(reprs=view_to_matrix, index_builders=view_to_index_fn, topk=topk_cfg, thresholds=thr_cfg)",
+    "integration_notes": "Fits in inference and post-processing: compute per-view representations → retrieve per-view neighbors → filter by thresholds → union aggregation → optional re-ranking/pruning → final matched groups/pairs. Upstream requires trained/loaded embedding models or fitted vectorizers; downstream can be a pairwise classifier, a graph clustering step, or direct submission of candidate sets.",
+    "strategy_description": "Generate multiple independent candidate sets (“views”) for each record using different similarity signals (e.g., image embeddings, text embeddings, lexical TF‑IDF, perceptual hash, metadata), then aggregate them by taking the union and optionally pruning. This works because entity matching errors are often view-specific: a pair missed by one modality can be recovered by another, and the union boosts recall while lightweight filtering/thresholding controls precision. The result is a robust ensemble candidate generator that improves downstream matching quality without requiring a single perfect similarity model.",
+    "pseudocode": "1. Inputs: items with one or more modalities (text, image, audio, metadata), and a unique_id per item\n2. For each view v in VIEWS:\n   a. Compute representation R_v for all items\n      - Example: dense embedding from a neural model, sparse TF-IDF vector, hash signature, etc.\n   b. Build an ANN/KNN index for R_v (or bucket index for hashes)\n   c. For each item i:\n      - Retrieve top-K neighbors N_v(i)\n      - Filter neighbors by a view-specific rule:\n          * distance(i,j) < threshold_v  OR  similarity(i,j) > threshold_v\n          * optional adaptive pruning based on local distance distribution\n      - Save candidates C_v(i) = filtered neighbors’ unique_id\n3. Aggregate candidates across views for each item i:\n   a. C_union(i) = UNION over v of C_v(i)\n   b. Optionally enforce i in C_union(i)\n   c. Optionally post-filter with a cheap verifier score (e.g., cosine on a stronger embedding) or cap to max_candidates\n4. Output:\n   - For each item i, final candidate list C_union(i) for matching/ranking\n5. (Optional) If labeled data exists:\n   - Tune per-view thresholds and K to optimize a target metric on validation (typically F1/recall@K).",
+    "key_parameters": {
+      "views": "Which independent similarity signals to use (dense text embedding, dense image embedding, sparse TF-IDF, hashes, metadata rules). Use 2-5 complementary views; add a view only if it contributes new true positives.",
+      "knn_top_k_per_view": "How many neighbors to retrieve before filtering. Typical 20–200 depending on dataset size and cluster density; larger increases recall but costs time/memory.",
+      "threshold_per_view": "Distance/similarity cutoff per view. Tune on validation; dense embeddings often use cosine distance/similarity thresholds, sparse TF-IDF uses cosine similarity threshold. Start by sweeping a small grid and pick best F1/recall@K.",
+      "adaptive_thresholding": "Whether to adjust thresholds per query using local neighbor distance statistics (e.g., keep neighbors within 2 std-dev of mean distance among close neighbors). Useful when cluster tightness varies.",
+      "union_aggregation": "Set union vs. weighted union (e.g., require appearance in ≥2 views). Union maximizes recall; k-of-n voting improves precision.",
+      "max_candidates": "Optional cap on final candidate count per item (e.g., 50–200). Prevents huge unions from harming precision and runtime.",
+      "post_verifier": "Optional cheap re-scoring/pruning step after union (e.g., compute cosine on a stronger embedding and keep top-M). Helps recover precision after recall-heavy union.",
+      "index_type": "Exact KNN vs ANN (HNSW/IVF/FAISS/cuml). ANN recommended for large N (e.g., >100k) to keep inference tractable."
+    },
+    "when_to_use": "Use for entity matching / deduplication / record linkage when you have multiple heterogeneous signals (multimodal inputs or multiple feature families) and the main bottleneck is candidate recall. Especially effective with large label spaces, noisy text, visually similar items with different text, or vice versa, where any single modality can fail. Works well when you need high recall candidate sets for a later reranker or for direct set-based predictions.",
+    "when_not_to_use": "Avoid when you only have one weak signal (union adds little), when candidate lists must be extremely precise and small (union can explode candidates), or when compute/memory constraints prevent building multiple indices/representations. Also less helpful if entities are already trivially separable with a single view and near-perfect thresholds.",
+    "example_impact": "Reported final CV F1 around ~0.70 (referenced notebook lineage indicates CV ≈ 0.700 for RAPIDS TF-IDF; final union ensemble reported as 'final f1 cv score' in the notebook)."
+  },
+  "source": {
+    "notebook_id": "16441598",
+    "notebook_title": "TF-IDF + Rapids + Arc Margin Shopee",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/prashantchandel1097_ensemble-of-multiple-models-lb0-733/ensemble-of-multiple-models-lb0-733.ipynb",
+    "competition": "Shopee - Price Match Guarantee",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:16:38.542924",
+  "version": "3.0"
+}

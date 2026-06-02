@@ -1,0 +1,109 @@
+{
+  "id": "c9807abb9a191466",
+  "meta_tags": [
+    "masking",
+    "fixed_length_resampling",
+    "exportable_preprocessing"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Missing_Values",
+    "solution_family": "Other",
+    "path": "Time_Series/Classification/Missing_Values/Other"
+  },
+  "preview_card": {
+    "method_name": "Graph-native variable-length sequence standardization (mask + pad/downsample)",
+    "problem_type": "Variable-length sequential inputs with missing segments that must be handled consistently across training and deployment",
+    "applicability": "When samples are sequences of unequal length (events, frames, tokens, sensor windows) and downstream models require fixed length; especially when deployment constraints require the same preprocessing at inference (e.g., TFLite/ONNX/TF Serving)",
+    "risk_warning": "If downsampling/pooling is too aggressive it can remove rare but important temporal patterns; graph-native preprocessing can complicate debugging and may increase model latency; ensure padding tokens are truly ignored via masks everywhere",
+    "expected_improvement": "1-5% absolute accuracy (or equivalent metric) from better handling of missing/variable-length inputs and reduced train–serve skew",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "transformer",
+        "rnn",
+        "temporal_cnn",
+        "mlp_on_pooled_features"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Best when you must guarantee identical preprocessing in training/inference and sequences vary widely in length with missing spans."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy",
+        "f1"
+      ],
+      "secondary_metrics": [
+        "top_k_accuracy"
+      ],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Slightly higher inference latency and engineering complexity",
+      "expected_improvement": "More stable metrics across folds/deployment and fewer invalid predictions; often 1-5% absolute gain depending on how severe the missingness/length variance is"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "model_definition",
+      "inference"
+    ],
+    "quick_tags": [
+      "deployment_safe",
+      "reduces_train_serve_skew",
+      "handles_variable_length"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "tensorflow"
+    ],
+    "code_snippet": "import tensorflow as tf\n\nclass PreprocessLayer(tf.keras.layers.Layer):\n    def __init__(self, target_len, sentinel=-1.0):\n        super().__init__(); self.L=target_len; self.sentinel=sentinel\n\n    def call(self, raw_seq):  # raw_seq: [T,F]\n        valid = tf.reduce_any(tf.math.is_finite(raw_seq), axis=-1)  # [T]\n        idx = tf.where(valid)[:,0]\n        seq = tf.gather(raw_seq, idx)\n        idx = tf.cast(idx, tf.float32) - tf.cast(tf.reduce_min(idx), tf.float32)\n        T = tf.shape(seq)[0]\n\n        def pad():\n            pad_n = self.L - T\n            seq2 = tf.pad(tf.where(tf.math.is_finite(seq), seq, 0.0), [[0,pad_n],[0,0]])\n            idx2 = tf.pad(idx, [[0,pad_n]], constant_values=self.sentinel)\n            return seq2, idx2\n\n        def pool():\n            p = tf.cast(tf.math.ceil(tf.cast(T, tf.float32)/self.L), tf.int32)\n            pad_n = p*self.L - T\n            seq2 = tf.pad(seq, [[0,pad_n],[0,0]])\n            idx2 = tf.pad(idx, [[0,pad_n]], constant_values=self.sentinel)\n            seq2 = tf.reshape(seq2, [self.L, p, -1])\n            idx2 = tf.reshape(idx2, [self.L, p])\n            seq2 = tf.reduce_mean(tf.where(tf.math.is_finite(seq2), seq2, 0.0), axis=1)\n            idx2 = tf.reduce_mean(tf.where(idx2==self.sentinel, 0.0, idx2), axis=1)\n            return seq2, idx2\n\n        return tf.cond(T < self.L, pad, pool)\n\ndef build_model(feature_dim, target_len):\n    inp = tf.keras.Input(shape=(None, feature_dim), ragged=False, name='raw_seq')\n    seq, idx = PreprocessLayer(target_len)(inp)\n    mask = tf.cast(tf.not_equal(idx, -1.0), tf.float32)[:, :, None]\n    x = tf.keras.layers.Dense(128, activation='relu')(seq)\n    x = tf.reduce_sum(x*mask, axis=1) / (tf.reduce_sum(mask, axis=1) + 1e-6)\n    out = tf.keras.layers.Dense(1, activation='sigmoid')(x)\n    return tf.keras.Model(inp, out)",
+    "usage_example": "model = build_model(feature_dim=F, target_len=128)",
+    "integration_notes": "Integrate in three places: (1) data_preprocessing: replace offline padding/resampling with an in-graph preprocessing layer; training can still load raw sequences but should rely on the layer for length normalization. (2) model_definition: compute padding/attention masks from the in-graph indices and ensure all temporal pooling/attention uses these masks. (3) inference: export a single callable graph (SavedModel/TFLite) whose input is the raw variable-length sequence, guaranteeing identical preprocessing and eliminating train/serve skew.",
+    "strategy_description": "Embed variable-length sequence preprocessing directly inside the TensorFlow model graph so training, export (SavedModel/TFLite), and inference all execute identical logic without Python-side preprocessing. The model receives raw sequences and performs (1) missing-value handling, (2) selection of valid timesteps via masking, and (3) conversion to a fixed-length representation via padding or resampling/pooling. This works by making sequence length normalization differentiable (or at least graph-executable) and by ensuring masks propagate to attention/pooling, improving robustness and preventing train/serve skew.",
+    "pseudocode": "1. Define a graph-safe preprocessing layer PreprocessLayer:\n   a. Input: raw_seq with shape [T, F] (or [T, J, D]) where T is variable.\n   b. Compute valid_timestep_mask based on missingness (e.g., any non-NaN / non-zero / confidence>thr).\n   c. Select non-empty timesteps: seq = gather(raw_seq, where(valid_timestep_mask)).\n   d. Create timestep_index tensor for original positions; set invalid/padded to sentinel.\n   e. If len(seq) < L:\n      - pad seq to length L (zeros or learned pad token)\n      - pad index to length L with sentinel (e.g., -1)\n   f. Else (len(seq) > L):\n      - optionally repeat/upsample to reach enough samples for pooling stability\n      - pad on both ends using edge replication to make length divisible for pooling\n      - reshape to [L, pool_factor, ...] and reduce (mean/median) across pool_factor\n      - reduce timestep_index similarly (mean) to preserve approximate original positions\n   g. Replace NaNs with zeros (or other neutral value) after pooling.\n   h. Return fixed_seq [L, ...] and fixed_index [L].\n\n2. Build the main model to accept either:\n   Option A (recommended for export safety): raw_seq as input, and call PreprocessLayer inside the model.\n   Option B: fixed_seq + fixed_index as inputs, but still implement masking in-graph.\n\n3. Construct masks in the model graph:\n   a. padding_mask = (fixed_index != sentinel)\n   b. attention_mask = expand/pad to match attention API requirements.\n   c. (optional) random timestep masking during training: mask &= (rand()>p_mask).\n   d. ensure at least one timestep remains unmasked per sample.\n\n4. Encode sequence:\n   a. per-timestep feature normalization (skip padded zeros)\n   b. temporal embedding + positional embedding derived from fixed_index (or normalized index)\n   c. transformer/temporal encoder consuming attention_mask\n\n5. Pool to a fixed vector using mask-aware pooling:\n   pooled = sum(encoded * mask) / (sum(mask)+eps)\n\n6. Train normally. For export:\n   a. Wrap the model (or a tf.Module) whose signature takes raw_seq.\n   b. Convert to TFLite/SavedModel; verify identical outputs vs Keras inference on sample inputs.",
+    "key_parameters": {
+      "target_length_L": "Fixed number of timesteps after preprocessing. Typical 32–256; choose based on latency/memory budget and typical sequence lengths (e.g., set near a high percentile of non-empty lengths).",
+      "valid_timestep_rule": "How to decide a timestep is usable (e.g., any feature present, fraction present > threshold). Tune to avoid dropping informative but sparse frames; common threshold 0–20% missing allowed.",
+      "pad_value": "Value for padded timesteps (commonly 0.0) that downstream layers treat as 'missing'. Must be consistent with masking logic and feature normalization.",
+      "sentinel_index_value": "Marker for padded timesteps in the index tensor (e.g., -1). Must be representable in export target (TFLite supports float/int; often use float32 sentinel).",
+      "resampling_method": "How to downsample long sequences: mean pooling (stable), strided sampling (fast), linear interpolation (more precise but may be harder for TFLite).",
+      "pool_factor_strategy": "How to choose pooling windows when T > L (e.g., ceil(T/L) then pad to multiple). Controls temporal smoothing vs detail retention.",
+      "edge_padding_size": "How much to replicate edges before pooling to reduce boundary artifacts; often half a pooling window or symmetric padding.",
+      "nan_handling": "When to replace NaNs (before mask computation? after pooling?). Safer: use NaN-aware reduce (nanmean) then replace remaining NaNs with 0.",
+      "attention_mask_shape": "Attention implementations vary: [B,T], [B,1,1,T], etc. Ensure compatibility with your attention layer and export target.",
+      "random_mask_prob_p": "Optional training-time temporal dropout probability (e.g., 0.1–0.5) to improve robustness; ensure at least one timestep remains."
+    },
+    "when_to_use": "Use when inputs are variable-length sequences and you need deployment-safe, reproducible preprocessing (e.g., TFLite/ONNX/mobile/edge) without Python dependencies. Especially effective when sequences contain missing timesteps/features, when training currently relies on offline padding/resampling that could drift at inference, or when your model uses attention/pooling that benefits from explicit masks. Works well for time-series, skeleton/pose sequences, audio features, event streams, and any ragged-to-dense pipeline.",
+    "when_not_to_use": "Avoid if preprocessing requires heavy non-TF logic not supported in the target runtime (complex file I/O, non-deterministic ops, large lookup tables without embedding support). Also less beneficial if all sequences are already fixed-length and fully observed, or if your serving stack can guarantee identical preprocessing code and versioning (no train/serve skew risk). Be cautious if resampling introduces unacceptable temporal distortion for tasks needing precise timing (consider interpolation or model architectures that handle ragged inputs natively where supported).",
+    "example_impact": "Not explicitly quantified in the notebook; primary impact is enabling export-safe inference (TFLite) with identical in-graph preprocessing and masking (train/serve consistency)."
+  },
+  "source": {
+    "notebook_id": "37334655",
+    "notebook_title": "Transformer Model Training中文注释版",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/dengxianxu_transformer-model-training/transformer-model-training.ipynb",
+    "competition": "Google - Isolated Sign Language Recognition",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Missing_Values",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:09:08.253532",
+  "version": "3.0"
+}

@@ -1,0 +1,105 @@
+{
+  "id": "c22a5403b219695a",
+  "meta_tags": [
+    "distribution_shift",
+    "time_split",
+    "calibration"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Non_Stationarity",
+    "solution_family": "Adversarial_Validation",
+    "path": "Tabular/Classification/Non_Stationarity/Adversarial_Validation"
+  },
+  "preview_card": {
+    "method_name": "Drift-aware validation and calibration",
+    "problem_type": "Binary/multiclass classification where feature/label distributions change over time or across cohorts/sites",
+    "applicability": "Works well when you have any proxy for time, cohort, site, batch, or collection period and you observe shifting label prevalence or feature distributions; especially important for small/medium datasets where random CV can be misleading",
+    "risk_warning": "If the drift proxy is noisy/missing, you can overfit to artifacts; overly strict time-splits may increase variance; requires careful leakage checks (no future information in features)",
+    "expected_improvement": "1-5% AUC improvement or large gains in real-world/generalization stability",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 200,
+      "max_features": null,
+      "min_features": 5,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use time-/cohort-aware splits or drift detection (e.g., train a classifier to distinguish train vs. test/time periods) and calibrate/weight to the target period to avoid overly optimistic random CV."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May reduce apparent CV performance and increase variance due to harder splits",
+      "expected_improvement": "Reduced validation-public/private gap; 1-5% AUC uplift in truly out-of-time evaluation"
+    },
+    "code_stages": [
+      "eda",
+      "validation",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "robustness",
+      "leakage_avoidance",
+      "validation"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "scikit-learn"
+    ],
+    "code_snippet": "from sklearn.model_selection import GroupKFold\nfrom sklearn.linear_model import LogisticRegression\nfrom sklearn.calibration import CalibratedClassifierCV\nimport numpy as np\n\ndef drift_aware_train(X, y, group, base_model):\n    # 1) Adversarial validation: predict domain/group\n    d = (group == np.max(group)).astype(int)  # generic: mark one domain as \"deploy-like\"\n    gkf = GroupKFold(n_splits=5)\n    s = np.zeros(len(y))\n    for tr, va in gkf.split(X, d, groups=group):\n        adv = LogisticRegression(max_iter=200)\n        adv.fit(X[tr], d[tr])\n        s[va] = adv.predict_proba(X[va])[:, 1]\n\n    # 2) Reweight training toward deploy-like distribution\n    w = s / (s.mean() + 1e-8)\n    w = np.clip(w, 0.2, 5.0)\n\n    # 3) Fit main model + calibrate on most deploy-like samples\n    base_model.fit(X, y, sample_weight=w)\n    cal_idx = s >= np.quantile(s, 0.8)\n    calibrator = CalibratedClassifierCV(base_model, method=\"sigmoid\", cv=\"prefit\")\n    calibrator.fit(X[cal_idx], y[cal_idx])\n    return calibrator",
+    "usage_example": "model = drift_aware_train(X_train, y_train, group_ids, base_model)",
+    "integration_notes": "EDA: run drift diagnostics before modeling to decide whether random CV is valid. Validation: replace standard K-fold with time/cohort-aware splits and/or drift-score-based splits. Training: optionally reweight/subsample using drift scores to better match deployment. Post-processing: calibrate probabilities on a held-out set that best represents the expected deployment distribution, then evaluate calibration and stability by group.",
+    "strategy_description": "This strategy detects and mitigates temporal or cohort-driven distribution shift between training and deployment by explicitly measuring drift (often via adversarial validation) and then aligning validation splits, training weights, and probability calibration to the expected deployment distribution. It works because standard random CV can overestimate performance when samples are correlated within time/cohort blocks; drift-aware splits and calibration reduce this optimism and produce probabilities that better match the production base rate. The approach typically combines drift diagnostics (feature/label prevalence changes) with drift-robust evaluation (time/group splits) and post-hoc calibration on a validation set that matches deployment.",
+    "pseudocode": "1. Inputs: dataframe df with features X, labels y, optional time/cohort indicator g (if known)\n2. EDA drift checks:\n   a. If g exists: compute per-group sample counts and target prevalence; flag large changes\n   b. For each feature: compare distributions across groups (PSI/KS for numeric; chi-square for categorical)\n3. Adversarial validation (drift model):\n   a. Create binary label d indicating group/domain (e.g., early vs late time, or train vs pseudo-deploy subset)\n   b. Fit a classifier to predict d from X using CV that respects groups (GroupKFold or time split)\n   c. If adversarial AUC >> 0.5: drift is present; compute per-sample drift score s = P(d=deploy | X)\n4. Build drift-aligned validation:\n   a. Prefer validation splits that mimic deployment: time-based split, GroupKFold by cohort, or split by drift score quantiles\n   b. Ensure label stratification within each split when possible (StratifiedGroupKFold)\n5. Train main model with drift handling:\n   Option A (reweighting): assign sample weight w = clip(s / mean(s), w_min, w_max) and fit model with weights\n   Option B (subsampling): downsample over-represented domains or sample to match deployment drift-score distribution\n6. Post-processing calibration:\n   a. Hold out a drift-matched calibration set (latest time/cohort or highest drift-score region)\n   b. Calibrate probabilities (isotonic or Platt) using that set; optionally adjust intercept to match expected base rate\n7. Evaluate:\n   a. Report metrics on drift-matched validation and compare to random CV to quantify optimism gap\n   b. Monitor calibration (ECE/Brier) and stability across groups\n8. Deployment:\n   a. Log drift score and key feature PSI in production; trigger re-calibration/retraining when thresholds exceeded",
+    "key_parameters": {
+      "domain_definition": "How to define the drift boundary for adversarial validation (e.g., time-based split, cohort/site ID, or proxy like early vs late). Use the closest proxy to deployment; if unknown, try multiple plausible partitions.",
+      "adversarial_model": "Classifier used to detect drift (e.g., LightGBM/CatBoost/logistic regression). Use a strong tabular model; target adversarial AUC sensitivity to subtle shifts.",
+      "adversarial_auc_threshold": "AUC above which drift is considered meaningful. Typical: 0.60–0.70 (mild drift) and >0.75 (strong drift); adjust by sample size.",
+      "split_strategy": "Validation splitter that respects non-iid structure: TimeSeriesSplit, GroupKFold, or StratifiedGroupKFold. Choose based on whether time ordering or discrete cohorts drive shift.",
+      "drift_score_to_weight_mapping": "Transform from drift score s to training weights w. Common: w = s / mean(s) with clipping. Recommended clip range: [0.2, 5] to avoid instability.",
+      "calibration_method": "Probability calibration method: 'isotonic' (flexible, needs more data) or 'sigmoid' (Platt; more stable with small data).",
+      "calibration_set_selection": "Which samples to calibrate on (latest time window, target cohort, or top quantiles of drift score). Should best approximate deployment distribution.",
+      "drift_metrics": "Distribution shift metrics and thresholds: PSI (e.g., >0.2 moderate, >0.3 strong), KS p-value for numeric, chi-square for categorical; tune thresholds to domain risk tolerance."
+    },
+    "when_to_use": "Use when you suspect non-stationarity in tabular classification: data collected over time, from multiple sites/cohorts/devices, after process changes, or when label prevalence differs by period/cohort. Especially important with small-to-medium datasets where random CV is unstable, with imbalanced targets, or when probability quality (calibration) matters for downstream decisions.",
+    "when_not_to_use": "Avoid as a primary focus when data are demonstrably i.i.d. and deployment matches training collection, or when you have no plausible proxy for deployment domain and cannot define meaningful groups/time ordering. Also be cautious if adversarial validation is driven purely by missingness artifacts you plan to remove; fix data quality first, then reassess drift.",
+    "example_impact": "Not quantitatively reported in the notebook (no before/after metric values were provided)."
+  },
+  "source": {
+    "notebook_id": "40566875",
+    "notebook_title": "ICR competition analysis and findings",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/raddar_icr-competition-analysis-and-findings/icr-competition-analysis-and-findings.ipynb",
+    "competition": "ICR - Identifying Age-Related Conditions",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Non_Stationarity",
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:01:48.293065",
+  "version": "3.0"
+}

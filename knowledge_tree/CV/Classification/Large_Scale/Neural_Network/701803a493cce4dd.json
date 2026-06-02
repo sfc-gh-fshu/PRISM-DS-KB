@@ -1,0 +1,110 @@
+{
+  "id": "701803a493cce4dd",
+  "meta_tags": [
+    "pretrained",
+    "frame_sampling",
+    "temporal_smoothing"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Neural_Network",
+    "path": "CV/Classification/Large_Scale/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Frame-level pretrained classifier + temporal smoothing",
+    "problem_type": "Detecting sparse events in long videos when end-to-end video models are expensive or data is limited",
+    "applicability": "Works well when videos can be decomposed into frames, events have visual signatures, and you need a scalable baseline without training heavy spatiotemporal models",
+    "risk_warning": "Loses motion cues; frame extraction and storage can be I/O heavy; may underperform when events are primarily defined by dynamics rather than appearance",
+    "expected_improvement": "Often enables a strong baseline vs. naive uniform/random event guesses; commonly 5-20% relative metric gain depending on how visual the events are",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 2.5,
+      "compatible_models": [
+        "pytorch",
+        "timm",
+        "torchscript"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when you can reuse a pretrained image backbone (or frozen/finetuned) and only need per-frame scoring plus simple temporal aggregation."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1",
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Smoothing can merge nearby events and slightly reduce peak precision if events are very close in time.",
+      "expected_improvement": "3-10% improvement from smoothing/aggregation over raw per-frame predictions"
+    },
+    "code_stages": [
+      "data_loading",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "strong_baseline",
+      "gpu"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "opencv-python",
+      "numpy",
+      "pandas",
+      "torch",
+      "timm",
+      "tqdm"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\n\n@torch.no_grad()\ndef frame_event_detect(frames, model, preprocess, fps,\n                       class_names, smooth=5, suppress=25):\n    # frames: iterable of (frame_idx, image)\n    idxs, imgs = zip(*frames)\n    x = torch.stack([preprocess(im) for im in imgs]).cuda()\n    probs = torch.softmax(model(x), dim=-1).detach().cpu().numpy()\n\n    detections = []\n    for c, name in enumerate(class_names):\n        s = probs[:, c]\n        if smooth > 1:\n            k = np.ones(smooth) / smooth\n            s = np.convolve(s, k, mode='same')\n        order = np.argsort(-s)\n        suppressed = np.zeros_like(s, dtype=bool)\n        for t in order:\n            if suppressed[t]:\n                continue\n            detections.append({\n                \"time\": idxs[t] / fps,\n                \"event\": name,\n                \"score\": float(s[t])\n            })\n            lo, hi = max(0, t - suppress), min(len(s), t + suppress + 1)\n            suppressed[lo:hi] = True\n    return detections\n",
+    "usage_example": "detections = frame_event_detect(frames, model, preprocess, fps, class_names, smooth=7, suppress=30)",
+    "integration_notes": "Fits after basic video decoding/frame extraction and before any final formatting/thresholding for submission or downstream consumption. If you have a training phase, it typically appears at inference time as a strong baseline; post-processing can be tuned on a validation split. Can be extended with per-class thresholds, merging nearby detections, or replacing the frame model with a fine-tuned classifier.",
+    "strategy_description": "Convert a video event detection problem into frame-level image classification by sampling/extracting frames, running a pretrained image classifier on each frame, and treating the resulting per-frame class probabilities as an event likelihood time series. Then apply lightweight temporal post-processing (e.g., rolling mean smoothing and non-maximum suppression with an exclusion window) to pick a sparse set of high-confidence timestamps. This works because many event types have distinctive visual cues in individual frames, while temporal smoothing and suppression reduce jitter and duplicate detections without training a full video model.",
+    "pseudocode": "1. Collect video files and define target event classes + background.\n2. For each video:\n   a. Decode frames (optionally resize/normalize) and store (or stream) frames with frame indices.\n3. Load a pretrained frame-level image classifier (single-frame CNN/ViT) with its preprocessing stats.\n4. Run batched inference over frames to get per-frame class probabilities P[t, c].\n5. For each video and each event class c (excluding background):\n   a. Smooth probabilities over time: S[t] = mean(P[t-w..t+w, c])  (rolling window).\n   b. Rank frames by S[t] descending.\n   c. Greedy select peaks with temporal suppression:\n      - Iterate ranked frames; if frame t is not suppressed, keep it as a detection.\n      - Suppress all frames within +/- suppression_radius of t.\n   d. For each kept frame t, create a detection with:\n      - time = t / fps (or the video timestamp)\n      - score = S[t]\n      - event = class c\n6. Optionally drop detections outside valid scoring intervals (if the task defines evaluation windows).\n7. Output detections in the required format (video_id, time, event, score).",
+    "key_parameters": {
+      "frame_sampling": "How frames are selected. Options: all frames (max recall), uniform stride (faster), or keyframe/scene-change sampling. Start with all frames if feasible; otherwise stride 2–5 frames.",
+      "input_resolution": "Resize used for the classifier. Use the model's native resolution when possible; if increasing resolution, expect slower inference but potentially better small-object/event cues.",
+      "batch_size": "Inference throughput vs GPU memory. Typical range 16–128 depending on resolution/model.",
+      "normalization_mean_std": "Must match the pretrained model’s training preprocessing; otherwise probabilities degrade.",
+      "smoothing_window": "Rolling mean/median width in frames to reduce noise. Typical 3–15 frames; larger for noisier predictions or higher fps.",
+      "peak_selection_method": "Greedy NMS on time (recommended), local maxima, or threshold + grouping.",
+      "suppression_radius": "Exclusion window (in frames or seconds) to prevent duplicate detections around the same event. Typical 0.3–2.0 seconds depending on event duration and label definition.",
+      "score_calibration": "Optional: per-class thresholds, temperature scaling, or top-K per class per video to control precision/recall.",
+      "fps_or_timestamps": "Mapping from frame index to time. Use true fps or decode timestamps when variable frame rate exists."
+    },
+    "when_to_use": "When events are visually recognizable from single frames (or very short context), labels are timestamp-like (point events) rather than long segments, and you want a strong baseline without training a full spatiotemporal model. Works well when you have a decent pretrained image model (or can fine-tune one) and can afford frame-level inference.",
+    "when_not_to_use": "Avoid if events require motion cues or temporal patterns that are not visible in individual frames (e.g., subtle actions only distinguishable by dynamics), if camera cuts/occlusions dominate and single-frame cues are unreliable, or if inference over all frames is computationally infeasible and aggressive sampling would miss events. Also less suitable when ground truth is dense segmentation over time rather than sparse event points.",
+    "example_impact": "Not reported in the source notebook (no before/after metric numbers provided)."
+  },
+  "source": {
+    "notebook_id": "30597501",
+    "notebook_title": "DFL Notebook (sponsored by AINDAO)",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/laeyoung_dfl-notebook-sponsored-by-aindao/dfl-notebook-sponsored-by-aindao.ipynb",
+    "competition": "DFL - Bundesliga Data Shootout",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Small_Dataset"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:16:33.166070",
+  "version": "3.0"
+}

@@ -1,0 +1,116 @@
+{
+  "id": "ef009989d46c8a6e",
+  "meta_tags": [
+    "gaussian_heatmap",
+    "offset_regression",
+    "multi_head_outputs"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Object_Detection",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Neural_Network",
+    "path": "CV/Object_Detection/Feature_Engineering/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Center/keypoint heatmap supervision with auxiliary regressions",
+    "problem_type": "Need to detect multiple objects without anchors, while maintaining training stability and localization precision",
+    "applicability": "Useful when you want an anchor-free detector or when anchor tuning is costly; works well for dense scenes, small objects, or when you can represent instances as center points (or corners) on a lower-resolution grid",
+    "risk_warning": "Heatmap resolution/stride sets a hard limit on smallest detectable object; overlapping centers can be ambiguous in extremely dense scenes; loss balancing between heatmap/offset/size is important",
+    "expected_improvement": "2-10% mAP compared with poorly tuned anchor baselines; large gains in implementation simplicity and robustness to scale/shape priors",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "centernet",
+        "cornetnet",
+        "keypoint_rpn",
+        "custom_unet_detectors"
+      ],
+      "incompatible_models": [
+        "pure_classification_cnn"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Create a per-class center heatmap with Gaussian peaks; predict sub-pixel center offsets and normalized box (w,h); use focal-style heatmap loss with L1 losses masked at positive locations."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map"
+      ],
+      "secondary_metrics": [
+        "recall"
+      ],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "If score thresholds are not tuned, may increase false positives (precision drop 1-5%)",
+      "expected_improvement": "2-8% mAP from smoother heatmap supervision vs hard 0/1 targets"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "model_definition",
+      "training_loop",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "anchor_free",
+      "stable_training",
+      "dense_detection"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "tensorflow or pytorch",
+      "opencv-python or pillow",
+      "scipy (optional, for peak finding)",
+      "torchvision (optional, for NMS) / custom NMS"
+    ],
+    "code_snippet": "def encode_targets(boxes, classes, out_h, out_w, stride, num_classes, k=0.15):\n    # boxes: [N,4] in input pixels (x1,y1,x2,y2)\n    import numpy as np\n    heat = np.zeros((out_h, out_w, num_classes), np.float32)\n    off  = np.zeros((out_h, out_w, 2), np.float32)\n    siz  = np.zeros((out_h, out_w, 2), np.float32)\n    msk  = np.zeros((out_h, out_w), np.float32)\n\n    yy = np.arange(out_h)[:, None]\n    xx = np.arange(out_w)[None, :]\n\n    for (x1,y1,x2,y2), c in zip(boxes, classes):\n        cx, cy = (x1+x2)/2/stride, (y1+y2)/2/stride\n        w, h   = (x2-x1)/stride, (y2-y1)/stride\n        ix, iy = int(np.floor(cx)), int(np.floor(cy))\n        if ix<0 or iy<0 or ix>=out_w or iy>=out_h: \n            continue\n        sigma = max(1e-3, k * min(w, h))\n        g = np.exp(-0.5*(((xx-cx)/sigma)**2 + ((yy-cy)/sigma)**2))\n        heat[..., c] = np.maximum(heat[..., c], g)\n        off[iy, ix] = [cy-iy, cx-ix]\n        siz[iy, ix] = [h, w]\n        msk[iy, ix] = 1.0\n    return heat, off, siz, msk\n",
+    "usage_example": "heat, off, siz, msk = encode_targets(boxes, classes, H_out, W_out, stride=4, num_classes=C)",
+    "integration_notes": "Feature engineering stage: define target encoding (Gaussian heatmaps + offset/size) and augmentations. Model definition: backbone+decoder with three heads (heatmap/offset/size). Training loop: optimize combined focal-style heatmap loss plus masked L1 regressions. Post-processing: peak extraction + box decoding + NMS (optionally with tiled inference for small objects).",
+    "strategy_description": "Train an anchor-free detector that represents each object as a single keypoint (typically the bounding-box center) on a low-resolution heatmap. Supervise the heatmap with Gaussian targets so near-miss predictions receive partial credit, and simultaneously regress sub-pixel center offsets plus object width/height at positive locations. This works well when object counts vary widely and anchor design is hard, because localization is learned directly from dense per-pixel objectives rather than enumerating anchors.",
+    "pseudocode": "1. Choose input_size (H_in, W_in) and output_stride s (e.g., 4); set heatmap size H_out=H_in/s, W_out=W_in/s.\n2. Build model with shared backbone+decoder (e.g., U-Net/FPN):\n   - head_heatmap: Conv -> sigmoid, shape [H_out,W_out,C]\n   - head_offset: Conv -> linear, shape [H_out,W_out,2]\n   - head_size: Conv -> linear, shape [H_out,W_out,2]\n3. Data generator (per image):\n   a. Apply augmentation (random crop/scale/flip/color). Track transform params.\n   b. Transform boxes to augmented image coordinates.\n   c. Initialize targets:\n      heatmap[C,H_out,W_out]=0\n      offset[H_out,W_out,2]=0\n      size[H_out,W_out,2]=0\n      mask[H_out,W_out]=0\n   d. For each object (class c, box center (cx,cy), w,h in input pixels):\n      - Map to output coords: cx_o=cx/s, cy_o=cy/s, w_o=w/s, h_o=h/s\n      - Cell indices: ix=floor(cx_o), iy=floor(cy_o)\n      - Offsets: dx=cx_o-ix, dy=cy_o-iy\n      - Build Gaussian with sigma derived from object size (e.g., proportional to min(w_o,h_o))\n      - heatmap[c] = max(heatmap[c], gaussian(center=(cx_o,cy_o), sigma))\n      - At (iy,ix):\n         offset[iy,ix]=[dy,dx]\n         size[iy,ix]=[h_o,w_o]\n         mask[iy,ix]=1\n4. Loss:\n   - heatmap_loss: focal-style loss on heatmap (positive Gaussian vs background)\n   - offset_loss: L1 on offset at masked locations\n   - size_loss: L1 on size at masked locations\n   - total = heatmap_loss + w_off*offset_loss + w_size*size_loss (normalize by #positives)\n5. Training loop:\n   - Optimize total loss; monitor separate components.\n   - Use LR schedule; train for enough epochs until heatmap sharpens.\n6. Inference:\n   a. Forward pass to get heatmap, offset, size.\n   b. Find candidate peaks (top-K or local maxima via max-pooling) above score_thresh.\n   c. For each peak (iy,ix,c):\n      - cx_o=ix + offset[iy,ix,1], cy_o=iy + offset[iy,ix,0]\n      - w_o=size[iy,ix,1], h_o=size[iy,ix,0]\n      - Convert to input pixels: multiply by stride s.\n      - Build box [x1,y1,x2,y2].\n   d. Apply class-wise NMS (or soft-NMS) with iou_thresh; return boxes, scores, classes.\n7. (Optional) If objects are very small relative to the heatmap, run tiled/sliding-window inference and merge results with NMS in original coordinates.",
+    "key_parameters": {
+      "output_stride": "Downsampling factor between input and heatmap. Smaller (2–4) improves small-object localization but increases memory/compute; typical 4.",
+      "heatmap_channels (C)": "Number of classes. Use C=1 for class-agnostic detection; otherwise per-class heatmap.",
+      "gaussian_sigma_rule": "How wide the Gaussian target is (e.g., sigma = k * min(w_o,h_o) with k in [0.05, 0.3], or radius computed from desired IoU). Wider Gaussians ease training but blur peaks.",
+      "heatmap_loss_alpha_beta": "Focal-style parameters (common alpha=2, beta=4). Higher alpha focuses on hard examples; beta down-weights easy negatives near positives.",
+      "w_offset": "Weight for offset regression (often 1.0).",
+      "w_size": "Weight for size regression (often 2–10; larger emphasizes box scale accuracy).",
+      "score_thresh": "Minimum peak score for decoding (commonly 0.2–0.5).",
+      "topk": "Max number of peaks decoded per image (e.g., 100–2000 depending on object density).",
+      "iou_thresh": "NMS IoU threshold (e.g., 0.3–0.6).",
+      "augmentations": "Crop/scale/flip are most important. Strong random crops help robustness; ensure boxes are correctly transformed and clipped.",
+      "tile_size_and_overlap (optional)": "For tiled inference: tile size and overlap fraction (overlap 0.2–0.6). Higher overlap reduces boundary misses but increases compute."
+    },
+    "when_to_use": "Use for object detection when anchor design is difficult (variable sizes/aspect ratios, dense scenes) or when you want a simpler label assignment (one positive location per object). Especially effective for small-to-medium objects if output stride is small and Gaussian targets are tuned, and for datasets where objects can be naturally represented by a center point.",
+    "when_not_to_use": "Avoid when objects are extremely elongated/rotated where center+width/height is insufficient, or when precise boundary localization is critical without additional shape heads. Also less suitable if objects heavily overlap with identical centers (rare) or if you cannot afford dense heatmap computation at the required stride for tiny objects.",
+    "example_impact": "Not reported quantitatively in the source notebook (no before/after metric values were provided)."
+  },
+  "source": {
+    "notebook_id": "5157970",
+    "notebook_title": "CenterNet -Keypoint Detector-",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/kmat2019_centernet-keypoint-detector/centernet-keypoint-detector.ipynb",
+    "competition": "Kuzushiji Recognition",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:06:22.231464",
+  "version": "3.0"
+}

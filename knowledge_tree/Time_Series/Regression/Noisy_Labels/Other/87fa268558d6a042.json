@@ -1,0 +1,106 @@
+{
+  "id": "87fa268558d6a042",
+  "meta_tags": [
+    "self_supervised_inference",
+    "per_instance_optimization",
+    "baseline_modeling"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Regression",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Other",
+    "path": "Time_Series/Regression/Noisy_Labels/Other"
+  },
+  "preview_card": {
+    "method_name": "Per-instance calibration via baseline-fitting residual minimization",
+    "problem_type": "Regression where each test instance contains an internal structure allowing recovery of a latent scalar/low-dimensional parameter without supervised training",
+    "applicability": "Works well when each sample is a sequence/signal with a known or assumed 'smooth/low-complexity' behavior except for a localized perturbation, and the target can be expressed as a scalar that 'undoes' that perturbation. Particularly useful when labels are scarce/unreliable or distribution shift makes global models fragile.",
+    "risk_warning": "Can be brittle if the assumed baseline family (e.g., low-degree polynomial) is misspecified, if the perturbation is not localized, or if the optimization landscape has multiple minima. Per-sample optimization can be slow at scale and needs good safeguards/initialization.",
+    "expected_improvement": "Often 1-10% relative metric gain vs. weak global baselines in shifted/noisy settings; can be much larger when the self-consistency assumption holds strongly.",
+    "conditions": {
+      "max_samples": 200000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 3.0,
+      "compatible_models": [],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Use when a sample-by-sample optimization objective exists that correlates strongly with the target and avoids reliance on supervised training."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "mae"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "inference_time"
+      ],
+      "trade_off_description": "Inference is slower due to per-sample optimization; may require constraints/regularization to prevent degenerate solutions.",
+      "expected_improvement": "5-20% MAE/RMSE reduction when the internal-consistency signal is strong"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "training_free",
+      "robust_to_shift",
+      "optimization_based"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scipy",
+      "scikit-learn (optional, for robust metrics)",
+      "pandas (optional, for I/O)"
+    ],
+    "code_snippet": "import numpy as np\nfrom scipy.optimize import minimize\n\ndef detect_window(y, min_i=0, max_i=None, win=20):\n    max_i = len(y) - win if max_i is None else max_i\n    best_i, best_drop = min_i, -np.inf\n    for i in range(min_i, max_i):\n        seg = y[i:i+win]\n        drop = seg.max() - seg.min()\n        if drop > best_drop:\n            best_drop, best_i = drop, i\n    return best_i, best_i + win\n\ndef estimate_param(y, t=None, degrees=(1,2,3,4,5), pad=10):\n    t = np.arange(len(y)) if t is None else t\n    t1, t2 = detect_window(y)\n    def score_for(deg):\n        out_idx = np.r_[0:max(0,t1-pad), min(len(y),t2+pad):len(y)]\n        def obj(p):\n            y_adj = y.copy()\n            y_adj[t1:t2] = y_adj[t1:t2] * (1.0 + p[0])\n            z = np.polyfit(t[np.r_[out_idx, np.arange(t1,t2)]], y_adj[np.r_[out_idx, np.arange(t1,t2)]], deg)\n            y_fit = np.polyval(z, t[np.r_[out_idx, np.arange(t1,t2)]])\n            resid = np.abs(y_fit - y_adj[np.r_[out_idx, np.arange(t1,t2)]])\n            return resid.mean() + (1e3 if abs(p[0]) < 1e-6 else 0.0)\n        res = minimize(obj, x0=np.array([1e-3]), method=\"Nelder-Mead\")\n        return res.fun, res.x[0]\n    best = min((score_for(d) + (d,)) for d in degrees)\n    _, p_hat, _ = best\n    return p_hat\n",
+    "usage_example": "p_hat = estimate_param(y_series)",
+    "integration_notes": "Fits in feature_engineering (denoise/bin/aggregate), inference (per-sample optimization to estimate parameter), and post_processing (clip/broadcast predictions and attach uncertainty). Can be used as a standalone predictor when supervised targets are unavailable or as a strong prior/initialization for a downstream supervised model.",
+    "strategy_description": "Estimate a per-sample latent parameter by fitting a smooth baseline to each time series while allowing a parametric adjustment over a detected event window, and choosing the parameter that minimizes residuals to the baseline. This is self-supervised because it uses only the structure of each sample (smoothness + localized deviation) rather than labeled targets. It works when the true signal is a smooth trend with a short interval that is multiplicatively/additively distorted; the best correction makes the whole series consistent with a single smooth function.",
+    "pseudocode": "1. Input: time_series_list = {s_i(t)} for i=1..N\n2. (Optional) Preprocess each s_i:\n   a. Apply sensor/measurement corrections (e.g., linearity), subtract background, normalize by calibration factors\n   b. Aggregate spatial dimensions (mean/median with NaN masking), convert to differential signal if needed\n   c. Bin/average over time to reduce noise\n3. For each sample i:\n   a. Detect event window [t1, t2] where an anomaly/transit occurs\n      - e.g., scan candidate windows and choose the one maximizing local drop/variance change\n   b. Define baseline model B(t; θ) as a polynomial/spline of degree/knots K\n   c. Define per-sample parameter p (e.g., multiplicative scale on event window)\n   d. Define adjusted series:\n      y_adj(t; p) = s_i(t) for t outside [t1,t2]\n                  = transform(s_i(t), p) for t inside [t1,t2]  (e.g., s_i(t)*(1+p) or s_i(t)+p)\n   e. For each candidate baseline complexity K in a small set:\n      - Solve: p*_K = argmin_p  loss( y_adj(t; p) - B_fit(t; y_adj, K) )\n        where B_fit fits θ by least squares to (t, y_adj)\n      - Record score_K = mean_abs_residual or robust loss\n   f. Select K with minimal score_K, output p* corresponding to that K\n4. If task requires a vector prediction per sample (e.g., per wavelength), broadcast p* across required dimensions\n5. Estimate uncertainty (optional):\n   - Use fixed heuristic sigma, or estimate from residuals: sigma_i = robust_std(y_adj - B(t))\n6. Return predictions and uncertainties",
+    "key_parameters": {
+      "event_window_detector": "Method to localize anomaly interval; options: sliding-window max drop/variance, change-point detection, known schedule. Should be robust to noise.",
+      "window_padding": "How many points to exclude around event boundaries when fitting baseline (prevents leakage); typical 5–50 samples depending on cadence and noise.",
+      "transform_type": "How the event differs from baseline: multiplicative (y*(1+p)) vs additive (y+p) vs affine; choose based on physics/measurement.",
+      "p_initial": "Initialization for optimizer; small magnitude (e.g., 1e-3 to 1e-1) for multiplicative adjustments.",
+      "p_bounds_or_penalty": "Constraints/regularization to avoid degenerate solutions (e.g., penalize |p| below tiny threshold, or bound p to plausible range).",
+      "baseline_family": "Polynomial degree, spline knots, or low-pass filter; keep low complexity to enforce smoothness.",
+      "baseline_complexity_grid": "Small set to avoid overfitting (e.g., degrees 1–5 or knots 3–10).",
+      "loss_function": "Residual metric: MAE is robust; Huber is a good default; MSE if noise is close to Gaussian.",
+      "optimizer": "Derivative-free (Nelder–Mead) works well for 1D p; bounded methods (Powell/L-BFGS-B) if using bounds.",
+      "binning_factor": "Temporal averaging to boost SNR; choose so event remains resolved (e.g., 5–50 samples per bin).",
+      "aggregation_stat": "Mean/median over spatial channels; median or sigma-clipped mean improves robustness to bad pixels/outliers."
+    },
+    "when_to_use": "Use when each sample is an independent time series with (1) a smooth underlying trend, (2) a localized event segment that can be modeled as a simple parametric distortion (scale/offset), and (3) labels are missing, noisy, or you want model-free inference per sample. Works especially well when SNR is low but smoothness prior is strong and event timing is detectable.",
+    "when_not_to_use": "Avoid when the baseline is not smooth (high-frequency structure), event shape is complex/not captured by a single parameter, event timing is highly uncertain and undetectable, or when you have strong supervised labels enabling a well-generalizing predictive model. Also risky if baseline model can overfit (too high degree/too many knots) causing p to become unidentifiable.",
+    "example_impact": "Not reported in the source notebook (no numeric score deltas provided)."
+  },
+  "source": {
+    "notebook_id": "64844854",
+    "notebook_title": "ariel_only_correlation",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/sergeifironov_ariel-only-correlation/ariel-only-correlation.ipynb",
+    "competition": "NeurIPS - Ariel Data Challenge 2024",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels",
+    "Non_Stationarity"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:17:50.498008",
+  "version": "3.0"
+}

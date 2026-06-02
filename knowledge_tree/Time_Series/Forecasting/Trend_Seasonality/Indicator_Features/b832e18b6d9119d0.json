@@ -1,0 +1,103 @@
+{
+  "id": "b832e18b6d9119d0",
+  "meta_tags": [
+    "lags",
+    "label_delay",
+    "serving_constraints"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "Trend_Seasonality",
+    "solution_family": "Indicator_Features",
+    "path": "Time_Series/Forecasting/Trend_Seasonality/Indicator_Features"
+  },
+  "preview_card": {
+    "method_name": "Leakage-safe lag feature construction (including “revealed”/delayed targets)",
+    "problem_type": "Autocorrelated targets where past values strongly predict future values, but only a subset of history is available at inference time (delayed labels / online serving)",
+    "applicability": "Works when the target has daily/weekly cycles or persistence, and especially when the evaluation/inference setup provides partial recent history (e.g., last day revealed later, rolling API windows)",
+    "risk_warning": "Easy to leak by joining on timestamp incorrectly or using future target values; must reproduce inference-time availability rules exactly (what is known when) or offline CV will be overly optimistic",
+    "expected_improvement": "3-20% relative improvement on MAE/RMSE when strong seasonality/autocorrelation exists",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 5000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Create multiple lagged versions of the target (and optionally rolling stats) keyed by entity; ensure lags obey the data-availability timing used at inference (delays, cutoffs, API windows)."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "mae",
+        "rmse"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "robustness"
+      ],
+      "trade_off_description": "If lags are misaligned or not available in test, performance can degrade; requires careful missing handling for early periods/new entities.",
+      "expected_improvement": "Often large MAE/RMSE reductions when the target has strong periodicity and persistence"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "inference",
+      "validation"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "leakage_sensitive",
+      "online_ready"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef add_safe_target_lags(df, time_col, key_cols, target_col, lag_days):\n    df = df.copy()\n    df[time_col] = pd.to_datetime(df[time_col])\n    base_time = df[time_col]\n    hist = df[[time_col] + key_cols + [target_col]].copy()\n\n    for d in lag_days:\n        shifted = hist.copy()\n        shifted[time_col] = shifted[time_col] + pd.DateOffset(days=d)\n        shifted = shifted.rename(columns={target_col: f\"{target_col}_lag_{d}d\"})\n        df = df.merge(shifted, on=[time_col] + key_cols, how=\"left\")\n\n    df[time_col] = base_time\n    return df\n",
+    "usage_example": "X_fe = add_safe_target_lags(X_raw, time_col='timestamp', key_cols=['entity_id'], target_col='y', lag_days=range(2, 8))",
+    "integration_notes": "Feature engineering: after parsing timestamps and defining entity keys, before model fitting. Validation: build lag features within each time split using only allowed past history to prevent leakage. Inference: maintain a rolling store of revealed targets and merge them into each incoming batch to reproduce the same lag features used in training.",
+    "strategy_description": "Create leakage-safe target-history features by joining past realized targets to the current timestamp, using only information that would have been available at prediction time (e.g., up to the last “revealed/served” cut). This boosts accuracy by giving the model direct autoregressive signals (multi-day same-hour lags) while preserving an online/streaming constraint so offline validation matches real serving behavior. The core idea is to build lag features via time shifts and as-of joins keyed by entity identifiers, ensuring lags never use future targets relative to each training/validation/prediction row.",
+    "pseudocode": "1. Define entity_keys = identifiers that define an independent time series (e.g., customer_id, segment_id) and time_col (timestamp).\n2. Define lag_days = [2, 3, ..., L] (or any set of lags allowed by the serving constraint).\n3. Sort full training table by [entity_keys, time_col].\n\nFEATURE_ENGINEERING (offline training):\n4. For each lag d in lag_days:\n   a. Create a copy of target history: hist = (time_col, entity_keys, y) from training data.\n   b. Shift hist.time_col forward by d days (or the task’s lag unit) so that y from time t becomes available as feature at time t + d.\n   c. Rename y -> y_lag_d.\n   d. Left-join shifted hist into the main table on [time_col, entity_keys].\n5. (Optional) Add missing-indicator flags for each lag feature and/or impute missing lags.\n\nVALIDATION (leakage-safe evaluation):\n6. Choose a time-based split that respects chronology.\n7. Build lag features for the validation portion using ONLY target history from times that would have been revealed before each validation timestamp:\n   a. Either: (recommended) construct features on the concatenation of (train_history + validation_rows_without_y) but only shifting/joining from train_history.\n   b. Or: compute lag joins within each split using history restricted to the split’s allowed past.\n\nINFERENCE (online/served setting):\n8. Maintain a rolling buffer/list of the most recent revealed target tables delivered by the system.\n9. For each new prediction batch at time T:\n   a. For each lag d in lag_days:\n      i. Retrieve the revealed targets corresponding to T - d days (or the d-th oldest snapshot in the buffer).\n      ii. Align by the same sub-time granularity used in serving (e.g., hour-of-day) if exact timestamps are not directly joinable.\n      iii. Merge into current batch on [entity_keys, aligned_time_key] to create y_lag_d.\n   b. If some lags are unavailable (start of stream), create the columns and fill with NaN.\n10. Predict with the model using the same feature list as training.",
+    "key_parameters": {
+      "max_lag (L)": "Maximum history depth. Typical: 2–14 days for daily-seasonal patterns; increase if weekly seasonality is strong, but missingness rises early in the stream.",
+      "lag_set": "Explicit lags to include (e.g., {2,3,4,5,6,7}). Include multiples of known seasonalities (7, 14) and near-term lags (2–3) when allowed by reveal delay.",
+      "reveal_delay": "How many periods after occurrence a target becomes available. Lag features must be >= reveal_delay + 1. Enforce this in both offline and online code.",
+      "time_alignment_key": "Key used to align history at inference (exact timestamp vs. derived key like hour-of-day). Use the same alignment the serving API provides; avoid aligning with unavailable precision.",
+      "entity_keys": "Identifiers defining independent series. Must be stable at inference; handle unseen entities by returning NaN lag features.",
+      "missing_value_policy": "Keep NaN (tree models handle) or impute (e.g., 0, group mean) plus add is_missing flags. Recommended: keep NaN + add indicators for linear models.",
+      "validation_scheme": "Time-based split or forward chaining. Must prevent using validation targets to build validation lag features."
+    },
+    "when_to_use": "Use when the target has temporal autocorrelation and repeating intraday/weekly patterns, and when production serving constraints include a delayed reveal of actual targets (streaming/online forecasting). Works especially well for entity-based panel time series (many parallel series) where last-days-at-same-subtime (e.g., same hour) is predictive.",
+    "when_not_to_use": "Avoid when targets are essentially memoryless (little autocorrelation), when the serving environment does not provide any past realized targets (no reveal stream), or when offline evaluation cannot replicate the same information latency (will cause optimistic leakage). Also less helpful for extremely sparse series where most lag values are missing.",
+    "example_impact": "Single-fold MAE improved from 78.99 to 72.96 after adding multi-day revealed-target lags (2–7 days)."
+  },
+  "source": {
+    "notebook_id": "45652831",
+    "notebook_title": "⚡Enefit│XGBoost│starter⚡",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/rafiko1_enefit-xgboost-starter/enefit-xgboost-starter.ipynb",
+    "competition": "Enefit - Predict Energy Behavior of Prosumers",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Trend_Seasonality",
+    "Non_Stationarity"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:03:09.815125",
+  "version": "3.0"
+}

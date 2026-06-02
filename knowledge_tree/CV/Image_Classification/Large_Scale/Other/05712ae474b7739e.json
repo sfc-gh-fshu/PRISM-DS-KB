@@ -1,0 +1,110 @@
+{
+  "id": "05712ae474b7739e",
+  "meta_tags": [
+    "distributed_training",
+    "lr_scaling",
+    "reproducibility"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Image_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Distributed training hygiene: stratified sampling, deterministic seeding, LR scaling with world size",
+    "problem_type": "Slow iteration cycles and unstable results when training deep vision models at scale",
+    "applicability": "When using multi-GPU/TPU distributed data parallel training; particularly useful for large backbones (ViT) or when you need fast experiments; also helps reproducibility when comparing runs",
+    "risk_warning": "Perfect reproducibility can reduce throughput (deterministic settings); LR scaling is not always linear—may require warmup; distributed samplers must be used correctly to avoid data leakage or skewed batches",
+    "expected_improvement": "Primarily speed/throughput (2-8x faster wall-clock); indirect metric gains via more experiments and more stable comparisons",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.3,
+      "compatible_models": [
+        "pytorch_ddp",
+        "torch_xla"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use distributed samplers/loaders, set seeds for reproducibility, and adjust learning rate based on global batch size to maintain training dynamics."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy",
+        "logloss"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "More system complexity; reproducibility settings can reduce performance.",
+      "expected_improvement": "Indirect: enables more tuning/iterations, often improving leaderboard score by 0.5-2% via better experimentation"
+    },
+    "code_stages": [
+      "training_loop",
+      "validation",
+      "data_loading"
+    ],
+    "quick_tags": [
+      "scalable",
+      "reproducible",
+      "throughput"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "torchvision",
+      "numpy",
+      "tqdm",
+      "torch_xla (for TPU execution)",
+      "a distributed launcher (e.g., torchrun/torch.distributed or xmp.spawn for XLA)"
+    ],
+    "code_snippet": "import os, random\nimport numpy as np\nimport torch\nfrom torch.utils.data import DataLoader, DistributedSampler\n\ndef seed_everything(seed: int):\n    random.seed(seed)\n    os.environ[\"PYTHONHASHSEED\"] = str(seed)\n    np.random.seed(seed)\n    torch.manual_seed(seed)\n    torch.cuda.manual_seed_all(seed)\n    torch.backends.cudnn.deterministic = True\n    torch.backends.cudnn.benchmark = False\n\ndef train_ddp_one_process(rank, world_size, model_fn, dataset_train, dataset_valid, base_lr, batch_size):\n    seed_everything(1234)\n    device = torch.device(f\"cuda:{rank}\" if torch.cuda.is_available() else \"cpu\")\n\n    train_sampler = DistributedSampler(dataset_train, num_replicas=world_size, rank=rank, shuffle=True)\n    valid_sampler = DistributedSampler(dataset_valid, num_replicas=world_size, rank=rank, shuffle=False)\n\n    train_loader = DataLoader(dataset_train, batch_size=batch_size, sampler=train_sampler, drop_last=True)\n    valid_loader = DataLoader(dataset_valid, batch_size=batch_size, sampler=valid_sampler)\n\n    model = model_fn().to(device)\n    optimizer = torch.optim.Adam(model.parameters(), lr=base_lr * world_size)\n    criterion = torch.nn.CrossEntropyLoss()\n\n    for epoch in range(1, 1 + 10):\n        train_sampler.set_epoch(epoch)\n        model.train()\n        for x, y in train_loader:\n            x, y = x.to(device), y.to(device)\n            optimizer.zero_grad()\n            loss = criterion(model(x), y)\n            loss.backward()\n            optimizer.step()\n        model.eval()\n        with torch.no_grad():\n            for x, y in valid_loader:\n                _ = model(x.to(device))\n",
+    "usage_example": "Launch one process per device (e.g., torchrun --nproc_per_node=NUM_DEVICES your_script.py) and call train_ddp_one_process(rank, world_size, ... ) inside each process.",
+    "integration_notes": "Fits into data_loading (use DistributedSampler + per-replica DataLoader), training_loop (device-specific backward/step + LR scaling), and validation (per-replica evaluation + optional metric aggregation). Apply after defining datasets/transforms and before starting training; ensure checkpointing/logging happens on a single master process to avoid write conflicts.",
+    "strategy_description": "Train a model across multiple GPU/TPU devices using data-parallel distributed execution to reduce wall-clock time while keeping results correct and comparable to single-device training. Correctness is preserved by (1) deterministic seeding, (2) per-replica data sharding via distributed samplers so each worker sees a unique subset, and (3) scaling the learning rate with the global batch size (often linear scaling) to maintain stable optimization when effective batch size increases. Device-specific execution steps (e.g., XLA optimizer stepping and parallel loaders) ensure gradients are applied correctly and efficiently on accelerators.",
+    "pseudocode": "1. Set global seed for Python/NumPy/framework RNGs; enable deterministic ops where possible.\n2. Initialize distributed runtime:\n   a. world_size = number_of_replicas()\n   b. rank = replica_id()\n   c. device = get_replica_device(rank)\n3. Build datasets and transforms/augmentations.\n4. Create per-replica samplers:\n   a. train_sampler = DistributedSampler(train_dataset, num_replicas=world_size, rank=rank, shuffle=True)\n   b. valid_sampler = DistributedSampler(valid_dataset, num_replicas=world_size, rank=rank, shuffle=False)\n5. Create DataLoaders using the samplers (avoid additional shuffle=True in loader).\n6. Build model; move to device.\n7. Scale LR for global batch:\n   a. global_batch = per_replica_batch * world_size\n   b. lr = base_lr * world_size  (linear scaling baseline)\n8. Create optimizer (and optional scaler for mixed precision).\n9. For epoch in 1..E:\n   a. train_sampler.set_epoch(epoch)  # ensures different but consistent shuffles across epochs\n   b. Train loop on this replica:\n      - for batch in train_loader:\n          i) move batch to device\n          ii) forward -> loss\n          iii) backward\n          iv) distributed optimizer step (device/runtime-specific)\n   c. Validation loop:\n      - for batch in valid_loader:\n          i) forward without grad\n          ii) compute metrics\n      - optionally all-reduce metrics across replicas for global reporting\n10. On master process only:\n    a. log metrics\n    b. save checkpoints\n11. Launch one process per device via a distributed spawn/launcher.",
+    "key_parameters": {
+      "world_size": "Number of parallel replicas/devices. Typically equals available GPU count or TPU cores (e.g., 2–8+).",
+      "per_replica_batch_size": "Mini-batch size per device. Tune to maximize device utilization without OOM; global batch = per_replica_batch_size * world_size.",
+      "base_learning_rate": "LR for single-replica training; used as the reference for scaling. Common starting points depend on optimizer/model; scale from this.",
+      "lr_scaling_rule": "How LR changes with global batch. Linear scaling (lr = base_lr * world_size) is a common default; sometimes use sqrt scaling or warmup for very large batches.",
+      "seed": "Random seed for reproducibility. Use a fixed integer; consider rank-offset seeds only for non-critical randomness (most pipelines keep identical global seed + sampler sharding).",
+      "DistributedSampler(shuffle)": "Shuffle for training=True, validation=False. Ensures each replica sees a distinct shard and avoids duplicated samples.",
+      "drop_last": "Whether to drop last incomplete batch. Often True for training to keep per-step shapes consistent across replicas; validation can be False unless required.",
+      "num_workers/prefetching": "Data loader parallelism. Increase until input pipeline is no longer the bottleneck; watch CPU/RAM limits.",
+      "mixed_precision": "Enable AMP/bfloat16 for speed on modern GPUs/TPUs. Validate numerics; may require loss scaling (GPU AMP) or runtime env flags (TPU BF16).",
+      "optimizer_step_backend": "Device/runtime-specific stepping (e.g., XLA optimizer_step vs standard optimizer.step). Required for correct sync/compile behavior on some accelerators."
+    },
+    "when_to_use": "Use when training is compute-bound and you have multiple accelerators available, especially for large image models, large datasets, or expensive augmentations. Most effective when you can increase global batch size without harming generalization and when the input pipeline can keep devices fed (sufficient CPU workers/storage throughput).",
+    "when_not_to_use": "Avoid when the dataset/model is small enough that single-device training is already fast, when strict determinism is required but your stack cannot provide it (some ops remain nondeterministic), when per-replica batch must be extremely small (e.g., 1) causing poor scaling, or when the input pipeline/storage becomes the bottleneck so additional devices sit idle.",
+    "example_impact": "Not reported in the source notebook (no before/after timing or metric delta provided)."
+  },
+  "source": {
+    "notebook_id": "13174089",
+    "notebook_title": "Vision Transformer (ViT): Tutorial + Baseline",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/abhinand05_vision-transformer-vit-tutorial-baseline/vision-transformer-vit-tutorial-baseline.ipynb",
+    "competition": "Cassava Leaf Disease Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Hyperparameter_Tuning"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T05:56:06.318427",
+  "version": "3.0"
+}

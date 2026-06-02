@@ -1,0 +1,109 @@
+{
+  "id": "f2bd1316c1a06df2",
+  "meta_tags": [
+    "late_fusion",
+    "spatial_consensus",
+    "deduplicate"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Object_Detection",
+    "challenge": "Ensemble",
+    "solution_family": "Blending",
+    "path": "CV/Object_Detection/Ensemble/Blending"
+  },
+  "preview_card": {
+    "method_name": "Heterogeneous late-fusion + consensus clustering",
+    "problem_type": "Improving robustness when different models produce complementary but inconsistent sets of predicted instances",
+    "applicability": "Useful when combining detectors/segmenters (or multiple detectors) that output point/box/instance candidates and you need a unified final set; especially effective when models have different failure modes",
+    "risk_warning": "If clustering radius/eps is mis-set, may over-merge nearby true objects; fusing uncalibrated confidences can hurt; may require per-class or per-scale tuning on validation",
+    "expected_improvement": "1-8% F1/mAP improvement over best single model (higher stability across cases)",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 50,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "yolo",
+        "faster_rcnn",
+        "detr",
+        "unet_instance_to_points"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Combine candidate instances from multiple sources, cluster spatially to find consensus, and replace cluster members with a representative (e.g., mean/median location)."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1",
+        "map"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision",
+        "recall"
+      ],
+      "trade_off_description": "Consensus rules can trade recall for precision if they require multiple votes/min_samples.",
+      "expected_improvement": "2-10% reduction in duplicate predictions; 1-8% gain in overall F1"
+    },
+    "code_stages": [
+      "ensemble",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "ensemble",
+      "consensus",
+      "dbscan"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scipy",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.cluster import DBSCAN\n\ndef late_fusion_spatial_consensus(preds, radius, min_consensus=2):\n    # preds: list of dicts with keys: scene, cls, coord (d,), source(optional)\n    out = []\n    scenes = {(p['scene'], p['cls']) for p in preds}\n    for scene, cls in scenes:\n        group = [p for p in preds if p['scene'] == scene and p['cls'] == cls]\n        coords = np.stack([p['coord'] for p in group])\n        labels = DBSCAN(eps=radius, min_samples=min_consensus).fit(coords).labels_\n        for lab in set(labels):\n            if lab == -1:\n                continue\n            pts = coords[labels == lab]\n            center = pts.mean(axis=0)\n            out.append({'scene': scene, 'cls': cls, 'coord': center})\n    return out\n",
+    "usage_example": "fused_preds = late_fusion_spatial_consensus(all_model_hypotheses, radius=object_scale, min_consensus=2)",
+    "integration_notes": "Use after each individual model has produced raw predictions and after any model-specific decoding (e.g., mask-to-centroid, box-to-center). Optionally apply a first-stage within-model deduplication before fusion to reduce compute and stabilize consensus. This is a post-processing/ensemble blending step immediately before final formatting/evaluation.",
+    "strategy_description": "Train or obtain predictions from multiple heterogeneous model families (e.g., detectors and segmenters) that produce spatial object hypotheses. First, deduplicate each model’s raw hypotheses by clustering nearby predictions into a single representative point with a confidence aggregation rule. Then perform late fusion by concatenating hypotheses from all model families and running a second spatial consensus clustering stage to reconcile disagreements, reduce duplicates, and keep only clusters supported by multiple sources.",
+    "pseudocode": "1. Collect predictions from each model family:\n   - Each prediction is (scene_id, class_id, x, y, z, confidence) for 2D/3D; omit z for 2D.\n2. Per-model-family within-model deduplication (optional but recommended for slice-wise/patch-wise outputs):\n   For each (scene_id, class_id):\n     a. Build spatial index over points (KD-tree).\n     b. Find all pairs within a gating radius (r).\n     c. Union-Find connected points into clusters (optionally with axis-specific tolerances).\n     d. For each cluster:\n        - center = mean(points)\n        - cluster_score = sum(confidence) / (cluster_size ^ conf_exponent)\n        - keep cluster if cluster_size >= min_votes_within_model AND cluster_score >= min_cluster_score\n     e. Output one hypothesis per kept cluster.\n3. Late fusion across heterogeneous model families:\n   a. Concatenate all deduplicated hypotheses from all families.\n   b. For each (scene_id, class_id):\n       - Run spatial clustering (e.g., DBSCAN) using class-specific or global radius.\n       - For each cluster (ignore noise):\n           i. consensus_center = mean(cluster points)\n           ii. consensus_support = number of hypotheses in cluster (or number of distinct model families)\n           iii. keep if consensus_support >= min_consensus\n       - Replace all points in the cluster with the consensus_center (one output per cluster).\n4. Output fused hypotheses (scene_id, class_id, consensus_center[, final_score]).",
+    "key_parameters": {
+      "first_stage_radius": "Distance used to merge near-duplicate predictions within a single model family. Typical: ~0.3–1.0× expected object radius (in same units as coordinates).",
+      "axis_specific_tolerances": "Optional per-axis thresholds (e.g., separate lateral vs depth) to prevent merging across implausible gaps. Use when predictions come from slices/patches with anisotropic spacing.",
+      "min_votes_within_model": "Minimum number of raw predictions required to form a valid within-model cluster (filters spurious singletons). Typical: 2–10 depending on how many overlapping views/slices generate repeats.",
+      "conf_exponent": "Exponent in confidence normalization: score = sum(conf)/(n^conf_exponent). Range 0–1; lower favors bigger clusters, higher penalizes large clusters. Start at 0.3–0.8.",
+      "min_cluster_score": "Threshold on aggregated cluster score to keep a within-model cluster. Tune per class if sizes/priors differ; otherwise use a single global threshold.",
+      "fusion_radius": "Radius for consensus clustering across model families (e.g., DBSCAN eps). Typically close to expected object radius; may be class-specific.",
+      "min_consensus": "Minimum support to accept a fused object. Options: (a) min points in cluster (2–3), or (b) min distinct model families (>=2) for stronger consensus.",
+      "clustering_algorithm": "DBSCAN for density-based consensus (robust to varying counts) or hierarchical/agglomerative for fixed linkage. DBSCAN is common when #objects unknown.",
+      "center_aggregation": "How to compute final coordinate: mean, median, or confidence-weighted mean. Weighted mean helps when one model is more accurate."
+    },
+    "when_to_use": "When you have multiple model types that emit spatial hypotheses (boxes/points/masks) and errors are dominated by duplicates, slight localization differences, or occasional false positives. Especially effective when objects are compact and have a known approximate spatial scale, and when different model families have complementary strengths (e.g., one has recall, another has precision).",
+    "when_not_to_use": "Avoid if object extent varies widely (no stable fusion radius), if predictions are extremely sparse (consensus clustering drops true positives), or if one model is consistently much worse (it can create false consensus unless you require distinct-family support or use weights). Also less helpful when models already apply strong NMS/deduplication and disagreements are mostly semantic (wrong class) rather than spatial.",
+    "example_impact": "Notebook reports a leaderboard score of approximately 0.707 after blending (title indicates LB.707)."
+  },
+  "source": {
+    "notebook_id": "74717976",
+    "notebook_title": "CZII|YOLO11+Unet3D-Monai|LB.707",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/hideyukizushi_czii-yolo11-unet3d-monai-lb-707/czii-yolo11-unet3d-monai-lb-707.ipynb",
+    "competition": "CZII - CryoET Object Identification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Hyperparameter_Tuning"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:58:17.191729",
+  "version": "3.0"
+}

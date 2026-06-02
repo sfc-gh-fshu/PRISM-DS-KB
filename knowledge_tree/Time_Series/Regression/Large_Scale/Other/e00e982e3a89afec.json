@@ -1,0 +1,110 @@
+{
+  "id": "e00e982e3a89afec",
+  "meta_tags": [
+    "rolling_cache",
+    "dtype_downcast",
+    "runtime_constraints"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Regression",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Time_Series/Regression/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Rolling-window cache inference with memory optimization",
+    "problem_type": "Online/streaming inference with strict latency and memory constraints",
+    "applicability": "Works when test arrives sequentially and features depend on recent history (lags/diffs/rolling statistics); also useful when inference must run inside constrained environments (limited RAM/CPU time)",
+    "risk_warning": "Incorrect cache windowing can introduce leakage or drop needed context; frequent concatenation/groupby can still be slow—prefer preallocated buffers when possible; aggressive downcasting can cause precision loss if not monitored",
+    "expected_improvement": "Often 2-10x faster inference and major RAM reduction; can be the difference between passing and failing runtime limits",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.6,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Maintain a per-entity rolling history buffer to compute lag/diff features only over the needed lookback; downcast numeric dtypes and clean inf/NaN to keep inference stable and within resource limits."
+    },
+    "metric_impact": {
+      "primary_metrics": [],
+      "secondary_metrics": [
+        "latency",
+        "throughput"
+      ],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "If dtype reduction is too aggressive or feature cache is mismanaged, prediction quality can degrade.",
+      "expected_improvement": "2-10x throughput improvement with similar predictive quality when done correctly"
+    },
+    "code_stages": [
+      "inference",
+      "data_preprocessing",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "streaming",
+      "low_latency",
+      "memory_efficient"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn (optional for metrics/pipeline)",
+      "lightgbm (or any model library)",
+      "numba (optional for accelerating custom feature kernels)",
+      "joblib (optional for persistence)"
+    ],
+    "code_snippet": "def downcast_numeric(df):\n    import numpy as np\n    for c in df.columns:\n        if df[c].dtype.kind in 'iu':\n            mn, mx = df[c].min(), df[c].max()\n            for t in (np.int8, np.int16, np.int32, np.int64):\n                if mn >= np.iinfo(t).min and mx <= np.iinfo(t).max:\n                    df[c] = df[c].astype(t); break\n        elif df[c].dtype.kind == 'f':\n            df[c] = df[c].astype(np.float32)\n    return df\n\nclass RollingInference:\n    def __init__(self, model, feature_fn, entity_key, time_key, lookback_rows):\n        self.model, self.feature_fn = model, feature_fn\n        self.entity_key, self.time_key = entity_key, time_key\n        self.L = lookback_rows\n        self.cache = None\n\n    def predict_batch(self, new_df):\n        import pandas as pd\n        self.cache = new_df.copy() if self.cache is None else pd.concat([self.cache, new_df], ignore_index=True)\n        self.cache = (self.cache.sort_values([self.entity_key, self.time_key])\n                             .groupby(self.entity_key, as_index=False)\n                             .tail(self.L)\n                             .reset_index(drop=True))\n        feats = self.feature_fn(self.cache).tail(len(new_df))\n        feats = downcast_numeric(feats)\n        preds = self.model.predict(feats)\n        return preds",
+    "usage_example": "preds = rolling_infer.predict_batch(X_new)",
+    "integration_notes": "Fits in the inference stage after basic input validation/parsing and before model prediction. Feature computation must be written to operate on a rolling cache (causal windows) and should output a consistent feature schema used at training time. Post-processing (clipping/constraints/normalization) is applied immediately after prediction and before emitting results.",
+    "strategy_description": "Design inference to be production-aware by maintaining a rolling cache of the most recent observations per entity and computing features incrementally from this cache, rather than recomputing features over the full history each request. Combine this with aggressive numeric downcasting to reduce memory footprint and improve throughput. This works because many time-series/tabular online features depend only on a bounded lookback window and because smaller dtypes reduce cache misses and data transfer overhead, improving end-to-end latency.",
+    "pseudocode": "1. Precompute any static entity-level statistics on training data (optional) and store in lookup tables.\n2. Train model and persist: (model, feature_schema, static_lookups, inference_config).\n\nINFERENCE LOOP (streaming or batch-by-batch):\n3. Initialize empty rolling_cache.\n4. For each incoming batch new_df:\n   a. Append new_df to rolling_cache.\n   b. Enforce retention policy:\n      - For each entity_id, keep only last L rows (or last T seconds).\n      - Sort by time within entity if needed.\n   c. Compute features for rolling_cache using feature functions that support windowed ops.\n      - Ensure only features for the last len(new_df) rows are selected as current features.\n      - Join static entity-level lookups (if any).\n   d. Downcast numeric dtypes (float64->float32, int64->int32/16/8) on the feature matrix.\n   e. Predict with the trained model.\n   f. Apply post-processing (e.g., clip to plausible range; optional de-meaning or constraints).\n   g. Emit predictions for this batch.\n5. Periodically: gc/cleanup if running long-lived process; monitor latency/QPS and memory.\n\nNOTES:\n- All feature engineering must be causal (no future leakage) and compatible with bounded lookback.\n- Cache size L should be at least the maximum window/shift used by any feature.",
+    "key_parameters": {
+      "lookback_rows_per_entity (L)": "How many recent rows to retain per entity for feature computation. Set to max_feature_window + safety_margin. Typical: 10–200 depending on feature windows and event frequency.",
+      "lookback_time_horizon (T)": "Alternative to L: keep data within last T time units. Use when sampling rate is irregular. Typical: a few minutes to hours depending on domain.",
+      "cache_partition_key": "Entity identifier used to maintain independent rolling history (e.g., user_id, instrument_id, device_id). Must match how temporal features are defined.",
+      "sort_keys": "Time ordering columns used to keep cache deterministic. Usually (timestamp, entity_id).",
+      "downcast_policy": "Rules for dtype reduction: floats to float32; ints to smallest safe int; optional category encoding. Use float32 for models that accept it; avoid float16 unless validated.",
+      "feature_window_max": "Maximum lag/rolling window length across all online features; drives L/T and computation cost.",
+      "batch_size": "Number of rows per inference step. Larger batches amortize overhead but increase latency. Tune to SLA.",
+      "postprocess_clip_range": "Lower/upper bounds for predictions to reduce outliers. Set from training target distribution (e.g., quantiles) or business constraints.",
+      "postprocess_centering": "Whether to de-mean or otherwise normalize predictions per batch to satisfy constraints; use only if aligned with objective/requirements.",
+      "cleanup_interval": "How often to trigger garbage collection / cache compaction in long-running processes. Typical: every N batches (e.g., 50–500)."
+    },
+    "when_to_use": "When inference is run in an online/streaming or micro-batch setting, features depend on recent history (lags/rolling stats/diffs), and latency/QPS constraints matter. Especially effective when there are many entities with independent histories, the raw stream is large, and recomputing features from scratch each step is too slow or memory-heavy.",
+    "when_not_to_use": "Avoid when features require full-history computations (unbounded lookback) that cannot be approximated or maintained incrementally, or when the task is purely offline batch scoring where full recomputation is acceptable. Also avoid aggressive downcasting if downstream components require double precision or if numerical stability is critical (validate first).",
+    "example_impact": "Reported inference time per step (including feature engineering + prediction) was on the order of ~0.19–0.24 seconds per iteration in the source notebook (three feature versions: 0.1887s, 0.2351s, 0.1964s)."
+  },
+  "source": {
+    "notebook_id": "44859056",
+    "notebook_title": "⚡Optiver 🚀Robust Best ⚡ Single Model",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/lblhandsome_optiver-robust-best-single-model/optiver-robust-best-single-model.ipynb",
+    "competition": "Optiver - Trading at the Close",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:10:54.218588",
+  "version": "3.0"
+}

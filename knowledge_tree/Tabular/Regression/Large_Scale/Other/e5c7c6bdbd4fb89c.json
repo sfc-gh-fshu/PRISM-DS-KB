@@ -1,0 +1,97 @@
+{
+  "id": "e5c7c6bdbd4fb89c",
+  "meta_tags": [
+    "inference_server",
+    "lazy_initialization",
+    "time_budgeting"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Tabular/Regression/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "SLA-aware inference server pattern (lazy init + strict time budgeting)",
+    "problem_type": "Online/batched evaluation where predictions must be served within strict startup and per-request deadlines",
+    "applicability": "Kaggle/hosted evaluations that call a user-defined `predict` repeatedly on batches; especially when model loading is expensive or environment startup time is constrained",
+    "risk_warning": "Lazy-loading in the first call can cause a one-time latency spike; if not carefully guarded, repeated initialization or global state bugs can cause timeouts or memory leaks",
+    "expected_improvement": "Large reduction in timeout/failed submissions (often 100% -> 0% failures); no direct metric lift but enables any model to score",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.9,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a predict function that can defer heavyweight model/file loading to the first request (if allowed), caches artifacts globally, and guarantees subsequent batches return well under the deadline."
+    },
+    "metric_impact": {
+      "primary_metrics": [],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "May increase first-batch latency; requires careful engineering and testing in a local gateway.",
+      "expected_improvement": "Eliminates timeout-related score collapse (effectively infinite relative improvement when failures occur)"
+    },
+    "code_stages": [
+      "inference"
+    ],
+    "quick_tags": [
+      "reliability",
+      "latency",
+      "deployment"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "os",
+      "a dataframe library (e.g., polars or pandas)",
+      "evaluation server SDK appropriate to the platform"
+    ],
+    "code_snippet": "import os\n\n_model = None\n_pre = None\n_initialized = False\n\ndef _init_once():\n    global _model, _pre, _initialized\n    if _initialized:\n        return\n    # Load artifacts (keep deterministic, minimal I/O)\n    _pre = load_preprocessor(\"/path/to/pre\")\n    _model = load_model(\"/path/to/model\")\n    # Optional warmup\n    _ = _model.predict(_pre.transform(make_dummy_batch()))\n    _initialized = True\n\ndef predict(batch_df, submission_template_df):\n    if not _initialized:\n        _init_once()\n    X = _pre.transform(batch_df)\n    y_hat = _model.predict(X)\n    out = submission_template_df.copy()\n    out[\"prediction\"] = y_hat\n    return out\n\ndef main():\n    server = InferenceServer(predict)\n    if os.getenv(\"IS_EVAL\"):\n        server.serve()\n    else:\n        server.run_local(test_paths=(\"test.csv\", \"sample_submission.csv\"))",
+    "usage_example": "InferenceServer(predict).serve()",
+    "integration_notes": "Fits in the inference stage only: after training and artifact export. Ensure the serving entrypoint calls serve() immediately, and put model loading/compilation inside a one-time initialization path invoked from the first predict call. Keep predict focused on (1) fast preprocessing, (2) model forward pass, (3) formatting outputs to match the provided submission template.",
+    "strategy_description": "Wrap inference inside an evaluation server that calls a user-defined predict(batch_features, sample_submission) function, and design the implementation to satisfy strict service-level constraints: fast process startup, bounded per-batch latency, and optional one-time lazy initialization. This works by deferring heavy model loading or compilation until the first prediction request (often granted a longer timeout) while keeping subsequent batches fast via cached artifacts. It also avoids doing any work after the server starts, since evaluation typically only executes the serving loop.",
+    "pseudocode": "1. Define global cache objects:\n   - model_cache = None\n   - preprocessor_cache = None\n   - is_initialized = False\n2. Define initialize_once():\n   a. Load model weights / artifacts from disk\n   b. Build preprocessors (encoders, normalizers)\n   c. Warm up (optional): run a tiny dummy batch through pipeline\n   d. Set is_initialized = True\n3. Define predict(batch_df, sample_submission_df):\n   a. If not is_initialized:\n        call initialize_once()   # lazy init on first request\n   b. Validate schema minimally (ensure required feature columns exist)\n   c. Transform batch_df using cached preprocessors\n   d. Run model inference on transformed features\n   e. Construct output dataframe matching sample_submission_df format\n   f. Return output promptly (avoid expensive logging, plotting, retraining)\n4. Create inference_server = InferenceServer(predict)\n5. If running in evaluation environment:\n     call inference_server.serve() as early as possible (no heavy work before this)\n   Else:\n     run local gateway / local tests\n6. Performance guardrails:\n   - Keep predict() deterministic and side-effect-free beyond caching\n   - Use vectorized operations and efficient dataframe libraries\n   - Avoid repeated disk reads; keep artifacts in memory after first load",
+    "key_parameters": {
+      "startup_budget_minutes": "Maximum time before calling serve(); typically keep near-zero by deferring heavy work to lazy init (recommended: <1 minute).",
+      "first_call_timeout_minutes": "If the platform grants extra time for the first predict call, use it for initialization; otherwise keep init minimal (values depend on platform; commonly 10–30 minutes).",
+      "per_batch_timeout_minutes": "Hard latency ceiling for each subsequent batch; design predict to run well under it with margin (recommended: target <25–50% of limit).",
+      "batch_size": "Number of rows per inference request; optimize vectorization and memory for expected batch sizes (commonly 32–1000).",
+      "use_lazy_initialization": "Boolean; enable to meet startup SLA when model load is slow (default: true).",
+      "warmup_enabled": "Boolean; optional small warmup to stabilize JIT/graph compilation and avoid first-real-batch spikes (default: true for compiled models).",
+      "artifact_path_strategy": "How to locate model files (env vars / relative paths); must be deterministic and available at inference time.",
+      "io_strategy": "Minimize disk I/O during predict; cache all needed assets after first load (default: in-memory caching)."
+    },
+    "when_to_use": "Use when inference is executed via a server/gateway protocol with strict timeouts, especially if model loading, feature pipeline construction, or compilation can exceed startup limits. Works well for tabular regression/classification where predictions are requested in batches and output must match a provided submission template. Particularly helpful when you can exploit a longer first-call budget to initialize once and then serve fast repeated batches.",
+    "when_not_to_use": "Avoid if the evaluation framework does not allow persistent process state across requests (i.e., predict is executed in a fresh process each time), since lazy caching will not help. Also avoid heavy initialization in predict if there is no relaxed first-call timeout; in that case you must pre-package lightweight artifacts or use a simpler model to meet per-batch deadlines.",
+    "example_impact": "Not reported in the source notebook (demo-only; no quantitative metric change provided)."
+  },
+  "source": {
+    "notebook_id": "65200069",
+    "notebook_title": "MCTS Demo Submission",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/sohier_mcts-demo-submission/mcts-demo-submission.ipynb",
+    "competition": "UM - Game-Playing Strength of MCTS Variants",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:06:55.612795",
+  "version": "3.0"
+}

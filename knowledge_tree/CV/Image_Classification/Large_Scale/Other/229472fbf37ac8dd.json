@@ -1,0 +1,112 @@
+{
+  "id": "229472fbf37ac8dd",
+  "meta_tags": [
+    "sharding",
+    "streaming",
+    "oom_avoidance"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Image_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Chunked training over dataset shards with explicit memory cleanup",
+    "problem_type": "Training on datasets too large to fit in RAM/VRAM when fully materialized (images, embeddings, or high-dimensional arrays)",
+    "applicability": "Works when data is naturally stored in partitions/shards (multiple files, parquet chunks, tfrecords) and model can be trained with multiple passes over partitions",
+    "risk_warning": "If sharding is not randomized/stratified, sequential shard training can bias optimization; validation must remain consistent; can increase wall-clock due to repeated preprocessing per shard",
+    "expected_improvement": "Enables training that would otherwise OOM; indirect performance gain by allowing higher resolution/bigger models/more augmentation",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 50000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.3,
+      "compatible_models": [
+        "cnn",
+        "vit",
+        "any_minibatch_model"
+      ],
+      "incompatible_models": [
+        "full_batch_methods"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use when full dataset loading is infeasible; ensure each shard is well-mixed or shuffle across shards to avoid distribution drift during training."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "More I/O and preprocessing overhead; risk of shard-order effects if not randomized.",
+      "expected_improvement": "Often 0-3% metric gain indirectly by enabling larger models/inputs or more epochs without OOM"
+    },
+    "code_stages": [
+      "data_loading",
+      "training_loop",
+      "inference"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "large_scale",
+      "practical"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "gc",
+      "tqdm",
+      "tensorflow (keras) or pytorch",
+      "pyarrow (if using parquet)",
+      "opencv-python or PIL (if image preprocessing is needed)"
+    ],
+    "code_snippet": "def train_sharded(model, shard_paths, preprocess_fn, label_fn, batch_size=64, epochs_per_shard=1):\n    for path in shard_paths:\n        df = load_table(path)                  # load one shard\n        X = preprocess_fn(df)                  # decode/resize/normalize\n        y = label_fn(df)                       # labels (can be dict for multi-output)\n\n        train_data, val_data = split_train_val(X, y, val_frac=0.1)\n        train_gen = make_generator(train_data, batch_size=batch_size, shuffle=True)\n\n        model.fit(train_gen,\n                  validation_data=val_data,\n                  epochs=epochs_per_shard,\n                  steps_per_epoch=len(train_data[0]) // batch_size)\n\n        save_checkpoint(model, path)           # optional\n        del df, X, y, train_data, val_data, train_gen\n        import gc; gc.collect()\n\n    return model",
+    "usage_example": "model = train_sharded(model, shard_paths, preprocess_fn, label_fn, batch_size=128, epochs_per_shard=2)",
+    "integration_notes": "Fits in the data_loading and training_loop stages: replace single \"load-all-data\" with an iterator over shards, and call model.fit repeatedly while keeping the same compiled model instance. For inference, apply the same sharded loop and write predictions incrementally to disk to avoid accumulating outputs in memory.",
+    "strategy_description": "Train and run inference on very large datasets by loading only a manageable shard (partition) of data into memory at a time, fitting the same model sequentially across shards. This works because the model’s weights persist across shards, approximating full-dataset training while avoiding out-of-memory failures. It is especially effective when raw samples are expensive to materialize (e.g., large images) and the dataset is already stored in multiple files (parquet/tfrecords) or can be partitioned upfront.",
+    "pseudocode": "1. Decide a sharding scheme (by files on disk, by row ranges, or by a precomputed index split).\n2. Initialize and compile model once.\n3. For shard_id in shards:\n   a. Load shard data from disk into a dataframe/array (only this shard).\n   b. Apply preprocessing/decoding (e.g., read images, resize, normalize) to create X_shard.\n   c. Create labels y_shard (possibly multi-output/multi-task).\n   d. Split shard into (X_train, y_train) and (X_val, y_val) OR keep a fixed global validation set loaded separately.\n   e. Create a streaming/augmented batch generator over (X_train, y_train).\n   f. Fit model for N epochs (or a small number of epochs) on this shard.\n   g. Optionally save a checkpoint after each shard.\n   h. Explicitly delete shard arrays, clear generators, and run garbage collection.\n4. Inference:\n   a. For shard_id in test_shards:\n      i. Load shard.\n      ii. Preprocess to X_shard.\n      iii. Predict in batches.\n      iv. Convert logits/probabilities to required outputs.\n      v. Append results to an on-disk buffer (CSV/Parquet) to avoid holding all predictions in RAM.\n      vi. Delete arrays and collect garbage.\n5. Concatenate all prediction buffers into final submission/output file.",
+    "key_parameters": {
+      "shard_size": "Number of samples per partition. Choose as large as fits comfortably in RAM/VRAM after preprocessing (common: 5k–100k for tabular; 1k–20k for images depending on resolution).",
+      "num_shards": "How many partitions to create/load. More shards reduce peak memory but increase overhead (I/O + repeated setup).",
+      "epochs_per_shard": "How long to train on each shard before moving on (often 1–5 for many shards; 10+ for few shards).",
+      "steps_per_epoch": "Batches per epoch when using generators; typically floor(n_train / batch_size) or a capped value for speed.",
+      "batch_size": "Trade-off between speed and memory. Increase until near GPU memory limit; decrease if OOM.",
+      "preprocessing_cache": "Whether to cache preprocessed tensors for a shard. Cache=False minimizes memory; Cache=True speeds training if CPU preprocessing is heavy.",
+      "validation_strategy": "Per-shard split (fast, memory-light but noisier metrics) vs fixed global validation set (more stable but requires extra memory/storage).",
+      "checkpoint_policy": "Save after each shard/epoch to recover from interruptions; also enables ensembling or early stopping across shards.",
+      "gc_and_clear": "Frequency of explicit deletion and garbage collection to prevent memory fragmentation/leaks (e.g., after every shard)."
+    },
+    "when_to_use": "Use when the full training set (or its decoded/preprocessed form) cannot fit in RAM, when data is naturally stored in multiple files, or when preprocessing expands memory footprint significantly (e.g., decoding images into float tensors). Also useful when you want to combine heavy on-the-fly preprocessing/augmentation with bounded memory by only holding one shard at a time.",
+    "when_not_to_use": "Avoid when the entire dataset fits comfortably in memory and the overhead of repeated loading/preprocessing would slow training. Also avoid if your training procedure requires global operations across the full dataset each epoch (e.g., exact global batch normalization statistics without moving averages, full-dataset hard negative mining, or global shuffling constraints that cannot be approximated).",
+    "example_impact": "Not reported in the source notebook (no before/after metric comparing sharded vs non-sharded training)."
+  },
+  "source": {
+    "notebook_id": "7140788",
+    "notebook_title": "Bengali Graphemes: Starter EDA+ Multi Output CNN",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/kaushal2896_bengali-graphemes-starter-eda-multi-output-cnn/bengali-graphemes-starter-eda-multi-output-cnn.ipynb",
+    "competition": "Bengali.AI Handwritten Grapheme Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:06:36.796937",
+  "version": "3.0"
+}

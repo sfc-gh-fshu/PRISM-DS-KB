@@ -1,0 +1,107 @@
+{
+  "id": "403608470e2b1c8f",
+  "meta_tags": [
+    "multiple_instance_learning",
+    "probability_pooling",
+    "grouped_predictions"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Ensemble",
+    "solution_family": "Aggregation",
+    "path": "CV/Image_Classification/Ensemble/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Entity-level aggregation (MIL-style pooling + probability-of-any)",
+    "problem_type": "Predictions are made at a sub-entity level (patch/slice/frame/token), but evaluation is at the entity level (case/video/document)",
+    "applicability": "Use when you have many noisy per-instance predictions per group and need a single group prediction; works well with multiple-instance learning settings",
+    "risk_warning": "Independence assumptions in probability-of-any can miscalibrate; pooling choice (mean/max/weighted mean/noisy-OR) affects sensitivity vs specificity",
+    "expected_improvement": "Often 1-5% metric lift vs naive averaging; larger if many instances are irrelevant or contain no signal",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow",
+        "xgboost",
+        "lightgbm",
+        "sklearn"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use when evaluation is per-group but you can only feasibly score per-instance; pooling converts instance probabilities into group probabilities."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "logloss",
+        "auc"
+      ],
+      "secondary_metrics": [
+        "f1"
+      ],
+      "trade_off_metrics": [
+        "calibration"
+      ],
+      "trade_off_description": "Noisy-OR/probability-of-any tends to increase recall but can overestimate risk without calibration.",
+      "expected_improvement": "1-5% improvement on group-level AUC/logloss vs unweighted pooling"
+    },
+    "code_stages": [
+      "post_processing",
+      "validation",
+      "inference"
+    ],
+    "quick_tags": [
+      "mil",
+      "group_pooling",
+      "simple"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef aggregate_multi_instance(df, entity_col, prob_cols, weight_cols=None,\n                             overall=True, eps=1e-8, fallback=\"mean\"):\n    K = len(prob_cols)\n    if weight_cols is None:\n        weight_cols = [None] * K\n\n    out = []\n    for entity_id, g in df.groupby(entity_col, sort=False):\n        p_entity = []\n        for k in range(K):\n            p = g[prob_cols[k]].to_numpy(dtype=float)\n            if weight_cols[k] is None:\n                w = np.ones_like(p)\n            else:\n                w = g[weight_cols[k]].to_numpy(dtype=float)\n            sw = w.sum()\n            if sw <= eps:\n                pooled = p.mean() if fallback == \"mean\" else p.max()\n            else:\n                pooled = (w * p).sum() / (sw + eps)\n            p_entity.append(pooled)\n        p_entity = np.asarray(p_entity)\n        row = {entity_col: entity_id, **{f\"p_{i}\": p_entity[i] for i in range(K)}}\n        if overall:\n            row[\"p_overall\"] = 1.0 - np.prod(1.0 - p_entity)\n        out.append(row)\n    return pd.DataFrame(out)\n",
+    "usage_example": "df_entity = aggregate_multi_instance(df_pred, entity_col=\"group_id\", prob_cols=prob_cols, weight_cols=weight_cols, overall=True)",
+    "integration_notes": "Apply after you generate instance-level probabilities (validation or inference). Use it to convert per-instance outputs into per-entity predictions before computing entity-level metrics, calibrating probabilities, ensembling across models, or writing final submissions/prediction tables.",
+    "strategy_description": "This strategy converts many instance-level predicted probabilities (e.g., slices, tiles, frames, crops) into a single entity-level prediction (e.g., patient, document, video) using probabilistic pooling. It first forms per-class entity probabilities by weighting instance predictions by an instance-level “reliability/visibility” score, then derives an overall entity risk via a noisy-OR rule (probability that at least one class/event is positive under conditional independence). It works well when not every instance contains the relevant evidence and you want pooling that reflects uncertainty rather than hard max/mean.",
+    "pseudocode": "Inputs:\n- df_pred: table with columns [entity_id, instance_id, p_event[k], p_presence[k]] for k=1..K\n- K: number of per-entity labels (multi-label)\n\nGoal: produce per-entity predictions: p_entity[k] and optionally p_entity_overall\n\n1) For each entity in unique(entity_id):\n   a) Get all rows R for that entity (instances)\n   b) For each label k in 1..K:\n      i) Let preds = R.p_event[k]            # probability event/label present in this instance\n      ii) Let weights = R.p_presence[k]      # probability evidence/region is present or prediction is reliable\n      iii) Compute pooled per-label probability:\n           p_entity[k] = weighted_average(preds, weights)\n           - If sum(weights) == 0: fallback to average(preds) or 0.0\n   c) If an overall entity probability is needed (\"any label positive\"):\n      i) Apply noisy-OR pooling across labels:\n         p_entity_overall = 1 - product_over_k(1 - p_entity[k])\n2) Return a per-entity table with [entity_id, p_entity_overall, p_entity[1..K]]\n\nNotes:\n- weighted_average(a,w) = sum(w*a)/sum(w)\n- noisy-OR assumes labels contribute independently to \"overall\"; if not desired, skip step 1c or learn a meta-model.",
+    "key_parameters": {
+      "pooling_weights_source": "What you use as instance weights (e.g., predicted presence/visibility, segmentation confidence, detector score, or 1.0 if unavailable). Recommended: a calibrated probability in [0,1].",
+      "per_label_instance_pooling": "How to aggregate instances for each label: weighted_mean (default), mean, max, top_k_mean, or logit_mean. Weighted_mean is robust when instances vary in relevance.",
+      "weight_floor_epsilon": "Small constant added to sum(weights) to avoid division-by-zero (e.g., 1e-8).",
+      "fallback_when_no_weight": "Behavior when all weights are ~0: use unweighted mean, max, or return 0.0. Recommended: unweighted mean for stability.",
+      "overall_pooling_rule": "How to combine per-label probabilities into a global entity score: noisy_or (default: 1-∏(1-p)), max, mean, or learned logistic regression.",
+      "independence_assumption_strength": "If labels are highly correlated, noisy-OR may overestimate; consider temperature scaling or a learned combiner."
+    },
+    "when_to_use": "Use when you have multiple predictions per entity (multi-instance setting) and instances differ in whether they contain relevant evidence (partial observability). Particularly effective for multi-label problems where an entity is positive if any sub-part/instance is positive, and when you can estimate a per-instance reliability/visibility score to down-weight irrelevant instances.",
+    "when_not_to_use": "Avoid when entity labels depend on complex interactions across instances (order/temporal patterns) that pooling cannot capture, or when per-instance probabilities are badly miscalibrated (noisy-OR can become overconfident). Also less helpful when every instance is equally informative (simple mean may suffice) or when you lack a meaningful weighting signal and instance count per entity is tiny.",
+    "example_impact": "Cross-validation score reported in the source notebook: 0.49 (weighted log-loss after aggregating instance predictions to entity-level)."
+  },
+  "source": {
+    "notebook_id": "29692547",
+    "notebook_title": "[train] PyTorch-EffNetV2 baseline CV:0.49",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/vslaykovsky_train-pytorch-effnetv2-baseline-cv-0-49/train-pytorch-effnetv2-baseline-cv-0-49.ipynb",
+    "competition": "RSNA 2022 Cervical Spine Fracture Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:05:25.131252",
+  "version": "3.0"
+}

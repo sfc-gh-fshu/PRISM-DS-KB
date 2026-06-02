@@ -1,0 +1,113 @@
+{
+  "id": "76943864d48cc379",
+  "meta_tags": [
+    "kdtree",
+    "union_find",
+    "confidence_pooling"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Object_Detection",
+    "challenge": "Large_Scale",
+    "solution_family": "Aggregation",
+    "path": "CV/Object_Detection/Large_Scale/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Slice-to-volume detection aggregation",
+    "problem_type": "Detecting 3D objects when inference is performed on 2D slices/tiles and predictions must be consolidated into consistent 3D object instances",
+    "applicability": "Works well when (a) data is volumetric or sequential (video/3D) but the detector operates per-slice/per-frame, (b) true objects appear across multiple adjacent slices/frames, and (c) raw per-slice detections are noisy or duplicated",
+    "risk_warning": "Poor clustering tolerances can merge nearby objects or split single objects; naive O(N^2) matching is slow—use spatial indexing (KD-tree) or union-find; aggregated confidence calibration may shift precision/recall balance",
+    "expected_improvement": "3-15% improvement in instance-level F1/mAP (often via higher precision from deduplication)",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 100,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "yolov5",
+        "yolov8",
+        "yolo11",
+        "faster_rcnn",
+        "retinanet",
+        "detr"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when you need to convert many overlapping per-slice detections into stable object instances using spatial proximity and confidence pooling."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [
+        "map"
+      ],
+      "trade_off_metrics": [
+        "recall"
+      ],
+      "trade_off_description": "Aggressive clustering/min-cluster-size filtering can drop faint/short-lived objects, decreasing recall.",
+      "expected_improvement": "5-20% reduction in duplicate false positives; 2-10% gain in instance precision"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "deduplication",
+      "kdtree"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scipy (cKDTree)",
+      "pandas",
+      "opencv-python (optional for preprocessing)",
+      "a 2D detection framework (e.g., ultralytics or equivalent)"
+    ],
+    "code_snippet": "import numpy as np\nfrom scipy.spatial import cKDTree\n\nclass UnionFind:\n    def __init__(self, n):\n        self.p = np.arange(n)\n        self.r = np.zeros(n, int)\n    def find(self, a):\n        while self.p[a] != a:\n            self.p[a] = self.p[self.p[a]]\n            a = self.p[a]\n        return a\n    def union(self, a, b):\n        ra, rb = self.find(a), self.find(b)\n        if ra == rb: return\n        if self.r[ra] < self.r[rb]: ra, rb = rb, ra\n        self.p[rb] = ra\n        if self.r[ra] == self.r[rb]: self.r[ra] += 1\n\ndef cluster_points(points_xyz, conf, z_tol, xy_tol, conf_exp=0.5, min_n=2, min_conf=0.2):\n    pts = np.asarray(points_xyz, float)\n    conf = np.asarray(conf, float)\n    if len(pts) == 0: return []\n    r = (z_tol**2 + xy_tol**2) ** 0.5\n    pairs = cKDTree(pts).query_pairs(r=r)\n    uf = UnionFind(len(pts))\n    for i, j in pairs:\n        if abs(pts[i,2]-pts[j,2]) <= z_tol and np.linalg.norm(pts[i,:2]-pts[j,:2]) <= xy_tol:\n            uf.union(i, j)\n    roots = np.array([uf.find(i) for i in range(len(pts))])\n    out = []\n    for rt in np.unique(roots):\n        idx = np.where(roots == rt)[0]\n        n = len(idx)\n        agg = conf[idx].sum() / (n ** conf_exp)\n        if n >= min_n and agg >= min_conf:\n            out.append((pts[idx].mean(0), agg, n))\n    return out\n",
+    "usage_example": "clusters = cluster_points(points_xyz, conf_scores, z_tol=30.0, xy_tol=20.0, conf_exp=0.5, min_n=3, min_conf=0.25)",
+    "integration_notes": "Use during inference/post-processing: after per-slice/frame 2D detection, before writing final 3D instance predictions. If multiple models (e.g., 3D segmenter + 2D detector) produce candidate 3D points, merge them with a second-stage 3D clustering step to deduplicate and stabilize centers.",
+    "strategy_description": "Run a fast 2D object detector independently on each slice of a 3D volume (or each frame of a spatiotemporal stack), then merge the resulting 2D detections into 3D objects by clustering nearby detections across adjacent slices/frames. The merge step uses distance-based linking to form clusters that represent the same physical object, and aggregates per-slice confidences into a single object-level confidence to suppress isolated false positives while preserving consistent multi-slice detections. This works well when true objects appear in multiple consecutive slices/frames but labels are required as 3D centers/instances.",
+    "pseudocode": "1. Inputs: volume (D x H x W), 2D_detector, voxel_spacing (or frame spacing)\n2. Preprocess volume for detector:\n   a. For each slice/frame t in [0..D-1]:\n      i. Convert to detector input format (e.g., 3-channel, resize)\n      ii. Run 2D_detector with low initial_conf_threshold\n      iii. For each box: compute center (x,y) in original units; set z = t * spacing + offset\n      iv. Store detections as points with fields: class_id, (x,y,z), conf\n3. For each class_id separately:\n   a. Collect all points P = {(xi,yi,zi, confi)}\n   b. Build neighbor search structure (KD-tree or grid index) over (x,y,z)\n   c. Find candidate pairs within radius r_total\n   d. Filter pair (i,j) by axis constraints:\n      - |zi - zj| <= z_tol\n      - sqrt((xi-xj)^2 + (yi-yj)^2) <= xy_tol\n   e. Union/cluster linked points (Union-Find or connected components over graph)\n4. For each cluster k:\n   a. Compute cluster_size = |k|\n   b. Compute center = mean of (x,y,z) (optionally confidence-weighted)\n   c. Aggregate confidence, e.g.:\n      - conf_sum = sum(confi)\n      - conf_agg = conf_sum / (cluster_size ^ conf_exponent)\n   d. Keep cluster if cluster_size >= min_cluster_size AND conf_agg >= final_conf_threshold\n5. Output: list of 3D detections (class_id, center_x, center_y, center_z, conf_agg)\n6. (Optional) If combining with other detectors/segmenters:\n   a. Concatenate candidate 3D points from all sources\n   b. Apply a second-stage 3D clustering (e.g., DBSCAN per class) to merge duplicates\n   c. Replace each cluster by its centroid",
+    "key_parameters": {
+      "initial_conf_threshold": "2D detector threshold for per-slice proposals. Lower values increase recall but create more points to cluster (typical 0.05–0.30).",
+      "input_resize": "Detector input resolution; controls speed/accuracy and center scaling correctness (e.g., 512–1024).",
+      "slice_spacing": "Physical spacing between slices/frames to place detections in consistent units; required for meaningful 3D distance tests.",
+      "z_tol": "Max allowed separation along z (or time) to link detections into the same object; set to expected object extent across slices/frames (e.g., 1–5 slices worth of spacing).",
+      "xy_tol": "Max allowed lateral separation to link detections; set based on object radius and detector jitter (e.g., ~0.2–1.0× object radius).",
+      "neighbor_radius": "Radius used for fast candidate pair search; often sqrt(z_tol^2 + xy_tol^2).",
+      "min_cluster_size": "Minimum number of linked slice detections to accept a 3D object; increases precision but may reduce recall for thin/partial objects (typical 2–10).",
+      "conf_exponent": "Exponent used to down-weight large clusters when aggregating confidence: conf_sum / n^exp. exp=0 means pure sum; exp=1 means average (typical 0.2–1.0).",
+      "final_conf_threshold": "Threshold on aggregated cluster confidence; tune per class if class distributions differ (typical 0.05–0.70).",
+      "center_estimator": "Mean vs confidence-weighted mean vs robust median; robust estimators help with outlier slice detections."
+    },
+    "when_to_use": "Use when you have 3D (or time) data but only a strong 2D detector is available, when inference speed/memory prevents full 3D detection, or when objects persist across multiple adjacent slices/frames. Particularly effective when object appearances are consistent across slices and false positives are mostly isolated in single slices.",
+    "when_not_to_use": "Avoid when objects are only visible in a single slice/frame (cluster size filtering will hurt recall), when severe anisotropy/misaligned spacing makes simple Euclidean thresholds invalid, or when objects overlap heavily across slices such that 2D centers vary widely and clustering merges distinct instances. Also less helpful if you can afford accurate end-to-end 3D instance detection/segmentation.",
+    "example_impact": "Notebook reports a public leaderboard score of approximately 0.707 (LB.707)."
+  },
+  "source": {
+    "notebook_id": "74717976",
+    "notebook_title": "CZII|YOLO11+Unet3D-Monai|LB.707",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/hideyukizushi_czii-yolo11-unet3d-monai-lb-707/czii-yolo11-unet3d-monai-lb-707.ipynb",
+    "competition": "CZII - CryoET Object Identification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Ensemble"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:57:07.725992",
+  "version": "3.0"
+}

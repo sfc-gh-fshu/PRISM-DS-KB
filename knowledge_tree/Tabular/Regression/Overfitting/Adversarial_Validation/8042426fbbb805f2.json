@@ -1,0 +1,108 @@
+{
+  "id": "8042426fbbb805f2",
+  "meta_tags": [
+    "covariate_shift",
+    "feature_stability",
+    "train_test_mismatch"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Overfitting",
+    "solution_family": "Adversarial_Validation",
+    "path": "Tabular/Regression/Overfitting/Adversarial_Validation"
+  },
+  "preview_card": {
+    "method_name": "Univariate shift screening with histogram-MSE + simple alignment",
+    "problem_type": "Train/test covariate shift causing features to overfit training distribution and degrade leaderboard/generalization",
+    "applicability": "Useful when you suspect the test set comes from a different marginal distribution than training (time drift, population change, logging differences). Particularly effective in heavily engineered feature spaces where some features are unstable",
+    "risk_warning": "Univariate checks miss multivariate shift; rescaling by mean ratio is simplistic and can distort informative signals. Prefer: (1) exclude obviously shifted/leaky features, (2) validate with fold-wise diagnostics or adversarial validation classifier",
+    "expected_improvement": "0.5-3% relative improvement in generalization metrics; can prevent large leaderboard drops",
+    "conditions": {
+      "max_samples": 3000000,
+      "min_samples": 5000,
+      "max_features": null,
+      "min_features": 20,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.3,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost",
+        "catboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Quantify marginal shift per feature (e.g., histogram distance/MSE/KS), then either (a) exclude extreme-shift features, or (b) apply conservative alignment (e.g., mean/quantile mapping) and re-evaluate via CV and OOF-vs-test diagnostics."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "rmse"
+      ],
+      "trade_off_description": "Aggressive feature removal/alignment can slightly reduce in-distribution CV performance while improving true generalization.",
+      "expected_improvement": "Often improves leaderboard stability; 0.01-0.03 absolute improvement on robust CV-to-LB alignment in many tabular tasks"
+    },
+    "code_stages": [
+      "eda",
+      "feature_selection",
+      "data_preprocessing",
+      "validation"
+    ],
+    "quick_tags": [
+      "shift_robust",
+      "diagnostic",
+      "pragmatic"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.metrics import mean_squared_error\n\ndef shift_mitigate_hist(X_train, X_test, feature_cols, n_bins=10, clip_percentile=95,\n                        min_scale=0.1, max_scale=10.0, shift_threshold=None):\n    X_test_adj = X_test.copy()\n    distances = {}\n    kept = []\n\n    for f in feature_cols:\n        a = pd.to_numeric(X_train[f], errors='coerce')\n        b = pd.to_numeric(X_test[f], errors='coerce')\n        if not np.isfinite(a).any() or not np.isfinite(b).any():\n            continue\n        a_mean, b_mean = np.nanmean(a), np.nanmean(b)\n        if not np.isfinite(b_mean) or abs(b_mean) < 1e-12:\n            continue\n\n        scale = a_mean / b_mean\n        clip_hi = np.nanpercentile(a, clip_percentile)\n        a_c = np.clip(a, -np.inf, clip_hi)\n        b_c = np.clip(b * scale, -np.inf, clip_hi)\n\n        h_a = np.histogram(a_c[np.isfinite(a_c)], bins=n_bins)[0] / max(1, np.isfinite(a_c).sum())\n        h_b = np.histogram(b_c[np.isfinite(b_c)], bins=n_bins)[0] / max(1, np.isfinite(b_c).sum())\n        d = mean_squared_error(h_a, h_b)\n        distances[f] = d\n\n        if (scale < min_scale) or (scale > max_scale):\n            continue\n        if (shift_threshold is not None) and (d > shift_threshold):\n            continue\n\n        X_test_adj[f] = X_test_adj[f] * scale\n        kept.append(f)\n\n    return kept, X_test_adj, distances\n",
+    "usage_example": "kept_features, X_test_adj, shift_scores = shift_mitigate_hist(X_train, X_test, feature_cols)",
+    "integration_notes": "Apply after basic cleaning/imputation and before final model training. Run shift detection using the full training feature matrix and the inference feature matrix (no target needed). After excluding/adjusting shifted features, re-run cross-validation to confirm generalization; optionally follow with correlation-based feature pruning to remove redundant columns.",
+    "strategy_description": "This strategy detects train/test distribution shift by comparing per-feature histograms (or other univariate summaries) between the training and inference datasets. For features whose distributions differ strongly, it either rescales the test feature to better match the train distribution (e.g., mean-ratio scaling) or excludes the feature entirely if the shift is extreme or unstable. This reduces overfitting to train-only artifacts and improves generalization when the test data comes from a different generating process.",
+    "pseudocode": "Inputs: X_train (DataFrame), X_test (DataFrame), feature_cols (list)\n\n1. Initialize kept_features = []\n2. Initialize X_test_adj = copy(X_test)\n3. For each feature f in feature_cols:\n   a. Get arrays a = X_train[f], b = X_test[f]\n   b. If f is categorical/high-cardinality:\n        - Option A: skip shift-correction (handle separately)\n        - Option B: compare frequency distributions; proceed similarly\n   c. Compute train_mean = mean(a), test_mean = mean(b)\n   d. If test_mean is ~0 or non-finite values exist:\n        - mark f for exclusion; continue\n   e. Compute scale = train_mean / test_mean\n   f. Compute shift_score:\n        - Build fixed-bin histograms for clipped a and b (clip by train percentile)\n        - Normalize counts to probabilities\n        - shift_score = distance(train_hist, test_hist) (e.g., MSE/JS/KL)\n        - Optionally recompute shift_score after applying scale to b\n   g. Decision:\n        - If scale is outside [min_scale, max_scale] OR shift_score > shift_threshold:\n            exclude f\n        - Else:\n            set X_test_adj[f] = X_test_adj[f] * scale (or alternative adjustment)\n            keep f\n4. (Optional) Remove redundant features:\n   - Compute pairwise correlations on X_train[kept_features]\n   - Drop one of each highly correlated pair above corr_threshold\n5. Train model(s) using X_train[kept_features] and predict on X_test_adj[kept_features]\n6. Validate with cross-validation; ensure shift detection uses only X_train vs X_test (no target leakage)\n\nOutputs: kept_features, X_test_adj",
+    "key_parameters": {
+      "n_bins": "Number of histogram bins for univariate comparison. Typical: 10–50; fewer bins for small datasets to reduce noise.",
+      "clip_percentile": "Upper percentile (computed on train) used to clip both train/test values before histogramming to reduce outlier influence. Typical: 95–99.",
+      "distance_metric": "Histogram distance function (e.g., MSE, Jensen-Shannon divergence, Wasserstein). MSE is simple; JS/Wasserstein often more robust.",
+      "min_scale": "Lower bound for acceptable mean-ratio scaling. Typical: 0.1–0.5 depending on expected drift.",
+      "max_scale": "Upper bound for acceptable mean-ratio scaling. Typical: 2–10 depending on expected drift.",
+      "shift_threshold": "Maximum acceptable histogram distance. Must be calibrated on your data; start by inspecting the distribution of distances and choose a high quantile (e.g., 95th).",
+      "corr_threshold": "Threshold for removing near-duplicate features after selection. Typical: 0.98–0.995.",
+      "exclude_on_error": "Whether to drop a feature if scaling/divergence computation fails (NaNs, inf, constant columns). Recommended: true."
+    },
+    "when_to_use": "Use when you suspect covariate shift between training and inference data (different time period, sources, logging changes, population drift), especially in tabular problems with many engineered/count-like numeric features. Particularly helpful when leaderboard/holdout performance lags behind cross-validation, indicating overfitting to train-specific feature distributions.",
+    "when_not_to_use": "Avoid when train and test are guaranteed IID (same sampling process) or when shift is expected and informative (e.g., domain adaptation where test shift is the signal). Also avoid blindly rescaling features that are inherently bounded or strictly defined (binary flags, one-hot features, or calibrated probabilities) unless the adjustment is domain-justified.",
+    "example_impact": "Not explicitly quantified in the source notebook (baseline mentioned: LB ~0.456 with local CV ~0.529; this technique was introduced to reduce overfitting, but the post-mitigation metric change was not reported)."
+  },
+  "source": {
+    "notebook_id": "6735476",
+    "notebook_title": "Convert to Regression",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/braquino_convert-to-regression/convert-to-regression.ipynb",
+    "competition": "2019 Data Science Bowl",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Overfitting",
+    "Cross_Validation",
+    "Feature_Selection"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:05:59.863910",
+  "version": "3.0"
+}

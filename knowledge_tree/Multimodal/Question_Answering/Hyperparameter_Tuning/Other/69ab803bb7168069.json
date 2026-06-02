@@ -1,0 +1,105 @@
+{
+  "id": "69ab803bb7168069",
+  "meta_tags": [
+    "runtime_budget",
+    "profiling",
+    "iteration_scheduling"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Question_Answering",
+    "challenge": "Hyperparameter_Tuning",
+    "solution_family": "Other",
+    "path": "Multimodal/Question_Answering/Hyperparameter_Tuning/Other"
+  },
+  "preview_card": {
+    "method_name": "Profiling-driven compute budgeting",
+    "problem_type": "Choosing runtime-critical hyperparameters (iterations/steps, concurrency) under a fixed wall-clock budget",
+    "applicability": "Best when your solution has an iterative component (search, optimization, self-consistency, sampling) and you must decide how many iterations to run while avoiding OOM and maximizing total useful work",
+    "risk_warning": "Benchmark steps may not represent later steps (e.g., increasing cache sizes, different branches); must include a buffer for overhead (I/O, process spawn, serialization) and adopt conservative safety margins",
+    "expected_improvement": "10-50% more usable iterations within the same wall-clock budget; fewer failed runs due to misestimated resources",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 1,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.9,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Useful whenever you must translate a wall-clock budget into algorithm steps and concurrency, especially with variable per-item costs."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Overly aggressive budgeting can cause timeouts/OOMs; overly conservative budgeting leaves performance on the table.",
+      "expected_improvement": "Indirect: more iterations/candidates explored improves best-of-N performance"
+    },
+    "code_stages": [
+      "inference",
+      "hyperparameter_tuning"
+    ],
+    "quick_tags": [
+      "budgeting",
+      "profiling",
+      "robust"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "time",
+      "multiprocessing (or an equivalent process/executor framework)",
+      "numpy (optional)",
+      "torch (or another GPU framework with memory introspection)",
+      "os/json (optional for IO)"
+    ],
+    "code_snippet": "def two_phase_profile_and_run(job_list, worker_fn, get_free_mem, deadline_s, \n                              warmup_steps=2, bench_steps=20, reserve_bytes=4<<30):\n    import time\n    start = time.time()\n    deadline = start + deadline_s\n\n    # Phase A: memory warm-up profiling\n    mem = {}\n    for job in job_list:\n        mem[job] = worker_fn(job, steps=warmup_steps, profile_only=True)[\"peak_mem_bytes\"]\n    jobs_sorted = sorted(job_list, key=lambda j: mem[j], reverse=True)\n\n    # Compute safe per-GPU quotas\n    free = get_free_mem()  # dict: gpu_id -> free_bytes\n    quota = {g: max(0, free[g] - reserve_bytes) for g in free}\n\n    # Phase B: benchmark time-per-step under quota-aware scheduling\n    t0 = time.time()\n    run_scheduler(jobs_sorted, worker_fn, quota, mem, steps=bench_steps)\n    time_per_step = (time.time() - t0) / max(1, bench_steps)\n\n    # Plan remaining steps\n    time_left = max(0.0, deadline - time.time())\n    planned_steps = int(time_left // max(1e-9, time_per_step))\n\n    # Full run\n    outputs = run_scheduler(jobs_sorted, worker_fn, quota, mem, steps=planned_steps)\n    return outputs\n",
+    "usage_example": "outputs = two_phase_profile_and_run(job_list, worker_fn, get_free_mem, deadline_s=12*3600)",
+    "integration_notes": "Fits before the main large-scale inference/search/hyperparameter sweep. First run the warm-up profiling to learn per-job memory, then benchmark step time under realistic concurrency, then execute the full workload with quota-aware scheduling and a computed step budget; finalize by aggregating and serializing results.",
+    "strategy_description": "Run a short, controlled profiling phase before full-scale inference/training to (1) estimate per-job peak GPU memory and (2) benchmark average time per optimization/inference step under realistic parallel load. Use these measurements to choose a safe level of batch/job parallelism (to avoid out-of-memory crashes) and to compute how many total steps fit within a hard wall-clock budget. This works because GPU memory and step time vary across inputs and scheduling; measuring both under near-production concurrency provides robust, budget-aware settings.",
+    "pseudocode": "1. Define wall_clock_deadline = now() + total_time_budget - safety_buffer\n2. Enumerate all jobs/items to process: job_list\n3. Detect resources: n_gpus, n_cpus; read per-GPU free_memory_bytes\n4. Phase A (memory warm-up profiling):\n   a. Set warmup_steps = small integer (e.g., 1–3)\n   b. Run each job for warmup_steps with a scheduler that:\n      - launches subprocess/worker per job\n      - assigns each worker to a GPU\n      - limits concurrent workers per GPU by a memory quota system\n      - records peak_memory_bytes_per_job (from within worker)\n   c. Collect memory_profile[job] = peak_memory_bytes\n   d. Sort job_list by descending memory_profile to make later packing conservative\n5. Phase B (time-per-step benchmarking under safe parallelism):\n   a. Choose per-GPU safety_reserve_bytes (headroom)\n   b. Define safe_gpu_quota_bytes[gpu] = free_memory_bytes[gpu] - safety_reserve_bytes\n   c. Set benchmark_steps = moderate integer (e.g., 10–50)\n   d. Run all jobs for benchmark_steps using the same scheduler and the measured per-job memory_profile\n   e. Measure elapsed_time_benchmark; compute time_per_step = elapsed_time_benchmark / benchmark_steps\n6. Compute remaining time and feasible steps:\n   a. time_left = wall_clock_deadline - now()\n   b. planned_steps = floor(time_left / time_per_step)\n   c. Optionally clamp planned_steps by max_steps or quality targets\n7. Full run:\n   a. Run all jobs for planned_steps using safe_gpu_quota_bytes and memory_profile-aware scheduling\n   b. Periodically check wall_clock_deadline; stop early if needed\n8. Aggregate outputs from all workers and write final artifact(s).",
+    "key_parameters": {
+      "warmup_steps": "Number of initial steps per job used to trigger allocations and measure peak memory. Typical: 1–3 (inference) or 2–10 (training).",
+      "benchmark_steps": "Steps used to estimate average time-per-step under realistic concurrency. Typical: 10–50; increase if variance is high.",
+      "safety_reserve_bytes": "Per-GPU headroom to avoid fragmentation/variance OOM. Typical: 5–20% of GPU memory or 2–8 GB, whichever is larger.",
+      "memory_measure_method": "How to record peak memory in worker (e.g., framework peak stats, allocator stats, or external monitoring). Prefer per-process peak GPU allocation.",
+      "scheduling_policy": "How to place jobs onto GPUs given quotas. Common: greedy bin-packing by descending memory usage; optionally prioritize long-running jobs first.",
+      "max_concurrent_workers_per_gpu": "Optional cap even if memory allows, to prevent throughput collapse from contention. Typical: 1–4 depending on model and kernel utilization.",
+      "cpu_worker_limit": "Upper bound on concurrent workers based on CPU availability (data loading, preprocessing). Typical: <= n_cpus (often n_cpus-1).",
+      "deadline_safety_buffer": "Time reserved for aggregation, serialization, retries. Typical: 1–10 minutes for short runs, 1–5% of total budget for long runs.",
+      "retry_on_oom": "Whether to automatically reduce parallelism or increase reserve when an OOM occurs. Recommended: enabled with backoff."
+    },
+    "when_to_use": "Use when you must process many independent jobs (e.g., per-sample inference, per-task search, hyperparameter trials) under a fixed wall-clock budget and shared GPU resources, especially when per-job memory footprint varies significantly or when you want to maximize throughput by running multiple jobs concurrently.",
+    "when_not_to_use": "Avoid when there is only a single long-running job with stable memory/time characteristics (profiling overhead may not pay off), when peak memory cannot be measured reliably (e.g., heavily shared processes without isolation), or when concurrency changes the algorithm’s correctness (e.g., nondeterministic resource sharing impacts results).",
+    "example_impact": "Within a 12-hour budget, the notebook reports expecting ~2300 steps per puzzle (job) after profiling-based parallelization and time-per-step budgeting."
+  },
+  "source": {
+    "notebook_id": "79386721",
+    "notebook_title": "ARC-AGI Without Pretraining",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/iliao2345_arc-agi-without-pretraining/arc-agi-without-pretraining.ipynb",
+    "competition": "ARC Prize 2025",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Hyperparameter_Tuning",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:57:54.293266",
+  "version": "3.0"
+}

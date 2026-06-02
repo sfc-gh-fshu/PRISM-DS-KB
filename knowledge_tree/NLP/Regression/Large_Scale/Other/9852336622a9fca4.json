@@ -1,0 +1,104 @@
+{
+  "id": "9852336622a9fca4",
+  "meta_tags": [
+    "variable_length",
+    "padding",
+    "throughput"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Regression",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "NLP/Regression/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Length-matched (bucketed) batch sampling",
+    "problem_type": "Training transformer-style models on variable-length sequences where padding dominates compute/memory",
+    "applicability": "Works well when sequence lengths vary widely and models use quadratic/length-sensitive compute (e.g., attention), or when padding causes OOM/speed regressions",
+    "risk_warning": "Can subtly change optimization dynamics vs fully shuffled batches (less within-batch diversity); if bucket boundaries are too coarse it may not help; must ensure validation batching does not bias metric computation",
+    "expected_improvement": "10-40% faster training or larger feasible batch size; indirect metric gains via more steps/epochs or larger models under same budget",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.7,
+      "compatible_models": [
+        "transformers",
+        "rnn",
+        "cnn_1d"
+      ],
+      "incompatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Bucket examples by approximate length and sample batches within buckets to minimize padding while keeping global shuffling via the underlying sampler."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "mae",
+        "rmse"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "Slight risk of worse generalization if batches become too homogeneous; mitigate by using many buckets and maintaining random sampling.",
+      "expected_improvement": "Typically neutral on metric directly; enables more training/model capacity leading to 1-5% relative metric improvement under fixed compute"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "training_loop",
+      "validation"
+    ],
+    "quick_tags": [
+      "scalable",
+      "memory_efficient",
+      "fast"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch"
+    ],
+    "code_snippet": "import torch\nfrom torch.utils.data import DataLoader, BatchSampler\n\nclass LengthBucketBatchSampler(BatchSampler):\n    def __init__(self, sampler, batch_size, drop_last, lengths, bucket_size=16):\n        self.sampler, self.batch_size, self.drop_last = sampler, batch_size, drop_last\n        self.lengths, self.bucket_size = lengths, bucket_size\n\n    def __iter__(self):\n        buckets = {}\n        for idx in self.sampler:\n            L = int(self.lengths[idx])\n            b = max(1, L // self.bucket_size)\n            buckets.setdefault(b, []).append(idx)\n            if len(buckets[b]) == self.batch_size:\n                yield buckets[b]\n                buckets[b] = []\n        leftover = [i for v in buckets.values() for i in v]\n        batch = []\n        for idx in leftover:\n            batch.append(idx)\n            if len(batch) == self.batch_size:\n                yield batch\n                batch = []\n        if batch and not self.drop_last:\n            yield batch\n\ndef make_loader(dataset, lengths, batch_size, shuffle=True, bucket_size=16, drop_last=True):\n    sampler = torch.utils.data.RandomSampler(dataset) if shuffle else torch.utils.data.SequentialSampler(dataset)\n    batch_sampler = LengthBucketBatchSampler(sampler, batch_size, drop_last, lengths, bucket_size)\n    return DataLoader(dataset, batch_sampler=batch_sampler, num_workers=0)\n",
+    "usage_example": "train_loader = make_loader(train_dataset, lengths=train_lengths, batch_size=64, shuffle=True, bucket_size=16)",
+    "integration_notes": "Integrates at the data loading stage by replacing the default batching (batch_size+shuffle) with a custom batch_sampler. Works best after you can compute each sample’s effective length (from token counts or masks) during preprocessing. Optionally combine with dynamic batch slicing in the model forward pass and mask-aware loss/metrics in training and validation.",
+    "strategy_description": "Length-aware batching groups variable-length sequences of similar effective lengths into the same mini-batch, so the model processes fewer padding tokens. This reduces wasted compute/memory (especially for attention-based models where cost scales with sequence length) and often enables larger batch sizes or faster training without changing model behavior. The approach typically uses a custom batch sampler that “buckets” examples by length and yields full batches from each bucket, with an optional leftover policy.",
+    "pseudocode": "1. Define a function effective_length(example):\n   - For tokenized sequences: return number of non-pad tokens\n   - For masks: return sum(mask)\n2. Choose a bucket granularity (e.g., bucket_size = 8 or 16 tokens).\n3. Create a base index sampler:\n   - Training: random sampler/shuffle indices\n   - Validation: sequential sampler (no shuffle)\n4. Implement a LengthBucketBatchSampler:\n   - Maintain a dict/list of buckets keyed by bucket_id = max(1, effective_length(example) // bucket_size)\n   - For each sampled index:\n       a. Compute bucket_id\n       b. Append index to buckets[bucket_id]\n       c. If bucket reaches batch_size: yield that batch and clear bucket\n   - After iterating all indices:\n       a. Gather leftovers from all buckets\n       b. Yield leftover batches of size batch_size\n       c. If drop_last is False, yield final smaller batch\n5. Build DataLoader using batch_sampler=LengthBucketBatchSampler(...)\n6. In the model forward pass (optional but common for more savings):\n   - Compute L_max = max effective_length in the batch\n   - Slice inputs and masks to [:, :L_max] before running the encoder\n7. Train/validate normally; metrics and loss should respect the per-example mask to ignore padding.",
+    "key_parameters": {
+      "bucket_size_tokens": "Controls length quantization granularity for buckets. Smaller (4–16) reduces padding more but may reduce randomness; larger (16–64) increases mixing but wastes more padding.",
+      "batch_size": "Number of samples per batch; larger benefits more from padding reduction but may reduce bucket fill rate for rare lengths.",
+      "drop_last": "Whether to drop incomplete batches. Common: True for training (stable batch stats), False for validation (use all samples).",
+      "sampler_type": "Random/shuffled for training; sequential for validation/testing to keep deterministic ordering.",
+      "max_length_truncation_in_forward": "Whether to slice batch tensors to the max non-pad length per batch; usually True for additional speed/memory savings.",
+      "leftover_policy": "How to handle underfilled buckets at epoch end (concatenate leftovers and batch them, or yield per-bucket small batches). Concatenating leftovers preserves batch size but mixes lengths slightly."
+    },
+    "when_to_use": "Use when inputs are variable-length sequences with padding (text, audio frames, time series windows, biological sequences) and the model cost grows with sequence length (Transformers/attention, CNNs over time, RNNs with packed sequences). Especially effective when length distribution is wide and padding fraction is high, and when GPU memory/throughput is a bottleneck.",
+    "when_not_to_use": "Avoid when all sequences are already near-uniform length (minimal padding waste), when batching must preserve strict sample order (some streaming/online setups), or when additional bucketing complexity harms desired randomness (e.g., very small datasets where over-bucketing can create correlated batches). Also less useful if the model already uses efficient packing primitives end-to-end and padding overhead is negligible.",
+    "example_impact": "No quantitative metric change reported; noted as a speed/efficiency trick to minimize padding overhead."
+  },
+  "source": {
+    "notebook_id": "43006564",
+    "notebook_title": "RNA starter",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/iafoss_rna-starter-0-186-lb/rna-starter-0-186-lb.ipynb",
+    "competition": "Stanford Ribonanza RNA Folding",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:58:45.800813",
+  "version": "3.0"
+}

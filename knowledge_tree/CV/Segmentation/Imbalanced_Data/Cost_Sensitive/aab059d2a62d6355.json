@@ -1,0 +1,103 @@
+{
+  "id": "aab059d2a62d6355",
+  "meta_tags": [
+    "lovasz",
+    "dice_iou_optimization",
+    "loss_design"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Imbalanced_Data",
+    "solution_family": "Cost_Sensitive",
+    "path": "CV/Segmentation/Imbalanced_Data/Cost_Sensitive"
+  },
+  "preview_card": {
+    "method_name": "IoU-surrogate loss with stability tweaks (Lovász-style) for segmentation",
+    "problem_type": "Pixel-wise class imbalance and metric mismatch where optimization of BCE does not track IoU/Dice improvements",
+    "applicability": "Binary (and multiclass) segmentation where foreground occupies a small fraction of pixels, boundaries matter, and the evaluation metric is overlap-based (IoU/Dice/Jaccard)",
+    "risk_warning": "Lovász-style objectives can be sensitive to implementation details and logits scaling; may be less stable with very small objects or empty masks; requires careful validation",
+    "expected_improvement": "Commonly 1-5% absolute Dice/IoU gain vs plain BCE in imbalanced segmentation",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 50,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": 2,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Optimize an overlap-aware surrogate (e.g., Lovász hinge/softmax) and apply stabilization tweaks (smooth activations, symmetric formulation) when empty/near-empty masks and imbalance are common."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "iou",
+        "dice"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "loss_stability"
+      ],
+      "trade_off_description": "Training can become less stable; may require smaller LR or longer warmup to avoid divergence.",
+      "expected_improvement": "1-5% absolute improvement in overlap metrics on imbalanced masks"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop",
+      "validation"
+    ],
+    "quick_tags": [
+      "metric_aligned",
+      "imbalance_robust",
+      "competitive_baseline"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "numpy"
+    ],
+    "code_snippet": "import torch\nimport torch.nn.functional as F\n\nclass StableBCEWithLogits(torch.nn.Module):\n    def forward(self, logits, targets):\n        neg_abs = -logits.abs()\n        loss = logits.clamp(min=0) - logits * targets + (1 + neg_abs.exp()).log()\n        return loss.mean()\n\ndef symmetric_lovasz(lovasz_hinge_fn, logits, targets):\n    return 0.5 * (lovasz_hinge_fn(logits, targets) + lovasz_hinge_fn(-logits, 1 - targets))\n\ndef loss_fn(logits, targets, lovasz_hinge_fn, alpha=1.0):\n    # logits: [B,1,H,W] or [B,H,W]; targets: same spatial shape in {0,1}\n    if logits.ndim == 4 and logits.size(1) == 1:\n        logits = logits[:, 0]\n    if targets.ndim == 4 and targets.size(1) == 1:\n        targets = targets[:, 0]\n\n    lovasz = symmetric_lovasz(lovasz_hinge_fn, logits, targets.float())\n    if alpha >= 1.0:\n        return lovasz\n    bce = StableBCEWithLogits()(logits, targets.float())\n    return alpha * lovasz + (1 - alpha) * bce\n",
+    "usage_example": "train_step_loss = loss_fn(logits, masks, lovasz_hinge_fn=lovasz_hinge, alpha=0.8)",
+    "integration_notes": "Model definition: ensure the segmentation head outputs raw logits (no sigmoid). Training loop: compute IoU/Dice-aligned loss on logits and backprop; optionally mix with stable BCE for early stability. Validation: compute metrics on sigmoid(logits) and optionally select an operating threshold via sweep; use metric-based checkpointing.",
+    "strategy_description": "For highly imbalanced binary segmentation, optimize a loss that directly aligns with the evaluation target (IoU/Dice) instead of (or in addition to) pixel-wise BCE. Use a differentiable surrogate such as Lovász-hinge (IoU surrogate) and stabilize optimization by (1) using a numerically stable logit-based BCE when mixing losses, (2) smoothing the Lovász hinge with ELU+1 instead of ReLU to avoid dead gradients, and optionally (3) making the loss symmetric to learn both foreground and background quality. This improves convergence and target-metric performance when foreground pixels are rare or object boundaries dominate errors.",
+    "pseudocode": "1. Build a binary segmentation model that outputs logits of shape [B, 1, H, W].\n2. Define IoU/Dice-aligned loss:\n   a. Implement Lovász-hinge for binary masks:\n      - Flatten logits and labels (optionally ignore void pixels).\n      - Compute hinge errors: errors = 1 - logits * sign(labels)\n      - Sort errors descending; reorder labels accordingly.\n      - Compute Lovász gradient weights from sorted labels.\n      - Use a smooth positive-part: pos = ELU(errors_sorted) + 1 (instead of ReLU).\n      - Loss = dot(pos, grad_weights)\n   b. (Optional) Symmetric version to balance background/foreground:\n      loss_sym = 0.5 * (LovaszHinge(logits, y) + LovaszHinge(-logits, 1 - y))\n3. (Optional) Add a stabilizing pixel-wise term (logit-based BCE):\n   loss_total = alpha * loss_sym + (1 - alpha) * StableBCEWithLogits(logits, y)\n4. Training loop:\n   for each epoch:\n     for images, masks in train_loader:\n       logits = model(images)\n       logits = resize_to_match(logits, masks)  # if needed\n       loss = loss_total(logits, masks)\n       backprop + optimizer.step\n5. Validation:\n   - Compute Dice/IoU metrics on sigmoid(logits).\n   - If thresholds matter, sweep thresholds on validation predictions to select best Dice/IoU threshold.\n6. Save the best checkpoint by the chosen validation metric (Dice/IoU).",
+    "key_parameters": {
+      "per_image": "Compute Lovász loss per image then average vs per batch. Recommended: true for variable foreground presence; false for speed.",
+      "ignore_index": "Label value to ignore (void pixels). Use if masks contain unlabeled regions; otherwise None.",
+      "symmetric": "Whether to use symmetric Lovász (foreground + background). Recommended: true when background errors also matter or extreme imbalance.",
+      "alpha": "Weight between IoU-aligned loss and BCE stabilizer when mixing. Typical 0.5–0.9 toward Lovász; set 1.0 to use pure Lovász.",
+      "elu_smoothing": "Replace ReLU(pos_part) with ELU(x)+1 to reduce zero-gradient regions. Usually enabled by default for stability.",
+      "logit_scale": "If logits are poorly scaled early, consider smaller LR or gradient clipping; no fixed value—monitor loss spikes.",
+      "threshold_sweep_grid": "Validation threshold candidates (e.g., linspace(0.1, 0.9, step)). Finer grid yields better selection but slower."
+    },
+    "when_to_use": "Binary (or one-vs-rest) segmentation where evaluation is IoU/Dice and foreground is sparse, small objects dominate, or boundary quality matters. Especially helpful when BCE converges but yields suboptimal IoU/Dice due to class imbalance or calibration issues.",
+    "when_not_to_use": "If the training objective is genuinely pixel-wise accuracy or calibrated probabilities (e.g., uncertainty estimation), pure IoU/Dice-aligned losses may hurt calibration. Also avoid if masks are extremely noisy/ambiguous—IoU-aligned losses can overfit hard pixels; consider stronger regularization or mixing with BCE.",
+    "example_impact": "Not reported in the source notebook (no before/after metric deltas provided)."
+  },
+  "source": {
+    "notebook_id": "28161940",
+    "notebook_title": "[Training] - FastAI Baseline",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/thedevastator_training-fastai-baseline/training-fastai-baseline.ipynb",
+    "competition": "HuBMAP + HPA - Hacking the Human Body",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Imbalanced_Data",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:05:36.049190",
+  "version": "3.0"
+}

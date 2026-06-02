@@ -1,0 +1,108 @@
+{
+  "id": "f40fdf9d9df87a7f",
+  "meta_tags": [
+    "tile_filtering",
+    "background_rejection",
+    "throughput"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Segmentation/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Background/empty patch filtering prior to segmentation inference",
+    "problem_type": "Wasted inference compute on patches that are mostly background/blank, causing slow pipelines on large tiled datasets",
+    "applicability": "Useful when images contain large uniform background regions and inference is performed on many tiles (WSI, document scans, aerial imagery); works when a simple heuristic (intensity, saturation, edge density) separates empty vs informative tiles",
+    "risk_warning": "Over-aggressive filtering can remove subtle positives and hurt recall; thresholds/heuristics may shift across domains/scanners; must validate filtering on a labeled subset",
+    "expected_improvement": "20-80% inference time reduction with minimal metric change when background dominates; can indirectly improve overall experimentation velocity",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.5,
+      "compatible_models": [
+        "unet",
+        "deeplabv3+",
+        "fpn",
+        "segformer",
+        "any_patch_based_segmenter"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Apply a fast CPU-side heuristic per tile (e.g., non-background pixel count, saturation/variance, edge energy). Skip tiles failing the criterion and treat them as all-background in the final mosaic."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "iou",
+        "dice"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "recall"
+      ],
+      "trade_off_description": "If thresholds are too strict, recall can drop (and IoU/Dice with it), especially for small/faint objects.",
+      "expected_improvement": "Usually ~0% metric change if conservative; large wall-clock speedups (20-80%)"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "fast",
+      "scalable",
+      "compute_saving"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "opencv-python (optional for HSV/edges)",
+      "torch",
+      "torchvision (optional)",
+      "a data loading library suitable for large images (optional)"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\n\n@torch.no_grad()\ndef infer_with_tile_prefilter(tile_loader, model, info_fn, info_threshold, device):\n    outputs = {}\n    batch_imgs, batch_keys = [], []\n\n    def flush():\n        nonlocal batch_imgs, batch_keys\n        if not batch_imgs:\n            return\n        x = torch.stack(batch_imgs).to(device)\n        p = torch.sigmoid(model(x)).cpu()\n        for key, pred in zip(batch_keys, p):\n            outputs[key] = pred\n        batch_imgs, batch_keys = [], []\n\n    for tile_key, tile_img in tile_loader:  # tile_img: HxWxC or CxHxW\n        score = info_fn(tile_img)\n        if score < info_threshold:\n            outputs[tile_key] = None  # caller treats as all-background\n            continue\n        tile_tensor = torch.as_tensor(tile_img).float()\n        if tile_tensor.ndim == 3 and tile_tensor.shape[0] != 3:\n            tile_tensor = tile_tensor.permute(2, 0, 1)\n        batch_imgs.append(tile_tensor)\n        batch_keys.append(tile_key)\n        if len(batch_imgs) >= 16:\n            flush()\n\n    flush()\n    return outputs\n",
+    "usage_example": "tile_preds = infer_with_tile_prefilter(tile_loader, model, info_fn=cheap_info_score, info_threshold=thr, device=device)",
+    "integration_notes": "Fits in the data_preprocessing and inference stages: apply after tiling/patch extraction and basic normalization, but before batching tiles for model inference. After inference, proceed with tile-to-canvas reconstruction and normal post-processing/encoding.",
+    "strategy_description": "Before running an expensive segmentation model on every image tile/patch, apply a cheap heuristic filter to detect tiles with little or no useful signal (e.g., mostly background/blank). Tiles flagged as low-information are skipped (or forced to an all-background prediction), reducing total GPU inference and memory bandwidth. This works because many large-slide/large-image segmentation tasks contain substantial empty/background regions, so compute can be focused where foreground is plausible.",
+    "pseudocode": "1. Define tiling scheme for large images (tile_size, overlap/padding, optional downscale).\n2. For each tile:\n   a. Load tile pixels (optionally at reduced resolution).\n   b. Compute a cheap \"information score\" (e.g., non-background pixel count, saturation/variance/edge energy).\n   c. If score < info_threshold:\n        - mark tile as SKIP and store empty mask logits/probabilities\n      else:\n        - add tile to inference batch with its tile_index/coordinates\n3. Run model inference only on non-skipped tiles (optionally with TTA/ensembling).\n4. Place predicted tile masks back into the full-size canvas (respecting padding/overlap blending).\n5. Post-process full mask (thresholding, morphology if needed) and export.",
+    "key_parameters": {
+      "tile_size": "Spatial size of each patch. Typical 128–1024 depending on GPU memory and object scale; keep consistent with model training.",
+      "downscale_factor_for_prefilter": "Compute prefilter features on a smaller version of the tile to save CPU time. Typical 2–8; must preserve tissue/foreground cues.",
+      "prefilter_feature": "What cheap statistic defines \"information\" (e.g., saturation pixels, intensity variance, edge magnitude, non-white ratio). Choose based on background appearance.",
+      "info_threshold": "Cutoff for skipping tiles. Tune on a validation set to minimize false-skips; start conservative (skip only clearly blank tiles).",
+      "min_foreground_pixel_count": "Alternative thresholding as absolute count or proportion of pixels passing a criterion. Useful for consistent behavior across tile sizes.",
+      "batch_size": "Inference batch size for remaining tiles. Increase after skipping to better utilize GPU (bounded by memory).",
+      "skip_policy": "What to output for skipped tiles (all-background mask, constant low logit, or leave empty). Prefer deterministic all-background for segmentation.",
+      "overlap_and_blending": "If tiles overlap, define how to combine predictions (average, max, weighted center). Overlap reduces boundary artifacts but increases compute."
+    },
+    "when_to_use": "Effective for large-scale segmentation where (1) images are processed as tiles/patches, (2) a significant fraction of tiles are background/empty, and (3) a fast, reliable proxy exists to detect low-information regions (e.g., white background slides, uniform sensor regions). Especially useful when ensembling/TTA makes inference costly.",
+    "when_not_to_use": "Avoid when foreground can be subtle and visually similar to background (high risk of false-skipping), when images are small (no tiling bottleneck), or when tiles are already pre-cropped to contain signal. Also avoid if the prefilter is expensive enough to negate savings or if recall is critical and missing rare small objects is unacceptable.",
+    "example_impact": "Not quantified in the source notebook (no timing or metric delta reported)."
+  },
+  "source": {
+    "notebook_id": "28162605",
+    "notebook_title": "[Inference] - FastAI Baseline",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/thedevastator_inference-fastai-baseline/inference-fastai-baseline.ipynb",
+    "competition": "HuBMAP + HPA - Hacking the Human Body",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:02:43.607448",
+  "version": "3.0"
+}

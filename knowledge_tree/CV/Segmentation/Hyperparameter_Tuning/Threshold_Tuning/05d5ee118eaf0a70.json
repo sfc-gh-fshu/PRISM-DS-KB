@@ -1,0 +1,110 @@
+{
+  "id": "05d5ee118eaf0a70",
+  "meta_tags": [
+    "threshold",
+    "post-processing",
+    "instance-filtering"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Hyperparameter_Tuning",
+    "solution_family": "Threshold_Tuning",
+    "path": "CV/Segmentation/Hyperparameter_Tuning/Threshold_Tuning"
+  },
+  "preview_card": {
+    "method_name": "Confidence-thresholded multi-mask inference with format-aware post-processing",
+    "problem_type": "Segmentation outputs require selecting which predicted instances to keep and mapping them into a strict output format",
+    "applicability": "Works for any instance segmentation/detection setting where the model returns multiple candidate masks with confidence scores, and evaluation/submission requires filtering and encoding (e.g., polygons, RLE, connected components).",
+    "risk_warning": "A fixed threshold may not generalize across folds/domains; too low increases false positives, too high increases false negatives. Post-processing bugs (transpose/scan order) can invalidate results.",
+    "expected_improvement": "Commonly 1-5% metric improvement from better precision/recall balance and correct formatting",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "maskrcnn_resnet50_fpn",
+        "detectron2_mask_rcnn",
+        "yolov8-seg"
+      ],
+      "incompatible_models": [
+        "pure_semantic_segmentation_without_instance_scores"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Filter predicted instances by confidence, keep multiple masks when appropriate, and convert to the required output representation. Tune thresholds on validation to match the competition metric."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "iou",
+        "dice",
+        "map"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision",
+        "recall"
+      ],
+      "trade_off_description": "Lower thresholds increase recall but can reduce precision; higher thresholds do the opposite",
+      "expected_improvement": "1-5% improvement by optimizing precision/recall operating point"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing",
+      "validation"
+    ],
+    "quick_tags": [
+      "high_leverage",
+      "metric_driven",
+      "format_sensitive"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "torch",
+      "torchvision",
+      "Pillow"
+    ],
+    "code_snippet": "def infer_and_encode(model, images, preprocess, encode_fn, score_thr=0.3, mask_thr=0.5, max_inst=None):\n    model.eval()\n    outputs = []\n    with torch.no_grad():\n        for image_id, img in images:  # img is raw image object/array\n            img_tensor, meta = preprocess(img)  # meta stores original H,W and any resize info\n            pred = model([img_tensor])[0]\n            scores = pred.get('scores', [])\n            masks = pred.get('masks', [])  # [N,1,H,W]\n            keep = [i for i,s in enumerate(scores) if float(s) >= score_thr]\n            if max_inst is not None:\n                keep = sorted(keep, key=lambda i: float(scores[i]), reverse=True)[:max_inst]\n            if len(keep) == 0:\n                outputs.append((image_id, encode_fn(None, meta)))\n                continue\n            for i in keep:\n                m_prob = masks[i, 0]\n                m_prob = meta.resize_mask_to_original(m_prob)  # implement with bilinear\n                m_bin = (m_prob >= mask_thr).cpu().numpy().astype('uint8')\n                outputs.append((image_id, encode_fn(m_bin, meta)))\n    return outputs",
+    "usage_example": "rows = infer_and_encode(model, image_iter, preprocess_fn, rle_encode, score_thr=0.35, mask_thr=0.5)",
+    "integration_notes": "Fits in the inference and post-processing stages: after model forward pass, before writing outputs. Thresholds should be tuned during validation (e.g., on a hold-out set or cross-validation) and then fixed for final inference. Encoding happens after resizing predictions back to original resolution and after binarization/merging decisions.",
+    "strategy_description": "At inference time for instance segmentation models, filter predicted instances using a confidence (score) threshold to suppress low-quality masks, then handle multiple valid instances per image by emitting one encoded mask per instance (or a designated empty encoding if none pass). This improves precision/recall trade-offs by tuning the acceptance criterion, and ensures the output conforms to evaluation/submission formats that expect run-length encoding (RLE) or similar compact mask encodings. The post-processing also includes resizing masks back to the original image size and binarizing probability masks into 0/1 masks before encoding.",
+    "pseudocode": "1. Set model to eval mode and disable gradients\n2. Choose inference hyperparameters:\n   - score_threshold\n   - mask_prob_threshold (for binarizing mask logits/probabilities)\n   - optional: max_instances_per_image\n3. For each image in inference set:\n   a. Load image and record original (H0, W0)\n   b. Apply same preprocessing/resize used by the model; keep transform metadata\n   c. Run model forward pass to get predictions:\n      - instance_masks: [N, 1, Hm, Wm]\n      - instance_scores: [N]\n      - (optional) instance_boxes, instance_classes\n   d. Select indices I where instance_scores[i] >= score_threshold\n   e. If I is empty:\n      - Append output row with empty/no-object encoding\n      - Continue\n   f. Optionally sort I by score descending and truncate to max_instances_per_image\n   g. For each i in I:\n      i. Take probability mask m = instance_masks[i]\n      ii. Resize m back to (H0, W0) using appropriate interpolation\n      iii. Binarize: m_bin = (m >= mask_prob_threshold)\n      iv. Encode m_bin using required encoding (e.g., RLE) with correct scan order\n      v. Append one output entry per instance\n4. If the required output format needs exactly one row per image:\n   - Combine multiple instance masks (e.g., union) before encoding, or keep top-1 by score\n5. Validate thresholds on a held-out set:\n   a. Sweep score_threshold (and optionally mask_prob_threshold)\n   b. Compute segmentation metric (e.g., Dice/IoU) and choose best thresholds\n6. Write predictions to the required output file/schema",
+    "key_parameters": {
+      "score_threshold": "Minimum detection confidence to keep an instance. Typical sweep: 0.05–0.9; common starting points: 0.2–0.5. Higher increases precision, lower increases recall.",
+      "mask_prob_threshold": "Threshold to binarize the per-pixel mask probability/logit (after sigmoid if needed). Typical: 0.3–0.7; default often 0.5. Lower yields larger masks (more recall), higher yields tighter masks (more precision).",
+      "max_instances_per_image": "Cap on kept instances after thresholding (e.g., 1–100). Helps control runtime and noise when the model over-predicts.",
+      "resize_interpolation": "Interpolation method when resizing masks back to original size. For probability masks use bilinear; for hard labels use nearest. Keep consistent to avoid artifacts.",
+      "instance_merge_policy": "How to handle multiple instances when output expects one mask: 'union', 'top1', or 'nms-like merge'. Union increases recall but may reduce precision on overlaps.",
+      "encoding_scan_order": "RLE convention (row-major vs column-major, 1-indexed vs 0-indexed starts). Must match evaluator; verify with a round-trip decode/encode test."
+    },
+    "when_to_use": "Use for instance segmentation or detection+mask models that output multiple candidate masks with confidence scores, especially when the downstream metric or submission format requires encoded masks. Particularly useful when false positives are costly or when optimal performance depends strongly on inference-time filtering and mask binarization thresholds.",
+    "when_not_to_use": "Avoid relying solely on threshold tuning if performance issues are dominated by model underfitting, severe domain shift, or incorrect label/mask geometry. Also avoid multi-instance emission when the evaluation format strictly requires a single mask per image unless you define a merge policy and validate it.",
+    "example_impact": "Not reported in the source notebook (no validation metric or before/after numbers were provided)."
+  },
+  "source": {
+    "notebook_id": "4564873",
+    "notebook_title": "mask-rcnn with augmentation and multiple masks",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/abhishek_mask-rcnn-with-augmentation-and-multiple-masks/mask-rcnn-with-augmentation-and-multiple-masks.ipynb",
+    "competition": "SIIM-ACR Pneumothorax Segmentation",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Hyperparameter_Tuning",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:02:09.649998",
+  "version": "3.0"
+}

@@ -1,0 +1,112 @@
+{
+  "id": "629ebc776299e4cb",
+  "meta_tags": [
+    "tokenizer_consistency",
+    "config_freeze",
+    "seeding"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Regression",
+    "challenge": "Overfitting",
+    "solution_family": "Model_Based",
+    "path": "NLP/Regression/Overfitting/Model_Based"
+  },
+  "preview_card": {
+    "method_name": "Reproducible, consistent inference artifacts",
+    "problem_type": "Silent train–test mismatch caused by different tokenizer versions, config differences, or nondeterministic execution",
+    "applicability": "Critical when deploying or when using offline wheels/versions; especially for transformer models where tokenization and special tokens strongly affect inputs",
+    "risk_warning": "Full determinism can reduce throughput (e.g., cudnn deterministic); artifact management overhead (saving/loading tokenizer and config) requires discipline",
+    "expected_improvement": "Prevents 1-10% performance regressions due to mismatch (often a 'save your score' effect)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.0,
+      "compatible_models": [
+        "transformers",
+        "pytorch",
+        "tensorflow"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Save and reload tokenizer + model config from training; lock seeds and (optionally) deterministic backends to avoid run-to-run or environment-driven drift."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [
+        "pearson",
+        "spearman"
+      ],
+      "trade_off_metrics": [
+        "runtime"
+      ],
+      "trade_off_description": "Deterministic settings can slow training/inference slightly",
+      "expected_improvement": "Mostly avoids unexpected drops rather than guaranteeing gains"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "training_loop",
+      "inference"
+    ],
+    "quick_tags": [
+      "reproducibility",
+      "artifact_management",
+      "deployment_ready"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "python",
+      "numpy",
+      "torch",
+      "transformers",
+      "tokenizers"
+    ],
+    "code_snippet": "import os, random\nimport numpy as np\nimport torch\nfrom transformers import AutoTokenizer, AutoConfig, AutoModel\n\ndef set_deterministic(seed: int = 42):\n    random.seed(seed); np.random.seed(seed)\n    os.environ[\"PYTHONHASHSEED\"] = str(seed)\n    torch.manual_seed(seed); torch.cuda.manual_seed_all(seed)\n    torch.backends.cudnn.deterministic = True\n    torch.backends.cudnn.benchmark = False\n\ndef load_inference_artifacts(artifact_dir: str, config_path: str, base_ckpt: str, weight_path: str):\n    tok = AutoTokenizer.from_pretrained(f\"{artifact_dir}/tokenizer\")\n    cfg = torch.load(config_path, map_location=\"cpu\")\n    backbone = AutoModel.from_config(cfg)  # ensures exact architecture\n    state = torch.load(weight_path, map_location=\"cpu\")\n    backbone.load_state_dict(state)\n    return tok, backbone\n\n@torch.no_grad()\ndef predict(text_list, tokenizer, model, max_length=256, device=\"cuda\"):\n    model.eval().to(device)\n    batch = tokenizer(text_list, padding=\"max_length\", truncation=True, max_length=max_length, return_tensors=\"pt\")\n    batch = {k: v.to(device) for k, v in batch.items()}\n    logits = model(**batch).last_hidden_state[:, 0]  # placeholder pooling\n    return logits.detach().cpu().numpy()",
+    "usage_example": "set_deterministic(42); tokenizer, model = load_inference_artifacts(artifact_dir, config_path, base_ckpt, weight_path)",
+    "integration_notes": "Applies across data_preprocessing (reuse saved tokenizer and identical text formatting), training_loop (save tokenizer/config/weights and fix seeds), and inference (load saved artifacts, set deterministic flags, eval/no-grad, disable shuffling, and apply identical postprocessing). This should be implemented before any tokenization at inference and immediately after defining the model architecture.",
+    "strategy_description": "Save and reuse the exact same tokenizer files and model configuration used during training, then load them for inference to guarantee identical text normalization, token-to-id mapping, and model architecture. Combine this with deterministic seeding and fixed inference settings (no shuffling, eval mode, no dropout) so predictions are reproducible and not affected by subtle version/config mismatches. This reduces train–serve skew and prevents silent performance drops caused by different tokenization, max length, special tokens, or config defaults at inference time.",
+    "pseudocode": "1. During training setup:\n   a. Instantiate tokenizer from the chosen pretrained checkpoint.\n   b. Set/lock all text processing settings (special tokens, truncation strategy, max_length, padding).\n   c. Instantiate model config and set any non-default fields needed (e.g., output_hidden_states, dropout values).\n   d. Save artifacts to disk: tokenizer.save_pretrained(save_dir/tokenizer), torch.save(config, save_dir/config.pth), and model weights per checkpoint/fold.\n   e. Set deterministic seeds and deterministic backend flags.\n\n2. During inference setup:\n   a. Set the same deterministic seeds and deterministic backend flags.\n   b. Load tokenizer from the saved directory (NOT from the hub/default checkpoint).\n   c. Load model config from saved file and instantiate the model from this config.\n   d. Load the trained weights into the instantiated model.\n\n3. Data preprocessing for inference:\n   a. Build the exact same text input format as training (same concatenation order, same separators/special tokens).\n   b. Tokenize with the loaded tokenizer using the same max_length, padding, truncation.\n\n4. Inference loop:\n   a. Create DataLoader with shuffle=False and fixed batch_size.\n   b. model.eval(); disable gradients.\n   c. Forward pass; apply the same output transform used in training (e.g., sigmoid for bounded regression).\n   d. Aggregate predictions deterministically (e.g., mean over folds/checkpoints).\n\n5. Validate consistency (recommended):\n   a. Run a small fixed batch twice and assert identical outputs.\n   b. Optionally store and compare token ids for a few samples between train and inference pipelines.",
+    "key_parameters": {
+      "tokenizer_save_dir": "Directory where the tokenizer files (vocab/merges/special tokens) are saved; must be reused verbatim at inference.",
+      "config_save_path": "Path to serialized model config used during training; load this at inference to avoid default-config drift.",
+      "max_length": "Token sequence length used for truncation/padding; must match training (typical 128–512 depending on task).",
+      "padding_strategy": "Usually 'max_length' for fixed shapes or 'longest' for dynamic padding; must match training to avoid distribution shift.",
+      "truncation_strategy": "e.g., 'longest_first' / 'only_first'; must match training when multiple segments are used.",
+      "seed": "Global seed for Python/NumPy/PyTorch (common: 42/2023); set at both training and inference.",
+      "deterministic_backend": "Enable deterministic algorithms and set CUDNN deterministic flags; improves reproducibility but can reduce speed.",
+      "dataloader_shuffle": "Must be False at inference to ensure stable ordering and reproducible outputs.",
+      "eval_mode": "Ensure model.eval() to disable dropout/layernorm randomness; always required for stable inference.",
+      "output_transform": "Any postprocessing applied to logits (e.g., sigmoid for [0,1] regression); must match training target definition."
+    },
+    "when_to_use": "Use when deploying or evaluating pretrained Transformer models (or any model with non-trivial preprocessing) where tokenization/configuration details materially affect inputs. Especially important when training uses customized tokenizers, added special tokens, non-default config fields, multi-segment formatting, or when multiple library versions/environments might be involved. Also useful for multi-fold/ensemble pipelines where consistent preprocessing across folds/checkpoints is required.",
+    "when_not_to_use": "Avoid only if the model has no learned preprocessing (e.g., purely numeric features) and inference runs in the exact same process/session as training with no artifact reloading. It won’t help if performance issues stem from data drift, label noise, or a fundamentally mis-specified model; this strategy targets reproducibility and train–serve skew, not generalization limits.",
+    "example_impact": "CV Score (Pearson correlation) reported in the source notebook: 0.4f (exact value logged but not shown explicitly in the provided text)."
+  },
+  "source": {
+    "notebook_id": "25653192",
+    "notebook_title": "PPPM / Deberta-v3-large baseline [inference]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/yasufuminakama_pppm-deberta-v3-large-baseline-inference/pppm-deberta-v3-large-baseline-inference.ipynb",
+    "competition": "U.S. Patent Phrase to Phrase Matching",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:10:11.421940",
+  "version": "3.0"
+}

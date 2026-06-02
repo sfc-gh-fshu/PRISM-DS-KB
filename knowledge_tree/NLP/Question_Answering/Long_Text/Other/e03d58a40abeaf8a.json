@@ -1,0 +1,105 @@
+{
+  "id": "e03d58a40abeaf8a",
+  "meta_tags": [
+    "sliding_window",
+    "stride",
+    "token_alignment"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Long_Text",
+    "solution_family": "Other",
+    "path": "NLP/Question_Answering/Long_Text/Other"
+  },
+  "preview_card": {
+    "method_name": "Sliding-window context chunking with stride + token map backprojection",
+    "problem_type": "Transformer QA on contexts exceeding maximum sequence length where predictions must be mapped back to original text offsets",
+    "applicability": "Use when documents/contexts are longer than model max length (e.g., 512/1024 tokens). Create overlapping windows with a stride and maintain a token mapping so predicted spans can be projected to the original document indices/offsets.",
+    "risk_warning": "More windows increases compute cost; poor stride/window choices can split answers across boundaries; mapping bugs (off-by-one, special tokens) can silently ruin performance",
+    "expected_improvement": "Often required for feasibility; can yield 5-20% relative metric lift vs truncation when answers appear beyond the first window",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 3.0,
+      "compatible_models": [
+        "transformers",
+        "tf_keras_transformer"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Crucial whenever context length exceeds model limits and exact span localization in the original text is needed."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Inference time increases roughly linearly with number of windows per document.",
+      "expected_improvement": "Prevents recall collapse due to truncation; improves answer recall substantially on long documents"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "long_context",
+      "alignment"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "tensorflow (or PyTorch)",
+      "a transformer tokenizer with offset mapping (e.g., HuggingFace tokenizers) or custom token_map support"
+    ],
+    "code_snippet": "def windowed_qa_predict(model, tokenizer, question, context, max_seq_len=512,\n                        max_query_len=64, doc_stride=128, top_k=10, max_ans_len=30):\n    q = tokenizer(question, add_special_tokens=False, truncation=True, max_length=max_query_len)\n    c = tokenizer(context, add_special_tokens=False, return_offsets_mapping=True)\n    q_ids, c_ids, c_off = q[\"input_ids\"], c[\"input_ids\"], c[\"offset_mapping\"]\n    win_payload = max_seq_len - (len(q_ids) + 3)\n    candidates = []\n\n    for start in range(0, len(c_ids), win_payload - doc_stride):\n        end = min(start + win_payload, len(c_ids))\n        win_ids = c_ids[start:end]\n        win_off = c_off[start:end]\n\n        input_ids = [tokenizer.cls_token_id] + q_ids + [tokenizer.sep_token_id] + win_ids + [tokenizer.sep_token_id]\n        token_map = [-1] * (len(q_ids) + 2) + [o[0] for o in win_off] + [-1]  # map to char-start; -1 for specials\n\n        out = model(input_ids)  # returns start_logits, end_logits\n        s_log, e_log = out[\"start_logits\"], out[\"end_logits\"]\n        valid = [i for i, m in enumerate(token_map) if m != -1]\n\n        s_idx = sorted(valid, key=lambda i: s_log[i])[-top_k:]\n        e_idx = sorted(valid, key=lambda i: e_log[i])[-top_k:]\n        cls = 0\n        for i in s_idx:\n            for j in e_idx:\n                if i < j and (j - i) <= max_ans_len and token_map[i] != -1 and token_map[j] != -1:\n                    score = (s_log[i] + e_log[j]) - (s_log[cls] + e_log[cls])\n                    char_s = token_map[i]\n                    char_e = token_map[j]  # approximate; in practice use end offset mapping\n                    candidates.append((score, char_s, char_e))\n\n    if not candidates:\n        return None\n    score, char_s, char_e = max(candidates, key=lambda x: x[0])\n    return {\"score\": score, \"char_start\": char_s, \"char_end\": char_e}",
+    "usage_example": "pred = windowed_qa_predict(model, tokenizer, question_text, context_text)",
+    "integration_notes": "Data preprocessing: tokenize with alignment and build overlapping window features (unique_id per window). Inference: run the QA model on all windows in batches. Post-processing: map window-level token predictions back to original indices using the alignment, score/aggregate across windows, deduplicate, and format final short/long/empty outputs as required.",
+    "strategy_description": "When a context is longer than a transformer model’s maximum sequence length, split the context into overlapping windows (sliding chunks) and run inference on each window. Use a token-to-original alignment map (token_map / offset mapping) so predicted start/end token positions from each window can be converted back to original-document character/token indices. Aggregate candidate spans across windows using a scoring rule (e.g., span score minus [CLS]/null score) and select the best short span, then optionally map it to a containing long span using provided passage candidates or structural boundaries.",
+    "pseudocode": "1. Build tokenizer with offsets or token-to-original mapping support.\n2. For each (question, long_context):\n   a. Tokenize question (truncate to max_query_len).\n   b. Tokenize context into wordpiece tokens while tracking token_map:\n      - token_map[i] = original_context_token_index (or char offset) for each window token\n      - set token_map to -1 for special tokens and tokens not mapping to original text\n   c. Create overlapping windows over the context tokens:\n      - window_size = max_seq_len - special_tokens - len(question_tokens)\n      - stride = doc_stride\n      - For each window:\n          i. Build input_ids = [CLS] + question + [SEP] + window_tokens + [SEP]\n         ii. Build attention_mask and token_type_ids\n        iii. Store feature with unique_id and token_map aligned to input positions\n3. Batched inference:\n   - For each feature/window, run model to obtain start_logits, end_logits, (optional) answer_type_logits.\n4. Per-example aggregation (span generation + scoring):\n   a. For each window result:\n      - Select top-k start indices and top-k end indices, ignoring indices where token_map == -1.\n      - Enumerate valid (start, end) pairs:\n          * start < end\n          * (end - start) <= max_answer_len\n      - Convert to original indices:\n          orig_start = token_map[start]\n          orig_end = token_map[end] + 1  (exclusive)\n      - Score span, e.g.:\n          span_score = start_logit[start] + end_logit[end]\n          null_score = start_logit[CLS] + end_logit[CLS]\n          final_score = span_score - null_score\n      - Add (orig_start, orig_end, final_score) to candidate list.\n   b. Deduplicate identical (orig_start, orig_end) spans (keep best score).\n   c. Choose best short span by score; if none above a threshold, return empty.\n   d. If long-answer candidates exist:\n      - Choose the smallest/top-level candidate span that contains the short span.\n      - If none, return empty long span.\n5. Post-processing:\n   - Convert chosen original indices back to required output format (token indices or character spans).\n   - If producing n-best, keep top-N spans after dedup and sorting.\n   - Optionally apply score thresholds for emitting empty predictions.",
+    "key_parameters": {
+      "max_seq_len": "Model maximum input length (e.g., 384–512 for BERT-like models). Controls window payload size and compute cost.",
+      "max_query_len": "Maximum tokens for the question (commonly 32–128). Longer queries reduce available context per window.",
+      "doc_stride": "Overlap between consecutive windows (commonly 64–256). Larger overlap reduces boundary misses but increases compute.",
+      "n_best_size (top_k)": "How many start/end indices to consider per window (commonly 5–20). Larger improves recall but increases O(k^2) pairing cost.",
+      "max_answer_len": "Maximum allowed answer span length in tokens (commonly 15–50). Prevents overly long spans and reduces false positives.",
+      "null/CLS scoring rule": "How to normalize against no-answer; often (start+end) - (cls_start+cls_end). Important for datasets with empty answers.",
+      "dedup_policy": "How to merge identical spans across windows (e.g., keep max score). Prevents repeated outputs from overlapping windows.",
+      "emit_threshold": "Score cutoff to output empty vs non-empty (task-dependent; tune on validation).",
+      "alignment_type": "Token-to-original-token indices vs character offsets. Must match evaluation/output format and tokenizer capabilities."
+    },
+    "when_to_use": "Use when contexts frequently exceed the model’s max sequence length and answers may appear anywhere in the long text (open-domain QA, document QA, multi-paragraph QA). Especially effective when you must preserve the pretrained encoder (fixed max length) and need reliable mapping from subword tokens back to original text for exact span evaluation.",
+    "when_not_to_use": "Avoid when the model natively supports long contexts (Longformer/BigBird) or when answers are not extractive spans (generative QA, classification-only). Also less helpful if no reliable token-to-text alignment is available (e.g., heavy text normalization without offsets) or when compute budget cannot handle multiple windows per example.",
+    "example_impact": "Not reported in the source notebook (no metric deltas provided)."
+  },
+  "source": {
+    "notebook_id": "7360641",
+    "notebook_title": "BERT Joint",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/mmmarchetti_bert-joint/bert-joint.ipynb",
+    "competition": "TensorFlow 2.0 Question Answering",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Long_Text",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:12:45.409665",
+  "version": "3.0"
+}

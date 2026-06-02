@@ -1,0 +1,101 @@
+{
+  "id": "9805c8a414f363f1",
+  "meta_tags": [
+    "multi_gpu",
+    "sharding",
+    "runtime_optimization"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "NLP/Text_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Multi-GPU inference via dataset sharding",
+    "problem_type": "Slow inference when scoring a large test set with heavy neural models",
+    "applicability": "Works when inference is embarrassingly parallel across examples and you have multiple GPUs; especially useful in competition settings with strict runtime limits",
+    "risk_warning": "Threading/process orchestration can introduce nondeterminism or GPU OOM if each shard uses too large a batch; careful per-GPU batch sizing and explicit memory cleanup are required",
+    "expected_improvement": "Near-linear wall-clock speedup with #GPUs (often 1.6-2.0x with 2 GPUs)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.55,
+      "compatible_models": [
+        "transformers",
+        "pytorch"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Split the dataset into shards and run inference concurrently on separate GPUs (one model replica per GPU), then concatenate predictions in the original order."
+    },
+    "metric_impact": {
+      "primary_metrics": [],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Speed gains can be offset by overhead if batches are tiny or I/O is the bottleneck.",
+      "expected_improvement": "No direct metric gain; enables using heavier models or larger ensembles within runtime limits"
+    },
+    "code_stages": [
+      "inference"
+    ],
+    "quick_tags": [
+      "scalable",
+      "throughput",
+      "engineering"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "transformers",
+      "accelerate (optional)",
+      "bitsandbytes (optional, for quantization)",
+      "numpy",
+      "pandas"
+    ],
+    "code_snippet": "import torch\nimport numpy as np\nfrom threading import Thread\n\ndef infer_shard(model, device, shard_idxs, inputs, batch_size, out_array):\n    model.to(device).eval()\n    with torch.no_grad():\n        for i in range(0, len(shard_idxs), batch_size):\n            idx = shard_idxs[i:i+batch_size]\n            batch = {k: v[idx].to(device) for k, v in inputs.items()}\n            with torch.cuda.amp.autocast():\n                logits = model(**batch).logits\n            probs = torch.softmax(logits, -1).cpu().numpy()\n            out_array[idx] = probs\n\ndef multi_gpu_infer(models, devices, inputs, batch_size):\n    n = next(iter(inputs.values())).shape[0]\n    out = np.zeros((n, models[0].config.num_labels), dtype=np.float32)\n    shards = np.array_split(np.arange(n), len(devices))\n    threads = [Thread(target=infer_shard, args=(models[i], devices[i], shards[i], inputs, batch_size, out))\n               for i in range(len(devices))]\n    [t.start() for t in threads]; [t.join() for t in threads]\n    return out\n",
+    "usage_example": "probs = multi_gpu_infer(models=model_replicas, devices=gpu_devices, inputs=tokenized_tensors, batch_size=batch_size_per_gpu)",
+    "integration_notes": "Fits in the inference stage after text/image preprocessing and tensorization. If you ensemble or blend models, perform per-model multi-GPU inference first, then combine prediction arrays on CPU. For variable-length NLP inputs, consider dynamic sharding (work queue) to keep GPUs equally busy.",
+    "strategy_description": "Run inference faster by replicating the same trained model on multiple GPUs and splitting (sharding) the input examples across those devices. Each GPU processes its shard independently and in parallel, then the partial predictions are concatenated back in the original order. This improves throughput because GPU compute and memory bandwidth are utilized concurrently while avoiding inter-GPU communication overhead common in model-parallel approaches.",
+    "pseudocode": "1. Detect available GPUs: gpu_ids = [0..num_gpus-1]\n2. Load tokenizer/preprocessing once on CPU\n3. Preprocess and tokenize all inference inputs -> token_tensors on CPU (or memory-mapped)\n4. Create N shards of indices (equal-sized or dynamic): shards = split_indices(num_examples, N)\n5. For each GPU i in parallel:\n   a. Load the same model weights onto device gpu_ids[i] (optionally quantized)\n   b. Create a DataLoader over shard indices with batch_size\n   c. For each batch:\n      - Move batch tensors to that GPU\n      - Run model in no_grad + mixed_precision\n      - Convert logits to probabilities/scores on CPU\n      - Store predictions into a shared array at the correct global indices\n6. Wait for all workers to finish\n7. (Optional) Verify prediction order and shape; write submission/output\n8. (Optional) If ensemble/blend is used, combine model outputs after concatenation",
+    "key_parameters": {
+      "num_gpus": "Number of GPUs used for parallel inference. Use all available GPUs if models fit; typical values: 2–8.",
+      "shard_strategy": "How to split data: 'equal' (simple split), 'round_robin', or 'dynamic_queue' (better if sequence lengths vary). Start with 'equal'; use 'dynamic_queue' for highly variable input lengths.",
+      "batch_size_per_gpu": "Batch size processed on each GPU. Tune to maximize utilization without OOM; typical range depends on sequence length and quantization (e.g., 1–32).",
+      "max_seq_len": "Truncation/padding length. Higher increases compute and memory; set to task-appropriate upper bound.",
+      "precision": "Inference precision: fp16/bf16 with autocast for speed; combine with 8-bit/4-bit weights if memory-constrained.",
+      "quantization": "Optional weight quantization (e.g., 8-bit) to fit multiple replicas. Trade-off: slight accuracy risk vs much lower VRAM.",
+      "num_workers": "CPU dataloader workers per GPU. Increase if CPU becomes bottleneck; typical 0–8 depending on environment.",
+      "pin_memory": "Whether to pin CPU memory for faster H2D transfer; usually True if using DataLoader.",
+      "ordering_guarantee": "Mechanism to preserve original order: store predictions by global index rather than concatenation order if using dynamic scheduling."
+    },
+    "when_to_use": "Use when inference is the bottleneck, the model fits (or can be made to fit via quantization) as a full replica on each GPU, and there are multiple GPUs available. Especially effective for large transformer-based classifiers/generators run over many examples where per-example computation dominates and inter-sample dependencies are absent.",
+    "when_not_to_use": "Avoid when only one GPU is available, when the model cannot be replicated across GPUs due to VRAM limits (and quantization is not acceptable), or when preprocessing/tokenization dominates runtime (in which case optimize CPU pipeline first). Also less helpful for very small test sets where thread/process startup overhead outweighs gains.",
+    "example_impact": "Not quantified in the source notebook beyond reporting total processing time; it demonstrates parallel two-GPU inference via simple sharding and threading to reduce wall-clock inference time."
+  },
+  "source": {
+    "notebook_id": "57794663",
+    "notebook_title": "LMSYS-CAHPP Llama3 8b Inference Baseline",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/siddhvr_lmsys-cahpp-llama3-8b-inference-baseline/lmsys-cahpp-llama3-8b-inference-baseline.ipynb",
+    "competition": "LMSYS - Chatbot Arena Human Preference Predictions",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:18:27.555203",
+  "version": "3.0"
+}

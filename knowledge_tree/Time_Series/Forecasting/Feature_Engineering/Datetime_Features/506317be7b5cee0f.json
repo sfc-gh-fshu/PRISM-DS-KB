@@ -1,0 +1,113 @@
+{
+  "id": "506317be7b5cee0f",
+  "meta_tags": [
+    "lags",
+    "differencing",
+    "calendar_features"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Datetime_Features",
+    "path": "Time_Series/Forecasting/Feature_Engineering/Datetime_Features"
+  },
+  "preview_card": {
+    "method_name": "Lagged-difference tabularization for time-series forecasting",
+    "problem_type": "Forecasting when you want to use non-time-series regressors and need to encode temporal dependence and seasonality",
+    "applicability": "Works well when the series has repetitive patterns (e.g., weekly) and you have enough history to build stable lag features; especially useful when you want fast baselines with tree/boosting models",
+    "risk_warning": "Recursive multi-step forecasting compounds errors; differencing can amplify noise; must avoid leakage by using strictly past lags and time-ordered validation",
+    "expected_improvement": "5-20% error reduction vs naive constant/last-value baselines on seasonal series",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 50,
+      "max_features": 5000,
+      "min_features": 5,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost",
+        "catboost",
+        "sklearn_random_forest",
+        "sklearn_adaboost",
+        "sklearn_extra_trees",
+        "linear_regression"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Use y_t - y_{t-1} (or log-diff) as target, build lagged versions of that target (and/or original y), and add calendar covariates like day-of-week to capture seasonality."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "mae",
+        "rmse",
+        "smape"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "stability"
+      ],
+      "trade_off_description": "May reduce stability for long horizons due to recursive error accumulation",
+      "expected_improvement": "Often improves MAE/RMSE by 5-20% on series with clear seasonality vs last-value/mean baselines"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "model_definition",
+      "validation",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "strong_baseline",
+      "works_with_tree_models",
+      "interpretable_features"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.ensemble import GradientBoostingRegressor\n\ndef fit_diff_lag_model(df, time_col, value_col, L=7):\n    df = df.sort_values(time_col).copy()\n    t = pd.to_datetime(df[time_col])\n    df[\"diff\"] = df[value_col].diff(1)\n    df[\"dow\"] = t.dt.dayofweek\n    df[\"dom\"] = t.dt.day\n    for l in range(1, L + 1):\n        df[f\"lag_{l}\"] = df[\"diff\"].shift(l)\n    df = df.dropna()\n    feature_cols = [f\"lag_{l}\" for l in range(1, L + 1)] + [\"dow\", \"dom\"]\n    X, y = df[feature_cols], df[\"diff\"]\n    model = GradientBoostingRegressor(random_state=0)\n    model.fit(X, y)\n    state = {\n        \"last_level\": df[value_col].iloc[-1],\n        \"last_diffs\": df[\"diff\"].iloc[-L:].to_numpy(),\n        \"last_time\": pd.to_datetime(df[time_col].iloc[-1]),\n        \"feature_cols\": feature_cols,\n        \"L\": L,\n    }\n    return model, state\n\ndef forecast_iterative(model, state, H):\n    last_level, buf, last_time, L = state[\"last_level\"], state[\"last_diffs\"], state[\"last_time\"], state[\"L\"]\n    preds = []\n    for h in range(1, H + 1):\n        ts = last_time + pd.Timedelta(days=h)\n        x = {f\"lag_{i+1}\": buf[-(i+1)] for i in range(L)}\n        x.update({\"dow\": ts.dayofweek, \"dom\": ts.day})\n        diff_hat = float(model.predict(pd.DataFrame([x]))[0])\n        last_level = last_level + diff_hat\n        buf = np.r_[buf[1:], diff_hat]\n        preds.append({\"timestamp\": ts, \"forecast\": max(0.0, last_level)})\n    return pd.DataFrame(preds)\n",
+    "usage_example": "model, state = fit_diff_lag_model(df, time_col='timestamp', value_col='target', L=14); yhat = forecast_iterative(model, state, H=30)",
+    "integration_notes": "Feature engineering happens after basic cleaning/resampling and before model training. Use time-aware validation before final fitting. Inference requires a stateful, iterative loop to update lag features with model predictions, followed by post-processing (e.g., clipping) and formatting outputs for downstream evaluation/consumption.",
+    "strategy_description": "Convert a univariate (or per-entity) time series forecasting problem into a standard supervised regression task by predicting a differenced target (e.g., day-to-day change) using lagged versions of that differenced target plus calendar-derived features. Differencing reduces trend/non-stationarity and helps generic regressors learn stable relationships, while lag features capture autocorrelation/seasonality and calendar features capture systematic effects (weekday/month/holidays). At inference time, forecasts are generated iteratively by predicting the next difference and reconstructing the level series via cumulative summation starting from the last observed value.",
+    "pseudocode": "1. Input: dataframe df with columns [timestamp, value] and (optional) entity_id\n2. Sort df by [entity_id, timestamp] (or by timestamp if single series)\n3. Create calendar features from timestamp:\n   - dow, dom, month, year, is_weekend (and optionally: week_of_year, holiday flags)\n4. Create differenced target per entity:\n   - df[diff_target] = value(t) - value(t-1)\n5. Create lag features from diff_target per entity:\n   - For l in 1..L: df[lag_l] = diff_target(t-l)\n6. Drop rows with missing diff/lag values (first L+1 rows per entity)\n7. Define supervised learning dataset:\n   - X = [lag_1..lag_L] + calendar_features (+ optional static/entity features)\n   - y = diff_target\n8. Validation (time-aware):\n   - Use a chronological split or rolling/expanding window CV\n   - Train regressor on train window; evaluate on future window using MAE/RMSE\n9. Train final model on all available labeled rows\n10. Inference for horizon H (iterative forecasting):\n   - Initialize last_level = last observed value for each entity\n   - Initialize lag buffer with last L observed diff_target values\n   - For step = 1..H:\n       a. Compute calendar features for future timestamp\n       b. Build x_step from current lag buffer + calendar features\n       c. Predict diff_hat = model.predict(x_step)\n       d. Update level_hat = last_level + diff_hat\n       e. Append diff_hat to lag buffer (drop oldest)\n       f. Set last_level = level_hat\n       g. Store level_hat as forecast for that timestamp\n11. Post-process forecasts:\n   - Apply domain constraints (e.g., clip to >= 0)\n   - Optionally smooth or round if required by business rules",
+    "key_parameters": {
+      "difference_order": "How many times to difference the target (1 is most common). Use 1 for trend removal; consider 0 if already stationary; consider seasonal differencing for strong seasonality.",
+      "num_lags_L": "Number of lag features of the differenced target. Typical: 7, 14, 28 for daily data; tune via CV. Must be <= available history length.",
+      "calendar_feature_set": "Which datetime features to include (dow/dom/month/year/is_weekend/holiday). Add only those that plausibly drive systematic effects; avoid overfitting with too many rare indicators on small data.",
+      "regressor_choice": "Any tabular regressor (linear/ridge, random forest, gradient boosting, etc.). Tree/boosting models handle nonlinearity and interactions; linear models are strong baselines.",
+      "validation_scheme": "Chronological holdout or rolling-origin CV. Avoid random K-fold to prevent leakage across time.",
+      "forecasting_mode": "Iterative (one-step model rolled forward) vs direct multi-horizon targets. Iterative is simpler but can accumulate error; direct needs multiple models/targets.",
+      "missing_value_policy": "How to handle gaps/NaNs before differencing (impute, forward-fill, or model missingness). Differencing amplifies missingness, so decide early.",
+      "target_constraints": "Optional clipping/flooring (e.g., non-negative levels). Apply after reconstructing levels to maintain interpretability."
+    },
+    "when_to_use": "Use when you want to apply generic tabular ML regressors to time series; when the series exhibits autocorrelation and/or seasonality that can be captured by lagged differences; when you have enough history to compute multiple lags; and when calendar effects (weekday/month/holiday) are likely to influence the target. Works well for many related series if you add an entity identifier and compute features per entity.",
+    "when_not_to_use": "Avoid when the series is extremely short relative to the desired lags/horizon, when the data has irregular timestamps without careful resampling, or when long-horizon forecasts require capturing complex latent dynamics better modeled by dedicated sequence models. Also be cautious if iterative forecasting error accumulation is unacceptable, or if differencing destroys important level information and the regressor cannot recover it (consider adding last level as a feature).",
+    "example_impact": "Not reported in the source notebook (only MAE was printed without a numeric value captured in text)."
+  },
+  "source": {
+    "notebook_id": "326731",
+    "notebook_title": "Predictive Analysis with different approaches",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/zoupet_predictive-analysis-with-different-approaches/predictive-analysis-with-different-approaches.ipynb",
+    "competition": "Web Traffic Time Series Forecasting",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Trend_Seasonality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:14:15.130948",
+  "version": "3.0"
+}

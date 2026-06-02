@@ -1,0 +1,108 @@
+{
+  "id": "0811fa07ddd06b40",
+  "meta_tags": [
+    "connected_components",
+    "morphology",
+    "semantic_to_instance"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Other",
+    "path": "CV/Segmentation/Noisy_Labels/Other"
+  },
+  "preview_card": {
+    "method_name": "Semantic-to-instance post-processing (morphology + connected components)",
+    "problem_type": "Need to convert pixel-wise probability maps into discrete object instances for instance-level metrics or submission formats",
+    "applicability": "Works well when instances are separable by connectivity and there is limited overlap; effective when the model predicts a clean foreground mask but lacks explicit instance heads",
+    "risk_warning": "Can merge nearby instances if dilation/closing is too strong; can over-split if mask is noisy; sensitive to thresholding and structuring element size",
+    "expected_improvement": "Can unlock large gains when instance formatting is required (often >10% relative vs. naive single-mask submission), otherwise modest",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "unet",
+        "unet++",
+        "deeplabv3+",
+        "segformer"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Threshold probability maps, optionally apply small morphological ops to reduce holes/noise, then run connected components to obtain per-instance masks."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "average_precision"
+      ],
+      "secondary_metrics": [
+        "iou",
+        "dice"
+      ],
+      "trade_off_metrics": [
+        "precision",
+        "recall"
+      ],
+      "trade_off_description": "More aggressive morphology tends to increase recall but may reduce precision by merging objects.",
+      "expected_improvement": "If instance scoring is used, can be decisive; otherwise typically small changes"
+    },
+    "code_stages": [
+      "post_processing",
+      "inference"
+    ],
+    "quick_tags": [
+      "simple",
+      "cpu_postprocess",
+      "instance_conversion"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "opencv-python"
+    ],
+    "code_snippet": "import numpy as np\nimport cv2\n\ndef semantic_to_instances(prob_map, threshold=0.5, kernel_size=3, iters=1,\n                          op=\"dilate\", connectivity=8, min_area=0,\n                          score_method=\"mean\"):\n    bin_mask = (prob_map > threshold).astype(np.uint8)\n\n    if op != \"none\":\n        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))\n        morph_map = {\n            \"dilate\": lambda m: cv2.dilate(m, kernel, iterations=iters),\n            \"erode\":  lambda m: cv2.erode(m, kernel, iterations=iters),\n            \"open\":   lambda m: cv2.morphologyEx(m, cv2.MORPH_OPEN, kernel, iterations=iters),\n            \"close\":  lambda m: cv2.morphologyEx(m, cv2.MORPH_CLOSE, kernel, iterations=iters),\n        }\n        bin_mask = morph_map[op](bin_mask)\n\n    num, labels, stats, _ = cv2.connectedComponentsWithStats(\n        bin_mask, connectivity=connectivity\n    )\n\n    instances = []\n    for cid in range(1, num):\n        area = stats[cid, cv2.CC_STAT_AREA]\n        if area < min_area:\n            continue\n        inst = (labels == cid)\n        if score_method == \"mean\":\n            score = float(prob_map[inst].mean()) if inst.any() else 0.0\n        elif score_method == \"max\":\n            score = float(prob_map[inst].max()) if inst.any() else 0.0\n        else:\n            score = 1.0\n        instances.append((inst, score))\n    return instances\n",
+    "usage_example": "instances = semantic_to_instances(prob_map, threshold=0.3, op=\"dilate\", kernel_size=3, iters=2, min_area=50)",
+    "integration_notes": "Use during inference after obtaining the model’s per-pixel probability/logit map and applying any resizing to the desired resolution. Place before any instance-level encoding/export step (e.g., RLE/contours) and before assembling final predictions. Tune threshold and morphology using a validation set because they control the precision–recall tradeoff and the tendency to merge/split instances.",
+    "strategy_description": "This strategy converts a pixel-wise (semantic) segmentation probability map into multiple object instances by thresholding to a binary mask, optionally applying light morphological operations to clean/connect regions, and then extracting connected components. Each connected component is treated as one instance mask, which is useful when the model is trained for semantic segmentation but the downstream task requires instance-level outputs. It works because connected components partition a binary foreground into spatially disjoint regions that often correspond to individual objects, while morphology can reduce noise and bridge small gaps.",
+    "pseudocode": "1. Run segmentation model on image to get probability_map (H x W) for the foreground class.\n2. Resize/align probability_map to the desired output resolution if needed.\n3. Convert to binary_mask:\n   a. binary_mask = (probability_map > threshold)\n4. Optional light morphology to stabilize instances:\n   a. If masks are fragmented: dilate or close with a small kernel\n   b. If masks are noisy: open/erode slightly, or remove tiny components later\n5. Extract instances using connected components:\n   a. labels, stats = connected_components(binary_mask)\n   b. For each component_id in 1..num_components-1:\n       i. instance_mask = (labels == component_id)\n       ii. Filter by area/shape constraints (min_area, max_area, etc.)\n       iii. Store instance_mask and an instance_score (e.g., mean prob within mask or constant)\n6. Format instances for downstream use:\n   a. Return list of instance masks (and scores)\n   b. Optionally encode/compress each mask (e.g., RLE) for submission or storage",
+    "key_parameters": {
+      "threshold": "Foreground probability cutoff for binarization. Typical range 0.1–0.6; lower increases recall (more foreground), higher increases precision (cleaner instances).",
+      "morphology_op": "Type of operation: 'none', 'dilate', 'erode', 'open', 'close'. Use 'dilate/close' to connect broken parts; use 'open/erode' to suppress speckle noise.",
+      "kernel_shape": "Structuring element shape (e.g., square/ellipse). Ellipse often preserves rounded shapes; square is simple and effective.",
+      "kernel_size": "Kernel width/height in pixels. Keep small (e.g., 3–7) to avoid merging nearby instances.",
+      "morphology_iterations": "How strongly to apply morphology (1–3 typical). More iterations connect more but risk merging instances.",
+      "connectivity": "Pixel connectivity for components (4- or 8-connected). 8-connected usually yields fewer fragmented components.",
+      "min_area": "Remove tiny components likely to be noise. Choose based on resolution; common to set as a small fraction of image area or empirically from validation.",
+      "max_area": "Optional cap to exclude implausibly large components (can indicate over-merged regions).",
+      "instance_score_method": "How to score each instance: constant 1.0, mean(probability_map within instance), max(probability_map within instance), or area-weighted variants."
+    },
+    "when_to_use": "Use when you have a semantic segmentation model (single foreground mask) but need instance masks, and objects are mostly separable spatially (limited overlap) so connected components approximate instances. Especially effective when boundaries are reasonably captured but there may be small holes/gaps or minor noise that can be corrected with light morphology. Also useful as a fast, model-agnostic post-processing step during inference.",
+    "when_not_to_use": "Avoid when instances strongly touch/overlap (crowded scenes) such that connected components merge many objects into one, or when separating instances requires learned boundary cues (e.g., watershed on distance maps, boundary heads, or an instance segmentation model). Also avoid heavy morphology when preserving fine structures is critical, since it can distort shapes or merge adjacent objects.",
+    "example_impact": "Not reported in the source notebook (no quantitative before/after metrics provided for this post-processing step)."
+  },
+  "source": {
+    "notebook_id": "40755703",
+    "notebook_title": "Baseline Unet semantic as instance segmentation",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/hidngnguyna_baseline-unet-semantic-as-instance-segmentation/baseline-unet-semantic-as-instance-segmentation.ipynb",
+    "competition": "HuBMAP - Hacking the Human Vasculature",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:04:50.289738",
+  "version": "3.0"
+}

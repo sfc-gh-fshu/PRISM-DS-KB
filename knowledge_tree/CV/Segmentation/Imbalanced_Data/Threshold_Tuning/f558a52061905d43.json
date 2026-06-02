@@ -1,0 +1,106 @@
+{
+  "id": "f558a52061905d43",
+  "meta_tags": [
+    "post_processing",
+    "connected_components",
+    "calibration"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Imbalanced_Data",
+    "solution_family": "Threshold_Tuning",
+    "path": "CV/Segmentation/Imbalanced_Data/Threshold_Tuning"
+  },
+  "preview_card": {
+    "method_name": "Per-class probability calibration + small-component removal",
+    "problem_type": "Segmentation where raw logits/probabilities contain salt-and-pepper false positives and optimal decision thresholds differ by class due to prevalence and shape priors",
+    "applicability": "Works well when the evaluation is on binarized masks (Dice/IoU/F-beta), classes have different prevalence, and predicted masks should be spatially coherent (industrial defects, lesions, remote sensing objects)",
+    "risk_warning": "Over-tuning on a single validation split can overfit; thresholds/min-size may not transfer across domains or folds—use cross-validation, out-of-fold tuning, or nested tuning; connected-components can erase true small objects if they exist",
+    "expected_improvement": "1-6% Dice/IoU improvement on average; larger gains (5-15%) on rare classes dominated by false positives",
+    "conditions": {
+      "max_samples": 500000,
+      "min_samples": 200,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "unet",
+        "deeplabv3",
+        "fpn",
+        "segformer"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": 2,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Grid-search thresholds (and optionally min connected-component size) per class on validation predictions to maximize the competition metric; apply at inference."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "dice",
+        "iou"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision",
+        "recall"
+      ],
+      "trade_off_description": "Raising threshold/min-size improves precision but can drop recall for small/weak objects",
+      "expected_improvement": "5-15% improvement in recall at fixed precision (or vice versa) depending on tuning target"
+    },
+    "code_stages": [
+      "validation",
+      "post_processing",
+      "inference"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "simple",
+      "metric_driven"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "opencv-python (or scikit-image) for connected components"
+    ],
+    "code_snippet": "import numpy as np\nimport cv2\n\ndef filter_components(prob_map, thr, min_size, connectivity=8):\n    bin_mask = (prob_map >= thr).astype(np.uint8)\n    num, labels = cv2.connectedComponents(bin_mask, connectivity=connectivity)\n    out = np.zeros_like(bin_mask, dtype=np.uint8)\n    kept = 0\n    for k in range(1, num):\n        comp = (labels == k)\n        if comp.sum() > min_size:\n            out[comp] = 1\n            kept += 1\n    return out, kept\n\ndef tune_per_class(prob_valid, y_valid, thr_grid, size_grid, dice_fn):\n    params = {}\n    C = prob_valid.shape[1]\n    for c in range(C):\n        best = (-1, None, None)\n        for thr in thr_grid:\n            for ms in size_grid:\n                scores = []\n                for i in range(prob_valid.shape[0]):\n                    pred, _ = filter_components(prob_valid[i, c], thr, ms)\n                    gt = y_valid[i, c]\n                    scores.append(dice_fn(pred, gt))\n                s = float(np.mean(scores))\n                if s > best[0]:\n                    best = (s, thr, ms)\n        params[c] = {\"threshold\": best[1], \"min_size\": best[2]}\n    return params\n",
+    "usage_example": "params = tune_per_class(prob_valid, y_valid, thr_grid=np.linspace(0.2,0.8,13), size_grid=[0,100,500,2000], dice_fn=dice)",
+    "integration_notes": "Fit/tune after model training using a held-out validation set or out-of-fold predictions (validation stage). Apply as a deterministic post-processing step immediately after converting logits to probabilities and before encoding outputs / computing final metrics (post_processing + inference stages). Ensure any resizing is applied consistently before thresholding and connected-component filtering.",
+    "strategy_description": "This strategy post-processes segmentation model probability maps by (1) selecting class-specific binarization thresholds and (2) removing small spurious regions via connected-component size filtering. It works by adapting the decision boundary to each class’s calibration/imbalance level and enforcing a simple shape prior: true objects tend to occupy more pixels than noise. Thresholds and minimum component sizes are tuned on a validation set to maximize a task metric (commonly Dice/F1).",
+    "pseudocode": "1. Train a segmentation model that outputs per-class probability maps (after sigmoid/softmax).\n2. Collect validation predictions (prob_maps_valid) and ground-truth masks (y_valid).\n3. For each class c:\n   a. Initialize best_score = -inf, best_threshold, best_min_size.\n   b. For threshold in threshold_grid:\n      For min_size in min_size_grid:\n         i. For each validation image i:\n            - p = prob_maps_valid[i, c]\n            - bin_mask = (p >= threshold)\n            - labeled = connected_components(bin_mask)\n            - filtered_mask = union of components with pixel_count(component) > min_size\n         ii. Compute metric over validation set for class c (e.g., mean Dice), handling empty-empty cases as perfect if desired.\n         iii. If score > best_score: update best_*.\n   c. Store params[c] = (best_threshold, best_min_size).\n4. In inference for each image:\n   For each class c:\n     - p = prob_map[c]\n     - Apply binarization with params[c].threshold\n     - Apply connected-component filtering with params[c].min_size\n     - Convert final binary mask to required output format (e.g., polygons/RLE) or keep as mask.\n5. (Optional) Re-tune on out-of-fold predictions for more robust parameters.",
+    "key_parameters": {
+      "threshold_grid": "Candidate probability thresholds to search per class. Typical: 0.1–0.9 with step 0.02–0.1; finer grids improve tuning but cost more compute.",
+      "min_size_grid": "Candidate minimum pixel areas for keeping a component. Typical: [0, 50, 100, 300, 1000, 3000, 10000] depending on image resolution/object scale.",
+      "connectivity": "Pixel connectivity for connected components (4- or 8-connected in 2D). 8-connected often keeps diagonals connected; 4-connected is stricter.",
+      "metric": "Optimization target on validation set (Dice/F1/IoU). Dice is common for imbalanced segmentation.",
+      "empty_case_rule": "How to score when both prediction and target are empty. Common: treat as 1.0 (perfect) to avoid penalizing true negatives.",
+      "probability_activation": "Sigmoid for multilabel / binary per class; softmax for mutually exclusive classes. Ensure tuning uses the same activation as inference.",
+      "resize_or_alignment": "If model output resolution differs from evaluation/inference resolution, define consistent up/downsampling (nearest for masks; linear/bilinear for probabilities)."
+    },
+    "when_to_use": "Use when segmentation outputs are noisy with scattered false positives, when classes are imbalanced and require different operating points, or when the evaluation metric is sensitive to small spurious regions (Dice/IoU). Especially helpful if different classes have different prevalence, confidence calibration, or typical object sizes.",
+    "when_not_to_use": "Avoid if objects are genuinely tiny or highly fragmented (size filtering may erase true positives), if classes are mutually exclusive and already well-calibrated (a single threshold may suffice), or if you cannot afford validation-time grid search. Also less helpful when post-processing must preserve fine boundaries and small details.",
+    "example_impact": "Not quantified in the notebook (no before/after metric deltas reported)."
+  },
+  "source": {
+    "notebook_id": "5355006",
+    "notebook_title": "Segmentation in PyTorch using convenient tools",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/artgor_segmentation-in-pytorch-using-convenient-tools/segmentation-in-pytorch-using-convenient-tools.ipynb",
+    "competition": "Understanding Clouds from Satellite Images",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Imbalanced_Data",
+    "Hyperparameter_Tuning"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:55:38.719131",
+  "version": "3.0"
+}

@@ -1,0 +1,111 @@
+{
+  "id": "535e78c4d44f6153",
+  "meta_tags": [
+    "candidate_set",
+    "retrieval_rerank",
+    "compute_budget"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Tabular/Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Candidate generation followed by binary classification scoring",
+    "problem_type": "Large-scale prediction where the full label space per query/entity is too large to score exhaustively",
+    "applicability": "Works well when each prediction instance (e.g., user/session/query) has a huge number of possible targets but historical interactions allow narrowing to a manageable candidate set",
+    "risk_warning": "Recall is capped by candidate generation; if the candidate set omits true positives, no model can recover them. Also can introduce train/test leakage if candidates are built using future data.",
+    "expected_improvement": "Often 10-100x faster inference with similar accuracy; quality gains typically come indirectly via enabling richer models/features within compute limits",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a heuristic/lookup to generate a smaller set of plausible labels per instance, then train a classifier to score and rank those candidates."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1",
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "recall"
+      ],
+      "trade_off_description": "Aggressive pruning can reduce recall and hurt F1 even if precision improves.",
+      "expected_improvement": "Indirect: enables stronger models under compute constraints; final F1 often improves 1-5% when candidate recall remains high"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "training_loop",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "fast_inference",
+      "retrieval_then_rerank"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "lightgbm"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nimport lightgbm as lgb\n\ndef build_candidates(queries, history_by_entity):\n    rows = []\n    for q in queries.itertuples(index=False):\n        cand = list(history_by_entity.get(q.entity_id, []))\n        rows.extend([(q.query_id, q.entity_id, i) for i in cand])\n    return pd.DataFrame(rows, columns=[\"query_id\",\"entity_id\",\"item_id\"])\n\ndef fit_two_stage(train_queries, y_pairs, feat_builder, history_by_entity, cat_cols=None):\n    cand = build_candidates(train_queries, history_by_entity)\n    X = feat_builder(cand)\n    y = y_pairs.reindex(pd.MultiIndex.from_frame(cand[[\"query_id\",\"item_id\"]]), fill_value=0).to_numpy()\n    dtrain = lgb.Dataset(X, label=y, categorical_feature=cat_cols or [])\n    params = {\"objective\":\"binary\",\"metric\":\"binary_logloss\",\"boosting_type\":\"gbdt\"}\n    model = lgb.train(params, dtrain, num_boost_round=100)\n    return model\n\ndef predict_two_stage(model, test_queries, feat_builder, history_by_entity, threshold=0.2):\n    cand = build_candidates(test_queries, history_by_entity)\n    X = feat_builder(cand)\n    cand[\"p\"] = model.predict(X)\n    return cand[cand.p >= threshold]\n",
+    "usage_example": "selected_pairs = predict_two_stage(model, test_queries, feature_builder_fn, history_by_entity, threshold=0.2)",
+    "integration_notes": "Fits after raw data loading and aggregate feature computation. Candidate generation happens before model training/inference to reduce the row count; feature engineering then joins entity/item/interaction aggregates onto candidate pairs. Post-processing converts per-pair probabilities into per-query selections using a threshold or top-K rule, followed by output formatting.",
+    "strategy_description": "This strategy uses a two-stage pipeline for large-scale tabular classification: first generate a small, high-recall set of candidate items per query entity (e.g., per user/order/session), then train a probability model to score each candidate and keep only those above a tuned threshold. It works because it reduces an otherwise massive Cartesian prediction space into a tractable supervised learning problem while still capturing most true positives. The second-stage model leverages aggregated features at multiple granularities (entity-level, item-level, and entity×item interaction) to estimate the likelihood of a positive outcome for each candidate pair.",
+    "pseudocode": "1. Load interaction history and metadata tables (events, entities, items, optional context).\n2. Create aggregated features:\n   a. Item-level aggregates: counts, positive-rate, recency/popularity stats.\n   b. Entity-level aggregates: total events, distinct items, average gaps, average basket size.\n   c. Entity×Item aggregates: number of past interactions, last interaction time/index, average position/context, time since last, etc.\n3. Split into training queries and inference queries (e.g., by time or predefined split).\n4. Candidate generation (high recall):\n   For each query q:\n     - Retrieve candidate_items(q) from the entity’s historical interacted items (and/or top-N popular, similar items).\n     - Create one row per (q, candidate_item).\n     - If training: set label = 1 if (q, item) is a true positive, else 0.\n5. Feature assembly for each (q, item):\n   - Join entity features, item features, interaction features, and query context features.\n   - Mark categorical features and ensure consistent dtypes.\n6. Train probability model:\n   - Fit a fast GBDT model (e.g., LightGBM) on candidate rows.\n   - Optionally validate with grouped/time-based CV; calibrate if needed.\n7. Inference:\n   - Build candidate rows for inference queries using the same generator.\n   - Compute features identically and predict probabilities.\n8. Post-processing:\n   - For each query, select items with prob >= threshold (or top-K, or both).\n   - If none selected, emit a fallback (e.g., empty/\"None\") per query.\n   - Format predictions into the required output schema.",
+    "key_parameters": {
+      "candidate_source": "How candidates are generated (e.g., historical items only, historical + global top-N, similar items). Start with historical-only for simplicity; add top-N for cold-start.",
+      "max_candidates_per_query": "Cap candidates for speed/memory. Typical: 50–500 depending on query volume and history length.",
+      "gbdt_model": "Choice of second-stage model (LightGBM/CatBoost/XGBoost). LightGBM is strong for large tabular data.",
+      "num_boost_round": "Number of boosting iterations. Typical 50–200; use early stopping with a validation set when possible.",
+      "num_leaves": "Tree complexity. Typical 31–255; higher can overfit and increase memory.",
+      "max_depth": "Depth limit to control overfitting. Typical 6–12; -1 for unlimited only with care.",
+      "feature_fraction": "Column subsampling to regularize. Typical 0.7–1.0.",
+      "bagging_fraction": "Row subsampling. Typical 0.7–1.0.",
+      "bagging_freq": "How often to apply bagging. Typical 1–10.",
+      "categorical_handling": "Which columns are treated as categorical by the learner; ensure consistent category mapping between train/test.",
+      "decision_rule": "Threshold vs top-K selection. Threshold (0.05–0.5) controls precision/recall; top-K (1–50) enforces bounded outputs.",
+      "threshold": "Probability cutoff tuned on validation to optimize the task metric; common tuning range 0.1–0.4 for imbalanced problems.",
+      "grouped_cv_strategy": "Validation split method (by entity or time) to avoid leakage; crucial when interactions are sequential."
+    },
+    "when_to_use": "Use when the prediction space is naturally a query×item (or entity×entity) matching problem with extreme class imbalance and huge candidate space, and when you have historical interactions that can generate a high-recall candidate set. Effective for recommender-like classification, next-item prediction, re-engagement likelihood, or any scenario where most query-item pairs are impossible/irrelevant and should never be scored.",
+    "when_not_to_use": "Avoid when you cannot define a meaningful candidate generator (no interaction history, no item universe constraints), or when true positives frequently occur outside any plausible candidate set (candidate recall would be low). Also less helpful when the total query×item space is already small enough to score exhaustively, or when leakage-free feature computation is not feasible (e.g., aggregates unintentionally use future data).",
+    "example_impact": "Achieved a public benchmark score of 0.3692 in the source notebook."
+  },
+  "source": {
+    "notebook_id": "281283",
+    "notebook_title": "light GBM benchmark 0.3692",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/paulantoine_light-gbm-benchmark-0-3692/light-gbm-benchmark-0-3692.py",
+    "competition": "Market Basket Analysis",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "High_Cardinality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:17:51.852528",
+  "version": "3.0"
+}

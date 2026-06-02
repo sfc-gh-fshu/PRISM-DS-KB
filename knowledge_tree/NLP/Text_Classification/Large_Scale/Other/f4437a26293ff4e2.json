@@ -1,0 +1,108 @@
+{
+  "id": "f4437a26293ff4e2",
+  "meta_tags": [
+    "bf16",
+    "oom_prevention",
+    "resource_constraints"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "NLP/Text_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Memory-first training configuration for large transformers",
+    "problem_type": "Out-of-memory errors and instability when fine-tuning large models with long sequences",
+    "applicability": "Useful in constrained environments (limited host RAM/VRAM) and when sequence length/model size is near the hardware limit; particularly effective on TPUs with bf16 support",
+    "risk_warning": "Mixed precision can change numerics and may require LR/grad clipping tuning; too few DataLoader workers can bottleneck input throughput; excessive gc calls can hide design issues and add overhead",
+    "expected_improvement": "Often the difference between failing/OOM and successfully training; can enable 1.2-2x larger batch/sequence/model vs fp32",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.05,
+      "compatible_models": [
+        "pytorch",
+        "transformers"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Turn on bf16 where supported, keep num_workers low when host RAM is tight, delete unused large objects early, and validate max_length/batch_size limits empirically."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Potential small degradation if precision instability occurs; usually mitigated by tuning LR and warmup.",
+      "expected_improvement": "Indirect: enables longer context/larger batch/stronger backbone leading to ~0.5-3% relative metric improvements"
+    },
+    "code_stages": [
+      "data_loading",
+      "training_loop",
+      "model_definition"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "mixed_precision",
+      "robust"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "numpy",
+      "gc (stdlib)",
+      "transformers (optional for Transformer models)",
+      "torch_xla (optional for TPU/XLA setups)"
+    ],
+    "code_snippet": "import gc\nimport numpy as np\nimport torch\nfrom torch.utils.data import DataLoader, Dataset\n\nclass ArrayDataset(Dataset):\n    def __init__(self, X, y):\n        self.X, self.y = X, y\n    def __len__(self):\n        return len(self.y)\n    def __getitem__(self, i):\n        return torch.from_numpy(np.array(self.X[i])), torch.tensor(self.y[i])\n\ndef fit_one_epoch(model, loader, optimizer, device, use_bf16=True, gc_every=200):\n    model.train()\n    autocast = torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16)\n    for step, (xb, yb) in enumerate(loader):\n        xb, yb = xb.to(device), yb.to(device)\n        optimizer.zero_grad(set_to_none=True)\n        with autocast:\n            logits = model(xb)\n            loss = torch.nn.functional.binary_cross_entropy_with_logits(logits, yb.float().view(-1, 1))\n        loss.backward()\n        optimizer.step()\n        del xb, yb, logits, loss\n        if step % gc_every == 0:\n            gc.collect()\n\ndef make_loader(X_path, y_path, batch_size):\n    X = np.load(X_path, mmap_mode='r')\n    y = np.load(y_path, mmap_mode='r')\n    return DataLoader(ArrayDataset(X, y), batch_size=batch_size, num_workers=0, drop_last=True)\n",
+    "usage_example": "fit_one_epoch(model, make_loader('X.npy','y.npy', batch_size=8), optimizer, device, use_bf16=True)",
+    "integration_notes": "Applies across data_loading (mmap/streaming Dataset and conservative DataLoader), model_definition (disable extra outputs, optional checkpointing, bf16 readiness), and training_loop (autocast/mixed precision, minimal tensor transfers, explicit deletion and periodic garbage collection). Use before scaling batch size/sequence length; revisit these settings whenever switching hardware (GPU↔TPU) or enabling multi-device training.",
+    "strategy_description": "This strategy reduces peak memory usage so larger Transformer-style models can be trained on constrained accelerators by combining lower-precision compute (bfloat16/mixed precision), conservative input pipeline settings (small batches, low/zero DataLoader workers, memory-mapped arrays), and strict object lifecycle management (explicit deletion, garbage collection, and avoiding unnecessary tensor copies). Mixed precision cuts activation/optimizer memory and bandwidth, while conservative loading prevents host RAM spikes and multiprocessing overhead. Aggressive cleanup reduces fragmentation and prevents stale tensors/arrays from keeping memory alive across steps/epochs.",
+    "pseudocode": "1. Enable mixed precision suitable for the accelerator (prefer bf16 on TPUs; fp16/amp on GPUs).\n2. Load large arrays with memory mapping or streaming:\n   a. X = load_array(path, mmap_or_stream=True)\n   b. y = load_array(path, mmap_or_stream=True)\n3. Build a lightweight Dataset that returns tensors on-demand (avoid pre-materializing full tensors in RAM).\n4. Configure DataLoader conservatively:\n   a. batch_size = smallest that fits\n   b. num_workers = 0 (or small)\n   c. pin_memory = only if beneficial for device\n   d. drop_last = True if required for distributed/shape consistency\n5. Construct model with memory-aware settings:\n   a. disable unneeded outputs (e.g., hidden states/attentions) unless required\n   b. optionally enable activation checkpointing\n6. Training loop (per step):\n   a. fetch batch\n   b. move only required tensors to device\n   c. forward under autocast/bf16 context\n   d. compute loss\n   e. backward\n   f. optimizer step (device-specific stepping if required)\n   g. delete large intermediates; clear references; occasionally call gc.collect()\n7. Evaluation/inference loop:\n   a. wrap in no_grad\n   b. move minimal tensors to device\n   c. move outputs back to CPU promptly\n   d. accumulate in CPU-native buffers\n   e. delete tensors; gc.collect() periodically\n8. Between epochs/phases:\n   a. delete loaders/wrappers that hold device buffers\n   b. gc.collect(); (optionally) clear device cache if supported\n9. If distributed (multi-device):\n   a. shard data via DistributedSampler\n   b. use device-aware parallel/streaming loaders\n   c. reduce metrics across devices without storing per-device full histories.",
+    "key_parameters": {
+      "mixed_precision_mode": "Precision mode to reduce memory. TPU: bf16; GPU: fp16 via torch.cuda.amp. Use bf16 when supported for stability.",
+      "batch_size": "Primary memory lever. Start small and scale up until near-OOM; common range for large NLP models: 4–32 depending on sequence length.",
+      "max_sequence_length": "Controls activation memory roughly linearly. Reduce to fit; typical 128–256 for constrained setups; increase if memory allows.",
+      "num_workers": "DataLoader multiprocessing increases RAM. Use 0 for lowest memory; 1–4 if host RAM is ample.",
+      "prefetch_factor": "Lower reduces queued batches in memory (PyTorch default is 2 per worker). Set to 1 when workers>0 and memory is tight.",
+      "persistent_workers": "Set False to avoid workers holding memory across epochs when memory-constrained.",
+      "pin_memory": "May increase host RAM; enable only if it improves transfer speed and memory permits (mostly GPU).",
+      "mmap_or_stream_loading": "Use memory mapping (numpy mmap) or streaming reads to avoid loading full datasets into RAM.",
+      "gc_frequency": "How often to call gc.collect() or cleanup (e.g., every N steps or each epoch). Too frequent can slow training; typical: every 50–500 steps and epoch boundaries.",
+      "disable_extra_model_outputs": "Turn off hidden_states/attentions unless required; these can multiply activation memory.",
+      "activation_checkpointing": "Trades compute for memory by recomputing activations. Enable when batch/seq length is limited by memory."
+    },
+    "when_to_use": "Use when training/inference is memory-bound (OOMs or forced tiny batches) on GPUs/TPUs, especially with large Transformer models, long sequences, multi-device training, or limited host RAM. Particularly helpful when the input pipeline or evaluation loop retains tensors/arrays, or when multiprocessing DataLoader workers inflate memory.",
+    "when_not_to_use": "Avoid if memory is already ample and throughput is the bottleneck (excessive gc.collect() and too-conservative DataLoader settings can slow training). Avoid mixed precision if the hardware lacks good support or if the model is numerically unstable without additional care (e.g., loss scaling for fp16 on some GPUs).",
+    "example_impact": "Not quantified in the source notebook (no before/after memory or metric deltas reported); described as enabling training of a large Transformer model without OOM via bf16, mmap loading, num_workers=0, and frequent cleanup."
+  },
+  "source": {
+    "notebook_id": "9166087",
+    "notebook_title": "The Ultimate PyTorch+TPU Tutorial (Jigsaw XLM-R)🔥",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/tanlikesmath_the-ultimate-pytorch-tpu-tutorial-jigsaw-xlm-r/the-ultimate-pytorch-tpu-tutorial-jigsaw-xlm-r.ipynb",
+    "competition": "Jigsaw Multilingual Toxic Comment Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:11:01.096207",
+  "version": "3.0"
+}

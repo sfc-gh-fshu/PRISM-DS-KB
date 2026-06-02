@@ -1,0 +1,108 @@
+{
+  "id": "a28ae4c00ea7dafb",
+  "meta_tags": [
+    "group_norm",
+    "batch_norm_freeze",
+    "memory_constraints"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Small_Dataset",
+    "solution_family": "Neural_Network",
+    "path": "CV/Image_Classification/Small_Dataset/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Batch-size-robust normalization swap (BatchNorm → GroupNorm)",
+    "problem_type": "Training instability and degraded accuracy when batch sizes are small due to large images/model memory constraints",
+    "applicability": "Useful when batch size <16 (often <8) and you observe noisy/unstable validation curves, sensitivity to LR, or divergence during fine-tuning",
+    "risk_warning": "Swapping normalization layers changes pretrained behavior; may require re-tuning learning rate and can slightly reduce peak performance when large-batch BatchNorm would have worked",
+    "expected_improvement": "0-3% relative improvement, plus improved training stability (fewer failed runs)",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 200,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "keras",
+        "pytorch"
+      ],
+      "incompatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use GroupNorm/LayerNorm (or freeze BN statistics) when batch sizes are too small for reliable batch statistics; improves stability in fine-tuning."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy",
+        "f1"
+      ],
+      "secondary_metrics": [
+        "logloss"
+      ],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "Slight compute overhead and may require LR/regularization retuning.",
+      "expected_improvement": "Typically modest metric gains, but noticeably fewer unstable runs"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop",
+      "validation"
+    ],
+    "quick_tags": [
+      "stability",
+      "small_batch",
+      "normalization"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "tensorflow",
+      "keras"
+    ],
+    "code_snippet": "import tensorflow as tf\n\n# Minimal GroupNorm layer (TF2/Keras). For production, prefer tf-addons or a vetted impl.\nclass GroupNorm(tf.keras.layers.Layer):\n    def __init__(self, groups=32, axis=-1, eps=1e-5):\n        super().__init__(); self.groups=groups; self.axis=axis; self.eps=eps\n    def build(self, s):\n        c = s[self.axis]; g = min(self.groups, c)\n        while c % g != 0: g -= 1\n        self.g = g\n        self.gamma = self.add_weight(shape=(c,), initializer=\"ones\")\n        self.beta  = self.add_weight(shape=(c,), initializer=\"zeros\")\n    def call(self, x):\n        shp = tf.shape(x); c = x.shape[self.axis]\n        x = tf.reshape(x, tf.concat([shp[:-1], [self.g, c // self.g]], 0))\n        m, v = tf.nn.moments(x, axes=list(range(1, tf.rank(x)-1)), keepdims=True)\n        x = (x - m) / tf.sqrt(v + self.eps)\n        x = tf.reshape(x, shp)\n        return x * self.gamma + self.beta\n\ndef replace_batchnorm(model, groups=32):\n    def _map(layer):\n        if isinstance(layer, tf.keras.layers.BatchNormalization):\n            return GroupNorm(groups=groups, axis=-1, eps=getattr(layer, 'epsilon', 1e-5))\n        return layer\n    return tf.keras.models.clone_model(model, clone_function=_map)\n\n# usage: model = replace_batchnorm(model, groups=32)",
+    "usage_example": "model = replace_batchnorm(model, groups=32)",
+    "integration_notes": "Apply during model_definition (after loading/creating the backbone, before compiling). Then proceed with the normal training_loop and validation. If using pretrained weights, load weights into the original model first, then replace BatchNorm (and optionally copy over affine parameters), and finally recompile before fine-tuning.",
+    "strategy_description": "When GPU/TPU memory constraints force very small batch sizes, Batch Normalization (BatchNorm) produces noisy, poorly-estimated batch statistics that can destabilize fine-tuning and hurt convergence. Replace BatchNorm with a batch-size-robust normalization such as Group Normalization (GroupNorm), which normalizes activations within channel groups and does not depend on batch-level statistics. This typically improves training stability and makes transfer learning/fine-tuning behave more predictably when batches are small.",
+    "pseudocode": "1. Build or load a CNN backbone (often pretrained) that contains BatchNorm layers.\n2. If expected effective batch size is small (e.g., < 16), choose a batch-size-robust normalization (GroupNorm, LayerNorm, InstanceNorm).\n3. Replace normalization layers:\n   a. Iterate over model layers/modules.\n   b. If layer is BatchNorm:\n      - Create an equivalent GroupNorm layer (same channel axis) with a chosen number of groups.\n      - Transfer affine parameters if applicable (gamma/beta) and keep epsilon similar.\n      - Rewire the model graph so outputs flow through GroupNorm instead of BatchNorm.\n4. Re-compile the model (or rebuild training graph) because layer objects changed.\n5. Fine-tune:\n   a. Optionally freeze early backbone blocks for a few epochs, then unfreeze.\n   b. Train with your normal loop and validation monitoring.\n6. Validate stability:\n   a. Check loss curves for spikes/NaNs.\n   b. Compare validation metric vs. a BatchNorm baseline at the same batch size.",
+    "key_parameters": {
+      "batch_size_threshold": "Batch size below which BatchNorm often becomes unstable; commonly <8–16 depending on task and augmentation strength.",
+      "groups": "Number of channel groups in GroupNorm. Typical defaults: 32; must divide the number of channels. If channels < 32, use min(32, channels) and ensure divisibility (e.g., 8, 16, 32).",
+      "axis": "Channel axis to normalize (e.g., -1 for channels_last, 1 for channels_first). Must match model data format.",
+      "epsilon": "Numerical stability constant; common 1e-5 to 1e-3. Keep close to original BatchNorm epsilon when possible.",
+      "affine_center_scale": "Whether to learn beta/gamma (center/scale). Usually True for CNN backbones.",
+      "freeze_backbone_epochs": "Optional warm-up period with frozen backbone to stabilize head training; 0–5 epochs typical.",
+      "learning_rate": "Fine-tuning LR often needs to be lower when swapping norms; common 1e-5 to 1e-4 for full-backbone fine-tuning."
+    },
+    "when_to_use": "Use for CNN-based vision models when memory limits (large images, heavy augmentations, long sequences) force very small per-device batch sizes, especially during fine-tuning pretrained backbones. Particularly helpful when you observe unstable training, oscillating validation metrics, or NaNs/divergence attributable to BatchNorm statistics noise.",
+    "when_not_to_use": "Avoid if you can reliably train with sufficiently large effective batch size (or use synchronized BatchNorm across devices) and BatchNorm is stable. Also avoid if you cannot modify the backbone architecture (e.g., strict deployment constraints) or if the framework/model format makes layer replacement impractical. In some cases, swapping norms can slightly change accuracy; validate before committing.",
+    "example_impact": "Not quantified numerically in the source notebook; the notebook applies GroupNorm explicitly to address BatchNorm instability at batch size 4."
+  },
+  "source": {
+    "notebook_id": "5240720",
+    "notebook_title": "EfficientNetB5 with Keras (APTOS 2019)",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/carlolepelaars_efficientnetb5-with-keras-aptos-2019/efficientnetb5-with-keras-aptos-2019.ipynb",
+    "competition": "APTOS 2019 Blindness Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Small_Dataset",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:16:47.367839",
+  "version": "3.0"
+}

@@ -1,0 +1,107 @@
+{
+  "id": "cf2793501bc3b186",
+  "meta_tags": [
+    "multithreading",
+    "fixed_batch",
+    "fault_tolerance"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Robust, budget-aware inference pipeline",
+    "problem_type": "Large-scale inference under strict wall-clock limits where I/O, memory spikes, or rare errors can invalidate submissions",
+    "applicability": "Best when test-time is long-running (hours), data files are large (videos/images), and the platform enforces hard timeouts; also when occasional corrupt samples exist",
+    "risk_warning": "Too many threads can reduce throughput due to contention; fixed batch padding wastes compute; fallback defaults can bias predictions if failures are frequent—track failure rate",
+    "expected_improvement": "Often 1.5-4× throughput improvement and near-zero crash rate; metric impact mostly indirect (fewer missing/errored predictions)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.5,
+      "compatible_models": [
+        "cnn",
+        "vit",
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Optimize end-to-end inference: overlap CPU I/O with compute, keep tensor shapes stable to avoid memory fragmentation/spikes, measure per-sample latency vs budget, and handle exceptions with safe defaults."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Aggressive optimization may complicate code and reduce reproducibility if not controlled.",
+      "expected_improvement": "Indirect: prevents invalid submissions and reduces missing predictions; can preserve expected offline metric performance at scale"
+    },
+    "code_stages": [
+      "data_loading",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "throughput",
+      "stability",
+      "time_budget"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "opencv-python",
+      "torch",
+      "torchvision",
+      "concurrent.futures (standard library)"
+    ],
+    "code_snippet": "import time\nfrom concurrent.futures import ThreadPoolExecutor\nimport numpy as np\nimport torch\n\ndef infer_one(item_path, model, preprocess_fn, B, device, budget_s, fallback=0.5):\n    t0 = time.time()\n    try:\n        samples = preprocess_fn(item_path, max_samples=B)  # list/array length n<=B\n        n = len(samples)\n        batch = np.zeros((B, *samples[0].shape), dtype=np.float32)\n        for i in range(min(n, B)):\n            batch[i] = samples[i]\n        x = torch.from_numpy(batch).to(device)\n        with torch.inference_mode():\n            y = torch.sigmoid(model(x)).view(-1)  # generic binary example\n        if time.time() - t0 > budget_s:\n            return fallback\n        return float(y[:n].mean().item()) if n > 0 else fallback\n    except Exception:\n        return fallback\n\ndef infer_many(item_paths, model, preprocess_fn, B=16, workers=4, device=\"cpu\", budget_s=5.0):\n    model.eval()\n    def _run(p):\n        return infer_one(p, model, preprocess_fn, B, device, budget_s)\n    with ThreadPoolExecutor(max_workers=workers) as ex:\n        return list(ex.map(_run, item_paths))",
+    "usage_example": "preds = infer_many(item_paths, model, preprocess_fn, B=16, workers=4, device=device, budget_s=6.0)",
+    "integration_notes": "Fits in the inference stage after model training and export/loading. Data loading and preprocessing are structured to emit fixed-shape tensors; inference runs with gradients disabled; post-processing aggregates sub-sample predictions into one score per item and applies fallbacks for errors/timeouts before writing final outputs.",
+    "strategy_description": "Engineer the inference pipeline for predictable memory use, high throughput, and robustness by (1) using fixed-size batches with padding to avoid dynamic allocation spikes, (2) overlapping CPU-bound I/O and preprocessing with model execution via multithreading, and (3) enforcing an explicit runtime budget with graceful fallbacks when any item fails or exceeds constraints. This works because end-to-end inference time is often dominated by data loading/decoding and preprocessing jitter, while fixed shapes and concurrency stabilize performance and reduce tail-latency failures that can break submission/production jobs.",
+    "pseudocode": "1. Define a per-item inference function infer_one(item_path):\n   a. Start timer\n   b. Try:\n      i. Load raw data for a fixed number of samples/segments (e.g., N frames, N tiles, N crops)\n      ii. Run expensive pre-processing (decode, detect/crop, resize, normalize)\n      iii. Pack results into a FIXED-SHAPE tensor batch of size B (pad remaining slots with zeros)\n      iv. Run model forward pass under no_grad / inference_mode\n      v. Slice outputs back to the true count n<=B and reduce (mean/max/attention pooling)\n      vi. Return scalar prediction\n   c. Except any error or if elapsed time exceeds budget:\n      i. Return safe fallback prediction (e.g., prior probability) and optionally log error\n\n2. Define a parallel driver infer_dataset(item_paths, num_workers):\n   a. Create a thread pool for I/O + CPU preprocessing\n   b. Map infer_one over item_paths to overlap loading/decoding across items\n   c. Collect predictions in original order\n\n3. Budgeting:\n   a. Compute allowable average time per item from global deadline\n   b. Set per-item time budget and/or dynamic early-exit rules (e.g., fewer samples if slow)\n\n4. Post-processing:\n   a. Clip predictions to valid range\n   b. Write outputs to required format\n\nNotes:\n- Keep model in eval mode; disable gradients.\n- Prefer fixed batch size B that equals intended samples per item so padding is minimal.\n- Use graceful fallbacks so a single corrupted input does not terminate the run.",
+    "key_parameters": {
+      "batch_size_B": "Fixed number of samples per item packed into the model input (e.g., number of frames/crops/patches). Choose B to balance accuracy vs. speed; common values 8–64 depending on model and input cost.",
+      "samples_per_item_N": "How many sub-samples to extract per item (frames, crops, segments). Often set equal to B; reduce N when runtime is tight.",
+      "num_workers": "Thread count for overlapping I/O + preprocessing. Typical 2–8 on CPU-only; increase until I/O saturates or context-switching overhead grows.",
+      "input_resolution": "Model input size (e.g., 224 for many CNNs). Larger improves detail but increases decode/resize and compute costs; tune 128–384.",
+      "time_budget_per_item_sec": "Per-item maximum time before early exit/fallback. Derive from global deadline / number of items with a safety margin (e.g., 0.7–0.9x).",
+      "fallback_prediction": "Default output when inference fails (e.g., class prior 0.5 for balanced binary, or training-set prevalence).",
+      "reduction_method": "How to aggregate multiple sub-sample predictions into one (mean/median/max/trimmed-mean). Mean is stable; max can increase recall but be noisy.",
+      "device_and_precision": "CPU vs GPU and fp32 vs mixed precision. Mixed precision can boost throughput on modern GPUs; keep fp32 on CPU unless validated."
+    },
+    "when_to_use": "Use when inference must process many large items (e.g., images/videos/documents) under strict runtime limits, when inputs can be corrupted or variable-length, and when preprocessing/I/O is a major fraction of total latency. Especially effective for pipelines that extract multiple sub-samples per item and then aggregate predictions.",
+    "when_not_to_use": "Avoid if you need exact per-sample outputs without padding (e.g., autoregressive generation with variable lengths) or when batching must be dynamically packed for efficiency (e.g., NLP with extreme length variance and token-level outputs). Also less useful when the workload is already GPU-saturated with minimal I/O/preprocessing overhead, or when multithreading conflicts with library thread pools causing oversubscription.",
+    "example_impact": "Runtime-focused: the notebook reports end-to-end inference completing within the 9-hour submission limit, targeting ~8.1 seconds per item on average (and reporting ~5–6 hours total runtime on CPU)."
+  },
+  "source": {
+    "notebook_id": "7690202",
+    "notebook_title": "Inference Demo",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/humananalog_inference-demo/inference-demo.ipynb",
+    "competition": "Deepfake Detection Challenge",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:59:55.101784",
+  "version": "3.0"
+}

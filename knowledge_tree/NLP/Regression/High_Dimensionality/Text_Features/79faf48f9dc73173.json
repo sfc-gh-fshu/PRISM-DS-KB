@@ -1,0 +1,113 @@
+{
+  "id": "79faf48f9dc73173",
+  "meta_tags": [
+    "frozen_backbones",
+    "embedding_ensemble",
+    "representation_learning"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Regression",
+    "challenge": "High_Dimensionality",
+    "solution_family": "Text_Features",
+    "path": "NLP/Regression/High_Dimensionality/Text_Features"
+  },
+  "preview_card": {
+    "method_name": "Multi-backbone frozen embedding concatenation",
+    "problem_type": "Regression (or classification) with limited labeled data where end-to-end fine-tuning may overfit or be too expensive",
+    "applicability": "Works well when you can compute sentence/document embeddings from several diverse pretrained language models; especially useful when each model captures complementary semantics/styles and labels are scarce",
+    "risk_warning": "Creates very high-dimensional dense features (memory/compute heavy); gains diminish with redundant backbones; domain mismatch can reduce benefit; requires careful pooling/normalization consistency",
+    "expected_improvement": "1-5% relative metric improvement vs single-embedding baselines (often more stable CV)",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 200,
+      "max_features": 200000,
+      "min_features": 256,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.5,
+      "compatible_models": [
+        "sklearn",
+        "xgboost",
+        "lightgbm",
+        "cuml"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when transformer inference is feasible and you want to leverage multiple pretrained representations without fine-tuning."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "mae",
+        "logloss",
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "inference_time",
+        "memory"
+      ],
+      "trade_off_description": "Higher memory footprint and longer embedding extraction time; may require dimensionality control or regularization downstream.",
+      "expected_improvement": "Often improves RMSE/MAE by ~0.5-2% relative; can be larger if backbones are diverse"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "inference"
+    ],
+    "quick_tags": [
+      "transfer_learning",
+      "high_dimensional",
+      "strong_baseline"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "transformers",
+      "torch",
+      "numpy",
+      "scikit-learn",
+      "tqdm",
+      "cuml (optional for GPU SVR)"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\nimport torch.nn.functional as F\nfrom transformers import AutoTokenizer, AutoModel\nfrom sklearn.model_selection import KFold\nfrom sklearn.svm import SVR\n\ndef embed_texts(texts, model_name, max_length=512, batch_size=8, device=\"cuda\"):\n    tok = AutoTokenizer.from_pretrained(model_name)\n    enc = AutoModel.from_pretrained(model_name).to(device).eval()\n    out = []\n    with torch.no_grad():\n        for i in range(0, len(texts), batch_size):\n            batch = texts[i:i+batch_size]\n            t = tok(batch, padding=True, truncation=True, max_length=max_length, return_tensors=\"pt\").to(device)\n            h = enc(**t).last_hidden_state\n            m = t[\"attention_mask\"].unsqueeze(-1)\n            v = (h * m).sum(1) / m.sum(1).clamp(min=1)\n            out.append(F.normalize(v, p=2, dim=1).cpu().numpy())\n    return np.vstack(out)\n\ndef multi_encoder_features(texts_train, texts_test, model_list):\n    Xtr = [embed_texts(texts_train, m) for m in model_list]\n    Xte = [embed_texts(texts_test,  m) for m in model_list]\n    return np.concatenate(Xtr, 1), np.concatenate(Xte, 1)\n\ndef cv_svr_predict(X, y, X_test, n_folds=5, C=1.0, seed=42):\n    kf = KFold(n_splits=n_folds, shuffle=True, random_state=seed)\n    test_preds = []\n    for tr, va in kf.split(X):\n        model = SVR(C=C)\n        model.fit(X[tr], y[tr])\n        test_preds.append(model.predict(X_test))\n    return np.mean(test_preds, axis=0)\n",
+    "usage_example": "X_train, X_test = multi_encoder_features(texts_train, texts_test, model_list); yhat_test = cv_svr_predict(X_train, y_train, X_test)",
+    "integration_notes": "Feature engineering: after basic text cleaning (optional) and before model training, run offline embedding extraction (often the slowest step) and persist embeddings to disk for reuse. Inference: compute the same embeddings for new texts, concatenate in the same order, then apply the trained downstream model(s) and fold-averaging/ensembling.",
+    "strategy_description": "Extract fixed-size vector embeddings from several different pretrained transformer encoders (used as frozen feature extractors), then concatenate these embeddings into one high-dimensional feature matrix for a downstream classical model (e.g., SVR, linear models, tree/boosting). This works because different pretrained encoders capture complementary linguistic signals (syntax, semantics, NLI-style reasoning, domain priors), and concatenation preserves this diversity; a strong downstream regressor can then learn which subspaces are predictive without expensive end-to-end finetuning.",
+    "pseudocode": "1. Choose a set of pretrained transformer checkpoints (model_list) suitable for the language/domain.\n2. For each model_name in model_list:\n   a. Load tokenizer and encoder (no task head); set encoder to eval mode; disable gradients.\n   b. For split in {train_texts, test_texts}:\n      i. Tokenize texts with truncation and padding to max_length.\n      ii. Run encoder forward pass in batches.\n      iii. Convert token-level hidden states to a single sentence vector via pooling:\n           - mean pooling over tokens masked by attention_mask (or use [CLS] if model supports it).\n      iv. Optionally L2-normalize each sentence vector.\n   c. Store embeddings_train[model_name], embeddings_test[model_name].\n3. Concatenate embeddings across models:\n   X_train = concat([embeddings_train[m] for m in model_list], axis=1)\n   X_test  = concat([embeddings_test[m]  for m in model_list], axis=1)\n4. Train downstream regressor(s) with cross-validation:\n   For each fold:\n     - fit regressor on X_train_fold, y_train_fold\n     - predict on X_valid_fold and compute metric\n     - predict on X_test and store\n5. Average test predictions across folds (optionally weighted by fold score).\n6. Output final predictions.",
+    "key_parameters": {
+      "model_list": "Which pretrained encoders to include. Use 2–6 diverse checkpoints (different sizes/training objectives like base/large, MNLI/NLI-tuned, domain-adapted). More models can help but increases compute and feature dimensionality.",
+      "max_length": "Tokenizer truncation length. Typical 256–1024 depending on text length distribution and GPU memory. Longer retains more context but increases cost.",
+      "pooling": "How to get a sentence embedding: mean pooling over last hidden state (robust default), CLS pooling (fast but model-dependent), or layer/attention pooling (more complex).",
+      "normalize_embeddings": "Whether to L2-normalize each embedding vector (often beneficial when concatenating multiple embedding spaces and using distance/kernel-based models). Values: true/false (default true).",
+      "batch_size": "Inference batch size for embedding extraction; set to max that fits GPU RAM. Typical 2–64 depending on model size and sequence length.",
+      "downstream_model": "Regressor/classifier that can handle high-dimensional dense features. Common: linear/ridge, SVR, kernel ridge, lightgbm/catboost, elastic net. If using SVR, consider GPU implementations for speed.",
+      "svr_C": "SVR regularization strength. Typical range 0.1–10 (log-scale search). Larger C fits training data more tightly; can overfit in very high-dim settings.",
+      "n_folds": "Cross-validation folds. Typical 5–10; increase when training is cheap and variance reduction is needed.",
+      "random_seed": "Controls CV split reproducibility and any model stochasticity."
+    },
+    "when_to_use": "Use when you have raw text and want strong performance without finetuning, especially with limited labeled data, limited training time, or when GPU memory/time makes end-to-end transformer training costly. Particularly effective for regression or multi-target prediction where dense semantic representations help, and for problems where multiple transformer pretraining objectives could capture complementary cues.",
+    "when_not_to_use": "Avoid when texts are extremely long and truncation would drop critical information (unless you implement chunking/long-context models), when deployment requires minimal model size/latency (concatenated embeddings can be large), or when you already plan to finetune a strong encoder end-to-end (marginal gains from multi-encoder concatenation may not justify compute). Also less helpful if labels depend on non-text signals not present in embeddings.",
+    "example_impact": "Observed cross-validation RMSE ≈ 0.4505 and leaderboard score ≈ 0.44x using concatenated embeddings from 5 pretrained transformers with a downstream SVR."
+  },
+  "source": {
+    "notebook_id": "30275048",
+    "notebook_title": "RAPIDS SVR - CV 0.450 - LB 0.44x",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/cdeotte_rapids-svr-cv-0-450-lb-0-44x/rapids-svr-cv-0-450-lb-0-44x.ipynb",
+    "competition": "Feedback Prize - English Language Learning",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "High_Dimensionality",
+    "Small_Dataset"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:59:20.225276",
+  "version": "3.0"
+}

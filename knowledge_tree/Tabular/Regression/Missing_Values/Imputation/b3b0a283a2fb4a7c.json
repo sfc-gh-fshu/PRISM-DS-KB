@@ -1,0 +1,104 @@
+{
+  "id": "b3b0a283a2fb4a7c",
+  "meta_tags": [
+    "hierarchical_rules",
+    "coverage_vs_accuracy",
+    "backfill"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Missing_Values",
+    "solution_family": "Imputation",
+    "path": "Tabular/Regression/Missing_Values/Imputation"
+  },
+  "preview_card": {
+    "method_name": "Hierarchical imputation with confidence-ordered features",
+    "problem_type": "Regression where a strong but sparse predictor exists for only a subset of rows, requiring a sensible fallback for the remainder",
+    "applicability": "Works well when you can engineer multiple candidate predictors with varying reliability/coverage (e.g., multiple lags/rules/heuristics). Apply them in descending expected accuracy, only filling remaining unknowns, then use a stable baseline statistic as final fallback.",
+    "risk_warning": "If the priority order is wrong, you may overwrite better signals with worse ones; also creates discontinuities in prediction distribution across filled vs. fallback rows. Needs careful validation to ensure the cascade improves overall error.",
+    "expected_improvement": "Often 1-10% RMSE reduction vs. using only a single heuristic; can be larger if the high-confidence signal has strong accuracy even at partial coverage",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": 5,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Best when some engineered predictors are exact/near-exact but sparse, and you need a reliable method to generate predictions for the remaining rows."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "rmsle"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "calibration"
+      ],
+      "trade_off_description": "May worsen calibration/continuity because different rules govern different subsets.",
+      "expected_improvement": "1-10% RMSE/RMSLE improvement versus a single-rule baseline"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "post_processing",
+      "inference"
+    ],
+    "quick_tags": [
+      "simple",
+      "robust",
+      "fallback"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef cascaded_fill(df, ordered_block, feature_cols, nlags=10, invalid=0.0):\n    df = df.copy()\n    leak_cols = []\n    for lag in range(nlags):\n        sig = df[ordered_block[lag+2:]].round(2).astype(str).agg('_'.join, axis=1)\n        shifted = df[ordered_block].shift(lag+2, axis=1)[ordered_block[lag+2:]]\n        sig_s = shifted.round(2).astype(str).agg('_'.join, axis=1)\n        matches = sig_s.apply(lambda v: np.where(sig.values == v)[0])\n        leak = matches.apply(lambda idx: df.iloc[idx[0]][ordered_block[lag]] if len(idx)==1 else invalid)\n        col = f\"primary_{lag}\"\n        df[col] = leak\n        leak_cols.append(col)\n\n    compiled = np.full(len(df), invalid, dtype=float)\n    for col in leak_cols:\n        m = (compiled == invalid) | pd.isna(compiled)\n        compiled[m] = df.loc[m, col].astype(float).values\n\n    row_vals = df[feature_cols].values\n    row_vals = np.where(row_vals == 0, np.nan, row_vals)\n    fallback = np.nanmean(np.log1p(row_vals), axis=1)\n    fallback = np.expm1(fallback)\n\n    m = (compiled == invalid) | np.isnan(compiled)\n    compiled[m] = fallback[m]\n    return compiled\n",
+    "usage_example": "pred = cascaded_fill(X_all, ordered_block=sequence_cols, feature_cols=numeric_cols, nlags=25)",
+    "integration_notes": "Feature engineering: construct one or more high-confidence candidate signals from structured/ordered feature blocks (e.g., lag matches). Post-processing: compile candidates in priority order and define the invalid/missing rule. Inference: compute the same candidates on combined or reference data as permitted, then backfill per-row using the chosen robust statistic to ensure complete predictions/features before model scoring or submission.",
+    "strategy_description": "Cascaded filling is a two-stage imputation strategy for producing a single high-quality prediction/feature by prioritizing a high-confidence engineered signal (e.g., a deterministic match/leak-derived value) and then backfilling remaining missing/invalid entries with a robust per-row fallback statistic. It works because the primary signal is extremely accurate when present, while the fallback provides stable coverage for the rest without overfitting. The cascade preserves the precision of the strongest signal and ensures full coverage at inference time with a simple, deterministic rule.",
+    "pseudocode": "1. Inputs: data table X, optional target y (train only), ordered_feature_block (sequence-like columns), nlags, invalid_value (e.g., 0/NaN)\n2. Build primary high-confidence signals (multiple candidates):\n   a. For lag in 0..nlags-1:\n      i. Create a signature per row from ordered_feature_block excluding the first (lag+2) positions\n      ii. Create a shifted signature per row by shifting the ordered_feature_block by (lag+2)\n      iii. For each row, find rows where shifted_signature equals signature\n      iv. If exactly one match exists, set primary_signal_lag[lag] to the matched row's value at the lag position; else set to invalid_value\n3. Compile cascade:\n   a. Initialize compiled_value = invalid_value for all rows\n   b. For lag in 0..nlags-1 (highest-confidence first):\n      i. Where compiled_value is invalid, set compiled_value = primary_signal_lag[lag]\n4. Compute per-row fallback statistic:\n   a. For each row, compute a robust statistic over feature_cols (e.g., mean of non-zero values, median of non-missing, trimmed mean)\n   b. Optionally compute in a transformed space (e.g., log1p) and invert transform\n5. Backfill:\n   a. Where compiled_value is still invalid or missing, set compiled_value = fallback_value\n6. Post-processing:\n   a. Ensure no missing values remain (final safety fill with global prior if needed)\n   b. Use compiled_value as prediction directly (if it is a proxy for target) or as an engineered feature for a downstream model\n7. (Train-only) Evaluate: compare transformed compiled_value vs transformed y with an appropriate metric",
+    "key_parameters": {
+      "nlags": "Number of candidate primary signals to try in sequence. Typical 5–50; increase until marginal matches plateau (trade-off: runtime).",
+      "signature_precision": "Rounding/format precision for signatures (if using numeric string signatures). Typical: 2–6 decimals; higher increases uniqueness but may break matches due to noise.",
+      "min_match_count / uniqueness_rule": "Whether to require exactly one match (high precision) vs allow multiple matches (higher recall). Recommended: require exactly one for leak-like signals; otherwise use tie-breaker (e.g., first, mean).",
+      "invalid_value_definition": "What counts as 'missing' for primary signals (0, NaN, sentinel). Must be consistent across stages.",
+      "fallback_statistic": "Row-wise robust summary to use when primary signal absent (median, nonzero-mean, trimmed mean). Prefer median/trimmed for heavy tails; nonzero-mean when zeros encode missingness.",
+      "transform_for_fallback": "Optional transform (e.g., log1p) before aggregation to reduce skew; invert afterward. Recommended for long-tailed positive values.",
+      "feature_scope_for_fallback": "Which columns contribute to fallback (all numeric, a subset, or time-ordered block). Avoid including identifiers or target leaks.",
+      "final_global_fill": "Optional scalar prior if fallback can still be missing (e.g., all values missing in a row). Use global median/mean in transformed space."
+    },
+    "when_to_use": "Use when (1) a subset of rows can be predicted with very high confidence from deterministic patterns in the features (e.g., repeated sequences, near-duplicates, shifted time/lag structure, record linkage), and (2) the remaining rows still benefit from a stable row-wise summary because features are sparse/zero-inflated or have many missing values. Particularly effective in tabular regression with many correlated numeric columns and a meaningful notion of per-row magnitude.",
+    "when_not_to_use": "Avoid when there is no credible high-confidence engineered signal (the primary stage becomes noisy), when feature order is meaningless (no sequence/lag structure), or when fallback statistics are uninformative (e.g., all rows dense with heterogeneous feature scales). Also avoid if the primary signal construction risks data leakage in a real-world deployment (e.g., relies on cross-row matching that would not be available online).",
+    "example_impact": "Achieved RMSE ≈ 1.53 on the training set when comparing log1p(y) to log1p(compiled_value) (with a NaN safety fill)."
+  },
+  "source": {
+    "notebook_id": "1311612",
+    "notebook_title": "Breaking LB - Fresh start",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/tezdhar_breaking-lb-fresh-start/breaking-lb-fresh-start.ipynb",
+    "competition": "Santander Value Prediction Challenge",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Missing_Values",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:06:04.313775",
+  "version": "3.0"
+}

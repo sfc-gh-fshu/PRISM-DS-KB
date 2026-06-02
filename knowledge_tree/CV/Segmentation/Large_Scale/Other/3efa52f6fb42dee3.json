@@ -1,0 +1,107 @@
+{
+  "id": "3efa52f6fb42dee3",
+  "meta_tags": [
+    "sliding_window",
+    "overlap",
+    "blending"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Segmentation/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Overlapping tile inference with count-based blending",
+    "problem_type": "High-resolution segmentation where full-image inference/training does not fit in memory and boundary artifacts occur at tile edges",
+    "applicability": "Works for any dense prediction task (segmentation, heatmaps) on large images/maps; especially when objects/structures cross tile boundaries and receptive field truncation causes edge errors",
+    "risk_warning": "Increases inference cost proportional to overlap; naïve averaging can blur sharp boundaries if the model is poorly calibrated; be careful to correctly normalize by per-pixel counts to avoid intensity bias",
+    "expected_improvement": "0.5-3% absolute improvement in Dice/F1 by reducing tiling seams (varies with overlap and model capacity)",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 1,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "unet",
+        "fpn",
+        "deeplabv3",
+        "transformer_segmentation"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Predict on overlapping tiles, sum probabilities into a full-size canvas, and divide by a per-pixel visit count for smooth blending."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "2-4x slower inference depending on stride/overlap.",
+      "expected_improvement": "0.5-3% absolute improvement in overlap-based metrics from fewer boundary false negatives/positives"
+    },
+    "code_stages": [
+      "data_loading",
+      "inference",
+      "post_processing",
+      "validation"
+    ],
+    "quick_tags": [
+      "robust",
+      "artifact_reduction",
+      "scalable_to_large_images"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\n\n@torch.no_grad()\ndef sliding_window_predict(model, image, tile_size=256, stride=128, device=\"cuda\"):\n    H, W = image.shape[-2], image.shape[-1]\n    pad_h = (tile_size - H % tile_size) % tile_size\n    pad_w = (tile_size - W % tile_size) % tile_size\n    image_p = torch.nn.functional.pad(image, (0, pad_w, 0, pad_h))\n    Hp, Wp = image_p.shape[-2], image_p.shape[-1]\n\n    full_sum = torch.zeros((1, 1, Hp, Wp), device=device)\n    full_cnt = torch.zeros((1, 1, Hp, Wp), device=device)\n\n    for y in range(0, Hp - tile_size + 1, stride):\n        for x in range(0, Wp - tile_size + 1, stride):\n            tile = image_p[..., y:y+tile_size, x:x+tile_size].to(device)\n            prob = torch.sigmoid(model(tile))\n            full_sum[..., y:y+tile_size, x:x+tile_size] += prob\n            full_cnt[..., y:y+tile_size, x:x+tile_size] += 1.0\n\n    full_prob = full_sum / (full_cnt + 1e-6)\n    return full_prob[..., :H, :W].cpu()\n",
+    "usage_example": "full_prob = sliding_window_predict(model, X_tensor, tile_size=512, stride=256)",
+    "integration_notes": "Data loading: keep original large images/volumes and (optionally) pre-pad for clean tiling. Inference: replace single forward pass with tiled forward passes, optionally batched for speed. Post-processing: stitch via mean/weighted mean, then threshold or argmax on the reconstructed full prediction. Validation: compute metrics on the stitched full-size prediction to match deployment behavior and to tune threshold/aggregation.",
+    "strategy_description": "This strategy runs segmentation inference on large images/volumes by cutting them into overlapping tiles (a sliding window), predicting each tile, and stitching the predictions back together by averaging in overlapping regions. Overlap reduces border effects from convolutions/padding and prevents visible seams where tiles meet. Averaging (optionally with a weighting window) produces a smooth, consistent full-resolution probability map that is more accurate than non-overlapping tiling.",
+    "pseudocode": "1. Choose tile_size and stride (stride < tile_size to create overlap).\n2. Pad input image/volume so height and width are divisible by tile_size (or so sliding covers full extent).\n3. Precompute tile top-left coordinates:\n   a. x_starts = [0, stride, 2*stride, ...] until last tile covers right edge\n   b. y_starts = [0, stride, 2*stride, ...] until last tile covers bottom edge\n4. Initialize full_pred = zeros(H_pad, W_pad) and full_count = zeros(H_pad, W_pad).\n5. For each (y, x) in grid(y_starts, x_starts):\n   a. tile = input[y:y+tile_size, x:x+tile_size]\n   b. tile_pred = model(tile)  # logits or probabilities\n   c. tile_prob = sigmoid(tile_pred) if logits\n   d. Optionally multiply by weight_window (e.g., Hann) to downweight borders\n   e. full_pred[y:y+tile_size, x:x+tile_size] += tile_prob\n   f. full_count[y:y+tile_size, x:x+tile_size] += 1 (or += weight_window)\n6. full_prob = full_pred / (full_count + eps)\n7. Crop out padding to original H, W.\n8. Post-process:\n   a. Threshold full_prob to get binary mask (optionally tune threshold on validation)\n   b. Optional morphological cleanup (remove small components, fill holes) depending on task.\n9. Validation: compute segmentation metric(s) on stitched prediction (not per-tile), to reflect deployment behavior.",
+    "key_parameters": {
+      "tile_size": "Spatial size of each crop (e.g., 256–1024). Larger tiles reduce overhead/context loss but increase VRAM use.",
+      "stride": "Step between tiles. Typically tile_size/2 (50% overlap) for strong seam reduction; smaller stride increases smoothness but costs more compute.",
+      "padding_mode": "How to pad outside image bounds (constant/reflect). Reflect often reduces edge artifacts; constant is simplest.",
+      "aggregation": "How to combine overlaps: mean (default), weighted mean (e.g., Hann/Gaussian center weights), or max (rare; can amplify noise).",
+      "weight_window": "Optional 2D weighting mask to reduce border influence (Hann/Gaussian). Helps when border artifacts are strong.",
+      "batch_size_tiles": "Number of tiles per forward pass during inference. Tune to maximize throughput without OOM.",
+      "probability_activation": "Sigmoid for binary, softmax for multiclass, none if model already outputs probabilities.",
+      "threshold": "Binarization cutoff for binary segmentation. Tune on validation (grid search 0.1–0.9) for best F-score/Dice/IoU.",
+      "eps": "Small constant (e.g., 1e-6) to avoid division by zero in uncovered pixels (should be rare if tiling covers all)."
+    },
+    "when_to_use": "Use when inputs are larger than GPU memory or when models produce border artifacts on patches (common in fully-convolutional networks). Especially effective for high-resolution 2D/3D(-like) segmentation, medical imaging, satellite imagery, document segmentation, or any task where global inference must be reconstructed from local crops.",
+    "when_not_to_use": "Avoid when the entire input comfortably fits in memory and the model performs better with full-context inference, or when tiling breaks essential global context (e.g., objects requiring whole-scene reasoning) and overlap cannot compensate. Also less useful if the model is explicitly designed to be seam-free at borders (valid convolutions + large context + careful padding) and compute budget is tight.",
+    "example_impact": "Not quantified in the source notebook (no before/after seam metrics or score delta reported). The notebook uses overlap-tiling with averaging during validation to reduce seam artifacts and to compute metrics on the stitched mask."
+  },
+  "source": {
+    "notebook_id": "36831179",
+    "notebook_title": "2.5d segmentaion baseline [training]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/tanakar_2-5d-segmentaion-baseline-training/2-5d-segmentaion-baseline-training.ipynb",
+    "competition": "Vesuvius Challenge - Ink Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:58:12.271073",
+  "version": "3.0"
+}

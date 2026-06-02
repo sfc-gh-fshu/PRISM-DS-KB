@@ -1,0 +1,99 @@
+{
+  "id": "492f4b1db41bf765",
+  "meta_tags": [
+    "dynamic_padding",
+    "bucketing",
+    "throughput"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Regression",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "NLP/Regression/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Sort-by-length + dynamic padding for efficient batching",
+    "problem_type": "Slow inference/training caused by excessive padding in variable-length sequence models",
+    "applicability": "Best for transformer token classification/text regression/classification where sequence lengths vary widely; especially helpful when using dynamic padding collators (pad to longest in batch)",
+    "risk_warning": "Do not shuffle when strict output order is required unless you track indices; benefits are smaller if lengths are already uniform; may slightly affect throughput if CPU tokenization becomes bottleneck",
+    "expected_improvement": "10-40% faster inference/training throughput (task and length variance dependent)",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.75,
+      "compatible_models": [
+        "transformers",
+        "pytorch"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Reduce wasted padding by grouping similar-length sequences together, improving GPU utilization and lowering memory."
+    },
+    "metric_impact": {
+      "primary_metrics": [],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Requires careful bookkeeping to preserve original ordering if needed.",
+      "expected_improvement": "No direct metric gain; enables larger batch sizes or more ensemble members under the same time/memory budget"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "fast",
+      "memory_efficient",
+      "scalable"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "transformers"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\nfrom torch.utils.data import DataLoader, Dataset\nfrom transformers import DataCollatorWithPadding\n\nclass TextDataset(Dataset):\n    def __init__(self, texts, tokenizer):\n        self.texts, self.tok = texts, tokenizer\n    def __len__(self):\n        return len(self.texts)\n    def __getitem__(self, i):\n        return self.tok(self.texts[i], add_special_tokens=True, truncation=True)\n\ndef length_aware_infer(texts, tokenizer, model, device, batch_size=32):\n    lengths = [len(tokenizer(t)[\"input_ids\"]) for t in texts]\n    order = np.argsort(lengths)\n    inv = np.empty_like(order); inv[order] = np.arange(len(order))\n\n    ds = TextDataset([texts[i] for i in order], tokenizer)\n    dl = DataLoader(ds, batch_size=batch_size, shuffle=False,\n                    collate_fn=DataCollatorWithPadding(tokenizer, padding=\"longest\"))\n\n    model.eval().to(device)\n    preds = []\n    with torch.no_grad():\n        for batch in dl:\n            batch = {k: v.to(device) for k, v in batch.items()}\n            preds.append(model(**batch).logits.detach().cpu())\n    preds = torch.cat(preds, dim=0).numpy()\n    return preds[inv]",
+    "usage_example": "preds = length_aware_infer(X_text, tokenizer, model, device, batch_size=32)",
+    "integration_notes": "Apply after basic text cleaning and tokenization setup, immediately before creating the inference DataLoader. If you ensemble multiple checkpoints, reuse the same sorted DataLoader for each model, then restore original order once per model (or once after averaging if predictions are aligned in sorted order).",
+    "strategy_description": "Length-aware batching speeds up transformer inference by grouping sequences with similar tokenized lengths into the same mini-batches. When using dynamic padding (pad to the longest sequence in the batch), this reduces wasted computation on padding tokens, improving throughput and often lowering GPU memory usage. The technique works by precomputing sequence lengths, sorting (or bucketing) inputs by length, then running inference with a collator that pads dynamically per batch.",
+    "pseudocode": "1. Load tokenizer and raw texts (or input strings).\n2. For each example i in dataset:\n   a. token_ids_i = tokenizer(text_i, add_special_tokens=True, truncation=...)\n   b. length_i = len(token_ids_i)\n   c. store length_i\n3. Create an index list idx = [0..N-1] and sort by length_i ascending (or create length buckets).\n4. Reorder dataset by idx (keep original ids to restore order later).\n5. Create DataLoader with:\n   a. shuffle = False\n   b. collate_fn = dynamic_padding_collator(pad_to_longest_in_batch)\n6. Run model inference over batches:\n   a. move batch tensors to device\n   b. forward pass under no_grad\n   c. collect predictions in sorted order\n7. Restore original order using the saved original indices.\n8. Postprocess/aggregate predictions as needed (e.g., ensembling).",
+    "key_parameters": {
+      "batch_size": "Larger batches increase throughput but may OOM; tune based on max sequence length and GPU memory (common: 8–64). With length-sorted batches you can often increase batch_size safely.",
+      "length_measure": "Use tokenized input length (len(input_ids)) before padding; if using truncation, compute length after truncation to match actual runtime cost.",
+      "sorting_or_bucketing": "Sorting is simplest (stable sort by length). Bucketing (group by length ranges) can preserve some randomness for training; for inference sorting is fine.",
+      "padding_strategy": "Use dynamic padding per batch (pad to longest in batch). In HF, this corresponds to a data collator that pads to 'longest'.",
+      "max_length_truncation": "If you enforce max_length, keep it consistent between length computation and actual tokenization; typical values depend on model context window (e.g., 256/512/1024).",
+      "num_workers_pin_memory": "DataLoader performance knobs; num_workers ~ 2–8 depending on CPU, pin_memory=True often helps GPU transfer."
+    },
+    "when_to_use": "Use for transformer (or any sequence model) inference/training where input lengths vary substantially and you use padding. Most effective when many examples are much shorter than the maximum length and you are bottlenecked by compute/memory from padded tokens (common in NLP regression/classification, generation scoring, embedding extraction).",
+    "when_not_to_use": "Avoid if all sequences are already fixed-length (no padding waste), or if you require strict original ordering with streaming outputs and cannot reorder (unless you implement index restoration). For training with heavy augmentation/shuffling requirements, pure global sorting can reduce randomness; prefer bucketing with intra-bucket shuffle instead.",
+    "example_impact": "Not quantified in the source notebook; described qualitatively as \"sort by length to speed up inference\" with dynamic padding."
+  },
+  "source": {
+    "notebook_id": "30036864",
+    "notebook_title": "FB3 / Deberta-v3-base baseline [inference]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/yasufuminakama_fb3-deberta-v3-base-baseline-inference/fb3-deberta-v3-base-baseline-inference.ipynb",
+    "competition": "Feedback Prize - English Language Learning",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:15:24.867691",
+  "version": "3.0"
+}

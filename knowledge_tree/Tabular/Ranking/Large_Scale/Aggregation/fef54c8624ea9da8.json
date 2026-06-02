@@ -1,0 +1,109 @@
+{
+  "id": "fef54c8624ea9da8",
+  "meta_tags": [
+    "cooccurrence",
+    "approx_neighbors",
+    "chunking"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Ranking",
+    "challenge": "Large_Scale",
+    "solution_family": "Aggregation",
+    "path": "Tabular/Ranking/Large_Scale/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Scalable co-occurrence (co-visitation) matrix construction",
+    "problem_type": "Need item-to-item association signals from very large interaction logs under tight time/memory constraints",
+    "applicability": "Works when item-item co-occurrence within sessions/windows is predictive and the dataset is large enough that naive pandas/groupby becomes a bottleneck; especially helpful for retrieval candidate expansion",
+    "risk_warning": "Co-occurrence can reflect popularity bias and spurious correlations; windowing choices affect quality. GPU acceleration adds environment complexity; CPU alternatives may need careful chunking and memory control.",
+    "expected_improvement": "Often 3-15% relative improvement on ranking metrics when used for candidate expansion vs history-only retrieval",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 1000000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.6,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Compute top-N neighbors per item using efficient groupby/merge/aggregation, optionally with time/type weighting; store as compact artifacts for fast inference-time lookup."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map",
+        "ndcg"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "compute_cost"
+      ],
+      "trade_off_description": "Upfront preprocessing cost; association signals may drift over time or overemphasize popular items.",
+      "expected_improvement": "Improves recall of relevant candidates and boosts top-K accuracy when combined with reranking"
+    },
+    "code_stages": [
+      "data_loading",
+      "feature_engineering",
+      "inference"
+    ],
+    "quick_tags": [
+      "scalable",
+      "memory_efficient",
+      "precompute"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "tqdm",
+      "pyarrow",
+      "cudf (optional for GPU acceleration)",
+      "cupy (optional, GPU)"
+    ],
+    "code_snippet": "def build_topk_coocurrence(event_df, session_col, item_col, time_col,\n                          chunk_iter, topk=50, L=30):\n    # chunk_iter yields dataframes partitioned by session ranges/files\n    partial = []\n    for chunk in chunk_iter:\n        chunk = chunk.sort_values([session_col, time_col])\n        # keep last L per session\n        chunk = chunk.groupby(session_col).tail(L)\n        # self-join within session to make pairs\n        left = chunk[[session_col, item_col]].rename(columns={item_col: 'i'})\n        right = chunk[[session_col, item_col]].rename(columns={item_col: 'j'})\n        pairs = left.merge(right, on=session_col)\n        pairs = pairs[pairs['i'] != pairs['j']]\n        agg = pairs.groupby(['i', 'j']).size().reset_index(name='w')\n        partial.append(agg)\n    all_agg = pd.concat(partial, ignore_index=True)\n    all_agg = all_agg.groupby(['i', 'j'])['w'].sum().reset_index()\n    # keep topK neighbors per i\n    all_agg = all_agg.sort_values(['i', 'w'], ascending=[True, False])\n    topk_df = all_agg.groupby('i').head(topk)\n    return topk_df  # columns: i, j, w\n",
+    "usage_example": "topk_pairs = build_topk_coocurrence(event_df, 'session_id', 'item_id', 'timestamp', chunk_iter, topk=100, L=30)",
+    "integration_notes": "Fits in feature_engineering / retrieval stage: after basic data loading/cleanup and before inference/reranking. The produced top-K neighbor table can be used to (1) expand candidate sets during inference and/or (2) provide pairwise features (e.g., summed co-occurrence weights between history and candidate) to a downstream learning-to-rank model.",
+    "strategy_description": "Build scalable pairwise co-occurrence features (item-to-item or entity-to-entity) by aggregating interactions in chunks and using GPU/efficient groupby operations to stay within memory limits. These co-occurrence signals capture short-range association patterns (\"users who interacted with A also interact with B\"), which improves candidate retrieval and downstream ranking quality. Chunking enables processing massive event logs by streaming partitions, computing partial pair counts, and then merging partial aggregates into final top-K neighbor lists per entity.",
+    "pseudocode": "1. Inputs: event_log with columns [session_id, item_id, timestamp, event_type]\n2. Preprocess:\n   a. Sort events by session_id then timestamp\n   b. Optionally map event_type to weights and/or compute recency weights\n3. Define chunking:\n   a. Split event_log into N partitions by session_id ranges or by file shards\n4. For each partition (can run on GPU):\n   a. For each session in partition:\n      i. Take the last L events (or within a time window)\n      ii. Form item pairs (i, j) from the session (e.g., all pairs, or anchor-to-others)\n      iii. Compute pair_weight = f(event_type_i, event_type_j, time_decay, position)\n   b. Aggregate within partition: count_or_sum_weight per (i, j)\n   c. Keep only top-K neighbors per i within partition (optional to reduce size)\n   d. Write partial aggregate to disk\n5. Merge partial aggregates:\n   a. Read all partial aggregates\n   b. Sum weights for identical (i, j)\n   c. For each i, keep top-K j by aggregated weight\n6. Use in retrieval:\n   a. For a query session/user history, collect unique recent items\n   b. Expand candidates by union of neighbors for those items\n   c. Optionally blend with popularity priors and/or history items\n7. Output: candidate lists and/or co-occurrence feature tables usable by a reranker",
+    "key_parameters": {
+      "num_partitions": "Number of chunks/shards processed independently to fit memory. Larger => safer memory, smaller => faster (typical 1-32 depending on GPU/CPU RAM).",
+      "max_events_per_session_L": "Limit interactions per session when forming pairs to cap quadratic growth; common 20-50 for speed, higher if sessions are short.",
+      "pairing_strategy": "How pairs are generated: all-pairs within session (richer, heavier) vs anchor-to-recent (cheaper) vs within sliding window.",
+      "time_window_seconds": "Optional filter to only pair events close in time; improves relevance and reduces noise (e.g., minutes to hours depending on domain).",
+      "time_decay": "Recency weighting function (exponential/log/linear) controlling how strongly recent interactions dominate (e.g., half-life parameter).",
+      "event_type_weights": "Relative weights per interaction type (click/cart/purchase analogs) to emphasize higher-intent actions; tune via validation.",
+      "topK_neighbors": "Neighbors kept per item/entity in final matrix; typical 20-200 (tradeoff recall vs memory/latency).",
+      "min_pair_weight_or_count": "Threshold to drop rare pairs early to reduce size; typical 2-10 counts or small weight cutoff.",
+      "aggregation_backend": "GPU dataframe/groupby vs CPU (polars/spark) depending on hardware; choose for throughput and memory."
+    },
+    "when_to_use": "Use when you have very large implicit-feedback logs with high-cardinality IDs and need fast, high-recall candidate generation for ranking/recommendation. Works best when sessions/users have multiple interactions and co-occurrence within sessions is predictive of next actions. Particularly effective when you can exploit GPU (or distributed compute) and when latency/memory require storing only top-K neighbors.",
+    "when_not_to_use": "Avoid when interactions are extremely sparse (most sessions have 1 event), when co-occurrence is dominated by global popularity rather than meaningful affinity, or when strict causal/temporal leakage constraints forbid using future events within the same session window. Also less helpful if you already have strong semantic retrieval (e.g., embeddings) and co-occurrence adds little incremental recall.",
+    "example_impact": "Achieved leaderboard score of approximately 0.577 in the referenced notebook setup (candidate generation + handcrafted rerank rules)."
+  },
+  "source": {
+    "notebook_id": "33733763",
+    "notebook_title": "OTTO: Tuning-pipeline2 [LB 0.577]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/utm529fg_otto-tuning-candidate-rerank-model-lb-0-577/otto-tuning-candidate-rerank-model-lb-0-577.ipynb",
+    "competition": "OTTO – Multi-Objective Recommender System",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "High_Cardinality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:00:44.461509",
+  "version": "3.0"
+}

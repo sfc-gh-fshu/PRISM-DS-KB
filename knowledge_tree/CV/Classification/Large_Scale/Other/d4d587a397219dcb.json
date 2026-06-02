@@ -1,0 +1,107 @@
+{
+  "id": "d4d587a397219dcb",
+  "meta_tags": [
+    "caching",
+    "artifact_pipeline",
+    "experiment_velocity"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Offline preprocessing + caching (e.g., .npy/.npz/TFRecords) for repeated experiments",
+    "problem_type": "Slow model iteration due to expensive per-epoch decoding/transforms on large raw files",
+    "applicability": "When raw data loading/parsing (medical formats, large images, audio/video) dominates training time or causes nondeterminism; particularly helpful in constrained notebook environments or when repeatedly tuning architectures",
+    "risk_warning": "Cached artifacts can become stale if preprocessing changes; large cached files can exceed disk quotas; ensure train/valid splits are defined before caching to avoid leakage via normalization/statistics computed on full data",
+    "expected_improvement": "2-10× faster experiment turnaround; indirect metric gains via more hyperparameter iterations",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 100,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.4,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm",
+        "cnn",
+        "3d_cnn",
+        "transformer"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use when preprocessing is deterministic and costly; cache per-sample tensors and labels, and reload quickly for training/validation loops."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "logloss"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "No direct trade-off, but caching mistakes can cause leakage or mismatched preprocessing.",
+      "expected_improvement": "Usually indirect: faster iteration can yield 1-3% metric lift through better tuning/model selection"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "training_loop",
+      "hyperparameter_tuning"
+    ],
+    "quick_tags": [
+      "fast_iteration",
+      "deterministic",
+      "reproducible"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "os",
+      "hashlib",
+      "json"
+    ],
+    "code_snippet": "import os, json, hashlib\nimport numpy as np\n\ndef _hash_config(cfg: dict) -> str:\n    payload = json.dumps(cfg, sort_keys=True).encode()\n    return hashlib.sha256(payload).hexdigest()[:16]\n\ndef build_or_load_cache(sample_ids, labels, preprocess_fn, cfg, cache_dir=\"cache\"):\n    os.makedirs(cache_dir, exist_ok=True)\n    cache_path = os.path.join(cache_dir, f\"dataset_{_hash_config(cfg)}.npz\")\n\n    if os.path.exists(cache_path):\n        d = np.load(cache_path, allow_pickle=True)\n        return d[\"X\"], d[\"y\"]\n\n    X_list, y_list = [], []\n    for sid in sample_ids:\n        X_i = preprocess_fn(sid, cfg)  # deterministic\n        y_i = labels[sid]\n        X_list.append(X_i)\n        y_list.append(y_i)\n\n    X = np.stack(X_list)\n    y = np.asarray(y_list)\n\n    tmp = cache_path + \".tmp\"\n    np.savez_compressed(tmp, X=X, y=y)\n    os.replace(tmp, cache_path)\n    return X, y",
+    "usage_example": "X, y = build_or_load_cache(sample_ids, label_map, preprocess_fn, preprocess_config)",
+    "integration_notes": "Fits in the data_preprocessing stage (create artifacts), then training_loop loads cached tensors for batching, and hyperparameter_tuning reuses the same cached artifact as long as preprocessing parameters are unchanged. Keep augmentations that must vary per epoch outside the cache (apply at batch time), and store cache metadata (config hash, code version, split indices) to guarantee determinism.",
+    "strategy_description": "Precompute expensive, deterministic preprocessing (e.g., decoding raw files, resizing/normalizing, stacking/aggregating) once and save the results as a cached artifact on disk. Subsequent training runs load the cached tensors/arrays directly, drastically reducing iteration time and removing variability introduced by on-the-fly preprocessing. This also decouples CPU-bound preprocessing from GPU/accelerator training so compute resources are used efficiently.",
+    "pseudocode": "1. Define preprocess_fn(sample_id, raw_root, config) -> (X_processed, y)\n2. Define cache_key = hash(config + preprocess_fn_version + raw_data_fingerprint)\n3. Define cache_path = f\"cache/{cache_key}.artifact\"\n4. If cache_path exists and passes validation:\n     a. dataset = load(cache_path)\n   Else:\n     a. dataset = []\n     b. For each sample_id in sample_ids:\n          i. raw = load_raw_sample(raw_root, sample_id)\n         ii. X_processed = preprocess_raw(raw, config)  # deterministic\n        iii. y = lookup_label(sample_id)\n         iv. dataset.append((X_processed, y))\n     c. validate_dataset_shapes_and_dtypes(dataset, config)\n     d. save_atomic(cache_path, dataset, metadata={config, versions, stats})\n5. Split dataset into train/valid/test using a saved split seed or saved index lists\n6. In training loop:\n     a. load dataset from cache\n     b. iterate batches from processed arrays/tensors\n7. In hyperparameter tuning:\n     a. reuse same cache for all model/optimizer hyperparameters\n     b. rebuild cache only when preprocessing-related config changes",
+    "key_parameters": {
+      "preprocess_config": "All parameters that affect preprocessing outputs (e.g., image size, sequence length, normalization method, sampling/aggregation scheme). Any change must produce a new cache key.",
+      "cache_key_components": "What you include in the cache identity: preprocessing config + code version + raw data fingerprint + library versions. Include enough to guarantee correctness; keep stable across runs.",
+      "artifact_format": "Serialization choice (e.g., .npy/.npz, HDF5, Parquet, TFRecord/WebDataset). Pick based on size, random access needs, and framework integration.",
+      "compression": "Whether/how to compress artifacts (none/lz4/zstd/gzip). Use fast compression (lz4/zstd) for large artifacts to trade a little CPU for much lower I/O.",
+      "sharding": "Single file vs multiple shards. Shard when artifacts are large or when parallel reads are needed (e.g., 64–1024 samples per shard).",
+      "validation_checks": "What to verify on load (shape, dtype, min/max, sample count, label alignment). Prevents silent corruption and config mismatches.",
+      "split_seed_or_split_files": "Seed or explicit index files saved alongside cache to ensure deterministic train/valid/test splits across runs.",
+      "cache_eviction_policy": "Rules for deleting old caches (LRU, time-based, keep-best, manual). Important when iterating on preprocessing configs."
+    },
+    "when_to_use": "Use when preprocessing is significantly slower than training steps (CPU/I/O-bound), when raw inputs are large/complex to decode (images, audio, video, medical scans, logs), when you expect many training iterations (architecture/optimizer tuning), and when deterministic inputs are required for reproducibility and fair hyperparameter comparisons.",
+    "when_not_to_use": "Avoid when preprocessing includes stochastic augmentation that should differ each epoch (keep augmentation on-the-fly), when raw data changes frequently (cache invalidates often), when storage is limited relative to artifact size, or when the model is so small/fast that preprocessing is not the bottleneck.",
+    "example_impact": "Not quantitatively reported in the source notebook; qualitatively used to avoid wasting training time by preprocessing once and saving a ~hundreds-of-MB preprocessed file for faster subsequent training runs."
+  },
+  "source": {
+    "notebook_id": "178681",
+    "notebook_title": "First pass through Data w/ 3D ConvNet",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/sentdex_first-pass-through-data-w-3d-convnet/first-pass-through-data-w-3d-convnet.ipynb",
+    "competition": "Data Science Bowl 2017",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:09:48.675318",
+  "version": "3.0"
+}

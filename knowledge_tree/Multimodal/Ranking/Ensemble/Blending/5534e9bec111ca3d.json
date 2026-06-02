@@ -1,0 +1,114 @@
+{
+  "id": "5534e9bec111ca3d",
+  "meta_tags": [
+    "cv_ensemble",
+    "rank_blending",
+    "heterogeneous_ensemble"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Ranking",
+    "challenge": "Ensemble",
+    "solution_family": "Blending",
+    "path": "Multimodal/Ranking/Ensemble/Blending"
+  },
+  "preview_card": {
+    "method_name": "Cross-validated model ensembling + rank averaging for blending",
+    "problem_type": "Noisy generalization where multiple models capture complementary signal and the evaluation is rank/correlation-sensitive",
+    "applicability": "Works well when you can train multiple folds/seeds/architectures and want a stable uplift; rank-based blending is especially effective when models have different calibrations/scales or the leaderboard metric is rank-based (e.g., Spearman) or insensitive to monotonic transforms",
+    "risk_warning": "Can overfit if blend weights are tuned on public leaderboard; increases inference cost; rank blending may hurt if the metric depends on absolute calibration (e.g., RMSE)",
+    "expected_improvement": "1-8% improvement over best single model",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm",
+        "catboost",
+        "pytorch",
+        "tensorflow"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Train K-fold models (or multi-seed) and average predictions; for blending heterogeneous models, convert predictions to ranks before weighted averaging when calibration differs."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "spearman",
+        "kendall_tau"
+      ],
+      "secondary_metrics": [
+        "auc"
+      ],
+      "trade_off_metrics": [
+        "rmse",
+        "latency"
+      ],
+      "trade_off_description": "Rank blending can degrade RMSE/calibration; ensembling increases compute and deployment complexity.",
+      "expected_improvement": "2-8% improvement in rank-based metrics; 0-3% in AUC"
+    },
+    "code_stages": [
+      "validation",
+      "inference",
+      "post_processing",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "reliable_uplift",
+      "rank_robust",
+      "compute_heavy"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scipy",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.model_selection import KFold\nfrom scipy.stats import rankdata\n\ndef cv_rank_ensemble(models, X_train, y_train, X_test, metric_fn=None, n_folds=5, random_state=42):\n    kf = KFold(n_splits=n_folds, shuffle=True, random_state=random_state)\n    test_rank_preds = []\n    weights = []\n\n    for make_model in models:\n        oof = np.zeros(len(X_train), dtype=float)\n        test_folds = []\n        for tr, va in kf.split(X_train):\n            model = make_model()\n            model.fit(X_train[tr], y_train[tr])\n            oof[va] = model.predict(X_train[va])\n            test_folds.append(model.predict(X_test))\n        test_pred = np.mean(np.vstack(test_folds), axis=0)\n        test_rank_preds.append(rankdata(test_pred))\n        weights.append(metric_fn(y_train, oof) if metric_fn else 1.0)\n\n    w = np.array(weights, dtype=float)\n    w = w / (w.sum() if w.sum() != 0 else len(w))\n    blended = np.sum([wi * ri for wi, ri in zip(w, test_rank_preds)], axis=0)\n    return blended\n",
+    "usage_example": "final_pred = cv_rank_ensemble(model_factories, X_train, y_train, X_test, metric_fn=spearman_like_fn, n_folds=10)",
+    "integration_notes": "Use after feature engineering and before final inference export. CV training produces fold models and OOF predictions (validation stage). Inference aggregates fold predictions per model. Post-processing converts to ranks (if appropriate) and blends across model families, then outputs the ensembled prediction vector.",
+    "strategy_description": "Train multiple diverse models under cross-validation, keep out-of-fold validation predictions to estimate reliability, then ensemble their test-time outputs. When models are heterogeneous and targets are evaluated by ranking/correlation-like metrics, blend models in rank-space (convert each model’s predictions to ranks before combining) to reduce sensitivity to scale/shift differences and to make the ensemble robust to calibration mismatch. This typically improves leaderboard stability by averaging away fold variance and leveraging complementary error patterns across models.",
+    "pseudocode": "1. Choose a CV splitter appropriate for leakage control (e.g., KFold, GroupKFold, TimeSeriesSplit).\n2. Define a set of heterogeneous base models M = {m1, m2, ...} (different architectures, features, seeds, or training objectives).\n3. For each model type m in M:\n   a. Initialize arrays oof_pred (size n_train) and test_pred_folds (size n_folds x n_test).\n   b. For fold k in 1..K:\n      i. Split indices into train_idx, val_idx using the CV splitter.\n      ii. Fit model m_k on (X_train[train_idx], y_train[train_idx]).\n      iii. Predict on validation: p_val = m_k.predict(X_train[val_idx]); store into oof_pred[val_idx] = p_val.\n      iv. Predict on test: p_test = m_k.predict(X_test); store test_pred_folds[k] = p_test.\n   c. Aggregate fold test predictions: test_pred_m = mean(test_pred_folds over folds).\n   d. Store (oof_pred_m, test_pred_m) for later weighting/blending.\n4. (Optional) Determine ensemble weights using OOF performance:\n   a. For each model m compute score_m = metric(y_train, oof_pred_m).\n   b. Convert scores into weights (e.g., softmax over scores, or normalize positive scores).\n5. Rank-based blending (recommended for heterogeneous sources):\n   a. For each model m: r_test_m = rank(test_pred_m) (average ranks for ties).\n   b. Combine ranks: r_ens = sum_m (w_m * r_test_m) (or equal weights).\n   c. If a numeric prediction is required: output r_ens directly for rank-based metrics, or map ranks back via monotonic transform if needed.\n6. Produce final predictions and save to submission/inference output.\n7. (Diagnostics) Check pairwise correlation between model OOF/test predictions to confirm diversity; adjust weights/models accordingly.",
+    "key_parameters": {
+      "n_folds": "Number of CV folds; typical 5-10. More folds reduce variance but increase compute.",
+      "cv_splitter": "How to split data (KFold/StratifiedKFold/GroupKFold/TimeSeriesSplit). Use grouping/time-based splits to prevent leakage when samples are correlated.",
+      "model_diversity": "Degree of heterogeneity across models (different feature sets, architectures, losses, seeds). More diversity usually improves ensemble gains.",
+      "fold_aggregation": "How to combine fold predictions (mean is default; median can be more robust to outlier folds).",
+      "rank_transform": "Whether to blend in rank space; recommended when models have different calibration/scales or evaluation is rank/correlation-based.",
+      "blending_weights": "Weights per model; options: equal weights, OOF-metric-based weights, or optimized weights via simple search/linear regression on OOF ranks.",
+      "tie_method": "Ranking tie handling (e.g., average/min/max); 'average' is a safe default.",
+      "post_processing": "Optional monotonic constraints, clipping, or handling special-case rows; keep generic and only if logically justified."
+    },
+    "when_to_use": "When you can afford CV training and want robust generalization; when you have multiple strong-but-different models (different modalities/features/architectures); when predictions are on different scales or poorly calibrated; when the evaluation metric is based on ordering (Spearman/Kendall, ranking-based scores) or is insensitive to monotonic transforms.",
+    "when_not_to_use": "When compute/memory limits prohibit training multiple folds/models; when data is extremely small and CV variance is so high that weight estimation becomes unreliable; when evaluation strictly depends on calibrated probabilities/absolute scale (e.g., log-loss) and rank blending would discard calibration; when all candidate models are highly correlated and similarly biased (little diversity), limiting ensemble benefit.",
+    "example_impact": "Cross-validated fold ensemble achieved an LB around 0.494, and adding rank-based blending with multiple external model predictions improved LB to about 0.582."
+  },
+  "source": {
+    "notebook_id": "31686658",
+    "notebook_title": "🧬 NESP: ThermoNet v2 🧬",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/vslaykovsky_nesp-thermonet-v2/nesp-thermonet-v2.ipynb",
+    "competition": "Novozymes Enzyme Stability Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Cross_Validation",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:10:27.789394",
+  "version": "3.0"
+}

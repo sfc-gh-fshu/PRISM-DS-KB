@@ -1,0 +1,104 @@
+{
+  "id": "a8aebdaf33a4a1f4",
+  "meta_tags": [
+    "threshold_search",
+    "tta",
+    "lovasz"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Hyperparameter_Tuning",
+    "solution_family": "Threshold_Tuning",
+    "path": "CV/Segmentation/Hyperparameter_Tuning/Threshold_Tuning"
+  },
+  "preview_card": {
+    "method_name": "IoU/Dice-aligned loss + threshold calibration (+ flip TTA)",
+    "problem_type": "Mismatch between training loss and evaluation metric plus sensitivity of final score to probability thresholding in binary/multi-label segmentation",
+    "applicability": "Binary (and sometimes per-class) segmentation where outputs are probabilities/logits and the evaluation metric uses binarized masks; especially useful when class prevalence varies or the model is miscalibrated",
+    "risk_warning": "Thresholds can overfit to a single validation split; calibrate on out-of-fold predictions and keep a held-out set if possible; TTA increases inference cost and can blur fine boundaries if augmentations are too aggressive",
+    "expected_improvement": "Often 0.5-3% absolute Dice/IoU from threshold tuning; 0.2-1.5% from simple flip TTA depending on augmentation strength and model stability",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 100,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Train with overlap-oriented losses (e.g., Lovasz/soft-Dice variants) and select thresholds by maximizing the target metric on out-of-fold predictions; optionally average predictions across flip augmentations at inference."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Lower thresholds can increase recall but reduce precision; TTA increases latency linearly with number of transforms.",
+      "expected_improvement": "0.5-3% absolute Dice/IoU from calibration; 0.2-1.5% from flip TTA"
+    },
+    "code_stages": [
+      "validation",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "metric_aligned",
+      "calibration",
+      "easy_gain"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "scikit-learn (optional for CV splits)"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\n\ndef tune_threshold(model, val_loader, thresholds=None, tta_flips=True, device=\"cuda\"):\n    model.eval()\n    if thresholds is None:\n        thresholds = np.linspace(0.1, 0.9, 81)\n    inter = torch.zeros(len(thresholds), dtype=torch.float64)\n    union = torch.zeros(len(thresholds), dtype=torch.float64)\n\n    flips = [(-1,), (-2,), (-2, -1)] if tta_flips else []\n\n    with torch.no_grad():\n        for x, y in val_loader:\n            x, y = x.to(device), y.to(device).float()\n            p = torch.sigmoid(model(x))\n            for f in flips:\n                pf = torch.sigmoid(torch.flip(model(torch.flip(x, f)), f))\n                p = p + pf\n            p = p / (1 + len(flips))\n\n            p_flat = p.view(p.size(0), -1)\n            y_flat = y.view(y.size(0), -1)\n            for i, t in enumerate(thresholds):\n                pm = (p_flat > float(t)).float()\n                inter[i] += (pm * y_flat).sum().item()\n                union[i] += (pm + y_flat).sum().item()\n\n    dice = torch.where(union > 0, 2.0 * inter / union, torch.zeros_like(union))\n    best_i = int(torch.argmax(dice).item())\n    return float(thresholds[best_i]), float(dice[best_i].item())\n",
+    "usage_example": "best_thr, best_dice = tune_threshold(model, val_loader, thresholds=np.arange(0.2, 0.8, 0.01), tta_flips=True)",
+    "integration_notes": "Fits after model training and before final inference/post-processing. Run once per trained model (or per fold) to select the operating threshold, then reuse that threshold consistently during test-time mask generation; if you change TTA or resizing logic, re-tune the threshold because probability distributions may shift.",
+    "strategy_description": "Train a segmentation model with an overlap-aligned loss (e.g., Lovász/soft-IoU surrogate) and then explicitly tune the probability-to-mask binarization threshold on validation predictions to maximize the target overlap metric (Dice/IoU). This decouples learning calibrated probabilities from the final decision rule, often improving the reported metric when class imbalance or probability miscalibration makes the default 0.5 threshold suboptimal. Optionally, apply lightweight test-time augmentation (e.g., flips) during validation/inference and average probabilities before thresholding to reduce prediction variance.",
+    "pseudocode": "1. Split data into train/validation (prefer grouped splits if leakage is possible) and train a segmentation model using an overlap-oriented loss (Lovasz/soft-IoU/Dice surrogate).\n2. After training, run the model on the validation set to collect probability maps:\n   a. For each batch:\n      - pred = sigmoid(model(images))\n      - If TTA enabled: for each flip transform, pred += inverse_flip(sigmoid(model(flip(images))))\n      - pred /= num_tta_versions\n      - Store pred_probs and ground_truth masks\n3. Threshold search on validation:\n   a. Define candidate thresholds T (e.g., linspace from 0.1 to 0.9).\n   b. For each t in T:\n      - pred_mask = (pred_probs > t)\n      - Compute overlap metric on the whole validation set (aggregate intersections/unions globally, not per-image averaging unless metric requires it).\n   c. Select best_threshold = argmax_t metric(t)\n4. Inference:\n   a. Predict probability maps on test images (optionally with same TTA averaging).\n   b. Apply final mask = (prob_map > best_threshold)\n   c. Apply any required post-processing (optional; keep separate from threshold tuning to avoid confounding).\n5. (Optional) If using K-fold CV:\n   - Tune a threshold per fold and either average thresholds, or pool all out-of-fold predictions and tune one global threshold.",
+    "key_parameters": {
+      "threshold_grid": "Candidate thresholds to search; common choices: np.arange(0.1, 0.9, 0.01) or linspace(0.0, 1.0, 101). Finer grids improve precision but cost more.",
+      "selection_metric": "Overlap metric used for selection (Dice/F1, IoU/Jaccard). Must match leaderboard/objective metric definition (micro vs macro aggregation).",
+      "aggregation_scheme": "How to aggregate metric across validation: global (sum intersections/unions over all pixels) vs per-image mean; choose the one matching evaluation.",
+      "tta_transforms": "Simple spatial transforms that preserve labels (horizontal/vertical flips, 90° rotations). Keep minimal to avoid heavy compute; use inverse transform before averaging.",
+      "tta_reduce": "How to combine TTA predictions: mean of probabilities (recommended) vs max; mean is more stable.",
+      "logit_vs_prob_thresholding": "Threshold probabilities in [0,1] (common) or logits (then threshold at logit(t)). Be consistent in tuning and inference.",
+      "validation_sampling": "If memory is limited, accumulate intersection/union incrementally rather than storing all probability maps; ensures exact metric while streaming.",
+      "per_fold_vs_global_threshold": "Per-fold thresholds can adapt to fold shift; a single global threshold is simpler and often robust when OOF predictions are pooled."
+    },
+    "when_to_use": "Binary (or one-vs-rest) segmentation where the final score depends on a hard mask overlap metric (Dice/IoU) and predicted probabilities are not perfectly calibrated. Especially useful with strong class imbalance, fuzzy boundaries, heterogeneous imaging conditions, or when models output conservative/overconfident probabilities making 0.5 suboptimal. Also effective when lightweight TTA improves stability without changing training.",
+    "when_not_to_use": "Avoid if the evaluation uses probability-based metrics (e.g., log loss) or if the submission requires probabilities rather than binary masks. Less helpful when the model is already well-calibrated and threshold-insensitive, when validation is too small/noisy (threshold overfits), or when post-processing dominates errors (then tune post-processing separately).",
+    "example_impact": "Not quantified in the source notebook description; the notebook demonstrates selecting a best validation Dice by scanning thresholds and marking the optimal threshold on a Dice-vs-threshold curve, but does not report a before/after numeric improvement."
+  },
+  "source": {
+    "notebook_id": "12968298",
+    "notebook_title": "HuBMAP Pytorch/fast.ai starter",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/iafoss_hubmap-pytorch-fast-ai-starter/hubmap-pytorch-fast-ai-starter.ipynb",
+    "competition": "HuBMAP - Hacking the Kidney",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Hyperparameter_Tuning",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:56:21.412744",
+  "version": "3.0"
+}

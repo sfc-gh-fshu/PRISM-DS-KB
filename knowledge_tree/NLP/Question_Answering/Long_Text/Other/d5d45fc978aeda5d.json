@@ -1,0 +1,108 @@
+{
+  "id": "d5d45fc978aeda5d",
+  "meta_tags": [
+    "doc_stride",
+    "offset_mapping",
+    "overflow_tokens"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Long_Text",
+    "solution_family": "Other",
+    "path": "NLP/Question_Answering/Long_Text/Other"
+  },
+  "preview_card": {
+    "method_name": "Overflow/stride feature generation + offset-based span reconstruction",
+    "problem_type": "Extractive QA with contexts longer than model max length where answers may appear anywhere in the passage",
+    "applicability": "Use when contexts/documents exceed the transformer max token length; especially important when evaluation requires exact substring extraction from the original text",
+    "risk_warning": "More features per example increases compute/memory; incorrect handling of sequence IDs/offsets can produce spans from the question/special tokens or misaligned text extraction",
+    "expected_improvement": "Often prevents catastrophic failures; can yield large gains (5-20% relative) when long contexts are common",
+    "conditions": {
+      "max_samples": 500000,
+      "min_samples": 50,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "transformer_qa_heads",
+        "bert",
+        "roberta",
+        "longformer",
+        "deberta"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Chunk long contexts into overlapping windows (doc stride), keep token-to-character offsets, and decode predicted token spans back into exact character substrings."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1",
+        "exact_match"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency",
+        "memory"
+      ],
+      "trade_off_description": "More windows per example increases runtime and memory footprint",
+      "expected_improvement": "Large improvement when long contexts are frequent; otherwise modest"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "must_have_for_long_text",
+      "reliable_decoding",
+      "scalable_with_tradeoffs"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "torch",
+      "transformers"
+    ],
+    "code_snippet": "from collections import defaultdict\nimport numpy as np\n\ndef build_features(tokenizer, examples, max_len=384, stride=128):\n    feats = []\n    for ex_id, (q, c) in enumerate(examples):\n        tok = tokenizer(q.lstrip(), c, truncation=\"only_second\",\n                        max_length=max_len, stride=stride,\n                        return_overflowing_tokens=True,\n                        return_offsets_mapping=True,\n                        padding=\"max_length\")\n        for i in range(len(tok[\"input_ids\"])):\n            feats.append({\n                \"example_id\": ex_id,\n                \"input_ids\": tok[\"input_ids\"][i],\n                \"attention_mask\": tok[\"attention_mask\"][i],\n                \"offset_mapping\": tok[\"offset_mapping\"][i],\n                \"sequence_ids\": [0 if s is None else s for s in tok.sequence_ids(i)],\n                \"context\": c,\n            })\n    return feats\n\ndef decode_best_span(features, start_logits, end_logits, n_best=20, max_ans_len=30):\n    by_ex = defaultdict(list)\n    for i,f in enumerate(features):\n        by_ex[f[\"example_id\"]].append(i)\n    preds = {}\n    for ex_id, idxs in by_ex.items():\n        best = (\"\", -1e18)\n        for fi in idxs:\n            f = features[fi]\n            offsets = [o if sid==1 else None for o,sid in zip(f[\"offset_mapping\"], f[\"sequence_ids\"]) ]\n            s_top = np.argsort(start_logits[fi])[-n_best:][::-1]\n            e_top = np.argsort(end_logits[fi])[-n_best:][::-1]\n            for s in s_top:\n                for e in e_top:\n                    if e < s or (e-s+1) > max_ans_len: continue\n                    if s>=len(offsets) or e>=len(offsets): continue\n                    if offsets[s] is None or offsets[e] is None: continue\n                    cs, ce = offsets[s][0], offsets[e][1]\n                    txt = f[\"context\"][cs:ce]\n                    score = start_logits[fi][s] + end_logits[fi][e]\n                    if score > best[1]: best = (txt, score)\n        preds[ex_id] = best[0]\n    return preds\n",
+    "usage_example": "features = build_features(tokenizer, examples); preds = decode_best_span(features, start_logits, end_logits)",
+    "integration_notes": "Data preprocessing: tokenize into overlapping windows with overflow + offsets and keep a link from each window back to its original example. Inference: run the QA model on all window features (batched). Post-processing: for each original example, score candidate spans across all its windows, map token indices to character spans using offset mappings (masking out non-context tokens), and select the best span as the final prediction.",
+    "strategy_description": "When a question-answering context is longer than the model’s maximum sequence length, split the context into overlapping token windows (sliding window with stride) so every part of the context is covered by at least one model input. During decoding, use tokenizer-provided offset mappings to convert predicted token start/end positions back into exact character spans in the original context, while ignoring non-context tokens. This reliably extracts answers from long documents and reduces truncation errors without requiring architectural changes.",
+    "pseudocode": "1. Initialize tokenizer and QA model; set max_seq_len and doc_stride.\n2. For each example (question, context):\n   a. Tokenize with:\n      - truncation = \"only_context\" (or equivalent)\n      - max_length = max_seq_len\n      - stride = doc_stride\n      - return_overflowing_tokens = True\n      - return_offsets_mapping = True\n      - padding = \"max_length\"\n   b. For each produced window feature i:\n      - store input_ids, attention_mask\n      - store offset_mapping[i]\n      - store sequence_ids[i] (or a mask marking which tokens belong to context)\n      - store example_id linking window -> original example\n3. Run inference over all window features to get start_logits[i], end_logits[i].\n4. Group window features by example_id.\n5. For each example:\n   a. For each window feature:\n      - nullify offsets for tokens not belonging to context (question/special tokens)\n      - select top-K candidate start indices from start_logits\n      - select top-K candidate end indices from end_logits\n      - for each (start_idx, end_idx) pair:\n          * skip if indices out of range\n          * skip if either offset is None (non-context)\n          * skip if end_idx < start_idx\n          * skip if answer_len_tokens > max_answer_len\n          * map to chars: (char_start, char_end) via offset_mapping\n          * extract text_span = context[char_start:char_end]\n          * score = start_logits[start_idx] + end_logits[end_idx]\n          * add to candidate list\n   b. Choose the highest-scoring candidate text_span; if no candidates, predict empty string.\n6. (Optional) Apply lightweight text cleanup (trim whitespace/punctuation) without changing character alignment rules.\n7. Return one final prediction per original example.",
+    "key_parameters": {
+      "max_seq_length": "Maximum tokens per window (includes question + special tokens + context). Typical 256–512; choose as large as memory allows to reduce number of windows.",
+      "doc_stride": "Overlap between consecutive windows (in tokens). Typical 64–192. Larger overlap improves recall near boundaries but increases compute.",
+      "n_best_size": "How many top start/end indices to consider per window. Typical 10–50; higher improves robustness but increases O(n_best^2) pairing cost.",
+      "max_answer_length": "Maximum allowed answer length in tokens. Typical 15–50 depending on task; prevents selecting overly long spans.",
+      "truncation_side/strategy": "Ensure truncation happens on context (not question). Usually truncation='only_second' for (question, context) pair tokenization in HF tokenizers.",
+      "padding": "Usually 'max_length' for batched inference; ensures fixed tensor shapes for speed."
+    },
+    "when_to_use": "Use for extractive QA or span-based tasks where contexts can exceed the model’s max input length and the answer may appear anywhere in the long context. Especially effective when you need exact substring extraction and robust boundary handling (answers can start/end near window edges).",
+    "when_not_to_use": "Avoid when contexts are always short enough to fit in one sequence (adds overhead), or when the task is generative/abstractive QA where the answer is not necessarily a contiguous span in the context. Also be cautious if the tokenizer/model does not provide reliable offset mappings (some pre-tokenization schemes or heavily normalized text pipelines can complicate char alignment).",
+    "example_impact": "Notebook reports a public score around 0.792 after applying this long-context QA windowing + offset-mapped decoding approach (exact before/after delta not provided)."
+  },
+  "source": {
+    "notebook_id": "20728654",
+    "notebook_title": "Reproduction of 0.792 notebook",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/tkm2261_reproduction-of-0-792-notebook/reproduction-of-0-792-notebook.ipynb",
+    "competition": "chaii - Hindi and Tamil Question Answering",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Long_Text",
+    "Multilingual"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:09:24.538174",
+  "version": "3.0"
+}

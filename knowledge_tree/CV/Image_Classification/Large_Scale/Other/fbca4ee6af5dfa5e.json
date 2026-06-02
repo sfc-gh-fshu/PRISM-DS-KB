@@ -1,0 +1,110 @@
+{
+  "id": "fbca4ee6af5dfa5e",
+  "meta_tags": [
+    "chunking",
+    "caching",
+    "resource-management"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Image_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Chunked preprocessing + cache-to-disk staging",
+    "problem_type": "Resource-constrained preprocessing/inference where processing all inputs at once would exceed RAM/temporary storage or cause unstable runtime",
+    "applicability": "Effective when datasets are too large to preprocess in-memory, when temporary disk is limited, or when repeated passes (debugging, ensembling) benefit from caching standardized tensors/images",
+    "risk_warning": "Disk I/O can become the new bottleneck; caching can leak space if cleanup is not enforced; ensure deterministic filenames and integrity checks to avoid partial-cache bugs",
+    "expected_improvement": "1.5-5x faster repeated inference iterations; fewer OOM/disk-full failures",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 5000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.6,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow",
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Split preprocessing into manageable chunks; write standardized intermediate artifacts to disk; validate counts/hashes; aggressively clean temporary folders between chunks to keep storage bounded."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "If caching changes dtype/quantization, it can slightly affect metrics; avoid lossy conversions unless validated.",
+      "expected_improvement": "Typically metric-neutral; enables using heavier preprocessing or larger ensembles within time/resource limits"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "scalable",
+      "reproducible"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "opencv-python (or pillow/imageio)",
+      "joblib (or multiprocessing/concurrent.futures)",
+      "torch (optional, if preprocessing uses torch ops)",
+      "a fast decoder backend (optional; e.g., NVIDIA DALI) and a robust fallback decoder"
+    ],
+    "code_snippet": "from pathlib import Path\nimport os\nfrom concurrent.futures import ProcessPoolExecutor\n\ndef _safe_decode_and_preprocess(input_path, out_path, fast_decode, fallback_decode, preprocess_fn):\n    if out_path.exists():\n        return True\n    try:\n        img = fast_decode(input_path)\n    except Exception:\n        img = fallback_decode(input_path)\n    img = preprocess_fn(img)\n    out_path.parent.mkdir(parents=True, exist_ok=True)\n    preprocess_fn.save(img, out_path)  # e.g., cv2.imwrite / np.save\n    return True\n\ndef build_cache(input_files, cache_dir, chunk_size=2000, num_workers=4,\n                fast_decode=None, fallback_decode=None, preprocess_fn=None, key_fn=None):\n    cache_dir = Path(cache_dir)\n    for start in range(0, len(input_files), chunk_size):\n        chunk = input_files[start:start+chunk_size]\n        tasks = []\n        with ProcessPoolExecutor(max_workers=num_workers) as ex:\n            for p in chunk:\n                key = key_fn(p)\n                out_path = cache_dir / f\"{key}.bin\"  # replace with .png/.npy\n                tasks.append(ex.submit(_safe_decode_and_preprocess, p, out_path,\n                                       fast_decode, fallback_decode, preprocess_fn))\n            for t in tasks:\n                t.result()\n    return True",
+    "usage_example": "build_cache(input_files, cache_dir=\"/tmp/cache\", chunk_size=2000, num_workers=4, fast_decode=fast_decode, fallback_decode=cpu_decode, preprocess_fn=preprocess, key_fn=make_key)",
+    "integration_notes": "Fits between data_loading and model training/inference. First run a one-time (or resumable) deterministic preprocessing+cache build stage; then replace the runtime dataset to read cached artifacts only. Keep stochastic augmentations (random crops/flips/color jitter) out of the cache and apply them on-the-fly during training; for inference, prefer fully deterministic cached preprocessing to maximize reproducibility and throughput.",
+    "strategy_description": "Preprocess large image/volume datasets in fixed-size chunks and cache intermediate, model-ready artifacts (e.g., resized PNGs, tensors, or memory-mapped arrays) to disk. This decouples expensive decoding/normalization from training/inference, stabilizes throughput, and prevents RAM/VRAM spikes or disk exhaustion. Chunking also enables robust fallback paths (e.g., GPU decode with CPU fallback) without stalling the entire pipeline. The result is a more reliable, restartable pipeline that can scale to very large datasets under tight memory and time constraints.",
+    "pseudocode": "1. Define cache_dir and choose a cache format (png/jpg, npy, memmap, parquet of bytes, etc.).\n2. Build a list of input_files.\n3. Partition input_files into chunks of size chunk_size.\n4. For each chunk:\n   a. Ensure a temporary working dir exists (optional) and has enough free space.\n   b. For each file in chunk (optionally in parallel):\n      i. Try fast path decoding (e.g., GPU or vectorized decoder).\n     ii. If fast path fails, fallback to a safe decoder (e.g., CPU library).\n    iii. Apply deterministic preprocessing: window/normalize, invert if needed, resize/crop, type conversion.\n     iv. Write processed artifact to cache_dir using a unique key derived from the input file identifier.\n   c. Clean up temporary files for the chunk.\n   d. Optionally record a manifest of successfully cached items (for resume).\n5. Validate cache completeness (cached_count == input_count or only known exclusions).\n6. Downstream dataset/dataloader reads from cache_dir only (no raw decoding in the hot path).\n7. During inference/training, iterate batches from cache and run the model; aggregate outputs as needed.",
+    "key_parameters": {
+      "chunk_size": "Number of raw files processed per chunk. Tune to balance overhead vs. peak disk/RAM usage; typical 500–5000 depending on file sizes and disk limits.",
+      "cache_dir": "On-disk location for cached artifacts; should be fast local SSD if possible. Must support expected total cache size.",
+      "cache_format": "Artifact format (e.g., PNG/JPEG for images, NPY/NPZ for arrays, memmap for large tensors). Choose based on IO speed, size, and fidelity needs.",
+      "tmp_work_dir": "Optional per-chunk temporary directory for intermediate files; enables easy cleanup and avoids cluttering the cache.",
+      "num_workers_preprocess": "Parallelism for preprocessing (threads/processes). Typical 2–16 depending on CPU cores, decoder behavior, and IO bandwidth.",
+      "fast_decode_backend": "Preferred decoder (e.g., GPU-accelerated pipeline). Improves throughput but may not support all encodings.",
+      "fallback_decode_backend": "Robust decoder for edge cases; ensures pipeline completion even when fast decoder fails.",
+      "output_size": "Final cached resolution (square or rectangular). Larger sizes increase cache size and IO; choose model-dependent input size plus margin for cropping.",
+      "normalization_policy": "Deterministic scaling/windowing/clipping rules. Must be consistent across train/val/test to avoid distribution shift.",
+      "resume_manifest": "Optional manifest/log to skip already-processed items when rerunning; improves reliability in preemptible environments.",
+      "disk_space_guardrail_gb": "Minimum free disk space threshold to pause/adjust chunking; prevents job failure due to full disk.",
+      "compression_level": "If using compressed formats (PNG/NPZ), controls speed vs size. Lower compression is usually faster for inference pipelines."
+    },
+    "when_to_use": "Use when raw data decoding/preprocessing is expensive (e.g., medical images, large JPEG2000/RAW, videos), when the dataset is too large to preprocess in memory, when GPU/CPU pipelines occasionally fail on corrupted/unsupported samples, or when training/inference throughput is unstable due to decode bottlenecks. Especially useful in hosted notebooks/containers with limited RAM and ephemeral sessions where restartability matters.",
+    "when_not_to_use": "Avoid when preprocessing is cheap and fully supported in-memory, when disk IO is the bottleneck and caching would worsen performance, when you cannot afford the cache footprint, or when augmentations must be stochastic per-epoch (cache only deterministic steps in that case). Also avoid caching lossy formats if tiny intensity changes affect performance and fidelity is required.",
+    "example_impact": "Not quantified in the source notebook; the documented benefit is preventing disk-space issues, avoiding pipeline stalls, and ensuring completion via CPU fallback when GPU decoding fails on some files."
+  },
+  "source": {
+    "notebook_id": "34810859",
+    "notebook_title": "SE-ResNeXt50 full GPU decoding",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/christofhenkel_se-resnext50-full-gpu-decoding/se-resnext50-full-gpu-decoding.ipynb",
+    "competition": "RSNA Screening Mammography Breast Cancer Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:07:10.210143",
+  "version": "3.0"
+}

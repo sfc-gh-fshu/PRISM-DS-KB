@@ -1,0 +1,101 @@
+{
+  "id": "faa86e008023a09a",
+  "meta_tags": [
+    "id_alignment",
+    "clipping",
+    "submission_integrity"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Ensemble",
+    "solution_family": "Other",
+    "path": "Tabular/Classification/Ensemble/Other"
+  },
+  "preview_card": {
+    "method_name": "Prediction hygiene for ensembles",
+    "problem_type": "Preventing ensemble degradation from invalid probability ranges or misaligned rows across multiple prediction files",
+    "applicability": "Crucial whenever ensembling submissions from different codebases/models; especially when predictions may include slight numeric drift (<0 or >1) or files are not guaranteed to be in identical order.",
+    "risk_warning": "Clipping can hide a deeper bug (e.g., wrong ID join) and may slightly distort well-calibrated probabilities; always validate alignment (row counts, ID sets, spot-check merges).",
+    "expected_improvement": "Prevents catastrophic score drops; typical gain is stability rather than a predictable uplift",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 1,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Universal guardrails for any prediction-level blending pipeline: enforce valid ranges and ensure deterministic alignment by key."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Clipping may very slightly reduce optimality if a model intentionally outputs outside [0,1] before calibration.",
+      "expected_improvement": "Avoids rare but severe failures (can prevent 5-50% relative metric loss from misalignment)"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_cleaning",
+      "inference",
+      "post_processing",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "safety",
+      "reproducible",
+      "low_cost"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scipy"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom scipy.stats import rankdata\n\ndef safe_ensemble(pred_tables, id_col, pred_col, weights=None, method=\"weighted_mean\",\n                  clip_range=(0.0, 1.0), template_ids=None):\n    if weights is None:\n        weights = [1.0] * len(pred_tables)\n\n    # Build reference frame\n    if template_ids is None:\n        template_ids = pred_tables[0][id_col].drop_duplicates()\n    ref = pd.DataFrame({id_col: template_ids})\n\n    cols = []\n    for k, df in enumerate(pred_tables):\n        tmp = df[[id_col, pred_col]].drop_duplicates(subset=[id_col]).copy()\n        tmp[pred_col] = np.clip(tmp[pred_col].astype(float), *clip_range)\n        tmp = ref.merge(tmp, on=id_col, how=\"left\")\n        if tmp[pred_col].isna().any():\n            raise ValueError(\"Missing predictions after id alignment\")\n        c = f\"p{k}\"\n        ref[c] = tmp[pred_col].values\n        cols.append(c)\n\n    P = ref[cols].to_numpy()\n    w = np.asarray(weights, dtype=float)\n    if method == \"rank_average\":\n        P = np.column_stack([rankdata(P[:, i]) / len(P) for i in range(P.shape[1])])\n\n    ens = (P * w).sum(axis=1) / w.sum()\n    ens = np.clip(ens, *clip_range)\n    return pd.DataFrame({id_col: ref[id_col], pred_col: ens})",
+    "usage_example": "ensemble_df = safe_ensemble(pred_tables, id_col=\"id\", pred_col=\"pred\", weights=[1,1,1], method=\"rank_average\")",
+    "integration_notes": "Fits after model inference when you have one prediction table per model/seed/fold, and before final submission/export. Run sanity-bounding immediately after loading predictions, then perform id-based alignment (merge/join) before any averaging to prevent row-order bugs. Optionally apply rank transformation right before combining to reduce sensitivity to calibration differences.",
+    "strategy_description": "This strategy makes ensembling safer and more reliable by (1) aligning prediction files by a unique identifier before combining them, and (2) applying sanity bounds to predictions (e.g., clipping probabilities to a valid range). Alignment prevents silent row-order mismatches that can corrupt an ensemble, while bounding reduces the impact of invalid or extreme values and improves numerical stability. Optionally, converting model outputs to ranks before averaging can make the ensemble more robust to calibration differences across models.",
+    "pseudocode": "1. Collect prediction tables from multiple models; each must contain {id, prediction}.\n2. For each prediction table:\n   a. Validate schema: id is present, prediction is numeric, no missing ids.\n   b. Sanity-bound predictions:\n      - If predictions are probabilities: clip to [0, 1].\n      - If predictions are logits/scores: optionally standardize or clip to reasonable quantiles.\n   c. Ensure one row per id (aggregate duplicates if needed).\n3. Alignment check:\n   a. Choose a reference id list (e.g., from a template submission or union/intersection of ids).\n   b. For each table, join/merge on id into the reference frame.\n   c. Assert all required ids matched; report/handle missing or extra ids.\n4. Ensemble:\n   Option A (mean/weighted mean):\n     - ensemble_pred = sum_i(weight_i * pred_i) / sum_i(weight_i)\n   Option B (rank/percentile mean):\n     - For each model i: rank_i = rank(pred_i) scaled to (0, 1]\n     - ensemble_pred = sum_i(weight_i * rank_i) / sum_i(weight_i)\n5. Final safety:\n   a. Clip ensemble output to valid range if required.\n   b. Write out {id, ensemble_pred} in the required order.",
+    "key_parameters": {
+      "clip_min_max": "Bounds for probability outputs; typically [0, 1]. If the downstream metric expects probabilities, always clip. For score outputs, consider clipping to quantiles (e.g., 0.001–0.999) before averaging.",
+      "ensemble_method": "How to combine models: 'weighted_mean' (default) or 'rank_average'. Rank averaging is often more robust to miscalibration across models.",
+      "weights": "Relative contribution of each model; non-negative. Defaults to uniform weights. If tuning, keep weights in a small range (e.g., 0.1–2.0) to avoid one model dominating.",
+      "id_join_mode": "How to align ids: 'inner' (only common ids), 'left' (template/reference ids), or 'outer' (diagnostics). Usually use a template/reference with 'left' and assert no missing predictions.",
+      "rank_tie_method": "Tie handling in ranking (e.g., average/min/max/dense); 'average' is a common default.",
+      "missing_id_policy": "What to do if a model lacks some ids: error (recommended), or fill with a neutral value (e.g., global mean) for robustness."
+    },
+    "when_to_use": "Use when you have multiple prediction outputs for the same tabular classification task (often from different models, folds, seeds, or feature sets) and want to ensemble them safely. Especially helpful when models have different calibration/scales (rank averaging) or when predictions come from external files where row ordering cannot be trusted. Works well for medium-to-large sample sizes where ensembling variance reduction is meaningful.",
+    "when_not_to_use": "Avoid if you cannot guarantee a stable unique identifier for alignment, or if the prediction tables do not correspond to the same evaluation set. Rank averaging may be undesirable when well-calibrated probabilities are required for decision thresholds or cost-sensitive optimization, unless you re-calibrate after ensembling. Clipping should not be used if outputs are not intended to be probabilities (e.g., raw regression targets) without adapting bounds appropriately.",
+    "example_impact": "Not reported in the source notebook."
+  },
+  "source": {
+    "notebook_id": "29020029",
+    "notebook_title": "AMEX Rank Ensemble",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/finlay_amex-rank-ensemble/amex-rank-ensemble.ipynb",
+    "competition": "American Express - Default Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:03:46.129484",
+  "version": "3.0"
+}

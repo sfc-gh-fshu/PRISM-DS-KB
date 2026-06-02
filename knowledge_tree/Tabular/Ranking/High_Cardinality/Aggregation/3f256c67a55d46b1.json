@@ -1,0 +1,104 @@
+{
+  "id": "3f256c67a55d46b1",
+  "meta_tags": [
+    "cold_start",
+    "backoff_policy",
+    "recommenders"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Ranking",
+    "challenge": "High_Cardinality",
+    "solution_family": "Aggregation",
+    "path": "Tabular/Ranking/High_Cardinality/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Popularity baseline / prior-based recommendations",
+    "problem_type": "Ranking when many users/items have little-to-no interaction history (cold start) and long-tail item distributions",
+    "applicability": "Works well in recommender/ranking settings with implicit or explicit feedback where new users (or new items) are common and interaction matrices are sparse; also useful as a robust baseline and as a backoff strategy when personalized scores are low-confidence",
+    "risk_warning": "Can over-recommend head items and reduce diversity/novelty; popularity can drift over time; may create feedback loops unless exploration/diversification is added",
+    "expected_improvement": "1-5% relative lift over random/naive baselines; often large qualitative gains in UX for cold-start users",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.5,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use global (or segment-level) interaction counts/means as a default ranking prior and as a fallback when personalization is unavailable."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May reduce novelty/diversity and can hurt precision for niche intents if used without conditioning (e.g., category, locale, time).",
+      "expected_improvement": "Often improves top-k hit-rate/recall for cold-start cohorts by 5-20% (cohort-specific), but small global gains are common"
+    },
+    "code_stages": [
+      "eda",
+      "feature_engineering",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "fast",
+      "robust",
+      "baseline"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef build_popularity_prior(interactions_df, item_col, feedback_col=None, time_col=None,\n                           half_life_days=None, top_k=200):\n    df = interactions_df.copy()\n    w = np.ones(len(df))\n    if time_col is not None and half_life_days is not None:\n        age_days = (df[time_col].max() - df[time_col]).dt.total_seconds() / 86400.0\n        w = 0.5 ** (age_days / half_life_days)\n    grp = df.groupby(item_col)\n    count = grp.size()\n    score = count.astype(float)\n    if feedback_col is not None:\n        mean_fb = grp[feedback_col].mean()\n        score = score * mean_fb  # simple composite; replace as needed\n    score = score.sort_values(ascending=False)\n    return score.head(top_k).index.tolist(), score\n\ndef recommend_with_fallback(user_events, personalized_ranker, popular_list, n=10,\n                            min_user_events=3, exclude_items=None):\n    exclude_items = set(exclude_items or [])\n    if user_events < min_user_events:\n        recs = [i for i in popular_list if i not in exclude_items][:n]\n        return recs\n    recs = personalized_ranker(n=n, exclude_items=exclude_items)\n    if len(recs) < n:\n        backfill = [i for i in popular_list if i not in exclude_items and i not in recs]\n        recs = recs + backfill[: (n - len(recs))]\n    return recs[:n]\n",
+    "usage_example": "recs = recommend_with_fallback(user_events=num_events, personalized_ranker=ranker_fn, popular_list=popular_items, n=10)",
+    "integration_notes": "Feature engineering: compute and cache popularity priors (optionally with recency decay and segment splits). Inference: gate between fallback and personalized model (or blend scores) based on interaction sufficiency; then apply post-processing (filters, deduplication, constraints) before returning final ranked items.",
+    "strategy_description": "Implement a cold-start fallback layer that serves reasonable recommendations when a user, item, or context has insufficient historical interactions for personalized models. It uses popularity priors (e.g., globally most-interacted or highest-rated items) as a robust default, then smoothly transitions to personalized ranking as interaction evidence accumulates. This works because popularity aggregates are low-variance estimates that remain reliable under sparse data, preventing empty or noisy recommendations in early lifecycle states.",
+    "pseudocode": "1. Precompute popularity priors from historical interactions:\n   a. For each item: compute interaction_count, mean_feedback (optional), recency_weighted_count (optional)\n   b. Compute a popularity_score = combine(interaction_count, mean_feedback, recency)\n   c. Store top_K items globally and/or per-segment (optional)\n2. Define cold-start detection rules:\n   a. user_cold = (user_interaction_count < min_user_events)\n   b. context_cold = (no features available OR low-confidence personalization)\n3. In inference for a request (user_id, context, candidate_items):\n   a. If user_cold OR context_cold:\n        i. Return popularity-based ranking (optionally filtered by availability/business rules)\n   b. Else:\n        i. Score items using personalized ranker\n        ii. If personalized output is too small/low-confidence:\n              - backfill remaining slots with popularity list excluding already recommended/seen\n4. Optional smoothing/mixture transition:\n   a. Compute alpha = clip(user_interaction_count / transition_events, 0, 1)\n   b. final_score = alpha * personalized_score + (1 - alpha) * normalized_popularity_score\n5. Post-processing:\n   a. Remove already-consumed items if required\n   b. Enforce diversity/constraints\n   c. Return top_N",
+    "key_parameters": {
+      "top_k_popular": "Number of popular items to cache/serve for fallback. Typical: 50–1000 depending on catalog size and latency constraints.",
+      "popularity_metric": "How popularity is defined: interaction_count, unique_users, revenue, or a composite with mean_feedback. Start with count; consider composite for quality-sensitive domains.",
+      "time_decay_half_life": "Controls recency weighting for popularity (optional). Typical: 7–90 days depending on seasonality; set to null if recency not needed.",
+      "min_user_events": "Threshold below which a user is considered cold-start. Typical: 1–10 interactions; use higher values if personalization is unstable early.",
+      "transition_events": "Interaction count where you fully trust personalization in mixture mode. Typical: 10–50.",
+      "backfill_policy": "How to fill missing slots: global popular, segment popular, or category-matched popular. Choose based on available context and business constraints.",
+      "exclude_seen": "Whether to remove items previously interacted with. Often true for purchase/consumption; sometimes false for replenishment use-cases."
+    },
+    "when_to_use": "Use when you have a recommender/ranker that relies on interaction history (collaborative filtering, embeddings, sequence models) and you face cold-start users/items, sparse interaction matrices, or new deployments with limited logs. Especially effective when the item popularity distribution is heavy-tailed and global bestsellers provide strong baseline relevance.",
+    "when_not_to_use": "Avoid as the only strategy when popularity is misaligned with user intent (high personalization need), when popularity creates harmful feedback loops (amplifying already-popular items), or when strict fairness/novelty constraints prohibit global bestsellers. Also less useful if you already have rich content features enabling strong cold-start personalization (e.g., high-quality item/user profiles).",
+    "example_impact": "Not quantified in the source notebook; it demonstrates a popularity-based recommender for first-visit users as a cold-start mechanism but reports no metric deltas."
+  },
+  "source": {
+    "notebook_id": "5590743",
+    "notebook_title": "Product Recommendation System for e-commerce",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/shawamar_product-recommendation-system-for-e-commerce/product-recommendation-system-for-e-commerce.ipynb",
+    "competition": "Home Depot Product Search Relevance",
+    "medal": "silver",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "High_Cardinality",
+    "Small_Dataset"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:59:10.883698",
+  "version": "3.0"
+}

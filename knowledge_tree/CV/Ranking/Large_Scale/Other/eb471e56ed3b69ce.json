@@ -1,0 +1,105 @@
+{
+  "id": "eb471e56ed3b69ce",
+  "meta_tags": [
+    "caching",
+    "pipeline_staging",
+    "artifact_store"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Ranking",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Ranking/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Artifact caching and staged pipelines (feature extraction → matching → verification)",
+    "problem_type": "Repeated expensive computation and fragile long-running pipelines under tight runtime limits",
+    "applicability": "Useful when feature extraction/matching are expensive and you may need to rerun later stages multiple times (e.g., different matchers, thresholds, RANSAC settings) or recover from partial failures",
+    "risk_warning": "Disk I/O can become the bottleneck; versioning issues (stale caches) can silently degrade results; needs consistent keys/IDs and careful memory cleanup",
+    "expected_improvement": "2-10x iteration speedup during experimentation; materially higher completion rate in constrained execution environments",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 100,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Persist intermediate representations (e.g., embeddings/features, pair lists, match indices) so later stages can be rerun without recomputing earlier expensive steps."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "If caches are stale or mismatched, results can be wrong; add cache invalidation/versioning",
+      "expected_improvement": "Indirect metric gains by enabling more robust verification/tuning within the same time budget"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "robust",
+      "reproducible",
+      "scalable"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "os",
+      "hashlib (or similar)",
+      "h5py (optional, for HDF5 caching)"
+    ],
+    "code_snippet": "import os, json, hashlib\nimport numpy as np\n\ndef _fp(obj: dict) -> str:\n    s = json.dumps(obj, sort_keys=True).encode(\"utf-8\")\n    return hashlib.md5(s).hexdigest()\n\ndef cached_extract(items, extractor, cache_root, cfg):\n    os.makedirs(cache_root, exist_ok=True)\n    for item_id, item_path in items:\n        key = _fp({\"id\": item_id, **cfg})\n        out_path = os.path.join(cache_root, f\"feat_{key}.npz\")\n        if os.path.exists(out_path):\n            continue\n        feats = extractor(item_path, cfg)  # returns dict of numpy arrays\n        tmp = out_path + \".tmp\"\n        np.savez_compressed(tmp, **feats)\n        os.replace(tmp, out_path)\n\ndef cached_match(pairs, load_feats, matcher, cache_root, cfg):\n    os.makedirs(cache_root, exist_ok=True)\n    for a_id, b_id in pairs:\n        key = _fp({\"a\": a_id, \"b\": b_id, **cfg})\n        out_path = os.path.join(cache_root, f\"match_{key}.npz\")\n        if os.path.exists(out_path):\n            continue\n        fa, fb = load_feats(a_id), load_feats(b_id)\n        m = matcher(fa, fb, cfg)  # returns dict: indices, scores, etc.\n        tmp = out_path + \".tmp\"\n        np.savez_compressed(tmp, **m)\n        os.replace(tmp, out_path)\n",
+    "usage_example": "cached_extract(items, extractor_fn, cache_root=\"./cache/features\", cfg=extract_cfg)",
+    "integration_notes": "Integrate after data loading/preprocessing and before expensive inference steps. Run extraction once to create cached features, then run matching/verification/reconstruction as separate stages that read cached artifacts. In post-processing, stream cached matches to downstream algorithms (e.g., geometric verification, graph optimization) without keeping all data in memory.",
+    "strategy_description": "Persist intermediate results (e.g., extracted features, keypoints, descriptors, or pairwise matches) to disk and decouple the pipeline into separate “extract” and “match” stages. This avoids recomputing expensive steps across retries, parameter sweeps, or downstream failures, improving robustness and wall-clock time. It also enables better memory management for large-scale workloads by streaming artifacts from disk and processing in chunks.",
+    "pseudocode": "1. Define cache directory structure (e.g., cache_root/features/, cache_root/matches/).\n2. Build a deterministic cache key per item (e.g., image_id + extractor_name + resize + num_features).\n3. FEATURE EXTRACTION STAGE:\n   a. For each input item:\n      - If cached feature file exists: skip extraction\n      - Else: load item -> preprocess -> run extractor -> write artifacts to disk (atomic write)\n4. PAIR GENERATION STAGE (optional):\n   a. Compute lightweight global descriptors or heuristics\n   b. Create a shortlist of pairs to match; save shortlist to disk\n5. MATCHING STAGE:\n   a. For each pair in shortlist:\n      - If cached match exists: skip matching\n      - Else: load both items’ cached features -> run matcher -> post-filter (mutual check / threshold) -> write matches to disk\n6. DOWNSTREAM STAGE (e.g., geometric verification / graph building / reconstruction):\n   a. Load cached matches incrementally\n   b. Run verification / optimization\n7. On failure or interruption:\n   a. Resume by re-running; cache hits prevent recomputation\n8. Periodically clean or version caches when code/model parameters change.",
+    "key_parameters": {
+      "cache_root": "Base directory for cached artifacts. Use a fast local disk if possible; keep per-run subfolders for isolation.",
+      "cache_version_or_fingerprint": "A string/hash that changes when extractor/matcher code, model weights, preprocessing, or key thresholds change. Prevents using stale caches.",
+      "artifact_format": "Storage format (e.g., HDF5/NPZ/Parquet/SQLite). HDF5 is good for large numeric arrays; NPZ for simplicity; SQLite for relational access.",
+      "atomic_write": "Whether to write to a temp file then rename (recommended: true) to avoid partial/corrupt caches on crash.",
+      "compression": "Compression level for disk usage vs speed (e.g., none, gzip(1-4) for HDF5/NPZ).",
+      "chunk_size": "How many items/pairs to process per batch to control RAM/VRAM usage (typical: 16–512 depending on artifact size).",
+      "pair_shortlisting_topk_or_threshold": "Controls number of candidate pairs (e.g., top-k neighbors per item or similarity threshold). Higher reduces misses but increases matching time.",
+      "min_matches_to_store": "Skip saving very weak matches to reduce disk and downstream load (typical: 10–50 depending on noise).",
+      "force_mutual": "Whether to enforce mutual nearest neighbor consistency in matches (often true for descriptor matching)."
+    },
+    "when_to_use": "When feature extraction/matching is expensive (deep models, large images, many pairs), when you need to iterate on downstream steps (verification, ranking, reconstruction), or when runs may be interrupted (long jobs, unstable environments). Especially useful for large-scale matching where pair generation and matching are separable and you can benefit from incremental/resumable execution.",
+    "when_not_to_use": "When the workload is tiny (cache overhead dominates), when artifacts are cheap to compute, or when storage is severely constrained. Avoid if artifacts are highly sensitive to frequent parameter changes and you cannot maintain proper cache versioning (risk of subtle stale-cache bugs).",
+    "example_impact": "Not quantified in the source notebook (no before/after timing or metric deltas reported)."
+  },
+  "source": {
+    "notebook_id": "37133619",
+    "notebook_title": "imc-2023-submission-example",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/eduardtrulls_imc-2023-submission-example/imc-2023-submission-example.ipynb",
+    "competition": "Image Matching Challenge 2023",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:10:16.796071",
+  "version": "3.0"
+}

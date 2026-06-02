@@ -1,0 +1,118 @@
+{
+  "id": "be5df6d3e4b29e27",
+  "meta_tags": [
+    "2.5d",
+    "volumetric",
+    "context_channels"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Low_Resource",
+    "solution_family": "Neural_Network",
+    "path": "CV/Segmentation/Low_Resource/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "2.5D slice-stacking for volumetric segmentation",
+    "problem_type": "Volumetric (3D) segmentation when full 3D models are too memory/compute-heavy or data is limited",
+    "applicability": "Works well when you have ordered slices/frames with local continuity (CT/MRI, microscopy z-stacks, video, multi-focus imaging) and the target is visible from a limited depth context; especially useful when GPU memory limits prevent 3D convolutions",
+    "risk_warning": "Too few slices may miss context; too many channels can overfit and increase memory. Requires consistent slice alignment; intensity distributions across slices may differ and need normalization",
+    "expected_improvement": "1-5% absolute improvement in Dice/F-beta vs. single-slice 2D baselines (often with similar runtime)",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 50,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.3,
+      "compatible_models": [
+        "unet",
+        "fpn",
+        "deeplabv3",
+        "segmentation_models_pytorch"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use N adjacent slices/frames as channels for a 2D segmentation network to approximate 3D context with lower compute than 3D CNNs."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [
+        "auc"
+      ],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Slightly higher memory/compute proportional to number of stacked slices.",
+      "expected_improvement": "1-5% absolute gain in overlap-based metrics (Dice/F1/F-beta) compared to pure 2D single-slice input"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "model_definition",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "memory_aware",
+      "strong_baseline",
+      "works_with_pretrained_backbones"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "opencv-python",
+      "torch",
+      "torchvision (optional)",
+      "albumentations",
+      "segmentation-models-pytorch (or any segmentation library)",
+      "scikit-learn (for metrics/threshold search)"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\nimport torch.nn as nn\n\nclass TwoPointFiveDDataset(torch.utils.data.Dataset):\n    def __init__(self, volumes, masks, k=5, center_fn=None, transform=None, tile_fn=None):\n        self.volumes, self.masks = volumes, masks\n        self.k, self.center_fn = k, (center_fn or (lambda v: v.shape[0]//2))\n        self.transform, self.tile_fn = transform, tile_fn  # tile_fn yields (vol_id, x1,y1,x2,y2)\n        self.tiles = self.tile_fn(volumes, masks) if tile_fn else [(i, None) for i in range(len(volumes))]\n\n    def __len__(self):\n        return len(self.tiles)\n\n    def __getitem__(self, idx):\n        vid, box = self.tiles[idx]\n        vol, m = self.volumes[vid], self.masks[vid]  # vol: [D,H,W]\n        c = self.center_fn(vol)\n        z = np.arange(c - self.k//2, c + self.k//2 + 1)\n        z = np.clip(z, 0, vol.shape[0]-1)\n        img = np.stack([vol[zi] for zi in z], axis=-1)  # [H,W,k]\n        if box is not None:\n            x1,y1,x2,y2 = box\n            img, m = img[y1:y2, x1:x2], m[y1:y2, x1:x2]\n        if self.transform:\n            out = self.transform(image=img, mask=m)\n            img, m = out[\"image\"], out[\"mask\"]\n        return img, m\n\nclass SegModel(nn.Module):\n    def __init__(self, net2d):\n        super().__init__(); self.net = net2d\n    def forward(self, x):\n        return self.net(x)  # logits\n",
+    "usage_example": "train_loader = DataLoader(TwoPointFiveDDataset(volumes, masks, k=7, transform=train_tfms, tile_fn=make_tiles), batch_size=batch_size, shuffle=True)",
+    "integration_notes": "Fits at data_loading (read slices/volumes), data_preprocessing (stack k slices as channels, pad, tile, augment, normalize), model_definition (2D segmentation net with in_channels=k), and training_loop (AMP optional, loss for imbalance, sliding-window validation with overlap blending and threshold tuning). Use before post-processing; threshold selection and optional morphological cleanup come after probability reconstruction.",
+    "strategy_description": "Train a 2.5D segmentation model by converting a small neighborhood of adjacent slices from a 3D volume into a multi-channel 2D input (e.g., k slices become k channels). This preserves some 3D contextual information while using standard 2D CNN architectures, keeping compute/memory lower than full 3D CNNs. It works well when the target structure is correlated across nearby slices and full 3D training is impractical. At inference time, use sliding-window tiling and blend overlapping predictions to reconstruct a full-resolution mask.",
+    "pseudocode": "1. Choose number of adjacent slices k (odd preferred) and a center selection rule (e.g., centered around middle slice or around a target depth).\n2. For each volume:\n   a. Load slices at indices [c - k//2, ..., c + k//2] and stack into array image[h, w, k].\n   b. Load corresponding 2D mask (or per-slice mask) and ensure spatial alignment.\n   c. Pad image/mask so height/width are divisible by tile_size.\n3. Create tiles:\n   a. For y in range(0, H - tile_size + 1, stride):\n      for x in range(0, W - tile_size + 1, stride):\n         extract tile_image = image[y:y+tile_size, x:x+tile_size, :]\n         extract tile_mask  = mask[y:y+tile_size, x:x+tile_size]\n         assign tile to train or validation split.\n4. Define augmentations:\n   - Spatial transforms applied consistently to image and mask (flip/rotate/warp/crop/resize).\n   - Intensity/noise transforms applied to image only.\n   - Normalize per-channel; convert to tensors.\n5. Build a 2D segmentation model with in_channels=k and output channels=1 (binary) or C (multi-class).\n6. Train loop (optionally mixed precision):\n   a. For each batch: forward -> compute loss (e.g., BCEWithLogits, Dice, or combo) -> backward.\n   b. Clip gradients; optimizer step; scheduler step.\n7. Validation with sliding-window reconstruction:\n   a. For each validation tile, predict probabilities.\n   b. Add tile prediction into full-sized canvas and increment a count canvas.\n   c. Divide accumulated predictions by counts to blend overlaps.\n8. Select a threshold on validation set to optimize a target metric (e.g., F-beta) and checkpoint best model.",
+    "key_parameters": {
+      "num_slices_k": "Number of adjacent slices stacked as channels (typical 3–15). Larger k increases context but raises memory/compute and may add irrelevant depth noise.",
+      "slice_selection": "How to pick slice indices (centered window, learned center, or multiple centers). Use centered window when anatomy/structure is consistent; consider multiple centers if target varies with depth.",
+      "tile_size": "Spatial crop size for training/inference (e.g., 128–512). Larger tiles capture more context but require more GPU memory.",
+      "stride": "Sliding-window step (commonly tile_size/2 for overlap blending). Smaller stride improves boundary quality but increases inference time.",
+      "model_architecture": "Any 2D segmentation net (U-Net/FPN/DeepLab). Must support configurable input channels and output classes.",
+      "backbone": "Encoder choice (e.g., ResNet/EfficientNet). Trade-off between accuracy and speed; ensure compatibility with non-RGB input.",
+      "loss_function": "BCEWithLogits for stable binary training; Dice/Tversky helpful under class imbalance; often use weighted combination.",
+      "normalization": "Per-channel mean/std; when slices are similar modality, start with mean=0,std=1 after scaling or dataset-statistics if stable.",
+      "augmentations": "Spatial (flip/rotate/elastic/grid distortion) + intensity (brightness/contrast/noise/blur). Keep mask-safe transforms consistent.",
+      "optimizer_lr": "AdamW/Adam common; start ~1e-4 to 3e-4 (scale with batch size) and tune with warmup/cosine schedules.",
+      "warmup_epochs": "0–2 epochs warmup to stabilize training with pretrained encoders and mixed precision.",
+      "mixed_precision_amp": "Enable to reduce memory and speed up training on modern GPUs; verify numerical stability with loss scaling.",
+      "grad_clip_norm": "Clip global norm (e.g., 1–5 typical; higher if needed) to prevent occasional exploding gradients."
+    },
+    "when_to_use": "Use when you have volumetric or multi-slice image data but labels are 2D masks (or can be projected to 2D), and nearby slices contain useful context. Particularly effective when GPU memory/throughput makes full 3D CNNs too expensive, when dataset size is limited (benefiting from 2D pretrained backbones), or when you need a strong baseline quickly for segmentation.",
+    "when_not_to_use": "Avoid when the target depends on long-range depth context (requires many slices or true 3D reasoning), when slice spacing is large/anisotropic such that adjacent slices are weakly correlated, or when you already have ample resources and benefit from full 3D CNNs/transformers. Also less helpful if the input is already a single 2D image without meaningful adjacent-slice information.",
+    "example_impact": "Not reported in the source notebook (no before/after metric deltas; only per-epoch logging and threshold sweep outputs)."
+  },
+  "source": {
+    "notebook_id": "36831179",
+    "notebook_title": "2.5d segmentaion baseline [training]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/tanakar_2-5d-segmentaion-baseline-training/2-5d-segmentaion-baseline-training.ipynb",
+    "competition": "Vesuvius Challenge - Ink Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Low_Resource",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:57:45.439958",
+  "version": "3.0"
+}

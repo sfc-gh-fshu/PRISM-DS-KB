@@ -1,0 +1,104 @@
+{
+  "id": "811625e08ae157b2",
+  "meta_tags": [
+    "tfdata",
+    "prefetch",
+    "parallelism",
+    "replica_batch_scaling"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Image_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Streaming input pipeline with overlap (prefetch) and replica-aware batching",
+    "problem_type": "Training bottlenecked by input pipeline rather than accelerator compute",
+    "applicability": "Best when using GPUs/TPUs or any parallel hardware and datasets are large or stored remotely/serialized; also helpful when performing on-the-fly augmentation",
+    "risk_warning": "Aggressive shuffling/caching can increase RAM usage; nondeterministic ordering can complicate reproducibility; ensure correct steps_per_epoch when using repeat()",
+    "expected_improvement": "10-50% faster wall-clock training; sometimes indirect metric gains from enabling more epochs/experiments",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.7,
+      "compatible_models": [
+        "tensorflow_keras",
+        "jax_flax",
+        "pytorch_dataloader_equivalent"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use parallel file reads and map ops, shuffle sufficiently, repeat for epoch-less streams, batch scaled to replica count, and prefetch to overlap CPU input work with accelerator compute."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Can reduce experiment reproducibility if nondeterminism is enabled for speed.",
+      "expected_improvement": "Usually metric-neutral directly, but enables more iterations/augmentation leading to measurable gains"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "scalable",
+      "throughput",
+      "accelerator_friendly"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "tensorflow"
+    ],
+    "code_snippet": "import tensorflow as tf\n\ndef make_dataset(file_patterns, parse_fn, augment_fn=None, *,\n                 training=True, batch_size=32, shuffle_buffer=4096,\n                 deterministic=False, cache=False):\n    files = tf.io.gfile.glob(file_patterns)\n    ds = tf.data.TFRecordDataset(files, num_parallel_reads=tf.data.AUTOTUNE)\n    opt = tf.data.Options()\n    opt.experimental_deterministic = deterministic\n    ds = ds.with_options(opt)\n\n    ds = ds.map(parse_fn, num_parallel_calls=tf.data.AUTOTUNE)\n    if training and augment_fn is not None:\n        ds = ds.map(augment_fn, num_parallel_calls=tf.data.AUTOTUNE)\n    if training:\n        ds = ds.shuffle(shuffle_buffer).repeat()\n\n    ds = ds.batch(batch_size, drop_remainder=training)\n    if cache:\n        ds = ds.cache()\n    return ds.prefetch(tf.data.AUTOTUNE)\n\n# usage: global_batch = base_batch * strategy.num_replicas_in_sync",
+    "usage_example": "train_ds = make_dataset(train_glob, parse_fn, augment_fn, training=True, batch_size=global_batch)",
+    "integration_notes": "Fits in the data_loading/data_preprocessing stages before the training_loop. Build datasets first, then compile/create the model under the distribution strategy scope, then call model.fit with steps_per_epoch computed from (num_examples // global_batch) when using repeat(). For inference, reuse the same loader without shuffle/repeat and map to only model inputs if the dataset yields (features, ids).",
+    "strategy_description": "Build an input pipeline with tf.data that keeps accelerators (TPU/GPU) saturated by overlapping CPU-bound input work (file reads, parsing, decoding, augmentation) with device compute. This is achieved with parallel interleaved reads, parallel mapping, non-deterministic ordering when safe, shuffling+repeating for training, efficient batching, and prefetching with autotuned buffers. When using distributed training (multiple replicas), scale the global batch size by the number of replicas to maximize throughput while keeping the per-replica batch size stable.",
+    "pseudocode": "1. Detect accelerator and create a distribution strategy\n   - strategy = TPU/GPU/CPU strategy\n   - num_replicas = strategy.num_replicas_in_sync\n2. Set global batch size\n   - per_replica_batch = base_batch\n   - global_batch = per_replica_batch * num_replicas\n3. Define parsing/decoding functions\n   - parse serialized example -> {encoded_image, label or id}\n   - decode image bytes -> float tensor in [0,1]\n   - set static shape when required by accelerator compiler\n4. Create a generic TFRecord dataset loader\n   - ds = TFRecordDataset(files, num_parallel_reads=AUTOTUNE)\n   - if training and order not needed: set deterministic=False\n   - ds = ds.map(parse_fn, num_parallel_calls=AUTOTUNE)\n5. Build training pipeline\n   - ds = load(files, labeled=True)\n   - ds = ds.map(augment_fn, num_parallel_calls=AUTOTUNE)\n   - ds = ds.repeat()  # infinite stream; control with steps_per_epoch\n   - ds = ds.shuffle(buffer_size)\n   - ds = ds.batch(global_batch, drop_remainder=use_drop_remainder_on_accelerator)\n   - ds = ds.prefetch(AUTOTUNE)\n6. Build validation/test pipeline\n   - ds = load(files, labeled=...)\n   - ds = ds.batch(global_batch)\n   - optionally ds = ds.cache() for small/medium validation sets\n   - ds = ds.prefetch(AUTOTUNE)\n7. Train with explicit steps\n   - steps_per_epoch = num_train_examples // global_batch\n   - model.fit(train_ds, validation_data=valid_ds, steps_per_epoch=steps_per_epoch, ...)\n8. Run inference\n   - predict_ds = test_ds.map(lambda x, _: x) if needed\n   - model.predict(predict_ds)",
+    "key_parameters": {
+      "num_parallel_reads": "Parallel file reads/interleave. Use tf.data.AUTOTUNE in most cases; otherwise 2–16 depending on storage throughput and CPU.",
+      "num_parallel_calls (map)": "Parallel parsing/decoding/augmentation calls. Prefer tf.data.AUTOTUNE; cap if CPU saturation causes contention.",
+      "deterministic": "Whether to preserve order. Set to False for training throughput when order does not matter; keep True for evaluation/reproducibility-sensitive steps.",
+      "shuffle_buffer_size": "How many examples to keep in shuffle buffer. Typical: 1k–50k; larger improves randomness but uses more RAM.",
+      "repeat": "Whether to repeat indefinitely. Usually True for training with steps_per_epoch; False for eval/test.",
+      "batch_size (global)": "Global batch size = per_replica_batch * num_replicas. Start with 8–64 per replica for images; tune for memory/throughput.",
+      "drop_remainder": "Drop last partial batch. Often True on TPUs to keep static shapes; optional on GPUs/CPU.",
+      "prefetch_buffer": "Number of batches to prefetch. Prefer AUTOTUNE; set manually (e.g., 1–8) if memory is tight.",
+      "cache": "Cache dataset after expensive decode/parse for validation (and sometimes training if it fits). Use in-memory or a local cache file depending on size.",
+      "static_shape_enforcement": "Whether to set/reshape tensors to fixed shapes (often required on TPUs/XLA). Enable for accelerator compilation stability."
+    },
+    "when_to_use": "Use when training CV/image models (or any large input) where input parsing/decoding/augmentation can become a bottleneck, especially with TFRecords and accelerators (TPU/GPU) or multi-replica training. Particularly effective when the model is fast enough that data input cannot keep up, or when remote storage/file sharding benefits from parallel reads.",
+    "when_not_to_use": "Avoid overly aggressive parallelism when CPU is very limited, storage is slow, or memory is constrained (large shuffle buffers/caching may OOM). If strict determinism is required (exact reproducibility across runs) or sample order matters (some sequential/time-series setups), disabling determinism and heavy shuffling may be undesirable.",
+    "example_impact": "Not quantified in the source notebook (no before/after throughput or metric comparison was reported)."
+  },
+  "source": {
+    "notebook_id": "10204699",
+    "notebook_title": "Create Your First Submission",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/ryanholbrook_create-your-first-submission/create-your-first-submission.ipynb",
+    "competition": "Petals to the Metal - Flower Classification on TPU",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:57:22.841567",
+  "version": "3.0"
+}

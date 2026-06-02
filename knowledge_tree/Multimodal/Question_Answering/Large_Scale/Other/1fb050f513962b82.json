@@ -1,0 +1,109 @@
+{
+  "id": "1fb050f513962b82",
+  "meta_tags": [
+    "pipeline_orchestration",
+    "multi_gpu",
+    "fault_tolerance"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Question_Answering",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Multimodal/Question_Answering/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Subprocess-isolated pipeline orchestration (train/infer) with barrier sync",
+    "problem_type": "Complex GPU workflows where training and inference are staged/parallelized and failures must be detected early",
+    "applicability": "Works well when a solution requires multiple GPU workers, separate training/inference phases, or long-running jobs where silent failures/timeouts are costly (e.g., LLM/VLM finetuning + decoding)",
+    "risk_warning": "More engineering complexity; inter-process I/O and temp storage can become bottlenecks; requires careful cleanup to avoid stale signals/caches",
+    "expected_improvement": "0-5% on the metric indirectly (via reduced failed runs and higher throughput), often 20-60% iteration-time reduction in practice",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.7,
+      "compatible_models": [
+        "transformers",
+        "llama",
+        "custom_pytorch_models"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when you need reproducible, restartable, multi-stage GPU pipelines; less useful for simple single-process baselines."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Slightly higher orchestration overhead; may increase end-to-end latency for a single run",
+      "expected_improvement": "Primarily improves reliability and throughput rather than raw accuracy"
+    },
+    "code_stages": [
+      "training_loop",
+      "inference"
+    ],
+    "quick_tags": [
+      "reliability",
+      "scalable",
+      "engineering"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "python>=3.8",
+      "subprocess (stdlib)",
+      "asyncio (optional, stdlib)",
+      "os/pathlib (stdlib)",
+      "json (stdlib)",
+      "signal (stdlib, optional)"
+    ],
+    "code_snippet": "import os, time, subprocess\nfrom pathlib import Path\n\ndef run_workers(cmds, done_paths, timeout_s=3600):\n    procs = []\n    for cmd in cmds:\n        procs.append(subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True))\n    t0 = time.time()\n    while True:\n        if all(Path(p).exists() for p in done_paths):\n            break\n        if any(p.poll() is not None for p in procs):\n            break\n        if time.time() - t0 > timeout_s:\n            for p in procs: p.terminate()\n            raise TimeoutError(\"Workers timed out\")\n        time.sleep(1)\n    exit_codes = [p.wait() for p in procs]\n    if not all(c == 0 for c in exit_codes):\n        raise RuntimeError(f\"Worker failure: {exit_codes}\")\n    if not all(Path(p).exists() for p in done_paths):\n        raise RuntimeError(\"Missing completion signals\")\n    return exit_codes\n\n# Each worker should create its done file when finished successfully.",
+    "usage_example": "run_workers(train_cmds + infer_cmds, done_paths=all_done_files, timeout_s=6*3600)",
+    "integration_notes": "Place this as an orchestration layer around the training_loop and inference stages. The controller prepares configs and output directories, launches subprocesses for training/inference, blocks until completion, validates exit codes and artifacts, then performs final aggregation/post-processing and output writing in a clean, single process.",
+    "strategy_description": "Run training and inference in separate OS subprocesses (often one per GPU or per role) and coordinate them via explicit synchronization and health checks. This isolates memory/state, prevents cross-stage contamination (e.g., CUDA context fragmentation), enables parallelism, and makes failures observable early via exit codes and sentinel files. The controller process acts as an orchestrator: it launches subprocesses, waits for completion signals, captures logs, validates success, and only then proceeds to downstream steps (e.g., scoring or submission writing).",
+    "pseudocode": "1. Define paths for shared artifacts (model_dir, predictions_dir, logs_dir) and per-worker done signals (done_gpu0, done_gpu1, ...)\n2. (Optional) Clean up stale signals/artifacts from previous runs\n3. Launch training subprocesses:\n   a. For each worker_id in training_workers:\n      - cmd = [python, train_script, --worker_id, worker_id, --output_dir, model_dir, ...]\n      - start subprocess with stdout/stderr captured to logs\n4. Launch inference subprocesses:\n   a. For each worker_id in inference_workers:\n      - cmd = [python, infer_script, --worker_id, worker_id, --model_dir, model_dir, --pred_dir, predictions_dir, ...]\n      - start subprocess with stdout/stderr captured to logs\n   (Optionally start inference only after training signals exist)\n5. Synchronize:\n   a. Wait until each expected done signal exists OR each process exits\n   b. Periodically stream logs (or tail) for monitoring\n   c. Enforce timeouts; on timeout terminate remaining subprocesses\n6. Validate completion:\n   a. Collect exit codes for all subprocesses\n   b. Assert all exit codes == 0\n   c. Verify required artifacts exist (e.g., model files, prediction files) and are non-empty\n7. Proceed to downstream steps in controller process:\n   a. Load predictions/artifacts\n   b. Perform scoring/selection/post-processing\n   c. Write final outputs\n8. On any failure:\n   a. Print relevant logs\n   b. Raise error early; avoid producing partial/invalid outputs",
+    "key_parameters": {
+      "num_train_workers": "Number of training subprocesses (often equals number of available GPUs or desired parallel jobs). Typical: 1–8.",
+      "num_infer_workers": "Number of inference subprocesses. Typical: 1–8; can be >= train workers if inference is cheap and model is shared via artifacts.",
+      "device_assignment": "How each subprocess selects its compute device (e.g., CUDA_VISIBLE_DEVICES or --device_id). Use explicit mapping to avoid contention.",
+      "done_signal_type": "Mechanism for synchronization: filesystem sentinel (directory/file), IPC queue, or socket. Filesystem sentinel is simplest in notebook environments.",
+      "done_signal_path_template": "Unique per worker (e.g., done_dir/worker_{id}.done) to avoid collisions.",
+      "artifact_paths": "Shared locations for model checkpoints, predictions, and scores; must be deterministic and writable by all subprocesses.",
+      "log_capture": "Where to write stdout/stderr (file per subprocess) and whether to stream to controller. Helps debugging failures.",
+      "timeout_seconds": "Maximum allowed runtime per stage or per subprocess; typical: 10min–24h depending on workload.",
+      "start_policy": "Whether to start inference immediately (if it can wait on model availability) or only after training completes; choose based on dependency graph.",
+      "failure_policy": "What to do when one subprocess fails: terminate all, retry failed ones, or continue best-effort. For production-grade pipelines, terminate+report is safest."
+    },
+    "when_to_use": "Use when training and inference are heavy, GPU/accelerator memory is tight, or the environment is prone to state leakage across stages (e.g., notebook kernels, long-lived processes). Helpful when you want parallel execution across multiple devices, need robust orchestration with clear failure modes, or must ensure downstream steps run only after all upstream artifacts are complete and validated.",
+    "when_not_to_use": "Avoid for small, single-process workloads where subprocess overhead dominates. Not ideal when the platform restricts spawning processes, disallows inter-process filesystem signaling, or when the model/training framework requires in-process objects that cannot be serialized to disk between stages.",
+    "example_impact": "Not quantified in the source notebook; the technique is used for robustness/orchestration (explicitly asserting all subprocess exit codes are 0 before proceeding)."
+  },
+  "source": {
+    "notebook_id": "79586244",
+    "notebook_title": "[LB 2.08] baseline from 1st place of 2024",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/octaviograu_lb-2-08-baseline-from-1st-place-of-2024/lb-2-08-baseline-from-1st-place-of-2024.ipynb",
+    "competition": "ARC Prize 2025",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:57:12.613396",
+  "version": "3.0"
+}

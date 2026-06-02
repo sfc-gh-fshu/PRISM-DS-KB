@@ -1,0 +1,106 @@
+{
+  "id": "39fc2045f064a295",
+  "meta_tags": [
+    "interaction_terms",
+    "jit_compilation",
+    "feature_throughput"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Interaction",
+    "path": "Tabular/Regression/Feature_Engineering/Interaction"
+  },
+  "preview_card": {
+    "method_name": "Scalable interaction features (pairwise/triplet ratios) with compiled kernels",
+    "problem_type": "Need expressive non-linear features from multiple related columns when baseline features are insufficient and Python feature loops are too slow",
+    "applicability": "Works well for tabular problems with groups of semantically related numeric columns (e.g., multiple sensors, multilevel measurements, prices/sizes, multi-channel signals) where ratios/differences/imbalances between columns capture structure. Particularly helpful when generating many combinations (O(d^2)/O(d^3)).",
+    "risk_warning": "Feature explosion can increase overfitting and memory usage; requires aggressive NaN/inf handling and validation discipline. JIT/parallel code increases complexity and debugging cost; ensure deterministic behavior and consistent train/test feature code paths.",
+    "expected_improvement": "Often 1-5% metric gain on strong baselines when interactions reflect real structure; larger gains possible when raw columns are redundant but their relationships are predictive.",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 100000,
+      "max_features": null,
+      "min_features": 10,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.3,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Generate many interaction features efficiently (e.g., ratios, normalized differences, simple non-linear transforms) using vectorization or JIT to keep feature computation feasible."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "More features can increase variance; may hurt if interactions are noisy or if validation is leaky.",
+      "expected_improvement": "1-5% improvement in overall metric depending on signal strength in interactions"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "nonlinear_features",
+      "numba"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "numba"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom itertools import combinations\nfrom numba import njit, prange\n\n@njit(parallel=True)\ndef triplet_stat(X, triplets, eps=1e-6):\n    n, m = X.shape[0], len(triplets)\n    out = np.empty((n, m), dtype=np.float32)\n    for i in prange(m):\n        a, b, c = triplets[i]\n        for r in range(n):\n            x1, x2, x3 = X[r, a], X[r, b], X[r, c]\n            mx = max(x1, x2, x3); mn = min(x1, x2, x3)\n            mid = x1 + x2 + x3 - mx - mn\n            den = (mid - mn)\n            out[r, i] = np.nan if abs(den) < eps else (mx - mid) / den\n    return out\n\ndef make_interactions(df, base_cols, triplet_cols, eps=1e-6):\n    X = df[base_cols].to_numpy(np.float32)\n    out = {}\n    for i, j in combinations(range(len(base_cols)), 2):\n        a, b = base_cols[i], base_cols[j]\n        out[f\"nd_{a}_{b}\"] = (df[a] - df[b]) / (df[a].abs() + df[b].abs() + eps)\n    out[\"grp_mean\"] = df[base_cols].mean(axis=1)\n    out[\"grp_std\"]  = df[base_cols].std(axis=1)\n    idx = [base_cols.index(c) for c in triplet_cols]\n    triplets = [(idx[i], idx[j], idx[k]) for i, j, k in combinations(range(len(idx)), 3)]\n    T = triplet_stat(X, triplets)\n    for t, (i, j, k) in enumerate(combinations(triplet_cols, 3)):\n        out[f\"tri_{i}_{j}_{k}\"] = T[:, t]\n    return pd.DataFrame(out).replace([np.inf, -np.inf], 0.0)\n",
+    "usage_example": "X_fe = make_interactions(df, base_cols=feature_cols, triplet_cols=feature_cols[:6])",
+    "integration_notes": "Place in feature_engineering after basic cleaning (type casting, missing handling) and before model training. For time/sequence problems, compute entity-based lags/diffs in data_preprocessing before global scaling/encoding. Ensure the exact same interaction templates, column ordering, and numeric stability (eps, clipping, inf/NaN policy) are used in both training and inference.",
+    "strategy_description": "Generate a large set of interaction features (pairwise ratios/differences, higher-order statistics, and small-set combinatorial interactions) using vectorized dataframe operations and JIT-compiled kernels to keep runtime feasible. This works because many tabular signals are non-linear and only become linearly/semi-linearly separable after introducing cross-feature relationships; doing it efficiently lets you explore richer feature spaces under strict CPU/GPU and latency constraints. The core idea is: (1) define a compact set of base numeric features, (2) enumerate interaction templates, (3) compute them in bulk with vectorization/JIT, and (4) control memory/NaN/Inf to keep training stable.",
+    "pseudocode": "1. Input: dataframe df with numeric columns feature_cols and target y\n2. (Optional) Downcast numeric dtypes to reduce memory\n3. Define base feature groups (e.g., prices-like, sizes-like, continuous numeric groups)\n4. Create fast vectorized interactions:\n   a. For each pair (i, j) in combinations(base_group, 2):\n      - add normalized difference: (x_i - x_j) / (abs(x_i) + abs(x_j) + eps)\n      - add ratio: x_i / (x_j + eps)\n      - add spread-like: x_i - x_j\n   b. Add row-wise aggregates over a group:\n      - mean/std/skew/kurt/min/max/range across the group\n5. Create higher-order interactions using JIT for tight loops:\n   a. Precompute all triplet index combinations for a chosen small group\n   b. Pass underlying NumPy array to a JIT function that loops over rows and combinations\n   c. Write results into a dense 2D array [n_rows, n_triplets]\n6. Add time/sequence interactions if applicable:\n   a. Within each entity_id: add lag, diff, pct_change for selected columns and windows\n7. Replace inf with finite values; keep or impute NaNs consistently\n8. (Optional) Feature pruning:\n   - drop constant/near-constant, highly missing, or highly correlated features\n9. Return engineered feature matrix X_fe and train model with cross-validation\n10. For inference, reuse identical feature generation with the same templates and column ordering",
+    "key_parameters": {
+      "pairwise_templates": "Which pairwise interactions to compute (e.g., normalized difference, ratio, product). Start with 1-3 templates; add more only if compute allows.",
+      "triplet_group_size": "How many base columns participate in triplet interactions. Keep small (3-8 columns) to avoid combinatorial explosion; triplets count = C(k,3).",
+      "jit_backend": "JIT compiler choice (e.g., numba) and parallelization. Enable parallel for large n_rows; disable if overhead dominates small data.",
+      "eps": "Numerical stabilizer for divisions (e.g., 1e-6 to 1e-3 depending on feature scale). Prevents inf and unstable gradients.",
+      "windows": "Lag/diff/pct_change windows (e.g., [1,2,3,5,10]). Larger windows increase feature count and may increase leakage risk if not aligned with prediction time.",
+      "entity_id_col": "Column used to compute within-entity sequential features. Required when data has multiple independent sequences (users, instruments, devices, etc.).",
+      "dtype_policy": "Downcast to float32/int32 to save memory; consider float16 only if model/training is stable. Typically float32 is safest.",
+      "missing_value_policy": "Whether to keep NaN (tree models can handle) vs. impute; ensure consistency between train and inference.",
+      "feature_budget": "Hard cap on total engineered features (e.g., 500-5000). Use to limit combinations and maintain throughput."
+    },
+    "when_to_use": "Use when you have mostly numeric tabular data, expect non-linear cross-feature effects, and model quality benefits from richer representations (e.g., tree boosting, linear models with engineered non-linearities). Especially useful when you must generate many candidate interactions but are constrained by runtime/latency or memory, or when inference must happen repeatedly on small batches and feature generation must be fast.",
+    "when_not_to_use": "Avoid when feature semantics make interactions meaningless (pure IDs without numeric meaning), when data is extremely small (high risk of overfitting), or when compute is so limited that even vectorized/JIT generation cannot fit latency. Also avoid large unbounded combinatorics (e.g., triplets over dozens of columns) without a strict feature budget, and be cautious in time-dependent tasks if lags/windows are not causally available at prediction time.",
+    "example_impact": "Not reported in the source notebook (no before/after metric comparison provided)."
+  },
+  "source": {
+    "notebook_id": "45636357",
+    "notebook_title": "🦩Orthogonal Microstructural Learning via Polytope",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/verracodeguacas_orthogonal-microstructural-learning-via-polytope/orthogonal-microstructural-learning-via-polytope.ipynb",
+    "competition": "Optiver - Trading at the Close",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Large_Scale",
+    "High_Dimensionality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:58:28.173867",
+  "version": "3.0"
+}

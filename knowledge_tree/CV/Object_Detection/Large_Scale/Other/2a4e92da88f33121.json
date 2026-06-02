@@ -1,0 +1,96 @@
+{
+  "id": "2a4e92da88f33121",
+  "meta_tags": [
+    "numba",
+    "caching",
+    "performance"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Object_Detection",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Object_Detection/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Fast metric computation via IoU caching + JIT compilation",
+    "problem_type": "Slow local validation/inference-time scoring when many images and many boxes per image make metric computation a bottleneck",
+    "applicability": "Any detection workflow where evaluation requires repeated IoU computations across multiple thresholds or repeated passes over similar prediction/GT sets",
+    "risk_warning": "Caching full IoU matrices can be memory-heavy for extreme numbers of boxes; JIT compilation adds complexity and can have warm-up overhead",
+    "expected_improvement": "2-20x faster evaluation wall-time, enabling more experiments per day",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.2,
+      "compatible_models": [
+        "any_detector"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Most beneficial when metric evaluation is repeated frequently (hyperparameter sweeps, CV folds) and CPU evaluation dominates runtime."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Higher implementation complexity; possible memory/time trade-offs depending on cache strategy",
+      "expected_improvement": "No direct score gain; indirect gains from more iterations and better tuning"
+    },
+    "code_stages": [
+      "validation",
+      "hyperparameter_tuning"
+    ],
+    "quick_tags": [
+      "scalable",
+      "fast_iteration",
+      "cpu_optimized"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "numba"
+    ],
+    "code_snippet": "import numpy as np\nfrom numba import njit\n\n@njit\ndef iou_xywh(a, b):\n    ax1, ay1, aw, ah = a\n    bx1, by1, bw, bh = b\n    ax2, ay2 = ax1 + aw, ay1 + ah\n    bx2, by2 = bx1 + bw, by1 + bh\n    ix1, iy1 = max(ax1, bx1), max(ay1, by1)\n    ix2, iy2 = min(ax2, bx2), min(ay2, by2)\n    iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)\n    inter = iw * ih\n    union = aw * ah + bw * bh - inter\n    return 0.0 if union <= 0 else inter / union\n\n@njit\ndef image_metric(gt, preds, thresholds):\n    G, P = gt.shape[0], preds.shape[0]\n    cache = -np.ones((G, P), np.float32)\n    out = 0.0\n    for t in thresholds:\n        matched = np.zeros(G, np.uint8)\n        tp = fp = 0\n        for j in range(P):\n            best_i, best = -1, 0.0\n            for i in range(G):\n                if matched[i] == 1: continue\n                v = cache[i, j]\n                if v < 0:\n                    v = iou_xywh(gt[i], preds[j])\n                    cache[i, j] = v\n                if v >= t and v > best:\n                    best, best_i = v, i\n            if best_i >= 0:\n                matched[best_i] = 1; tp += 1\n            else:\n                fp += 1\n        fn = (matched == 0).sum()\n        out += tp / (tp + fp + fn + 1e-12)\n    return out / len(thresholds)\n",
+    "usage_example": "score = image_metric(gt_boxes.astype(np.float32), pred_boxes_sorted.astype(np.float32), np.array(thresholds, np.float32))",
+    "integration_notes": "Use during validation scoring and hyperparameter tuning loops after model inference produces per-image predicted boxes and confidence scores (sort by score before matching). Keep the metric implementation isolated, deterministic, and consistent with training/inference box format; consider warming up JIT once before timing or running sweeps.",
+    "strategy_description": "Speed up object-detection evaluation during validation and hyperparameter tuning by (1) caching pairwise IoU values between all ground-truth and predicted boxes per image, and (2) JIT-compiling tight Python loops (IoU, matching, precision) into fast machine code. Caching avoids recomputing the same IoU matrix repeatedly across multiple IoU thresholds, while JIT compilation removes Python overhead in nested loops, enabling much faster metric iteration without changing the metric definition.",
+    "pseudocode": "1. Inputs per image: gt_boxes (Gx4), pred_boxes (Px4), pred_scores (P)\n2. Sort predictions by descending pred_scores\n3. Pre-allocate iou_cache as a GxP matrix filled with sentinel (e.g., -1)\n4. For each IoU threshold t in thresholds:\n   a. Mark all GT boxes as \"unmatched\" (e.g., matched_mask = False for each gt)\n   b. Initialize tp=0, fp=0\n   c. For each prediction index j in [0..P-1] (sorted):\n        i. Find best gt index i among unmatched GTs maximizing IoU(i,j)\n           - If iou_cache[i,j] is sentinel: compute IoU(gt[i], pred[j]) and store\n           - Only consider IoU >= t\n       ii. If a match found: tp += 1; mark gt[i] matched\n           else: fp += 1\n   d. fn = number of unmatched GT boxes\n   e. precision_t = tp / (tp + fp + fn)\n5. image_precision = mean over thresholds of precision_t\n6. dataset_score = mean of image_precision over validation images\n7. JIT-compile steps 4c–4e and IoU computation; keep data as NumPy arrays with stable dtypes to maximize JIT benefits.",
+    "key_parameters": {
+      "thresholds": "List/array of IoU thresholds to sweep; common: evenly spaced (e.g., 0.5..0.75). More thresholds increase runtime; caching makes the marginal cost small.",
+      "iou_cache_sentinel": "Initial value indicating 'not computed' (e.g., -1). Must be outside valid IoU range [0,1].",
+      "box_format": "Coordinate convention (e.g., 'xyxy' vs 'xywh'); must be consistent across GT and predictions to avoid incorrect IoU.",
+      "jit_backend": "JIT tool (e.g., Numba nopython) and settings; 'nopython' typically fastest but requires supported operations.",
+      "dtype": "Numeric type for arrays (float32/float64/int32). Use consistent dtypes to avoid JIT recompiles and boxing.",
+      "max_detections": "Optional cap on number of predictions per image to bound O(G*P) costs; keep high enough not to bias evaluation."
+    },
+    "when_to_use": "Effective when evaluating object detection metrics that require greedy matching across many predictions and/or multiple IoU thresholds, especially during frequent validation (e.g., hyperparameter search) where Python-loop overhead dominates. Most beneficial when images have moderate-to-large numbers of boxes (G and P), or when thresholds are swept (so IoU reuse is high).",
+    "when_not_to_use": "Avoid if evaluation is already GPU/vectorized or if your framework provides a highly optimized native implementation and evaluation time is negligible. Also less useful when each image has very few boxes or you evaluate at a single threshold only (IoU caching benefit shrinks). JIT may be problematic in environments with restricted compilation, frequent shape/dtype changes, or very small workloads where compile overhead dominates.",
+    "example_impact": "Not quantified in the source notebook; reported qualitatively as 'run much faster' after optimizing with Numba and adding IoU caching."
+  },
+  "source": {
+    "notebook_id": "9307074",
+    "notebook_title": "Competition metric details + script",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/pestipeti_competition-metric-details-script/competition-metric-details-script.ipynb",
+    "competition": "Global Wheat Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:13:49.064599",
+  "version": "3.0"
+}

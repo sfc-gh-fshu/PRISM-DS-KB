@@ -1,0 +1,122 @@
+{
+  "id": "b97c5b596083d64b",
+  "meta_tags": [
+    "encoder_decoder",
+    "spatial_attention",
+    "sequence_generation"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Summarization",
+    "challenge": "Long_Text",
+    "solution_family": "Neural_Network",
+    "path": "Multimodal/Summarization/Long_Text/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "CNN/ViT encoder + autoregressive decoder with attention",
+    "problem_type": "Generating long, structured token sequences from images (or other high-dimensional inputs) where different output tokens depend on different input regions",
+    "applicability": "Works well when outputs are sequential (variable length) and the input contains localized evidence for different parts of the sequence (e.g., OCR, captioning, diagram parsing, formula recognition)",
+    "risk_warning": "Greedy decoding can underperform beam search; long sequences amplify exposure bias and error accumulation; attention over high-resolution feature maps increases compute/memory",
+    "expected_improvement": "Often 5-25% relative reduction in sequence error rate vs. non-attentive decoders, depending on baseline strength and sequence length",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 5000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 3.0,
+      "compatible_models": [
+        "pytorch_cnn_encoder",
+        "timm_backbones",
+        "lstm_decoder",
+        "transformer_decoder"
+      ],
+      "incompatible_models": [
+        "pure_tabular_gbdt"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best for image→text (or feature→text) problems needing alignment between output tokens and input regions; attention improves interpretability and token accuracy."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "edit_distance",
+        "cer",
+        "wer"
+      ],
+      "secondary_metrics": [
+        "sequence_accuracy"
+      ],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Higher inference cost due to autoregressive decoding and attention computation per step",
+      "expected_improvement": "3-15% reduction in character/token edit distance vs. non-attentive decoding"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop",
+      "inference"
+    ],
+    "quick_tags": [
+      "attention",
+      "autoregressive",
+      "image-to-text"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "torchvision or timm",
+      "numpy",
+      "opencv-python or PIL",
+      "albumentations (optional for augmentation)"
+    ],
+    "code_snippet": "import torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\nclass Attn(nn.Module):\n    def __init__(self, enc_dim, dec_dim, attn_dim):\n        super().__init__()\n        self.e = nn.Linear(enc_dim, attn_dim)\n        self.d = nn.Linear(dec_dim, attn_dim)\n        self.v = nn.Linear(attn_dim, 1)\n    def forward(self, enc, h):\n        # enc: (B,P,C), h: (B,D)\n        scores = self.v(torch.tanh(self.e(enc) + self.d(h).unsqueeze(1))).squeeze(-1)\n        alpha = scores.softmax(1)\n        ctx = (enc * alpha.unsqueeze(-1)).sum(1)\n        return ctx, alpha\n\nclass Decoder(nn.Module):\n    def __init__(self, vocab, enc_dim, emb_dim, dec_dim, attn_dim):\n        super().__init__()\n        self.emb = nn.Embedding(vocab, emb_dim)\n        self.attn = Attn(enc_dim, dec_dim, attn_dim)\n        self.init_h = nn.Linear(enc_dim, dec_dim)\n        self.init_c = nn.Linear(enc_dim, dec_dim)\n        self.cell = nn.LSTMCell(emb_dim + enc_dim, dec_dim)\n        self.fc = nn.Linear(dec_dim, vocab)\n    def step(self, enc, prev_tok, state):\n        h, c = state\n        ctx, _ = self.attn(enc, h)\n        x = torch.cat([self.emb(prev_tok), ctx], 1)\n        h, c = self.cell(x, (h, c))\n        return self.fc(h), (h, c)\n\ndef greedy_decode(encoder_out, decoder, sos_id, eos_id, max_len):\n    B, P, C = encoder_out.shape\n    h0 = decoder.init_h(encoder_out.mean(1)); c0 = decoder.init_c(encoder_out.mean(1))\n    tok = torch.full((B,), sos_id, device=encoder_out.device, dtype=torch.long)\n    state = (h0, c0); out = []\n    for _ in range(max_len):\n        logits, state = decoder.step(encoder_out, tok, state)\n        tok = logits.argmax(-1)\n        out.append(tok)\n        if (tok == eos_id).all(): break\n    return torch.stack(out, 1)  # (B,T)",
+    "usage_example": "token_ids = greedy_decode(encoder_out, decoder, sos_id, eos_id, max_len)",
+    "integration_notes": "Fits after standard image preprocessing/augmentation and tokenization. Train end-to-end with masked cross-entropy using teacher forcing; validate with autoregressive decoding to compute sequence-level metrics. At inference, run encoder once per image and decode autoregressively (optionally with beam search), then detokenize and apply any task-level string formatting.",
+    "strategy_description": "Use an encoder–decoder (seq2seq) model to translate an input image into a token sequence. A CNN encoder converts the image into a spatial feature grid, and an LSTM-based decoder generates tokens autoregressively while a soft (differentiable) spatial attention module selects which encoder locations to focus on at each step. This works well when the output is a long structured string because attention provides a dynamic, interpretable alignment between visual regions and generated tokens, improving sample efficiency and long-range generation quality versus using a single pooled image vector.",
+    "pseudocode": "1. Prepare a tokenizer/vocabulary\n   a. Build token-to-id (stoi) and id-to-token (itos) mappings\n   b. Add special tokens: <sos>, <eos>, <pad>\n   c. Encode target strings to token id sequences with <sos>/<eos>\n\n2. Build image preprocessing pipeline\n   a. Resize images to a fixed size\n   b. Normalize with standard mean/std\n   c. (Optional) Apply orientation/geometry fixes and mild augmentation\n\n3. Define the encoder (CNN backbone)\n   a. Load a CNN (e.g., ResNet) without the final pooling/classification head\n   b. Forward pass returns a feature map: (B, H, W, C)\n   c. Flatten spatial dims -> encoder_out: (B, num_pixels=H*W, C)\n\n4. Define additive (Bahdanau-style) spatial attention\n   a. Project encoder_out to attention_dim\n   b. Project decoder hidden state to attention_dim\n   c. Combine + nonlinearity -> scalar score per pixel\n   d. Softmax over pixels -> alpha weights\n   e. Context vector = sum(alpha * encoder_out)\n   f. (Optional) Add a gating scalar from decoder hidden state to modulate context\n\n5. Define the decoder (LSTMCell with attention)\n   a. Embedding layer for input tokens\n   b. Initialize (h0, c0) from mean-pooled encoder_out via linear layers\n   c. For each time step t:\n      i. Compute context via attention(encoder_out, h_{t-1})\n      ii. Input = concat(embedding(token_{t-1}), context)\n      iii. Update (h_t, c_t) using LSTMCell\n      iv. Predict logits over vocab via linear layer\n\n6. Training loop (teacher forcing)\n   a. For each minibatch of (images, token_sequences, lengths):\n      i. encoder_out = encoder(images)\n      ii. logits = decoder(encoder_out, token_sequences, lengths)\n      iii. Compute masked cross-entropy loss over valid timesteps (ignore <pad>)\n      iv. Backprop, gradient clipping, optimizer step\n   b. Validate using sequence-level decoding (greedy/beam) and task metric\n   c. Save best checkpoints (encoder + decoder + tokenizer metadata)\n\n7. Inference loop (autoregressive decoding)\n   a. encoder_out = encoder(images)\n   b. Start token = <sos>\n   c. For t in 1..max_len:\n      i. Compute logits and select next token (greedy or beam search)\n      ii. Stop if token == <eos>\n   d. Convert token ids to string, truncate at <eos>\n\n8. Postprocessing\n   a. Apply any required formatting wrapper to the decoded string (task-specific)\n   b. Output predictions in the required submission/serving format",
+    "key_parameters": {
+      "cnn_backbone": "Encoder capacity/speed tradeoff (e.g., resnet18/34/50, efficientnet). Larger backbones help with fine-grained symbols but cost memory/latency.",
+      "input_image_size": "Controls spatial resolution of features. Typical 224–512; higher helps small text/symbols but increases compute.",
+      "encoder_feature_dim": "Channel dimension C of encoder feature map (backbone-dependent). Must match attention/decoder projections.",
+      "attention_dim": "Hidden size of attention MLP (commonly 128–512). Too small underfits alignment; too large may overfit.",
+      "embed_dim": "Token embedding size (commonly 128–512). Higher can help large vocab/long syntax.",
+      "decoder_dim": "LSTM hidden size (commonly 256–1024). Bigger improves long-sequence modeling but increases overfitting risk.",
+      "dropout": "Regularization in decoder/FC (typical 0.1–0.5). Increase if overfitting.",
+      "max_len": "Maximum decode length; set above expected sequence length (e.g., 1.2–1.5× p99 length).",
+      "teacher_forcing_ratio": "Probability of feeding ground-truth previous token during training (0.5–1.0). Lower improves robustness but can slow convergence.",
+      "loss_masking": "Ignore <pad> tokens in loss; required for variable-length sequences.",
+      "optimizer": "Adam/AdamW commonly works; separate LRs for encoder (lower) and decoder (higher) often stabilizes fine-tuning.",
+      "lr_encoder_lr": "Typical 1e-5 to 3e-4 when fine-tuning pretrained CNN; lower than decoder LR.",
+      "lr_decoder_lr": "Typical 1e-4 to 1e-3; decoder learns from scratch more often.",
+      "grad_clip_norm": "Stabilizes RNN training (typical 1–5).",
+      "decoding_strategy": "Greedy is fast; beam search (beam 3–10) can improve exact-string quality at compute cost.",
+      "length_penalty": "For beam search to avoid short outputs (typical 0.6–1.2)."
+    },
+    "when_to_use": "When inputs are images (or 2D feature maps) and outputs are ordered token sequences such as captions, formulas, code, structured identifiers, or long strings; especially when alignment between local visual regions and tokens matters. Works well with moderate to large training sets, variable-length targets, and tasks where CNN features contain spatial cues needed for each token.",
+    "when_not_to_use": "Avoid when the output is not naturally sequential (e.g., multi-label classification) or when exact alignment is unnecessary and a simpler pooled-embedding classifier suffices. Also less suitable if training data is extremely small (attention+decoder may overfit) or if deployment requires very low latency and long autoregressive decoding is too slow (consider non-autoregressive or CTC-based methods).",
+    "example_impact": "Not reported in the provided notebook (no before/after metric values were included)."
+  },
+  "source": {
+    "notebook_id": "15479784",
+    "notebook_title": "InChI / Resnet + LSTM with attention / inference",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/yasufuminakama_inchi-resnet-lstm-with-attention-inference/inchi-resnet-lstm-with-attention-inference.ipynb",
+    "competition": "Bristol-Myers Squibb – Molecular Translation",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Long_Text",
+    "High_Dimensionality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:09:09.963877",
+  "version": "3.0"
+}

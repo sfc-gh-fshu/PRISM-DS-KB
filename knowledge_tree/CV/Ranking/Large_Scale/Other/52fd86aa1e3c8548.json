@@ -1,0 +1,103 @@
+{
+  "id": "52fd86aa1e3c8548",
+  "meta_tags": [
+    "caching",
+    "pipeline_engineering",
+    "fault_tolerance"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Ranking",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Ranking/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Disk-backed feature and match caching with restartability",
+    "problem_type": "Expensive multi-stage inference pipelines that risk timeouts, OOM, or partial failures",
+    "applicability": "When a workflow has separable stages (embedding, keypoints, descriptors, pairwise matches, geometry) and recomputation is costly; especially in constrained runtimes (notebooks, batch scoring, limited walltime)",
+    "risk_warning": "Disk I/O can become a bottleneck; ensure consistent keys/versioning to avoid stale cache; be mindful of storage quotas and file handle limits",
+    "expected_improvement": "1.5-10x faster iteration time on reruns; higher completion rate under time limits",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.6,
+      "compatible_models": [],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Persist stage outputs (e.g., embeddings/features/matches) so downstream steps can be rerun without recomputing everything; wrap per-group processing with exception handling to still produce a valid output."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Little direct metric tradeoff; primary cost is storage and engineering complexity.",
+      "expected_improvement": "Indirect: improves final score by reducing failed runs and enabling more robust pipelines under constraints"
+    },
+    "code_stages": [
+      "data_loading",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "robust",
+      "reproducible",
+      "restartable"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "os",
+      "json",
+      "hashlib",
+      "pathlib",
+      "numpy",
+      "h5py (optional)",
+      "joblib (optional)"
+    ],
+    "code_snippet": "import os, json, hashlib\nfrom pathlib import Path\n\ndef _hash_config(cfg: dict) -> str:\n    s = json.dumps(cfg, sort_keys=True).encode()\n    return hashlib.sha256(s).hexdigest()[:16]\n\ndef cache_stage(items, out_dir, compute_fn, cfg, suffix=\".npy\"):\n    out_dir = Path(out_dir)\n    out_dir.mkdir(parents=True, exist_ok=True)\n    meta_path = out_dir / \"manifest.json\"\n    meta = {\"version\": cfg.get(\"version\",\"v1\"), \"cfg_hash\": _hash_config(cfg)}\n    if meta_path.exists():\n        old = json.loads(meta_path.read_text())\n        if old != meta:  # incompatible cache\n            raise RuntimeError(\"Cache incompatible; change out_dir or bump version\")\n    else:\n        meta_path.write_text(json.dumps(meta))\n\n    for item_id, item in items:\n        out_path = out_dir / f\"{item_id}{suffix}\"\n        if out_path.exists():\n            continue\n        tmp = out_dir / f\".{item_id}.tmp\"\n        arr = compute_fn(item)\n        arr.tofile(tmp)  # replace with np.save/tmp for real usage\n        os.replace(tmp, out_path)\n\n# usage: cache_stage([(id, path), ...], \"./cache/features\", compute_features, cfg)\n",
+    "usage_example": "cache_stage(items=sample_list, out_dir=\"./cache/features\", compute_fn=compute_features, cfg=config)",
+    "integration_notes": "Fits across multiple pipeline stages: after data enumeration (to cache metadata), after inference (to cache per-sample embeddings/features), after pairwise computations (to cache matches/similarities), and optionally after post-processing (to cache final intermediate products). Downstream steps should read from cache first, and only compute missing artifacts, making the overall workflow restartable and time-limit resilient.",
+    "strategy_description": "Persist expensive intermediate artifacts (e.g., image features, embeddings, pairwise matches, or model logits) to disk with deterministic keys so the pipeline can be resumed after interruptions and avoid recomputation. This works by turning long, multi-stage workflows into idempotent steps that check for existing outputs before running, which is especially useful under time/memory limits or unreliable runtimes. The strategy typically caches per-item outputs (one file per sample) and per-pair outputs (one file per pair), plus a lightweight manifest to track completion and versions.",
+    "pseudocode": "1. Define a cache_root directory and a pipeline_version string\n2. For each stage in [data_loading, inference, post_processing]:\n   a. Define stage_output_path = cache_root/stage_name\n   b. Write/read a manifest file with: version, config_hash, completed_items\n3. data_loading stage:\n   a. Enumerate inputs (e.g., image_paths)\n   b. Save metadata needed downstream (e.g., id->path mapping) into cache\n4. inference stage (per-item caching):\n   a. For each item_id, item_path in inputs:\n      i. cache_file = stage_output_path / f\"{item_id}.bin\" (or HDF5/NPY/PT)\n     ii. If cache_file exists AND manifest version/config matches: continue\n    iii. Compute features/embeddings\n     iv. Atomically write cache_file (write temp then rename)\n      v. Update manifest (append item_id)\n5. inference stage (per-pair caching, if needed):\n   a. Generate candidate pairs (e.g., from shortlisting)\n   b. For each pair (id_a, id_b):\n      i. pair_key = stable_sort(id_a,id_b)\n     ii. If cached match exists: continue\n    iii. Load cached features for id_a/id_b\n     iv. Compute match/artifact\n      v. Write match cache under pair_key and update manifest\n6. post_processing stage:\n   a. Load cached artifacts needed (features/matches/logits)\n   b. Run downstream steps (e.g., geometric verification, clustering, ranking)\n   c. Optionally cache final intermediate results too\n7. On startup:\n   a. Validate cache compatibility (version + config_hash)\n   b. If incompatible: either clear cache or write into a new versioned directory",
+    "key_parameters": {
+      "cache_root": "Directory for cached artifacts; use fast local disk when possible. Example values: './cache', '/tmp/cache', or a persistent working directory.",
+      "pipeline_version": "Manual version string to invalidate old caches when logic changes; bump whenever serialization format or model changes.",
+      "config_hash": "Hash of relevant configuration (model name/checkpoint, preprocessing, thresholds) to ensure cache correctness; recommended to compute from a canonical JSON config.",
+      "artifact_format": "Serialization choice (HDF5/NPY/PT/Parquet/JSON); HDF5 is good for many arrays and random access, NPY/PT for simplicity, Parquet for tabular artifacts.",
+      "atomic_writes": "Whether to write to a temp file then rename to avoid partial/corrupt cache after crashes; strongly recommended: true.",
+      "sharding": "Split large caches into multiple files (e.g., by prefix or chunk index) to avoid single huge files; recommended when many items/pairs.",
+      "compression": "Compression level/codec (e.g., gzip/lzf for HDF5); trade speed vs size. Use light compression if I/O is bottlenecked.",
+      "skip_existing": "If true, stage functions are idempotent and will not recompute outputs already present with matching version/config.",
+      "min_free_space_gb": "Safety threshold to stop caching when disk is low; prevents runtime failures."
+    },
+    "when_to_use": "Use when the pipeline has expensive stages (feature extraction, pairwise matching, large-model inference), when runs may be interrupted (session time limits, preemptible GPUs), when iterative development requires frequent reruns, or when downstream steps need random access to intermediate outputs. Particularly effective for large-scale CV ranking/matching tasks where per-image features and per-pair matches dominate compute.",
+    "when_not_to_use": "Avoid when intermediates are cheap to compute, when artifacts are too large to store given disk quotas, or when caching could leak sensitive data or violate constraints (e.g., prohibited persistent storage). Also avoid if the pipeline is highly nondeterministic without controlled seeds, since cached outputs may reduce beneficial stochasticity unless versioned properly.",
+    "example_impact": "Not quantified in the source notebook (no before/after metric or runtime comparison reported)."
+  },
+  "source": {
+    "notebook_id": "79905538",
+    "notebook_title": "Baseline: DINOv2+ALIKED+LightGLUE",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/octaviograu_baseline-dinov2-aliked-lightglue/baseline-dinov2-aliked-lightglue.ipynb",
+    "competition": "Image Matching Challenge 2025",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:09:43.054722",
+  "version": "3.0"
+}

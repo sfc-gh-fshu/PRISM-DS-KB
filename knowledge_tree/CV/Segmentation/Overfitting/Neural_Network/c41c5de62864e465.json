@@ -1,0 +1,116 @@
+{
+  "id": "c41c5de62864e465",
+  "meta_tags": [
+    "pixel_shuffle",
+    "scse_attention",
+    "decoder_capacity"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Overfitting",
+    "solution_family": "Neural_Network",
+    "path": "CV/Segmentation/Overfitting/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "High-fidelity U-Net-style decoder enhancements",
+    "problem_type": "Dense prediction where fine spatial detail is critical and a strong encoder alone underutilizes multi-scale features",
+    "applicability": "Most effective when output resolution/detail matters (segmentation, depth/disparity, heatmaps, image-to-image regression) and when baseline decoders (simple bilinear/deconv + conv) leave performance on the table",
+    "risk_warning": "Pixel shuffle increases compute/memory; attention blocks can overfit on very small datasets; extra convs add latency. Requires careful channel sizing to avoid bottlenecks.",
+    "expected_improvement": "Commonly 1-6% relative improvement in IoU/Dice or noticeable MAE reduction in image-to-image regression",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.3,
+      "compatible_models": [
+        "unet",
+        "encoder_decoder_cnn",
+        "transformer_encoder_unet_decoder"
+      ],
+      "incompatible_models": [
+        "single_stage_classifiers"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use when decoding/upsampling quality is a limiting factor and you can spend modest extra compute for better detail."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "iou",
+        "dice",
+        "mae"
+      ],
+      "secondary_metrics": [
+        "boundary_f1"
+      ],
+      "trade_off_metrics": [
+        "inference_latency",
+        "memory"
+      ],
+      "trade_off_description": "Higher VRAM use and slower inference, especially with pixel shuffle and deeper decoder blocks.",
+      "expected_improvement": "Improves boundary/detail fidelity; often yields steadier validation gains than swapping encoders alone"
+    },
+    "code_stages": [
+      "model_definition",
+      "hyperparameter_tuning",
+      "validation"
+    ],
+    "quick_tags": [
+      "accuracy_focus",
+      "detail_preserving",
+      "decoder_upgrade"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "torchvision (optional)",
+      "timm (for encoder backbones, optional)",
+      "monai (for SubpixelUpsample/UpSample convenience, optional)"
+    ],
+    "code_snippet": "import torch\nimport torch.nn as nn\n\nclass SCSE(nn.Module):\n    def __init__(self, c, r=16):\n        super().__init__()\n        self.cse = nn.Sequential(nn.AdaptiveAvgPool2d(1), nn.Conv2d(c, c//r, 1), nn.ReLU(), nn.Conv2d(c//r, c, 1), nn.Sigmoid())\n        self.sse = nn.Sequential(nn.Conv2d(c, 1, 1), nn.Sigmoid())\n    def forward(self, x):\n        return x * self.cse(x) + x * self.sse(x)\n\nclass DecoderBlock(nn.Module):\n    def __init__(self, in_c, skip_c, out_c, scale=2, r=16):\n        super().__init__()\n        self.up = nn.PixelShuffle(scale)  # expects in_c divisible by scale^2\n        up_c = in_c // (scale * scale)\n        self.skip_mix = nn.Sequential(nn.Conv2d(skip_c, skip_c, 3, padding=1), nn.ReLU(), nn.Conv2d(skip_c, skip_c, 3, padding=1), nn.ReLU())\n        self.att1 = SCSE(up_c + skip_c, r=r)\n        self.conv = nn.Sequential(nn.Conv2d(up_c + skip_c, out_c, 3, padding=1), nn.ReLU(), nn.Conv2d(out_c, out_c, 3, padding=1), nn.ReLU())\n        self.att2 = SCSE(out_c, r=r)\n    def forward(self, x, skip):\n        x = self.up(x)\n        skip = self.skip_mix(skip)\n        x = self.att1(torch.cat([x, skip], 1))\n        return self.att2(self.conv(x))\n",
+    "usage_example": "decoder_block = DecoderBlock(in_c=256, skip_c=128, out_c=128, scale=2, r=16)",
+    "integration_notes": "Integrate in the model_definition stage by replacing/augmenting the standard U-Net decoder: swap interpolation/deconv upsampling for pixel shuffle, insert skip mixing convs before concatenation, and add SCSE around fusion and/or after conv refinement. Tune decoder width and attention reduction during hyperparameter_tuning, then evaluate improvement via standard validation metrics for dense prediction.",
+    "strategy_description": "Increase decoder expressiveness for dense prediction by (1) using detail-preserving upsampling (pixel shuffle/sub-pixel convolution) instead of plain interpolation, (2) adding lightweight channel+spatial attention (e.g., SCSE) to reweight features, and (3) inserting extra convolutional mixing on the skip (or pre-fusion) path to better align encoder features with decoder features. This combination helps recover fine structures, reduces aliasing artifacts from upsampling, and improves feature fusion without a large parameter/runtime increase compared to heavy attention blocks.",
+    "pseudocode": "1. Build an encoder that outputs multi-scale feature maps: feats = [f_lowres, ..., f_highres]\n2. Reverse features so decoding starts from the lowest resolution.\n3. For each decoder stage i:\n   a. Upsample current tensor x using sub-pixel (pixel shuffle) by scale_factor[i]\n   b. If a skip feature s exists:\n        i. Apply 1-2 conv blocks to s (intermediate mixing) to match/condition skip\n       ii. Concatenate: z = concat(x, s)\n      iii. Apply lightweight attention (SCSE) to z\n   c. Apply conv block(s) to produce stage output x\n   d. Optionally apply attention (SCSE) to x\n4. Apply a final segmentation/regression head (conv -> optional upsample) to produce dense output.\n5. Train as usual with your dense loss (e.g., L1/L2/BCE/Dice), and validate on held-out data.\n6. (Optional) Use a schedule that allows a stable LR early and lower LR late (e.g., constant then cosine) to refine details.\n7. (Optional) At inference, average predictions from test-time augmentations and/or an ensemble of checkpoints.",
+    "key_parameters": {
+      "upsample_mode": "Use 'pixelshuffle' (sub-pixel) for sharper detail; fall back to 'nearest'/'bilinear'/'deconv' if memory-limited. Common: pixelshuffle for 2D, scale_factor=2 per stage.",
+      "scale_factor_per_stage": "Upsampling factor at each decoder level (often [2,2,2,2] for 4 stages). Must match encoder downsampling so final resolution aligns with target.",
+      "decoder_channels": "Width of decoder stages (e.g., [256,128,64,32] or scaled to encoder size). Larger improves capacity but increases memory; tune for overfitting/compute.",
+      "attention_type": "Lightweight attention such as 'scse' for decoder fusion. Set to None/Identity if attention hurts latency or overfits on tiny datasets.",
+      "scse_reduction": "Bottleneck ratio in channel excitation (typical 8–32; default 16). Lower => more capacity, more compute.",
+      "intermediate_conv": "Whether to add 1–2 conv blocks on skip features (or on x if no skip). Often True for better skip alignment; disable if overfitting or compute constrained.",
+      "n_intermediate_convs": "Number of extra convs in skip mixing (typically 1–2). More may help difficult fusion but can overfit.",
+      "norm_layer": "BatchNorm/GroupNorm/InstanceNorm/Identity. GroupNorm often more stable for small batch sizes.",
+      "activation": "ReLU/SiLU/GELU. Keep consistent with the rest of the network; SiLU/GELU sometimes improves smooth regression maps.",
+      "loss_function": "Dense regression: L1/L2/Huber; segmentation: BCE/Dice/Focal combos. Match to target noise and class imbalance.",
+      "lr_schedule": "If training: constant LR warm phase followed by cosine anneal can help refine details. Tune pct_cosine (e.g., 0.3–0.7) and base LR."
+    },
+    "when_to_use": "Use for image/volume segmentation or dense regression where preserving fine boundaries/textures matters (thin structures, small objects, sharp discontinuities). Especially helpful when encoder is strong but outputs look overly smooth or blocky, and when skip fusion seems underpowered (encoder/decoder feature mismatch). Works well when you can afford slightly higher compute in the decoder.",
+    "when_not_to_use": "Avoid if inference latency is extremely constrained (pixel shuffle and extra convs add compute), if outputs are inherently low-frequency/smooth (no fine detail to recover), or if you are severely data-limited and already overfitting (extra decoder capacity may worsen generalization unless regularized). Also avoid pixel shuffle if your framework/export path has limited support or causes deployment issues.",
+    "example_impact": "Reported validation MAE of ~24 with the improved decoder and backbone setup (pretrained checkpoint; ensemble used for evaluation/inference in the notebook)."
+  },
+  "source": {
+    "notebook_id": "84225297",
+    "notebook_title": "CAFormer - Full Resolution Improved",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/brendanartley_caformer-full-resolution-improved/caformer-full-resolution-improved.ipynb",
+    "competition": "Yale/UNC-CH - Geophysical Waveform Inversion",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Overfitting",
+    "Hyperparameter_Tuning"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:01:36.284730",
+  "version": "3.0"
+}

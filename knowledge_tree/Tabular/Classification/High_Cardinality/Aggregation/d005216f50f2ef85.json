@@ -1,0 +1,105 @@
+{
+  "id": "d005216f50f2ef85",
+  "meta_tags": [
+    "entity_stats",
+    "target_aggregation",
+    "leakage_control"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "High_Cardinality",
+    "solution_family": "Aggregation",
+    "path": "Tabular/Classification/High_Cardinality/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Leakage-safe aggregated entity statistics",
+    "problem_type": "High-cardinality identifiers where historical behavior is predictive (e.g., user_id/product_id/content_id)",
+    "applicability": "Works well when rows are linked to repeated entities and the target has stable per-entity tendencies; especially effective in large-scale tabular data with many repeats per ID",
+    "risk_warning": "Target leakage if aggregates are computed using the same rows you later validate on; cold-start entities in validation/test need robust defaults/smoothing; aggregation tables can be memory-heavy",
+    "expected_improvement": "2-10% AUC improvement",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 50000,
+      "max_features": null,
+      "min_features": 5,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.4,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Compute per-entity aggregated target stats (mean, count, std/median/skew) using only past data or an explicit out-of-fold scheme; join these stats back as numeric features with sensible defaults for unseen entities."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "If leakage occurs, offline metrics inflate and online/generalization degrades; heavy reliance on priors can hurt rare-entity precision.",
+      "expected_improvement": "Often improves ranking metrics (AUC) by capturing entity priors; F1 may improve if threshold tuned"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "validation",
+      "inference"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "scalable",
+      "tabular_prior"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.model_selection import StratifiedKFold\n\ndef oof_target_agg(X, y, entity_col, n_splits=5, smooth=20):\n    X = X.copy()\n    y = pd.Series(y).reset_index(drop=True)\n    oof_mean = pd.Series(np.nan, index=X.index)\n    oof_cnt  = pd.Series(0, index=X.index, dtype=float)\n    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=42)\n\n    for tr_idx, va_idx in skf.split(X, y):\n        prior = y.iloc[tr_idx].mean()\n        stats = y.iloc[tr_idx].groupby(X.iloc[tr_idx][entity_col]).agg(['mean','count'])\n        smean = (stats['count']*stats['mean'] + smooth*prior) / (stats['count'] + smooth)\n        oof_mean.iloc[va_idx] = X.iloc[va_idx][entity_col].map(smean).fillna(prior).values\n        oof_cnt.iloc[va_idx]  = X.iloc[va_idx][entity_col].map(stats['count']).fillna(0).values\n\n    return pd.DataFrame({f\"{entity_col}_oof_mean\": oof_mean,\n                         f\"{entity_col}_oof_count\": oof_cnt})",
+    "usage_example": "X_train = X_train.join(oof_target_agg(X_train, y_train, entity_col='entity_id'))",
+    "integration_notes": "Feature engineering step before model training. Compute OOF aggregates inside the validation design (CV folds) to avoid leakage; then train the model on OOF-enriched training data. For inference, recompute aggregates on the full training set (or past-only subset in temporal tasks) and apply via mapping/merge; in streaming settings, update aggregates online after ground truth is revealed.",
+    "strategy_description": "Out-of-fold (OOF) aggregation features compute per-entity statistics (e.g., target mean, count, dispersion) for high-cardinality IDs while preventing target leakage by ensuring each row’s feature is computed only from other rows (typically via cross-validation folds or time-aware splits). This captures stable entity effects (such as historical performance of a user/item) that a model can’t easily learn from raw IDs, and often yields strong gains on tabular classification. Adding count and dispersion helps the model distinguish reliable aggregates (many observations) from noisy ones (few observations).",
+    "pseudocode": "1. Choose entity_id columns with high cardinality (e.g., user_id, item_id-like).\n2. Choose aggregation set for each entity: {target_mean, target_count, target_std/var, target_median, target_skew}.\n3. Create CV splitter:\n   - If data is i.i.d.: StratifiedKFold.\n   - If ordered/temporal: TimeSeriesSplit or GroupTimeSeriesSplit.\n4. Initialize empty OOF feature matrix F_oof with same length as training rows.\n5. For each fold (train_idx, valid_idx):\n   a. Compute global_prior = mean(y[train_idx]).\n   b. For each entity_col:\n      i. On fold-train, group by entity_col and compute aggregations of y.\n     ii. (Optional) Apply smoothing to target_mean using count and global_prior.\n    iii. Map these fold-train stats onto X[valid_idx][entity_col] to fill F_oof[valid_idx].\n     iv. Handle unseen entities in valid fold by imputing with global_prior (and count=0, dispersion=0/NaN).\n6. After all folds, concatenate F_oof to original training features.\n7. For inference:\n   a. Fit final aggregation tables on full training data (or on past-only data if time leakage matters).\n   b. Map stats to test rows; impute unseen entities with global_prior.\n   c. (Optional online setting) Update aggregation tables incrementally after receiving true labels.",
+    "key_parameters": {
+      "entity_cols": "List of high-cardinality categorical ID columns to aggregate over (often 1–5 columns). Prefer entities with repeated occurrences.",
+      "aggregations": "Which statistics to compute, e.g., mean/count always; add std/var/median/skew when enough samples per entity. Typical: ['mean','count','std'].",
+      "n_splits": "Number of folds for OOF computation. Common 5–10; fewer if dataset is large, more if small/noisy.",
+      "cv_strategy": "Splitter choice: StratifiedKFold for i.i.d. classification; TimeSeriesSplit for temporal order; GroupKFold when groups must not leak across folds.",
+      "smoothing_strength": "Controls shrinkage of entity mean toward global mean to reduce noise for low-count entities. Typical 5–50 (interpreted as prior weight).",
+      "min_count_clip": "Optional threshold to clip/replace stats for entities with very small counts (e.g., <2 or <5) to stabilize dispersion features.",
+      "unseen_imputation": "Fallback values for unseen entities: mean->global_mean; count->0; std/var->0 or NaN then impute; median->global_mean."
+    },
+    "when_to_use": "When you have tabular classification/regression with one or more high-cardinality categorical IDs that repeat across rows (users, products, devices, accounts, etc.), and the target has entity-specific tendencies. Especially effective with tree-based models (GBDTs) and when raw ID encoding (one-hot) is infeasible.",
+    "when_not_to_use": "Avoid if each entity appears only once (no history to aggregate), if strict temporal causality is required but you cannot enforce past-only aggregation (would leak future outcomes), or if the label distribution shifts rapidly so historical aggregates become misleading without time-aware windows/decay.",
+    "example_impact": "Not reported in the source notebook (only a single final AUC was printed without a no-aggregation baseline)."
+  },
+  "source": {
+    "notebook_id": "12115301",
+    "notebook_title": "Riiid! Answer Correctness Prediction EDA. Modeling",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/isaienkov_riiid-answer-correctness-prediction-eda-modeling/riiid-answer-correctness-prediction-eda-modeling.ipynb",
+    "competition": "Riiid Answer Correctness Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "High_Cardinality",
+    "Feature_Engineering",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:55:17.613316",
+  "version": "3.0"
+}

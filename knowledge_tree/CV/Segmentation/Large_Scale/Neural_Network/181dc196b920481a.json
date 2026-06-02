@@ -1,0 +1,112 @@
+{
+  "id": "181dc196b920481a",
+  "meta_tags": [
+    "tiling",
+    "overlap_stitching",
+    "3d_segmentation"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Large_Scale",
+    "solution_family": "Neural_Network",
+    "path": "CV/Segmentation/Large_Scale/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Patch-based (sliding-window) inference for 3D volumes",
+    "problem_type": "Volumetric (3D) segmentation where full-volume inference does not fit in GPU memory or is too slow",
+    "applicability": "Works well when inputs are large 3D tensors (or very large 2D images) and the model is fully convolutional, allowing tiling with overlap and stitching to recover full-size predictions",
+    "risk_warning": "Boundary artifacts can appear if overlap is too small; runtime increases roughly with number of patches; careful choice of ROI size and overlap is needed for stable results",
+    "expected_improvement": "Often enables inference at all (vs OOM) and can yield 1-5% Dice/IoU improvement versus aggressive resizing/cropping that loses context",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 2.5,
+      "compatible_models": [
+        "unet",
+        "unet3d",
+        "fcn",
+        "deeplab",
+        "swin_unetr"
+      ],
+      "incompatible_models": [
+        "fixed-input-size-classifiers",
+        "non-convolutional-per-pixel-models-with-global-token-only-decoders"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use ROI/patch inference with overlap and batching of patches to trade compute for memory while preserving global output shape."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "dice",
+        "iou"
+      ],
+      "secondary_metrics": [
+        "hausdorff"
+      ],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Inference latency can increase 2-4x depending on ROI size, overlap, and patch batching.",
+      "expected_improvement": "1-5% improvement in Dice/IoU versus downsampling-heavy inference; avoids OOM failures"
+    },
+    "code_stages": [
+      "inference"
+    ],
+    "quick_tags": [
+      "memory_safe",
+      "scalable",
+      "robust_inference"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "monai",
+      "numpy"
+    ],
+    "code_snippet": "import torch\nfrom monai.inferers import sliding_window_inference\n\ndef infer_volume(model, volume, roi_size, sw_batch_size, tta_axes=None, checkpoints=None):\n    model.eval()\n    prob_sum, n = 0.0, 0\n    ckpts = checkpoints or [None]\n    tta_axes = tta_axes or [None]\n\n    with torch.no_grad():\n        for ckpt in ckpts:\n            if ckpt is not None:\n                model.load_state_dict(torch.load(ckpt, map_location=volume.device))\n            for axes in tta_axes:\n                x = volume if axes is None else torch.flip(volume, dims=axes)\n                p = sliding_window_inference(x, roi_size, sw_batch_size, model, overlap=0.25)\n                p = p if axes is None else torch.flip(p, dims=axes)\n                prob_sum = p if n == 0 else (prob_sum + p)\n                n += 1\n\n    prob_avg = prob_sum / max(n, 1)\n    return prob_avg\n",
+    "usage_example": "prob_map = infer_volume(model, X_volume, roi_size=(128,128,128), sw_batch_size=2, tta_axes=[None, (2,), (3,)], checkpoints=ckpt_list)",
+    "integration_notes": "Use after you have a trained segmentation model and finalized inference-time preprocessing. Insert this as the core inference step before any post-processing (thresholding/argmax, connected-component filtering) and before serialization to your required output format. If using ensembling and TTA, apply them at the probability-map level and only discretize once at the end.",
+    "strategy_description": "3D sliding-window inference runs a volumetric segmentation model on overlapping sub-volumes (ROIs) instead of the full 3D volume, then blends the patch predictions back into a single output. This reduces peak GPU memory usage while preserving accuracy by using overlap and smooth blending to avoid seam artifacts. It is especially effective for high-resolution 3D scans where full-volume inference would exceed memory limits, and it naturally supports test-time augmentation (e.g., flips) and model ensembling by averaging probability maps.",
+    "pseudocode": "1. Load a trained 3D segmentation model and set it to eval mode.\n2. Define an inference ROI size (roi_size) that fits in GPU memory.\n3. For each volume in the inference set:\n   a. Preprocess volume (channel-first, normalization, type casting).\n   b. Initialize an accumulator for probability maps (prob_sum) and counter (n_avg).\n   c. For each checkpoint in model_checkpoints (optional ensemble):\n      i. Load checkpoint weights.\n      ii. Run sliding-window inference over the volume:\n          - Extract overlapping patches of size roi_size.\n          - For each patch batch (sw_batch_size):\n              * Predict logits/probabilities.\n              * Blend into the full-volume canvas using overlap weighting.\n      iii. Add result to prob_sum; increment n_avg.\n      iv. For each TTA transform (optional):\n          - Apply transform to input volume (e.g., flip along one or more spatial axes).\n          - Run sliding-window inference.\n          - Invert the transform on the prediction.\n          - Add result to prob_sum; increment n_avg.\n   d. Average probabilities: prob_avg = prob_sum / n_avg.\n   e. Post-process:\n      - Apply activation (sigmoid/softmax) if needed.\n      - Threshold/argmax to get final mask.\n      - (Optional) keep largest connected components or other cleanup.\n   f. Save/export per-class masks in the required format.",
+    "key_parameters": {
+      "roi_size": "Spatial size of each 3D window/patch (e.g., (D,H,W) or (H,W,D)). Choose the largest that fits GPU memory; common values range from 64–256 per axis depending on resolution and network depth.",
+      "overlap": "Fractional overlap between adjacent windows (e.g., 0.1–0.5). Higher overlap reduces boundary artifacts but increases compute; 0.25–0.5 is a typical sweet spot.",
+      "sw_batch_size": "Number of windows processed per forward pass (e.g., 1–8). Increase to improve throughput if memory allows.",
+      "blending_mode": "How overlapping predictions are merged (e.g., 'gaussian' or 'constant'). Gaussian blending generally yields fewer seams.",
+      "activation": "Sigmoid for multi-label (independent classes) or softmax for multi-class (mutually exclusive). Must match training setup.",
+      "threshold": "Binarization threshold for multi-label outputs (commonly 0.3–0.7; 0.5 default).",
+      "tta_transforms": "Set of simple invertible transforms (e.g., flips on spatial axes). More TTA improves robustness but linearly increases inference time.",
+      "ensemble_checkpoints": "Number/selection of model checkpoints to average. More models can improve accuracy but increases latency and I/O overhead.",
+      "precision": "Use mixed precision (fp16/bf16) to reduce memory and speed up inference if supported; validate numerics for your modality."
+    },
+    "when_to_use": "Use when performing 3D (or very large 2D) segmentation where full-image/volume inference does not fit in GPU memory, or when you want better boundary quality via overlap blending. Particularly helpful for high-resolution medical/industrial volumes, anisotropic stacks, and architectures with large receptive fields (e.g., 3D U-Nets). Also suitable when ensembling/TTA is desired without exceeding memory limits.",
+    "when_not_to_use": "Avoid when volumes are small enough to run end-to-end comfortably (sliding-window adds overhead), or when global context is critical and cannot be captured by the chosen ROI size (unless you increase ROI or use multi-scale/context models). Not ideal if latency is extremely constrained, since overlap + TTA + ensembles multiply compute.",
+    "example_impact": "Not reported in the source notebook (no quantitative metric deltas provided)."
+  },
+  "source": {
+    "notebook_id": "27133081",
+    "notebook_title": "3D Solution with MONAI [Infer]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/yiheng_3d-solution-with-monai-infer/3d-solution-with-monai-infer.ipynb",
+    "competition": "UW-Madison GI Tract Image Segmentation",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "High_Dimensionality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:14:15.821378",
+  "version": "3.0"
+}

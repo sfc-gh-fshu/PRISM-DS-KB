@@ -1,0 +1,107 @@
+{
+  "id": "56f819463a583fe3",
+  "meta_tags": [
+    "batch_inference",
+    "frame_sampling",
+    "throughput"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Object_Detection",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Object_Detection/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Batched preprocessing with controlled sampling",
+    "problem_type": "Large-scale image/video workloads where per-sample preprocessing (e.g., detection) is the bottleneck",
+    "applicability": "When processing long videos or many high-resolution images; especially effective if the upstream model supports batched inference and the task tolerates temporal/instance subsampling (e.g., every k-th frame)",
+    "risk_warning": "Aggressive sampling can miss rare events/objects; batching requires uniform sizes (or padding/resize) and increases peak memory; must handle partial batches and failed reads robustly",
+    "expected_improvement": "2-20x throughput improvement with minimal metric loss if sampling is appropriate",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.2,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use batching to amortize model overhead and optional sampling/downsizing to reduce total compute while preserving representative coverage."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "recall"
+      ],
+      "trade_off_description": "If sampling is too sparse, recall of rare patterns may decrease.",
+      "expected_improvement": "Indirect: enables more training data/iterations; can improve overall score by allowing broader coverage or faster experimentation"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "fast",
+      "scalable",
+      "gpu_friendly"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "opencv-python",
+      "Pillow",
+      "numpy",
+      "torch",
+      "tqdm"
+    ],
+    "code_snippet": "def batched_sampled_inference(stream_reader, model, sample_stride=10, batch_size=32,\n                             resize_fn=None, preprocess_fn=None, device='cuda'):\n    model.to(device)\n    batch, batch_ids, outputs = [], [], {}\n\n    for idx, item in enumerate(stream_reader):\n        if idx % sample_stride != 0:\n            continue  # ideally skip decode upstream if possible\n\n        img = item\n        if resize_fn is not None:\n            img = resize_fn(img)\n        if preprocess_fn is not None:\n            img = preprocess_fn(img)\n\n        batch.append(img)\n        batch_ids.append(idx)\n\n        if len(batch) >= batch_size:\n            preds = model(batch)  # batched inference\n            for i, p in zip(batch_ids, preds):\n                outputs[i] = p\n            batch, batch_ids = [], []\n\n    if batch:\n        preds = model(batch)\n        for i, p in zip(batch_ids, preds):\n            outputs[i] = p\n\n    return outputs  # mapping: sampled_index -> prediction\n",
+    "usage_example": "pred_by_index = batched_sampled_inference(stream_reader, vision_model, sample_stride=20, batch_size=16)",
+    "integration_notes": "Fits in data_loading/data_preprocessing to reduce the number of items fully decoded, and in inference to run GPU-efficient batches. Typically placed before any downstream per-frame operations (cropping, embeddings, classification) so those steps run only on sampled/batched outputs or cached detections. If downstream needs dense outputs, add an alignment step (fill/interpolate) after inference.",
+    "strategy_description": "Reduce end-to-end cost of vision pipelines by (1) subsampling the number of frames/images that require expensive preprocessing (e.g., face detection) and (2) running the remaining work in GPU-friendly batches. This works because many consecutive frames are redundant and modern vision models achieve much higher throughput when fed batches with uniform shapes, amortizing model and I/O overhead. The result is near-linear scaling improvements in video/image processing without changing the core model, often with minimal accuracy loss if sampling is chosen sensibly.",
+    "pseudocode": "1. Define a sampling policy for the input stream (e.g., every k-th frame, fixed FPS, or scene-change driven)\n2. Initialize an iterator over the data source (video reader / image dataset)\n3. For each item index i in the stream:\n   a. Efficiently skip items not selected by the sampling policy (avoid full decode when possible)\n   b. If selected:\n      i. Decode item (frame/image)\n      ii. Optionally downscale to a processing resolution for speed\n      iii. Convert to the model’s expected format (e.g., PIL/torch tensor) and append to batch list\n   c. If batch list size reaches batch_size:\n      i. Run batched GPU inference on the batch\n      ii. Store outputs aligned to original indices (keep mapping from sampled index -> output)\n      iii. Clear batch list\n4. After loop, run inference on any remaining partial batch\n5. If needed, propagate sampled outputs back to full timeline (e.g., hold-last, interpolate, or mark missing)\n6. Continue downstream steps (cropping, embedding extraction, classification) using the cached/precomputed results",
+    "key_parameters": {
+      "sampling_stride": "How aggressively to subsample the stream (e.g., every k-th frame). Typical: 5–60 depending on motion and required temporal granularity; larger values = faster but less temporal coverage.",
+      "sampling_policy": "Rule for selecting items: fixed stride, target FPS, random subset, scene-change triggers, or motion/blur thresholds. Use fixed stride for simplicity; use content-adaptive policies when motion varies.",
+      "batch_size": "Number of images/frames per GPU batch. Typical: 8–64 depending on model size, image resolution, and GPU memory. Increase until near OOM for best throughput.",
+      "inference_device": "Where inference runs (e.g., 'cuda' vs 'cpu'). Use GPU when available; CPU batching still helps but less dramatically.",
+      "processing_resolution": "Optional resize scale or target size for faster preprocessing/inference. Typical downscale: 0.25–0.75 of original; trade speed vs detection/feature quality.",
+      "keep_all_detections": "Whether to return multiple objects per frame (e.g., all faces). True when multiple instances matter; False when only the best instance is needed.",
+      "postprocess_mode": "Whether to apply normalization/standardization in preprocessing. Disable if you need visually faithful crops; enable if downstream model expects standardized inputs.",
+      "max_items_in_flight": "Cap on queued batches/frames to limit RAM usage. Typical: 1–4 batches buffered.",
+      "output_alignment": "How to map outputs back to original indices (store sampled indices; optionally interpolate/forward-fill). Choose based on downstream temporal needs."
+    },
+    "when_to_use": "Use when preprocessing/inference per image is expensive (detectors, segmenters, landmarkers, embedding models), inputs are large-scale (many images or long videos), and adjacent frames/images are redundant. Especially effective when you can tolerate sparse temporal sampling or when downstream decisions can be aggregated over time (e.g., video-level classification from sampled frames). Works best when images can be resized to a uniform shape and a GPU is available for batch inference.",
+    "when_not_to_use": "Avoid when every frame is critical (fine-grained temporal events), when objects appear briefly and could be missed by sampling, or when the task requires dense per-frame outputs (tracking, precise timestamps). Also less helpful if the bottleneck is not model inference (e.g., heavy disk/network I/O without caching), or when variable-size inputs cannot be easily batched without costly padding/resize.",
+    "example_impact": "Not reported quantitatively in the source notebook; the notebook demonstrates batched detection as providing \"considerable speed-up\" but does not provide timing or metric deltas."
+  },
+  "source": {
+    "notebook_id": "7344371",
+    "notebook_title": "Guide to MTCNN in facenet-pytorch",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/timesler_guide-to-mtcnn-in-facenet-pytorch/guide-to-mtcnn-in-facenet-pytorch.ipynb",
+    "competition": "Deepfake Detection Challenge",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:57:56.106410",
+  "version": "3.0"
+}

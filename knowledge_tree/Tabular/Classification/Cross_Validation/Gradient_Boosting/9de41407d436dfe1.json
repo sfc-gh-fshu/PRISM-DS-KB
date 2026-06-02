@@ -1,0 +1,110 @@
+{
+  "id": "9de41407d436dfe1",
+  "meta_tags": [
+    "early_stopping",
+    "importance_averaging",
+    "ablation_testing"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Cross_Validation",
+    "solution_family": "Gradient_Boosting",
+    "path": "Tabular/Classification/Cross_Validation/Gradient_Boosting"
+  },
+  "preview_card": {
+    "method_name": "Stabilized importance estimation + CV verification",
+    "problem_type": "Single-run feature importances are noisy; pruning based on one fit can overfit to a split and degrade test performance",
+    "applicability": "Any model-based selection workflow (especially tree boosting) where you want to remove low-utility features; particularly when you have many weak features and risk pruning away true signal",
+    "risk_warning": "Even averaged split-gain importances can be misleading under strong collinearity; consider permutation importance or SHAP for deeper audits when compute allows. Always re-train and re-score after pruning.",
+    "expected_improvement": "0.2-2% AUC/accuracy from avoiding harmful pruning decisions; often larger improvements in CV stability and reduced variance",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 5000,
+      "max_features": null,
+      "min_features": 100,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Most useful when using importances to drive decisions; averaging across seeds/splits and using early stopping improves robustness of the selection signal."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Extra training runs increase compute cost; may modestly delay iteration speed.",
+      "expected_improvement": "Improves generalization consistency rather than huge single-shot gains"
+    },
+    "code_stages": [
+      "feature_selection",
+      "training_loop",
+      "validation",
+      "hyperparameter_tuning"
+    ],
+    "quick_tags": [
+      "robust",
+      "cv_consistent",
+      "compute_heavier"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "lightgbm"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.model_selection import train_test_split, StratifiedKFold\nfrom sklearn.metrics import roc_auc_score\nimport lightgbm as lgb\n\ndef stabilized_prune_and_cv(X, y, n_repeats=5, val_size=0.25, cum_thr=0.95, n_folds=5):\n    imp = np.zeros(X.shape[1])\n    for seed in range(n_repeats):\n        Xtr, Xva, ytr, yva = train_test_split(X, y, test_size=val_size, random_state=seed, stratify=y)\n        m = lgb.LGBMClassifier(n_estimators=10000, learning_rate=0.05, objective='binary')\n        m.fit(Xtr, ytr, eval_set=[(Xva, yva)], eval_metric='auc', early_stopping_rounds=100, verbose=False)\n        imp += m.feature_importances_\n    imp /= n_repeats\n    keep = imp > 0\n    Xk, impk = X[:, keep], imp[keep]\n    order = np.argsort(-impk)\n    cum = np.cumsum(impk[order] / (impk.sum() + 1e-12))\n    sel = order[cum <= cum_thr]\n    Xs = Xk[:, sel]\n    cv = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=42)\n    oof = np.zeros(len(y))\n    for tr, va in cv.split(Xs, y):\n        m = lgb.LGBMClassifier(n_estimators=10000, learning_rate=0.05, objective='binary')\n        m.fit(Xs[tr], y[tr], eval_set=[(Xs[va], y[va])], eval_metric='auc', early_stopping_rounds=100, verbose=False)\n        oof[va] = m.predict_proba(Xs[va], num_iteration=m.best_iteration_)[:, 1]\n    return keep, sel, roc_auc_score(y, oof)",
+    "usage_example": "keep_mask, selected_idx, cv_auc = stabilized_prune_and_cv(X_train.values, y_train.values)",
+    "integration_notes": "Place after basic preprocessing/encoding and optional coarse filtering (missingness, constant columns, high correlation). Run the stabilized importance stage to define candidate feature sets, then run K-fold CV to choose the pruned set. Feed the selected features into your final model training and any downstream hyperparameter tuning.",
+    "strategy_description": "This strategy stabilizes model-based feature importance by averaging importances over multiple gradient-boosting fits that each use early stopping on different train/validation splits. Features with consistently negligible importance (e.g., zero or below a cumulative-importance cutoff) are pruned, and the pruned feature set is validated with K-fold cross-validation to ensure generalization is not harmed. It works because single-run tree importances can be noisy; repeated early-stopped fits reduce variance and early stopping prevents overfitting from inflating spurious feature usage.",
+    "pseudocode": "1. Input: full feature matrix X, labels y, optional X_test\n2. Pre-filter (optional but common):\n   a. Remove features with missing_rate > missing_threshold (computed on train and optionally test)\n   b. Remove one of each highly correlated feature pair with |corr| > corr_threshold\n3. One-hot encode or otherwise encode categorical features; align train/test columns if needed\n4. Stabilize feature importances with repeated early-stopped boosting:\n   a. init importance_sum[all_features] = 0\n   b. for seed in 0..(n_repeats-1):\n        i. (X_tr, X_val, y_tr, y_val) = split(X, y, val_size, random_state=seed)\n       ii. fit GBDT model with large n_estimators and early_stopping_rounds on (X_val, y_val)\n      iii. importance_sum += model.feature_importances_\n   c. importance_avg = importance_sum / n_repeats\n5. Prune features:\n   a. zero_features = {f | importance_avg[f] == 0}  (or <= epsilon)\n   b. drop zero_features from X (and X_test)\n6. (Optional) Recompute stabilized importances on the reduced set (repeat step 4) to catch newly-zero features\n7. (Optional) Cumulative-importance pruning:\n   a. normalize importances so they sum to 1\n   b. sort features by decreasing importance\n   c. keep the smallest prefix whose cumulative sum >= cumulative_threshold\n   d. create X_pruned with kept features\n8. Validate feature sets via cross-validation:\n   a. For each candidate set (e.g., reduced vs cumulative-pruned):\n        i. Run K-fold CV training with early stopping inside each fold\n       ii. Track out-of-fold predictions and compute CV metric (e.g., ROC-AUC)\n      iii. Compare metrics and select the smallest feature set that does not degrade CV beyond tolerance\n9. Train final model on full training data using selected features; generate predictions for test if needed",
+    "key_parameters": {
+      "n_repeats": "Number of repeated early-stopped fits used to average importances. Typical: 2–10 (higher for noisier problems or smaller datasets).",
+      "val_size": "Holdout fraction for each repeated fit when estimating importances. Typical: 0.1–0.3.",
+      "early_stopping_rounds": "Stops boosting when validation metric stalls, limiting overfitting and stabilizing importances. Typical: 50–300 depending on learning_rate and noise.",
+      "gbdt_n_estimators": "Upper bound on boosting rounds; should be large enough that early stopping triggers. Typical: 2000–20000.",
+      "importance_type": "Which importance to use (e.g., split/gain). Gain is often more informative but can be more biased; split is simpler. Choose consistently.",
+      "zero_importance_epsilon": "Threshold for treating a feature as zero importance to handle numerical quirks. Typical: 0 (exact) or small value like 1e-9.",
+      "cumulative_threshold": "Fraction of total normalized importance to retain. Common: 0.90–0.99 (e.g., 0.95).",
+      "n_folds": "Number of folds for final validation. Typical: 5–10 (use stratified for classification).",
+      "cv_shuffle_and_seed": "Whether to shuffle folds and which random seed(s) to use; improves robustness. Typical: shuffle=true with fixed seed unless time-series.",
+      "metric": "Validation metric aligned to task (e.g., ROC-AUC, logloss). Must match early stopping metric."
+    },
+    "when_to_use": "Use for tabular classification/regression with many engineered features, potential redundancy, and a tree-based gradient boosting model available (LightGBM/XGBoost/CatBoost). Especially helpful when feature importance from a single fit is unstable (moderate sample size, high dimensionality, multicollinearity) and when you need to prune features to speed up training/inference without losing accuracy.",
+    "when_not_to_use": "Avoid when features must be selected with strict causal/interpretability constraints (tree importances can be biased), when you have strong distribution shift that makes validation splits unrepresentative, or for time-series/ordered data unless you use time-aware splits. Also less useful when feature count is already small, or when using models where built-in importances are unreliable for selection (e.g., heavily regularized linear models without careful standardization).",
+    "example_impact": "Reduced feature count from 1465 to 536 with public leaderboard AUC ≈ 0.783; further reduced to 342 with public leaderboard AUC ≈ 0.782."
+  },
+  "source": {
+    "notebook_id": "1156791",
+    "notebook_title": "Introduction to Feature Selection",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/willkoehrsen_introduction-to-feature-selection/introduction-to-feature-selection.ipynb",
+    "competition": "Home Credit Default Risk",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Overfitting",
+    "Cross_Validation",
+    "Feature_Selection"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:01:43.012476",
+  "version": "3.0"
+}

@@ -1,0 +1,106 @@
+{
+  "id": "c97ae1261451e1b9",
+  "meta_tags": [
+    "background_filtering",
+    "heuristics",
+    "throughput"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Segmentation/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Low-information patch skipping",
+    "problem_type": "Massive inference workloads dominated by background/blank regions",
+    "applicability": "When many tiles contain only background (e.g., padded borders, blank slide area, oceans in satellite imagery) and a cheap heuristic can identify them (intensity, saturation, edge energy, entropy)",
+    "risk_warning": "Heuristics can falsely drop hard positives (dim/low-contrast objects); thresholds may need calibration per dataset and imaging modality; should log skip rates and sanity-check retained tiles",
+    "expected_improvement": "Typically 2-10× faster inference and lower memory pressure with minimal metric change if heuristic is conservative",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.5,
+      "compatible_models": [
+        "unet",
+        "deeplab",
+        "fpn",
+        "any_cnn_segmenter"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Before model inference, compute a cheap per-tile ‘has-content’ score (e.g., nonzero pixels, saturation/variance/entropy). Skip tiles below a conservative threshold and fill their predictions with zeros."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "dice",
+        "iou"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "recall"
+      ],
+      "trade_off_description": "Over-aggressive filtering can reduce recall by missing faint positives.",
+      "expected_improvement": "Usually neutral metric impact if conservative; compute savings can enable larger ensembles/TTA that increase IoU/Dice by 0.5-2%"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "fast",
+      "scalable",
+      "compute_saving"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "opencv-python (optional, for HSV/edges)",
+      "a large-image reader (optional; e.g., rasterio/tifffile/openslide) depending on file format"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\n\ndef content_score(tile_rgb):\n    # Generic: treat near-uniform tiles as empty using per-channel variance\n    return float(tile_rgb.var())\n\ndef infer_with_tile_filter(image_reader, model, tile_coords, tile_size, preprocess,\n                           score_th, device=\"cuda\"):\n    full_mask = {}\n    model.eval()\n    with torch.no_grad():\n        for coord in tile_coords:\n            tile = image_reader.read_tile(coord, tile_size)  # HxWxC\n            if content_score(tile) < score_th:\n                full_mask[coord] = np.zeros((tile_size, tile_size), dtype=np.uint8)\n                continue\n            x = preprocess(tile)\n            x = x.unsqueeze(0).to(device)\n            p = torch.sigmoid(model(x))[0, 0].detach().cpu().numpy()\n            full_mask[coord] = (p > 0.5).astype(np.uint8)\n    return full_mask\n",
+    "usage_example": "tile_masks = infer_with_tile_filter(image_reader, model, tile_coords, tile_size=512, preprocess=preprocess_fn, score_th=1e-3)",
+    "integration_notes": "Fits in data_preprocessing (compute tile content scores / decide which tiles to keep) and inference (skip forward pass for empty tiles, then stitch masks). Perform filtering after tiling/padding plan creation and before batching tiles into the model; stitching occurs after inference.",
+    "strategy_description": "Content-aware tile filtering skips running a segmentation model on tiles that likely contain only background or very low information (e.g., blank, padding, scanner background). It works by computing a cheap “informativeness” score per tile (such as non-white pixel count, intensity variance, or saturation/edge density) and marking tiles below a threshold as empty. During inference, only informative tiles are forwarded through the model, reducing compute and often lowering false positives in background regions.",
+    "pseudocode": "1. Define tile_size, stride (or non-overlapping), and optional downsample_factor for faster reads.\n2. For each large image:\n   a. Create a tiling plan that covers the full image; optionally include symmetric padding so tiles align.\n   b. For each tile coordinate:\n      i. Read tile pixels (optionally at reduced resolution).\n      ii. Compute content_score(tile) using a cheap heuristic (e.g., count of pixels with saturation > s_th, or variance, or edge magnitude sum).\n      iii. If content_score < content_threshold: mark tile as EMPTY.\n      iv. Else: keep tile index and preprocessed tile tensor.\n   c. Run the segmentation model only on NON-EMPTY tiles (optionally with ensembling/TTA).\n   d. For EMPTY tiles, write an all-zero mask (or leave as default background) without model inference.\n   e. Stitch per-tile masks back into a full-resolution mask and crop away any padding.\n3. Post-process and export predictions (e.g., threshold logits/probabilities; encode mask if needed).",
+    "key_parameters": {
+      "tile_size": "Spatial size of each tile. Common values: 256–1024 depending on GPU memory and model receptive field.",
+      "reduce_factor": "Optional downsampling factor used only for loading/scoring/inference speedups. Typical: 1–8. Higher reduces detail and may hurt small-object recall.",
+      "content_metric": "Heuristic used to detect empty tiles (e.g., saturation pixel count, intensity variance, edge density, non-background pixel count). Choose based on background appearance.",
+      "content_threshold": "Cutoff for declaring a tile empty. Tune on a small validation set; start with a percentile-based rule (e.g., bottom 5–20% by content_score) or absolute pixel-count threshold.",
+      "min_content_pixels": "If using pixel-count metrics, minimum number of ‘non-background’ pixels. Scale with tile area (e.g., proportional to tile_size^2).",
+      "color_space": "If using saturation/brightness heuristics, choose HSV/Lab. HSV saturation is often robust for tissue-on-white backgrounds.",
+      "padding_mode": "How to handle borders (symmetric/constant) so all tiles have same size; affects stitching and potential artifacts.",
+      "empty_tile_policy": "What mask to assign for skipped tiles (usually all zeros). If uncertain, consider running a lightweight model instead of skipping entirely."
+    },
+    "when_to_use": "Use for large-image segmentation where most of the area is background (e.g., whole-slide images, aerial imagery, document pages), inference is tile-based, and background has a consistent visual signature (uniform intensity, low saturation, low texture). Especially beneficial when compute is dominated by many near-empty tiles and when false positives commonly occur in blank regions.",
+    "when_not_to_use": "Avoid when targets may appear in visually sparse regions (small/faint structures), when background and foreground are not separable by simple heuristics, or when lighting/staining varies so much that a fixed threshold misclassifies informative tiles as empty. Also avoid if you already run strong overlap/uncertainty strategies and skipping could create hard holes in predictions.",
+    "example_impact": "Not reported quantitatively in the source notebook (no before/after timing or score numbers provided)."
+  },
+  "source": {
+    "notebook_id": "12980793",
+    "notebook_title": "HuBMAP Pytorch/fast.ai starter sub",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/iafoss_hubmap-pytorch-fast-ai-starter-sub/hubmap-pytorch-fast-ai-starter-sub.ipynb",
+    "competition": "HuBMAP - Hacking the Kidney",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:10:14.118843",
+  "version": "3.0"
+}

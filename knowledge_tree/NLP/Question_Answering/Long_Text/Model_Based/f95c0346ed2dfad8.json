@@ -1,0 +1,114 @@
+{
+  "id": "f95c0346ed2dfad8",
+  "meta_tags": [
+    "quantization",
+    "truncation",
+    "time_budget",
+    "oom_handling"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Long_Text",
+    "solution_family": "Model_Based",
+    "path": "NLP/Question_Answering/Long_Text/Model_Based"
+  },
+  "preview_card": {
+    "method_name": "Resource-aware LLM inference (truncation + quantization + fallbacks)",
+    "problem_type": "Running large LLM inference on long inputs under strict GPU memory and wall-clock constraints",
+    "applicability": "Effective when prompts contain long documents/pairs and you must process many rows within a time budget; especially in notebook/competition environments with fixed GPUs",
+    "risk_warning": "Truncation can drop critical information and hurt quality; aggressive quantization can degrade generation; fallback defaults may introduce biased outputs if triggered often",
+    "expected_improvement": "Enables completion where otherwise OOM/timeouts occur; quality typically improves vs. smaller models by 3-15% if truncation is tuned",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 1,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.8,
+      "compatible_models": [
+        "llama",
+        "mistral",
+        "mixtral",
+        "gemma"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use when the primary bottleneck is inference feasibility (OOM/timeouts). Combine context truncation with memory-saving weights and robust exception/time-budget handling."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "bleu",
+        "rouge"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "coverage"
+      ],
+      "trade_off_description": "Truncation may reduce correctness on examples where key evidence occurs late in the text",
+      "expected_improvement": "Large gains vs. failing runs; modest gains if already feasible"
+    },
+    "code_stages": [
+      "model_definition",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "scalable",
+      "robust_inference"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "transformers",
+      "accelerate",
+      "bitsandbytes",
+      "optimum",
+      "pandas",
+      "tqdm"
+    ],
+    "code_snippet": "import time, gc\nimport torch\nfrom transformers import AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig\nfrom accelerate import Accelerator\n\n\ndef run_bounded_inference(text_pairs, model_path, max_ctx_words=300, max_new_tokens=64,\n                          wall_clock_budget_s=8*3600, fallback_text=\"\", load_in_4bit=False):\n    t0 = time.time()\n    accelerator = Accelerator()\n    qconf = BitsAndBytesConfig(load_in_4bit=True) if load_in_4bit else None\n    tok = AutoTokenizer.from_pretrained(model_path)\n    model = AutoModelForCausalLM.from_pretrained(model_path, device_map=\"auto\",\n                                                 quantization_config=qconf)\n    model = accelerator.prepare(model)\n\n    def trunc(s):\n        w = s.split()\n        return s if len(w) <= max_ctx_words else \" \".join(w[:max_ctx_words])\n\n    outputs = []\n    for a, b in text_pairs:\n        if time.time() - t0 > wall_clock_budget_s:\n            outputs.append(fallback_text); continue\n        torch.cuda.empty_cache(); gc.collect()\n        try:\n            prompt = f\"A: {trunc(a)}\\nB: {trunc(b)}\\nAnswer:\"  # generic\n            inp = tok(prompt, return_tensors=\"pt\").to(accelerator.device)\n            with torch.no_grad():\n                gen = model.generate(**inp, max_new_tokens=max_new_tokens,\n                                     pad_token_id=tok.eos_token_id)\n            outputs.append(tok.decode(gen[0], skip_special_tokens=True))\n        except Exception:\n            outputs.append(fallback_text)\n    return outputs\n",
+    "usage_example": "preds = run_bounded_inference(text_pairs=data, model_path=model_dir, load_in_4bit=True, fallback_text=\"<default>\")",
+    "integration_notes": "Fits in the model_definition (quantization/device_map/accelerator setup), inference (bounded generation with truncation, token limits, and time checks), and post_processing (extract/clean the answer text) stages. Apply after data loading/prep and before writing predictions; ensure output formatting is validated even for fallback cases.",
+    "strategy_description": "Design inference to stay within strict GPU/CPU memory and wall-clock limits by (1) reducing effective context length (e.g., truncating/segmenting long inputs), (2) using quantization and accelerator tooling to lower memory footprint and improve throughput, and (3) adding robust fallbacks that return a safe default when generation fails or time limits are reached. This works because most latency/memory spikes come from long sequences and large activation/weight memory; constraining input length and model precision makes generation predictable, while fallbacks prevent batch-wide failure and keep pipelines producing valid outputs.",
+    "pseudocode": "1. Initialize timer and define global wall_clock_budget\n2. Load tokenizer\n3. Configure efficient inference:\n   a. Choose device placement (e.g., device_map='auto')\n   b. Optionally enable quantization (4-bit/8-bit) and set compute dtype\n   c. Wrap model with accelerator/runtime (e.g., Accelerate)\n4. Define helper truncate_text(text, max_words_or_tokens)\n5. Define prompt_builder(input_a, input_b, max_context_budget):\n   a. Truncate/clip each long field to fit max_context_budget\n   b. Format into a single instruction/prompt\n6. For each example in dataset:\n   a. If elapsed_time > wall_clock_budget: append default_output and continue\n   b. Free memory (garbage collect / empty cache if applicable)\n   c. Try:\n      i. Build prompt via prompt_builder\n      ii. Tokenize (optionally with chat template) and move to device\n      iii. Generate with conservative limits (max_new_tokens, stopping, pad/eos)\n      iv. Decode and post-process to extract only the desired answer span\n      v. Append prediction\n   d. Except any runtime/oom/timeout error:\n      i. Append default_output\n7. Save predictions in required format",
+    "key_parameters": {
+      "max_context_words_or_tokens": "Upper bound for input length after truncation/packing; start with 256–1024 tokens depending on GPU RAM and model size.",
+      "max_new_tokens": "Caps generation length to control latency and memory; typical 16–128 for short answers, higher only if necessary.",
+      "quantization_bits": "Precision for weight loading (none/8-bit/4-bit); 8-bit is safer, 4-bit maximizes memory savings but can reduce quality.",
+      "bnb_4bit_quant_type": "4-bit quantizer type (e.g., 'nf4'); 'nf4' is common for LLMs.",
+      "compute_dtype": "Compute datatype for quantized ops (e.g., float16/bfloat16); bfloat16 often more stable if supported.",
+      "device_map": "Placement strategy (e.g., 'auto' to shard across devices); use explicit mapping for multi-GPU control.",
+      "do_sample_or_greedy": "Sampling increases diversity but can add variance; for deterministic outputs use greedy/beam and set temperature=0.",
+      "wall_clock_budget_seconds": "Hard time cutoff to ensure completion; set below platform time limit with buffer (e.g., 5–15%).",
+      "default_fallback_output": "Safe output used when errors/timeouts occur; should be valid for downstream evaluation/formatting.",
+      "memory_cleanup_frequency": "How often to call cache clears/GC (e.g., every example or every N examples); too frequent can slow throughput."
+    },
+    "when_to_use": "When running large transformer inference under constrained VRAM/RAM, strict execution time limits, or unpredictable input lengths (long documents, multi-field prompts). Especially useful for batch inference pipelines where a single OOM/timeout would otherwise crash the entire run and where short-form outputs are acceptable.",
+    "when_not_to_use": "Avoid aggressive truncation when the task requires full-document reasoning or evidence retrieval across the entire context (e.g., long-form summarization with key details at the end) unless you add smarter chunking/retrieval. Avoid heavy quantization if you need maximum generation fidelity, exact logprobs, or if the model/ops are unstable under low precision on your hardware.",
+    "example_impact": "Not reported quantitatively in the source notebook; technique was used to prevent memory issues on larger models and to ensure completion by truncating long inputs and using fallbacks under an overall time budget."
+  },
+  "source": {
+    "notebook_id": "51663186",
+    "notebook_title": "Prompt Prediction w/ Mixtral/Mistral7B/Gemma/Llama",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/aatiffraz_prompt-prediction-w-mixtral-mistral7b-gemma-llama/prompt-prediction-w-mixtral-mistral7b-gemma-llama.ipynb",
+    "competition": "LLM Prompt Recovery",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Long_Text",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:03:56.554989",
+  "version": "3.0"
+}

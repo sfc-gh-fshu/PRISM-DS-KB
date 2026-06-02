@@ -1,0 +1,103 @@
+{
+  "id": "1c7e1cc9bbb4db15",
+  "meta_tags": [
+    "static_shapes",
+    "padding",
+    "throughput"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Image_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Batch padding for fixed-shape accelerators",
+    "problem_type": "Inference stack prefers fixed input shapes/batch sizes (compiled engines, XLA, TensorRT) but dataloaders produce variable last batches",
+    "applicability": "When using compiled/optimized inference requiring static shapes; particularly when batch size is small and last-batch overhead is non-trivial",
+    "risk_warning": "Must correctly mask/trim padded outputs; padding wastes compute for small remainder batches; if padding values interact with normalization, ensure padded samples are ignored",
+    "expected_improvement": "2-10% end-to-end inference speedup (more when many small/fragmented batches occur)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.95,
+      "compatible_models": [
+        "tensorrt",
+        "torch-tensorrt",
+        "xla-compiled models"
+      ],
+      "incompatible_models": [
+        "pipelines that cannot safely ignore padded samples"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Useful whenever you must feed fixed-size batches but your dataset size is not divisible by the batch size."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "accuracy"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "None if trimming is done correctly.",
+      "expected_improvement": "No direct metric gain; enables running stronger inference (more TTA/models) under a time cap"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "fast",
+      "simple",
+      "robust"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "torchvision",
+      "torch_tensorrt (or another compiled inference runtime)",
+      "tensorrt (runtime library, if using TensorRT backend)"
+    ],
+    "code_snippet": "def infer_with_fixed_batch(accel_model, dataloader, compiled_batch_size):\n    outputs_all = []\n    for batch in dataloader:\n        x = batch[\"inputs\"]  # shape: [B, ...]\n        B = x.shape[0]\n        if B < compiled_batch_size:\n            pad_shape = (compiled_batch_size - B, *x.shape[1:])\n            pad = x.new_zeros(pad_shape)\n            x_comp = torch.cat([x, pad], dim=0)\n        else:\n            x_comp = x\n\n        with torch.no_grad():\n            y_comp = accel_model(x_comp)\n\n        y = y_comp[:B]  # slice away padded predictions\n        outputs_all.append(y.detach().cpu())\n\n    return torch.cat(outputs_all, dim=0)\n",
+    "usage_example": "preds = infer_with_fixed_batch(accel_model, test_loader, compiled_batch_size=8)",
+    "integration_notes": "Inference stage: after preprocessing/augmentation and batching, but before any downstream aggregation (e.g., test-time augmentation averaging) and post-processing (thresholding, calibration, grouping). Post_processing stage: ensure slicing happens before accumulating results; then proceed with normal output transforms and any ensembling/aggregation.",
+    "strategy_description": "When deploying an image (or any tensor-based) model compiled for a fixed batch size (common with TensorRT or other ahead-of-time compilation), the last inference batch is often smaller than the compiled size. This strategy pads the final (or any short) batch with dummy samples to match the compiled batch size, runs a single efficient compiled inference call, then slices off the padded outputs. It preserves throughput by avoiding slow paths or engine rebuilds for variable batch sizes while keeping predictions identical for the real samples.",
+    "pseudocode": "1. Choose a compiled_batch_size B_comp that your accelerated engine supports (often fixed).\n2. Build a dataloader with batch_size <= B_comp and drop_last=False.\n3. For each batch from the dataloader:\n   a. Let B = current_batch_size.\n   b. If B == B_comp:\n        inputs_comp = inputs\n        is_padded = false\n      Else:\n        pad_count = B_comp - B\n        Create pad_samples with same shape/dtype/device as inputs (e.g., zeros)\n        inputs_comp = concat(inputs, pad_samples) along batch dimension\n        is_padded = true\n   c. Run accelerated_model(inputs_comp) to get outputs_comp.\n   d. If is_padded:\n        outputs = outputs_comp[:B]\n      Else:\n        outputs = outputs_comp\n   e. Append outputs to global list.\n4. Concatenate outputs across all batches.\n5. Post-process outputs as usual (e.g., apply thresholds, aggregate multiple views, etc.).",
+    "key_parameters": {
+      "compiled_batch_size": "The batch size the engine was compiled/optimized for. Common values: 1, 4, 8, 16. Larger improves throughput but needs more VRAM; must match engine capability.",
+      "pad_value": "Value used for dummy samples (typically 0). Must be valid for model input domain; since outputs are sliced away, correctness only requires padded samples not to crash or overflow.",
+      "input_dtype": "Match the compiled engine expectation (e.g., FP16). Mismatched dtype can force slow casts or fail compilation/runtime.",
+      "batch_size_in_dataloader": "Usually set equal to compiled_batch_size for maximum throughput; can be smaller but then every batch pads (wastes compute). Recommended: = compiled_batch_size.",
+      "drop_last": "Must be False to keep the last partial batch; padding handles it safely.",
+      "device_placement": "Ensure padding and concatenation happen on the same device (GPU) to avoid host-device copies."
+    },
+    "when_to_use": "Use when inference is executed through a compiled/accelerated engine that prefers or requires fixed batch sizes (e.g., TensorRT, Torch-TensorRT, some XLA/AOT setups), and your dataset size is not a multiple of the compiled batch size or you want a single engine artifact. Especially helpful when dynamic shape support is limited, slow, or increases engine build/dispatch overhead.",
+    "when_not_to_use": "Avoid when your runtime natively supports efficient true dynamic batching (multiple optimization profiles, dynamic shapes with negligible overhead) or when padding would waste significant compute (e.g., extremely large compiled_batch_size with frequent small batches). Also avoid if the model has side effects depending on batch statistics at inference (e.g., BatchNorm not in eval/merged state) that could be perturbed by padded samples.",
+    "example_impact": "Notebook reports end-to-end submission runtime around ~4 hours initially and ~23 minutes for a local run after optimizations (including TensorRT usage and related pipeline changes). The padding-based fixed-batch inference is explicitly used to enable efficient TensorRT inference on the final partial batch."
+  },
+  "source": {
+    "notebook_id": "34018820",
+    "notebook_title": "3hr tensorRT NextVIT example",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/hengck23_3hr-tensorrt-nextvit-example/3hr-tensorrt-nextvit-example.ipynb",
+    "competition": "RSNA Screening Mammography Breast Cancer Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:05:43.605367",
+  "version": "3.0"
+}

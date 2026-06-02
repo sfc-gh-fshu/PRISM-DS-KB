@@ -1,0 +1,101 @@
+{
+  "id": "0f3a1322262588d5",
+  "meta_tags": [
+    "group_leakage",
+    "stratification",
+    "fold_design"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Cross_Validation",
+    "solution_family": "Group_Kfold",
+    "path": "Tabular/Classification/Cross_Validation/Group_Kfold"
+  },
+  "preview_card": {
+    "method_name": "Stratified Group K-Fold cross-validation",
+    "problem_type": "Classification with correlated samples (groups) where standard stratification leaks information across folds",
+    "applicability": "Use when multiple rows/images belong to the same entity (patient/user/session/product) and you need both (a) no group overlap between train/valid and (b) approximately matched class proportions per fold.",
+    "risk_warning": "If groups are extremely imbalanced in size or label purity, perfect stratification is impossible; folds may still have distribution differences. Also, optimizing folds too much can overfit the CV scheme to one label only.",
+    "expected_improvement": "Often 1-10% improvement in true generalization vs naive CV; biggest gain is reduced leakage and more reliable offline evaluation",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Applies whenever leakage can occur through shared group identity; especially important with repeated measurements and entity-level correlation."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May slightly reduce CV score compared to leaky splits, but improves real-world performance.",
+      "expected_improvement": "Lower CV-public gap and more stable fold metrics (often reducing std by 10-30%)"
+    },
+    "code_stages": [
+      "validation"
+    ],
+    "quick_tags": [
+      "robust",
+      "low_cost",
+      "best_practice"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "collections (Counter, defaultdict)",
+      "random"
+    ],
+    "code_snippet": "import numpy as np\nfrom collections import Counter, defaultdict\nimport random\n\ndef stratified_group_kfold_splits(y, groups, n_splits=5, seed=42):\n    y = np.asarray(y, dtype=int)\n    groups = np.asarray(groups)\n    n_classes = y.max() + 1\n\n    global_counts = Counter(y)\n    per_group = defaultdict(lambda: np.zeros(n_classes, dtype=float))\n    for label, g in zip(y, groups):\n        per_group[g][label] += 1\n\n    fold_counts = defaultdict(lambda: np.zeros(n_classes, dtype=float))\n    fold_groups = defaultdict(set)\n\n    def score_add(counts, fold):\n        fold_counts[fold] += counts\n        stds = []\n        for c in range(n_classes):\n            denom = global_counts[c] if global_counts[c] else 1\n            props = [fold_counts[i][c] / denom for i in range(n_splits)]\n            stds.append(np.std(props))\n        fold_counts[fold] -= counts\n        return float(np.mean(stds))\n\n    items = list(per_group.items())\n    random.Random(seed).shuffle(items)\n    items = sorted(items, key=lambda kv: -np.std(kv[1]))\n\n    for g, counts in items:\n        best = min(range(n_splits), key=lambda f: score_add(counts, f))\n        fold_counts[best] += counts\n        fold_groups[best].add(g)\n\n    all_groups = set(groups)\n    for f in range(n_splits):\n        val_g = fold_groups[f]\n        train_g = all_groups - val_g\n        train_idx = np.where(np.isin(groups, list(train_g)))[0]\n        val_idx = np.where(np.isin(groups, list(val_g)))[0]\n        yield train_idx, val_idx\n",
+    "usage_example": "splits = list(stratified_group_kfold_splits(y_train, group_ids, n_splits=5, seed=42))",
+    "integration_notes": "Use during the validation/cross-validation stage to produce leakage-safe, stratified train/validation splits. Run it after you have finalized labels and group identifiers (and after any row filtering/deduplication), but before any fold-dependent preprocessing (e.g., target encoding, scaling fitted on train fold only) and before model training.",
+    "strategy_description": "Stratified Group K-Fold cross-validation creates folds that (1) keep all samples from the same group together to prevent leakage and (2) maintain a similar class distribution across folds to reduce metric variance, especially under class imbalance. It works by assigning entire groups to folds while optimizing how closely each fold’s label proportions match the global label distribution. This yields more realistic validation estimates when multiple rows share a common entity (e.g., user/session/patient/device) and labels are imbalanced.",
+    "pseudocode": "Inputs: features X, labels y (integer-encoded 0..C-1), group_ids g, num_folds K, random_seed\n\n1. Compute global label counts: global_counts[c] = count(y==c)\n2. For each unique group u:\n   a. Compute group label counts: group_counts[u][c] = count(y==c and g==u)\n3. Initialize per-fold label counts fold_counts[k][c] = 0 for all k,c\n   Initialize groups_in_fold[k] = empty set\n4. Randomly shuffle groups, then sort groups by “difficulty” (e.g., descending std of group_counts[u])\n5. For each group u in that order:\n   a. For each fold k in 0..K-1:\n      i. Tentatively add group_counts[u] to fold_counts[k]\n      ii. Score k by how balanced folds would be, e.g. mean over classes of std_k( fold_counts[k][c] / global_counts[c] )\n      iii. Revert the tentative addition\n   b. Assign u to the fold k with the best (lowest) score\n   c. Permanently add group_counts[u] to fold_counts[k] and add u to groups_in_fold[k]\n6. For each fold k:\n   a. val_groups = groups_in_fold[k]\n   b. train_groups = all_groups \\ val_groups\n   c. train_idx = indices where g in train_groups\n   d. val_idx = indices where g in val_groups\n   e. Yield (train_idx, val_idx)\n\nOutput: generator/list of K (train_idx, val_idx) splits",
+    "key_parameters": {
+      "n_splits (K)": "Number of folds. Typical: 5 or 10; use fewer folds when dataset is small or groups are large.",
+      "group_ids": "Array-like group identifier per sample; must reflect the leakage unit (all correlated samples share the same group).",
+      "random_seed": "Controls reproducibility of group ordering; set an integer for deterministic splits.",
+      "label_encoding": "y should be integer-encoded classes 0..C-1; for binary, {0,1}.",
+      "balance_objective": "How fold balance is scored (e.g., mean std of per-class proportions across folds). Default works well; customize if you care more about minority class."
+    },
+    "when_to_use": "Use when samples are clustered by an entity that must not appear in both train and validation (to avoid leakage) and you still need approximately equal class proportions in each fold. Especially effective for imbalanced classification, multi-row-per-entity datasets, or when validation stability is poor under plain GroupKFold.",
+    "when_not_to_use": "Avoid when there is no meaningful grouping (each sample independent), or when groups are too few/too large to allow both separation and stratification (e.g., fewer groups than folds, or a minority class concentrated in only 1–2 groups). Also avoid for regression unless you implement a binned-stratification variant.",
+    "example_impact": "Not reported in the source notebook (the notebook generates folds and performs sanity checks/EDA, but does not quantify a metric change)."
+  },
+  "source": {
+    "notebook_id": "9867966",
+    "notebook_title": "[Merge External Data]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/shonenkov_merge-external-data/merge-external-data.ipynb",
+    "competition": "SIIM-ISIC Melanoma Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation",
+    "Imbalanced_Data"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:16:17.625390",
+  "version": "3.0"
+}

@@ -1,0 +1,110 @@
+{
+  "id": "7c8119dff0b0ed35",
+  "meta_tags": [
+    "early-stopping",
+    "lr-schedule",
+    "metric-driven"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Hyperparameter_Tuning",
+    "solution_family": "Other",
+    "path": "CV/Image_Classification/Hyperparameter_Tuning/Other"
+  },
+  "preview_card": {
+    "method_name": "Early stopping with ReduceLROnPlateau on a ranking metric",
+    "problem_type": "Overfitting and inefficient training when optimal epoch is unknown; need to optimize for a non-loss validation metric (e.g., AUC)",
+    "applicability": "Works well when validation metric is noisy and improvements plateau; especially useful for imbalanced classification where AUC is more informative than accuracy",
+    "risk_warning": "Early stopping can stop too soon with high metric variance (small val sets); scheduler settings (patience/threshold) can cause LR to decay too aggressively",
+    "expected_improvement": "0-3% AUC improvement vs fixed-epoch training, plus significant reduction in wasted compute",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.0,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow",
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Monitor the target validation metric, reduce LR when it plateaus, and checkpoint/stop when sustained improvement ceases."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "recall"
+      ],
+      "trade_off_description": "If tuned poorly, may under-train and slightly reduce recall/sensitivity",
+      "expected_improvement": "More consistent best-epoch selection; modest AUC gains and better reproducibility"
+    },
+    "code_stages": [
+      "training_loop",
+      "validation",
+      "hyperparameter_tuning"
+    ],
+    "quick_tags": [
+      "training-stability",
+      "compute-efficient",
+      "checkpointing"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\nfrom sklearn.metrics import roc_auc_score\n\nclass EarlyStopper:\n    def __init__(self, patience=5, mode='max', min_delta=0.0):\n        self.patience, self.mode, self.min_delta = patience, mode, min_delta\n        self.best = None; self.bad_epochs = 0\n    def step(self, metric, model, path):\n        improved = (self.best is None) or \\\n            ((metric - self.best) > self.min_delta if self.mode=='max' else (self.best - metric) > self.min_delta)\n        if improved:\n            self.best = metric; self.bad_epochs = 0\n            torch.save(model.state_dict(), path)\n        else:\n            self.bad_epochs += 1\n        return self.bad_epochs >= self.patience\n\ndef train_with_controls(model, train_loader, val_loader, optimizer, device, max_epochs=50):\n    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='max', patience=3, factor=0.1, threshold=1e-3)\n    early = EarlyStopper(patience=5, mode='max', min_delta=1e-4)\n    for epoch in range(max_epochs):\n        model.train()\n        for xb, yb in train_loader:\n            xb, yb = xb.to(device), yb.to(device)\n            optimizer.zero_grad()\n            logits, loss = model(xb, yb)\n            loss.backward(); optimizer.step()\n        model.eval(); preds=[]; ys=[]\n        with torch.no_grad():\n            for xb, yb in val_loader:\n                xb = xb.to(device)\n                logits, _ = model(xb, yb.to(device))\n                preds.append(logits.sigmoid().cpu().numpy()); ys.append(yb.numpy())\n        auc = roc_auc_score(np.concatenate(ys), np.concatenate(preds))\n        scheduler.step(auc)\n        if early.step(auc, model, path='best_model.pt'):\n            break\n    model.load_state_dict(torch.load('best_model.pt', map_location=device))\n    return model",
+    "usage_example": "best_model = train_with_controls(model, train_loader, val_loader, optimizer, device)",
+    "integration_notes": "Integrate inside the training loop after each validation evaluation: compute the chosen validation metric, then call the LR plateau scheduler and early-stopping logic. Checkpoint saving should occur on metric improvement; downstream inference/evaluation should reload the best checkpoint rather than the final epoch weights. In cross-validation, run this per fold and optionally ensemble fold checkpoints.",
+    "strategy_description": "Monitor a validation metric each epoch to (1) automatically lower the learning rate when progress plateaus and (2) stop training early when the model stops improving. This improves convergence stability and reduces overfitting by preventing unnecessary epochs at an overly high learning rate, while also saving compute by halting once the best metric has likely been reached. The approach is metric-driven (e.g., validation AUC for imbalanced classification), so training decisions align with the objective you care about at evaluation time.",
+    "pseudocode": "1. Split data into train/validation (or use K-fold CV); choose a validation metric M (e.g., AUC).\n2. Initialize model, optimizer, and two controllers:\n   a. LR plateau scheduler that monitors M and reduces LR when M stops improving.\n   b. Early stopping that monitors M and stops training after N bad epochs; save best model.\n3. For epoch in 1..max_epochs:\n   a. Train for one epoch on training loader; compute train_loss.\n   b. Run inference on validation loader; collect val_scores and compute val_metric = M(y_val, val_scores).\n   c. Update scheduler with val_metric (scheduler.step(val_metric)).\n   d. If val_metric improved by at least min_delta:\n        - Save model checkpoint as current best\n        - Reset early-stopping counter\n      Else:\n        - Increment early-stopping counter\n   e. If early-stopping counter >= early_stop_patience:\n        - Stop training loop.\n4. Load best checkpoint for downstream evaluation/inference.\n5. (Optional) Repeat per fold and ensemble fold predictions.",
+    "key_parameters": {
+      "monitor_metric": "Validation metric to optimize (e.g., AUC for imbalanced binary classification, accuracy for balanced multi-class, RMSE for regression). Should match leaderboard/business objective.",
+      "mode": "Whether higher is better ('max' for AUC/accuracy/F1) or lower is better ('min' for loss/RMSE).",
+      "max_epochs": "Upper bound on training length; set high enough to allow convergence (commonly 20–200 depending on model/data).",
+      "lr_initial": "Starting learning rate; typical ranges: Adam(1e-5 to 3e-4), SGD(1e-3 to 1e-1) depending on batch size and normalization.",
+      "reduce_on_plateau_patience": "Epochs without improvement before reducing LR; typical 1–5. Smaller reacts faster but may reduce LR too early.",
+      "reduce_on_plateau_factor": "Multiplicative LR drop (e.g., 0.1–0.8). Common default 0.1 or 0.5.",
+      "reduce_on_plateau_threshold (min_delta)": "Minimum metric improvement to count as progress (e.g., 1e-4 to 1e-2 depending on metric noise).",
+      "reduce_on_plateau_cooldown": "Optional epochs to wait after LR reduction before resuming plateau counting; typical 0–2.",
+      "min_lr": "Lower bound for LR (e.g., 1e-7 to 1e-6 for Adam) to avoid vanishing updates.",
+      "early_stop_patience": "Epochs without improvement before stopping; typical 3–10. Should be >= scheduler patience to allow LR drops to help.",
+      "checkpoint_path": "Where to save best model weights; ensure unique name per fold/seed if doing CV.",
+      "smoothing_window (optional)": "If metric is noisy, consider averaging metric over last k epochs (k=2–5) before decisions."
+    },
+    "when_to_use": "Use when training iterative models (deep nets, boosted iterations, etc.) where overfitting is possible and validation metric may plateau before max_epochs. Especially effective with limited data, class imbalance (use AUC/PR-AUC), expensive training where saving epochs matters, and when a good LR schedule is unknown upfront.",
+    "when_not_to_use": "Avoid when you cannot afford a reliable validation set (extremely small datasets without CV), when validation metric is too noisy/unrepresentative (heavy distribution shift), or when you must train for a fixed schedule for reproducibility/comparability. Also less useful if you already use a tightly tuned schedule (e.g., one-cycle/cosine with warmup) and early stopping would prematurely halt before scheduled improvements.",
+    "example_impact": "Not reported in the source notebook (no before/after metric comparison provided)."
+  },
+  "source": {
+    "notebook_id": "9828665",
+    "notebook_title": "melanoma detection with pytorch",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/abhishek_melanoma-detection-with-pytorch/melanoma-detection-with-pytorch.ipynb",
+    "competition": "SIIM-ISIC Melanoma Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Overfitting",
+    "Hyperparameter_Tuning"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:05:51.406382",
+  "version": "3.0"
+}

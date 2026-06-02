@@ -1,0 +1,106 @@
+{
+  "id": "6fffef53875c1293",
+  "meta_tags": [
+    "time_group_split",
+    "sample_weight",
+    "metric_alignment"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "Cross_Validation",
+    "solution_family": "Time_Series_CV",
+    "path": "Time_Series/Forecasting/Cross_Validation/Time_Series_CV"
+  },
+  "preview_card": {
+    "method_name": "Leakage-resistant temporal CV with sample weights",
+    "problem_type": "Non-i.i.d. data where observations are grouped by time and evaluation uses sample weights",
+    "applicability": "Works well when rows belong to discrete time groups (days/weeks/epochs) and you must estimate generalization to future groups; especially important when the metric or business objective is weight-adjusted",
+    "risk_warning": "If folds are created by interleaving time groups rather than strict forward chaining, results can still be optimistic under strong temporal drift; also heavier compute due to repeated training",
+    "expected_improvement": "1-5% relative improvement in validation reliability, often translating to 0.5-2% leaderboard gain",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 50000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 3.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm",
+        "catboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use time-group splits (by date/session) and pass sample weights consistently to training and evaluation to align optimization with the real scoring objective."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May select more conservative models that slightly reduce in-sample fit while improving out-of-time performance.",
+      "expected_improvement": "More stable and better-correlated offline-to-online metrics (not guaranteed to raise the metric directly)"
+    },
+    "code_stages": [
+      "validation",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "leakage_safe",
+      "robust_validation",
+      "weighted_metrics"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn (optional for metrics/utilities)",
+      "joblib (optional for parallel training/checkpointing)"
+    ],
+    "code_snippet": "import numpy as np\n\ndef weighted_r2(y_true, y_pred, w):\n    num = np.average((y_pred - y_true) ** 2, weights=w)\n    den = np.average((y_true) ** 2, weights=w) + 1e-12\n    return 1.0 - num / den\n\ndef time_group_folds(time_groups, n_folds):\n    time_groups = np.asarray(time_groups)\n    # contiguous blocks for validation\n    blocks = np.array_split(time_groups, n_folds)\n    for k in range(n_folds):\n        valid_g = blocks[k]\n        train_g = np.concatenate([b for j, b in enumerate(blocks) if j != k])\n        # ensure train occurs before valid (drop any train groups after valid)\n        train_g = train_g[train_g < valid_g.min()]\n        yield train_g, valid_g\n\ndef fit_time_aware_cv(df, feature_cols, target_col, weight_col, time_col, model_factory, n_folds=5):\n    df = df.sort_values(time_col)\n    groups = df[time_col].unique()\n    models, scores = [], []\n    for train_g, valid_g in time_group_folds(groups, n_folds):\n        tr = df[df[time_col].isin(train_g)]\n        va = df[df[time_col].isin(valid_g)]\n        model = model_factory()\n        model.fit(tr[feature_cols], tr[target_col], sample_weight=tr[weight_col])\n        pred = model.predict(va[feature_cols])\n        scores.append(weighted_r2(va[target_col].to_numpy(), pred, va[weight_col].to_numpy()))\n        models.append(model)\n    return models, float(np.mean(scores))",
+    "usage_example": "models, cv_score = fit_time_aware_cv(df, feature_cols, 'y', 'w', 'time', model_factory=lambda: Estimator(), n_folds=5)",
+    "integration_notes": "Integrate after basic preprocessing/feature engineering but before final training. Use it inside the training loop to (1) choose hyperparameters, (2) drive early stopping with a time-respecting validation set, and (3) produce an ensemble of fold models for more stable inference. Ensure any stateful preprocessing (scalers, encoders, target transforms) is fit on each fold’s training split and applied to that fold’s validation split to avoid leakage.",
+    "strategy_description": "Use time-aware cross-validation that respects chronological order by splitting data into contiguous time blocks (or time groups) and ensuring each validation fold occurs strictly after its corresponding training data. Apply sample weights consistently in both training and validation scoring so offline evaluation matches the online/production metric. This prevents look-ahead leakage common in time series/tabular-with-time problems and yields more reliable model selection and early stopping behavior.",
+    "pseudocode": "1. Choose a time index or ordered group key (e.g., timestamp, day_id, session_id) and sort data by it.\n2. Optionally remove an initial warm-up period if features/targets are unstable.\n3. Reserve the most recent T time groups as a fixed final validation window (optional but common).\n4. Create K folds over the remaining time groups using one of:\n   a) Blocked K-fold over time groups (each fold holds out a subset of time groups, training uses the rest, but keep group integrity), or\n   b) Rolling/expanding window (train on past, validate on next block).\n5. For each fold:\n   a. Define train_groups and valid_groups with valid_groups strictly later than train_groups.\n   b. Build X_train, y_train, w_train from train_groups; X_valid, y_valid, w_valid from valid_groups.\n   c. Fit model using w_train; evaluate/early-stop using a weighted metric on (X_valid, y_valid, w_valid).\n   d. Save the fold model and fold score.\n6. Ensemble fold models by averaging predictions (optionally weight by fold performance or recency).\n7. Report mean/variance of weighted validation metric across folds and use it for model selection.",
+    "key_parameters": {
+      "time_key": "Column/field that defines temporal order or non-overlapping time groups. Must be monotonic-sortable; use group-level splits to avoid within-group leakage.",
+      "n_folds": "Number of CV folds (typical 3-10). More folds reduce variance but increase compute.",
+      "cv_scheme": "Blocked (time-group K-fold) vs rolling/expanding window. Rolling is stricter for forecasting; blocked is useful when you want multiple held-out segments while still respecting time grouping.",
+      "valid_horizon": "Size of each validation block in time groups (e.g., 1-20% of history). Larger horizons better reflect deployment but reduce train size.",
+      "gap": "Optional embargo gap between train end and validation start (0 to several time groups) to mitigate leakage from lagged/overlapping features.",
+      "sample_weight": "Per-row weight used in training and in metric computation. Ensure the same weighting is applied wherever performance is measured.",
+      "early_stopping_rounds": "Patience for early stopping (commonly 50-500 depending on noise/size). Must be based on time-aware validation, not random split.",
+      "min_train_groups": "Minimum number of time groups required in train for a fold to be valid; prevents tiny early folds (e.g., >= 50 groups)."
+    },
+    "when_to_use": "Use when observations are time-ordered and the deployment task predicts future values from past data (forecasting, streaming, temporal tabular prediction). Especially important when features include rolling statistics, lags, or when there are repeated entities across time where random CV would leak future information. Use when the evaluation metric is weighted or differs from standard loss and you need offline CV to match it.",
+    "when_not_to_use": "Avoid when data points are i.i.d. with no temporal dependence and random CV is appropriate, or when the time key is unreliable/misaligned with the real prediction timeline. Also avoid blocked splits if the target distribution shifts so drastically that no past period is representative; in that case consider drift-aware validation (multiple recent windows) or online backtesting.",
+    "example_impact": "Not reported in the source notebook (no before/after metric numbers provided)."
+  },
+  "source": {
+    "notebook_id": "67717730",
+    "notebook_title": "🥇🥇Jane Street Baseline lgb, xgb and catboost🥇🥇",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/yuanzhezhou_jane-street-baseline-lgb-xgb-and-catboost/jane-street-baseline-lgb-xgb-and-catboost.ipynb",
+    "competition": "Jane Street Real-Time Market Data Forecasting",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation",
+    "Non_Stationarity"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:59:22.338662",
+  "version": "3.0"
+}

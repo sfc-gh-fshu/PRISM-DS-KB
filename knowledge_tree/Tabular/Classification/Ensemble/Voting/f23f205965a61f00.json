@@ -1,0 +1,113 @@
+{
+  "id": "f23f205965a61f00",
+  "meta_tags": [
+    "voting",
+    "model-diversity",
+    "cv-averaging"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Ensemble",
+    "solution_family": "Voting",
+    "path": "Tabular/Classification/Ensemble/Voting"
+  },
+  "preview_card": {
+    "method_name": "Heterogeneous tabular ensemble (GBDT + neural tabular) with CV averaging",
+    "problem_type": "Tabular prediction with noisy features/missing values where single models are brittle and leaderboard generalization is sensitive",
+    "applicability": "Works well when multiple strong learners have complementary inductive biases (e.g., boosting vs. TabNet/MLP) and when you can afford CV training; especially effective with mixed feature types and engineered features",
+    "risk_warning": "Compute-heavy; can overfit if base models are too correlated or if blending uses leakage; neural components need stable preprocessing and early stopping",
+    "expected_improvement": "1-4% relative improvement over best single model (sometimes more on unstable leaderboards)",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 1000,
+      "max_features": 20000,
+      "min_features": 20,
+      "requires_gpu": false,
+      "estimated_time_factor": 3.0,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost",
+        "catboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Train several diverse tabular models under the same CV splits, average their test predictions (or majority vote after thresholding for ordinal tasks), and optionally tune post-processing thresholds on OOF predictions."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May slightly reduce peak precision of the strongest single model while increasing overall robustness",
+      "expected_improvement": "Typically improves stability and reduces fold-to-fold variance; can improve minority-class recall by smoothing decision boundaries"
+    },
+    "code_stages": [
+      "model_definition",
+      "validation",
+      "inference",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "robust",
+      "variance-reduction",
+      "leaderboard-stability"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "lightgbm",
+      "xgboost",
+      "catboost",
+      "pytorch-tabnet",
+      "torch",
+      "scipy"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.model_selection import StratifiedKFold\nfrom sklearn.base import clone\n\ndef cv_ensemble(models, X, y, X_test, n_splits=5, seed=42, weights=None):\n    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)\n    M = len(models)\n    weights = np.ones(M) / M if weights is None else np.array(weights) / np.sum(weights)\n\n    oof = np.zeros((len(y), M), float)\n    test_pred = np.zeros((len(X_test), M), float)\n\n    for tr_idx, va_idx in skf.split(X, y):\n        X_tr, X_va = X[tr_idx], X[va_idx]\n        y_tr = y[tr_idx]\n        for m_i, m in enumerate(models):\n            mm = clone(m)\n            mm.fit(X_tr, y_tr)\n            oof[va_idx, m_i] = mm.predict(X_va)\n            test_pred[:, m_i] += mm.predict(X_test) / n_splits\n\n    blended_oof = oof @ weights\n    blended_test = test_pred @ weights\n    return blended_oof, blended_test",
+    "usage_example": "blended_oof, blended_test = cv_ensemble([lgbm, xgb, cat, tabnet], X_train, y_train, X_test, n_splits=5)",
+    "integration_notes": "Apply after basic preprocessing/feature engineering and before final prediction export. Use CV to generate OOF predictions for weight/threshold tuning without leakage; then ensemble test predictions by averaging fold-wise outputs. If using hard voting, convert each model’s final predictions to labels after calibration/thresholding and vote as the last step.",
+    "strategy_description": "Train multiple heterogeneous tabular models (e.g., gradient-boosted decision trees and a neural tabular model like TabNet) using cross-validation to produce out-of-fold (OOF) predictions, then ensemble their predictions via averaging and/or voting. The heterogeneity reduces correlated errors (bias) while cross-validated aggregation reduces variance, typically improving robustness and generalization. For ordinal classification, models can predict continuous scores and then apply optimized thresholds to convert scores into discrete classes consistently across models and folds.",
+    "pseudocode": "1. Input: training table X, labels y (classification, possibly ordinal), test table X_test\n2. Preprocess:\n   a. Identify numeric/categorical columns\n   b. Define imputers/encoders per model type (GBDTs often handle missing; neural models usually need explicit imputation)\n3. Define base models (heterogeneous):\n   - GBDT_1 (e.g., LightGBM)\n   - GBDT_2 (e.g., XGBoost)\n   - GBDT_3 (e.g., CatBoost)\n   - Neural_tabular (e.g., TabNet/MLP)\n4. Cross-validation loop (StratifiedKFold for classification):\n   Initialize oof_pred[model][n_train] = 0\n   Initialize test_pred[model][n_test] = 0\n   For each fold (train_idx, val_idx):\n     a. Split: X_tr, y_tr, X_va, y_va\n     b. For each model m:\n        i. Clone m to avoid leakage across folds\n        ii. Fit m on (X_tr, y_tr)\n        iii. Predict p_va = m.predict(X_va)  # probability or continuous score\n        iv. Store: oof_pred[m][val_idx] = p_va\n        v. Predict p_te = m.predict(X_test)\n        vi. Accumulate: test_pred[m] += p_te / n_folds\n5. Optional (ordinal classification):\n   a. Optimize thresholds on blended OOF continuous predictions to maximize an ordinal metric\n   b. Apply thresholds to each model’s test_pred or to the blended test prediction\n6. Ensembling:\n   a. Soft blend: blended_oof = sum(w_m * oof_pred[m]) and blended_test = sum(w_m * test_pred[m])\n   b. If producing discrete labels: convert each model’s prediction to class labels, then majority vote\n   c. Choose weights w_m via CV (grid search) or start uniform\n7. Evaluate on OOF:\n   - Compute metric on blended_oof (and after thresholding if used)\n8. Inference:\n   - Produce final test predictions using blended_test (and apply thresholding/voting)\n9. Output submission/predictions",
+    "key_parameters": {
+      "base_models": "Which heterogeneous learners to include. Recommended: 2-4 GBDT variants + 1 neural tabular model (TabNet/FT-Transformer/MLP). More models can help but increases complexity and risk of diminishing returns.",
+      "cv_strategy": "Use StratifiedKFold for classification; for groups/leakage use GroupKFold. Typical folds: 5-10; more folds reduce variance but increase compute.",
+      "ensemble_method": "Soft averaging (regression/probabilities) vs majority vote (hard labels). Soft averaging usually performs better when predictions are calibrated; voting improves robustness when calibration differs.",
+      "ensemble_weights": "Uniform weights are a strong baseline. Tune via simple search on OOF (e.g., constrained weights summing to 1). Recommended start: equal weights; then optimize weights for metric.",
+      "neural_imputation": "Neural models typically require explicit imputation (median/mean) and sometimes scaling. Use SimpleImputer(median) and optionally StandardScaler for MLP-like models; TabNet often works with imputed raw features.",
+      "tabnet_capacity": "Key TabNet knobs: n_d/n_a (32-128), n_steps (3-7), gamma (1.2-2.0), lambda_sparse (1e-6 to 1e-3), batch_size (512-4096). Larger capacity can overfit on small data.",
+      "early_stopping": "For neural models and boosting: patience 20-100 with a validation set inside each fold to prevent overfitting.",
+      "threshold_optimization": "For ordinal targets, fit thresholds on OOF continuous predictions to maximize the chosen ordinal metric. Use 3 thresholds for 4 classes, monotonic constraints, and a derivative-free optimizer or grid search."
+    },
+    "when_to_use": "Use when you have tabular classification (especially noisy/heterogeneous signals) where different model families capture different patterns (nonlinear splits for GBDTs; feature interactions/representations for neural tabular). Particularly effective with moderate-to-large sample sizes, mixed feature types, missing values, and when leaderboard/production robustness matters. Works well when single-model CV variance is high or when you suspect model bias differs across algorithms.",
+    "when_not_to_use": "Avoid when compute/memory budgets are tight (training multiple models + CV is expensive), when dataset is extremely small (neural tabular may overfit and add noise), or when features are purely high-dimensional sparse text/image embeddings better handled by specialized models. Also avoid majority voting if class probabilities are needed downstream or if base models are highly correlated (e.g., many similarly tuned GBDTs) since gains will be minimal.",
+    "example_impact": "Notebook reports LB around 0.494 (based on a prior version around 0.492), indicating a small but meaningful gain from adding heterogeneous ensembling with a neural tabular model."
+  },
+  "source": {
+    "notebook_id": "68139721",
+    "notebook_title": "LB0.494 with TabNet",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/ichigoe_lb0-494-with-tabnet/lb0-494-with-tabnet.ipynb",
+    "competition": "Child Mind Institute — Problematic Internet Use",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:02:06.591156",
+  "version": "3.0"
+}

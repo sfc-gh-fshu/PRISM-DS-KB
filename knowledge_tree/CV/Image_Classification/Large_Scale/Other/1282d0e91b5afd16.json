@@ -1,0 +1,110 @@
+{
+  "id": "1282d0e91b5afd16",
+  "meta_tags": [
+    "gpu-io",
+    "fallback",
+    "throughput"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Image_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Hybrid GPU decode pipeline with CPU fallback",
+    "problem_type": "Large-scale image inference where input files may contain mixed/unsupported encodings and decode speed is a bottleneck",
+    "applicability": "Works well when (1) decoding dominates wall-time, (2) GPU decode is available for most inputs, and (3) a small fraction of files can fail due to edge-case formats or corrupted/atypical headers",
+    "risk_warning": "Requires careful exception handling to avoid hard crashes in production/re-runs; GPU decode libraries may not support all formats; storing intermediate images can shift the bottleneck to disk I/O and space",
+    "expected_improvement": "2-10x faster end-to-end inference preprocessing (time), with large reductions in re-run failure risk when fallback is implemented",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.3,
+      "compatible_models": [
+        "pytorch",
+        "timm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Prioritize GPU decoding/resize/normalization for throughput; add a deterministic CPU fallback path for any file that fails GPU decode to guarantee full coverage and stable submissions."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "May increase engineering complexity; if intermediate caching is used, can increase disk usage and I/O contention.",
+      "expected_improvement": "Usually neutral on metric directly; indirectly improves leaderboard stability and enables larger ensembles/higher-resolution inference under time limits"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "scalable",
+      "fast",
+      "robust"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "numpy",
+      "opencv-python (or pillow)",
+      "nvidia-dali",
+      "pydicom (or equivalent container parser)",
+      "a CPU decoder for fallback (e.g., dicomsdl or imagecodecs)",
+      "joblib (optional, for parallel CPU fallback)"
+    ],
+    "code_snippet": "def decode_with_fallback(file_list, gpu_decoder, cpu_decoder, preprocess_fn, out_size):\n    cached = {}\n    fallback = []\n    gpu_decoder.build(file_list)\n    for f in file_list:\n        try:\n            x = gpu_decoder.decode_one(f)          # GPU tensor\n            x = preprocess_fn(x, f)                # intensity/window/invert\n            x = resize_gpu(x, out_size)            # GPU resize\n            cached[f] = to_uint8_cpu(x)            # standardized output\n        except Exception:\n            fallback.append(f)\n    for f in fallback:\n        x = cpu_decoder.decode_one(f)              # CPU array/tensor\n        x = preprocess_fn(x, f)\n        x = resize_cpu_or_gpu(x, out_size)\n        cached[f] = to_uint8_cpu(x)\n    return cached",
+    "usage_example": "cache = decode_with_fallback(file_list, gpu_decoder=dali_wrapper, cpu_decoder=cpu_wrapper, preprocess_fn=preprocess, out_size=(H, W))",
+    "integration_notes": "Fits in data_loading/data_preprocessing before model inference/training. Typically used to (a) precompute a uniform cached dataset to speed repeated epochs/runs, or (b) run on-the-fly decoding inside a custom loader. Ensure preprocessing is identical between GPU and CPU paths, and log/track fallback rate to validate GPU coverage.",
+    "strategy_description": "Build a two-path image ingestion pipeline where the fast path uses GPU-accelerated decoding (e.g., DALI) to read and preprocess compressed medical/industrial image containers at scale, while a robust CPU path handles edge cases and unsupported codecs. This improves throughput and reduces end-to-end inference latency by moving decode + resize/normalize onto the GPU, but preserves correctness by detecting failures and falling back per-sample. The approach works well when inputs may contain multiple transfer syntaxes/compression types and GPU decoders have partial coverage.",
+    "pseudocode": "1. Enumerate input image files: file_list\n2. (Optional) Pre-stage compressed bitstreams:\n   a. For each file in file_list:\n      - Read container metadata to detect compression/transfer syntax\n      - If needed, extract embedded JPEG/JPEG2000 bitstream to a temporary .jpg/.jp2 file\n      - Record mapping: temp_file -> original_file\n3. Create a GPU decode pipeline:\n   - Initialize DALI pipeline with file reader + GPU/mixed decoder producing integer tensor\n4. Process in manageable chunks to limit disk/RAM:\n   For each chunk_files in chunk(file_list, chunk_size):\n     a. Build/refresh GPU pipeline for the chunk's staged files\n     b. For each sample in chunk:\n        try:\n          - Run DALI pipeline to decode on GPU\n          - Convert DALI tensor -> torch tensor (DLPack or explicit copy)\n          - Cast to float, apply domain-specific intensity transforms (e.g., windowing, inversion)\n          - Normalize to [0, 1]\n          - Resize on GPU (e.g., torch.interpolate)\n          - Move to CPU and save/cache as standardized format (e.g., PNG/NPY) OR keep in RAM\n        except decode_or_runtime_error:\n          - Mark sample for CPU fallback\n     c. Cleanup temporary staged files for the chunk\n5. CPU fallback path:\n   For each file in fallback_list:\n     - Decode using a CPU-capable library\n     - Apply same intensity transforms + normalization\n     - Resize (CPU or GPU) and save/cache in the same standardized format\n6. Downstream dataloader:\n   - Load standardized cached images (fast, uniform dtype/shape)\n   - Apply lightweight augmentations and convert to model tensors\n7. Inference:\n   - Batch images on GPU and run model forward pass\n   - Aggregate predictions as required by the task",
+    "key_parameters": {
+      "chunk_size": "How many inputs to stage/decode per chunk; tune to available disk/RAM (commonly 500–5000).",
+      "dali_batch_size": "DALI pipeline batch size; 1–64 depending on memory and decode variability. Small values reduce per-sample failure blast radius.",
+      "num_threads": "CPU threads for DALI pipeline scheduling and I/O; typically 2–8 or up to physical cores if I/O-bound.",
+      "device_id": "GPU index for decode/preprocess; 0..N-1.",
+      "decoder_device_mode": "DALI decoder mode (e.g., 'mixed' vs 'gpu'); 'mixed' is often most compatible.",
+      "output_dtype": "Decoded pixel dtype (e.g., UINT16/INT16/FLOAT); choose to preserve dynamic range for medical/scientific images.",
+      "intensity_transform": "Domain-specific mapping (e.g., window center/width, inversion, clipping); must match training-time preprocessing.",
+      "normalize_range": "Normalization to [0,1] or standardized mean/std; consistent with model expectations.",
+      "resize_size": "Final spatial size for the model; common 224–1024 depending on architecture and detail needs.",
+      "cache_format": "PNG/JPEG/NPY/torch tensors; PNG preserves integer images well; NPY avoids re-encoding overhead.",
+      "fallback_policy": "Per-sample fallback on exception vs pre-detect by metadata; exception-based is simplest and robust.",
+      "max_failures_before_rebuild": "If pipeline becomes unstable after errors, rebuild after N failures (e.g., 1–10)."
+    },
+    "when_to_use": "When inference/training is bottlenecked by image decode/resize (large images, many files), when GPU is available, and when inputs may include heterogeneous encodings (e.g., multiple compression types) requiring robust handling. Especially effective for large-scale image classification or detection where preprocessing dominates model compute.",
+    "when_not_to_use": "Avoid if inputs are already in an easily decoded format (e.g., PNG/JPEG) and decode is not the bottleneck, if GPU memory is highly constrained, or if the GPU decoder does not support the required codecs and most samples would fall back (added complexity with little gain). Also avoid if strict determinism is required and GPU decode introduces variability without careful control.",
+    "example_impact": "Not quantitatively reported in the source notebook; the notebook states the intent is full GPU decoding for most inputs, with CPU fallback to prevent submission/runtime failure on unsupported files."
+  },
+  "source": {
+    "notebook_id": "34810859",
+    "notebook_title": "SE-ResNeXt50 full GPU decoding",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/christofhenkel_se-resnext50-full-gpu-decoding/se-resnext50-full-gpu-decoding.ipynb",
+    "competition": "RSNA Screening Mammography Breast Cancer Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:06:36.493206",
+  "version": "3.0"
+}

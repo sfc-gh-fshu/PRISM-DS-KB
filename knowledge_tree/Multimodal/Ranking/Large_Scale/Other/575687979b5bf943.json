@@ -1,0 +1,110 @@
+{
+  "id": "575687979b5bf943",
+  "meta_tags": [
+    "embedding-cache",
+    "cosine-similarity",
+    "throughput"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Ranking",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Multimodal/Ranking/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Precompute embeddings + efficient similarity search",
+    "problem_type": "Inference-time bottleneck from repeated embedding and similarity computations over large candidate pools",
+    "applicability": "Works when you repeatedly compare many inputs to a fixed set of candidate embeddings (labels, passages, templates); especially helpful when the candidate set is static across all test samples",
+    "risk_warning": "Embedding cache can be memory-heavy; must ensure identical preprocessing/tokenization for cached vectors; numerical differences (fp16/fp32) can slightly change rankings",
+    "expected_improvement": "5-20x inference speedup with negligible metric change",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.3,
+      "compatible_models": [
+        "clip",
+        "openclip",
+        "faiss",
+        "sentence-transformers"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Any scenario with fixed candidate embeddings benefits from caching and optimized similarity (normalized vectors + cosine/dot product), enabling larger candidate sets or ensembles under time limits."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map",
+        "ndcg"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "memory"
+      ],
+      "trade_off_description": "Higher RAM/VRAM usage for cached embedding matrices.",
+      "expected_improvement": "Typically neutral metric impact; indirect gains by enabling more candidates/iterations within compute limits"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "fast",
+      "scalable",
+      "cache"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "a vision/text embedding model library (e.g., open_clip/transformers/sentence-transformers)",
+      "optional: faiss-cpu or faiss-gpu (for large-scale ANN)"
+    ],
+    "code_snippet": "import os\nimport numpy as np\nimport torch\n\n@torch.no_grad()\ndef build_or_load_candidate_cache(texts, text_encoder, cache_path, batch_size=256, device=\"cuda\"):\n    if os.path.exists(cache_path):\n        data = torch.load(cache_path, map_location=device)\n        return data[\"embeds\"], data[\"texts\"]\n\n    embeds = []\n    for i in range(0, len(texts), batch_size):\n        batch = texts[i:i+batch_size]\n        e = text_encoder(batch).to(device)              # (b, d)\n        e = e / e.norm(dim=1, keepdim=True).clamp_min(1e-12)\n        embeds.append(e)\n    embeds = torch.cat(embeds, dim=0)\n    torch.save({\"embeds\": embeds, \"texts\": texts}, cache_path)\n    return embeds, texts\n\n@torch.no_grad()\ndef topk_retrieve(query_embeds, candidate_embeds, k=5):\n    query_embeds = query_embeds / query_embeds.norm(dim=1, keepdim=True).clamp_min(1e-12)\n    scores = query_embeds @ candidate_embeds.T\n    return scores.topk(k, dim=1).indices",
+    "usage_example": "top_idx = topk_retrieve(query_encoder(query_batch), candidate_embeds, k=5)",
+    "integration_notes": "Data preprocessing: construct candidate text pools and create a cache key (e.g., hash of candidate list + model identifier). Inference: encode queries in batches, load cached candidate embeddings once, and run similarity with normalized vectors using matmul/top-k. Post-processing: combine retrieved items with any generated text, enforce token/length limits, and format outputs for downstream embedding/serialization.",
+    "strategy_description": "Precompute and cache embeddings for any fixed candidate text set (or retrieval corpus) once, then reuse them across all queries to avoid redundant model forward passes. At inference, embed queries in batches, L2-normalize vectors, and compute similarity using fast operations (cosine similarity via dot product of normalized vectors) to retrieve top-k candidates efficiently on GPU/CPU. This works because most runtime in retrieval-style multimodal ranking comes from repeated embedding computation and inefficient similarity loops; caching + batched matrix ops turns it into a few large, optimized tensor operations.",
+    "pseudocode": "1. Define candidate_sets = {set_name: list_of_candidate_texts} (or any retrieval items) and a query_stream (images/text).\n2. Build/load embedding_model(s):\n   a. query_encoder (e.g., image encoder)\n   b. candidate_encoder (e.g., text encoder)\n3. Offline (or first run) candidate embedding cache:\n   For each set_name, texts in candidate_sets:\n     - candidate_embeds = encode_texts_in_batches(texts, batch_size=B_text)\n     - candidate_embeds = l2_normalize(candidate_embeds)\n     - save_to_disk(cache_dir/set_name, candidate_embeds, texts)\n4. Inference:\n   - Load cached candidate_embeds for each set into RAM/GPU.\n   - For queries in batched(query_stream, batch_size=B_query):\n       a. query_embeds = encode_queries(queries)\n       b. query_embeds = l2_normalize(query_embeds)\n       c. For each set_name:\n             scores = query_embeds @ candidate_embeds[set_name].T   # cosine via dot\n             topk_idx = topk(scores, k=K)\n             retrieved_labels[set_name] = texts[topk_idx]\n       d. Combine retrieved labels with any generative captioning output (optional) to form final text.\n5. Post-processing:\n   - Apply length/token limits, deduplicate phrases, and format output consistently.\n6. (Optional) Persist query embeddings or final outputs to avoid recomputation in repeated runs.",
+    "key_parameters": {
+      "cache_dir": "Where to store/load cached candidate embeddings; should be on fast local disk. Use a stable path shared across runs.",
+      "B_text (text batch size)": "Batch size for encoding candidates; tune to maximize throughput without OOM. Typical: 64–1024 depending on model and device.",
+      "B_query (query batch size)": "Batch size for encoding queries; typical: 8–128 for image encoders, 32–512 for text encoders.",
+      "embedding_dtype": "Use fp16/bf16 on GPU for speed and memory; fp32 for numerical stability on CPU. Common: fp16 on CUDA.",
+      "normalization": "L2-normalize embeddings before similarity; required so dot product equals cosine. Options: 'l2' (recommended).",
+      "similarity_backend": "How to compute similarity: (1) matmul on normalized vectors (fast), (2) cosine module, (3) ANN index (FAISS) for very large corpora.",
+      "K (top-k)": "Number of retrieved items per candidate set; typical: 1–20 depending on prompt composition needs.",
+      "device_placement": "Keep candidate_embeds on GPU for repeated queries if they fit; otherwise keep on CPU and stream or use ANN.",
+      "refresh_cache": "Whether to recompute candidate embeddings when candidate text list or model checkpoint changes; recommended: hash(texts+model_id).",
+      "chunk_size_for_similarity": "If candidate set is huge, compute scores in chunks to avoid OOM; typical: 50k–500k candidates per chunk."
+    },
+    "when_to_use": "Use when inference requires ranking/retrieval against a fixed or slowly changing pool of candidates (labels, prompts, captions, metadata) and you must run many queries. Especially effective when candidate embedding computation is expensive, candidate sets are reused across runs, or low latency/high throughput is needed. Works well for multimodal pipelines where a query embedding is compared to multiple candidate groups (e.g., style/attribute vocabularies).",
+    "when_not_to_use": "Avoid when the candidate pool changes every query (no reuse), when there are too few queries for caching to amortize setup cost, or when exact cosine similarity is not the bottleneck (e.g., generation dominates runtime). If the corpus is extremely large and cannot fit in memory, naive full matmul may be infeasible—use ANN (e.g., FAISS) or sharded search instead.",
+    "example_impact": "Notebook reports that using cosine similarity for ranking is much faster than the original similarity approach while yielding an almost identical score; overall leaderboard score reported is 0.45836."
+  },
+  "source": {
+    "notebook_id": "35162840",
+    "notebook_title": "🎯 [LB: 0.45836] ~ BLIP+CLIP | CLIP Interrogator",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/leonidkulyk_lb-0-45836-blip-clip-clip-interrogator/lb-0-45836-blip-clip-clip-interrogator.ipynb",
+    "competition": "Stable Diffusion - Image to Prompts",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "High_Dimensionality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:07:49.600982",
+  "version": "3.0"
+}

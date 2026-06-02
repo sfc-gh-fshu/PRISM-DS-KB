@@ -1,0 +1,108 @@
+{
+  "id": "b4394bb68ce7b059",
+  "meta_tags": [
+    "tta",
+    "fold_ensemble",
+    "prediction_averaging"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Ensemble",
+    "solution_family": "Ensemble_Tricks",
+    "path": "CV/Image_Classification/Ensemble/Ensemble_Tricks"
+  },
+  "preview_card": {
+    "method_name": "TTA + cross-validated model ensembling",
+    "problem_type": "Prediction variance and sensitivity to nuisance factors (orientation, crop, lighting) in image classification",
+    "applicability": "Most effective for CNN/ViT image models when plausible label-preserving transforms exist (flips/rotations/crops/color jitter) and compute budget allows multiple forward passes. Also generally strong: average predictions from multiple CV folds/checkpoints.",
+    "risk_warning": "TTA can hurt if transforms are not label-preserving (e.g., text in images, asymmetric classes). Adds inference cost linearly with number of TTA rounds and folds. Must ensure deterministic aggregation and correct normalization.",
+    "expected_improvement": "0.5-3% AUC improvement from TTA; 1-5% from fold ensembling (problem-dependent)",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 3.0,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow"
+      ],
+      "incompatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Average predictions across multiple label-preserving augmentations and across multiple CV-trained models to reduce variance and improve calibration."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "logloss"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Inference cost increases proportional to (num_folds × num_TTA).",
+      "expected_improvement": "Commonly yields small but reliable gains (especially near the top of the leaderboard)"
+    },
+    "code_stages": [
+      "inference",
+      "ensemble",
+      "validation"
+    ],
+    "quick_tags": [
+      "reliable_gain",
+      "compute_heavy",
+      "variance_reduction"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "torchvision",
+      "albumentations (or equivalent image augmentation library)"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\n\ndef predict_tta_foldavg(models, test_loader_fn, tta_rounds=4, device=\"cuda\"):\n    # models: list of K trained torch.nn.Module\n    # test_loader_fn(tta=True) -> yields (images, optional_aux, indices)\n    all_fold_preds = []\n    for model in models:\n        model.eval().to(device)\n        tta_sum = None\n        with torch.no_grad():\n            for _ in range(tta_rounds):\n                for batch in test_loader_fn(tta=True):\n                    images, aux, idx = batch\n                    images = images.to(device)\n                    aux = None if aux is None else aux.to(device)\n                    logits = model(images) if aux is None else model(images, aux)\n                    prob = torch.sigmoid(logits).float().detach().cpu().numpy()\n                    if tta_sum is None:\n                        tta_sum = np.zeros((test_loader_fn.num_samples, prob.shape[1]))\n                    tta_sum[idx] += prob\n        all_fold_preds.append(tta_sum / float(tta_rounds))\n    return np.mean(all_fold_preds, axis=0)\n",
+    "usage_example": "final_probs = predict_tta_foldavg(models=fold_models, test_loader_fn=make_test_loader, tta_rounds=5)",
+    "integration_notes": "Use after training and checkpoint selection per fold. Requires an inference dataloader that can (a) apply stochastic, label-preserving augmentations at test time and (b) return stable sample indices so predictions can be accumulated correctly. Optionally compute out-of-fold predictions during CV to validate that fold models are healthy and to tune TTA parameters before generating final test predictions.",
+    "strategy_description": "Inference-time ensembling via test-time augmentation (TTA) and fold-averaging runs multiple stochastic views of each test image (e.g., flips/crops/color jitter), gets a prediction per view, and averages them to reduce variance and improve robustness to nuisance factors. When models are trained with cross-validation, averaging predictions across the K fold models further stabilizes outputs and reduces sensitivity to a single train/validation split. Together, TTA + fold-averaging approximate an ensemble without training many distinct architectures, typically improving calibration and leaderboard stability for image classification.",
+    "pseudocode": "1. Train K cross-validation models (same architecture/training recipe) and save the best checkpoint per fold based on a validation metric.\n2. Initialize test_pred_sum = zeros(num_test).\n3. For each fold f in 1..K:\n   a. Load best model checkpoint for fold f.\n   b. Set model to eval mode; disable gradients.\n   c. Initialize fold_pred_tta_sum = zeros(num_test).\n   d. For t in 1..TTA_ROUNDS:\n      i. Create a test dataloader that applies stochastic augmentations (the same family used in training, but label-preserving).\n      ii. For each batch in test_loader:\n          - preds = sigmoid_or_softmax(model(batch_images, optional_aux_features))\n          - Accumulate into fold_pred_tta_sum at the corresponding sample indices.\n   e. fold_pred = fold_pred_tta_sum / TTA_ROUNDS.\n   f. test_pred_sum += fold_pred.\n4. final_test_pred = test_pred_sum / K.\n5. (Optional validation/OoF) For each fold, also predict on its validation split (no TTA or minimal deterministic transforms) and store out-of-fold predictions to estimate the overall CV metric.\n6. Use final_test_pred as submission/inference output.",
+    "key_parameters": {
+      "num_folds (K)": "Number of CV folds whose trained models are averaged at inference. Typical: 5-10; more folds reduce variance but increase compute linearly.",
+      "tta_rounds": "How many stochastic augmented passes per test sample. Typical: 2-10; diminishing returns beyond ~5 in many settings; increases inference cost linearly.",
+      "tta_transform_strength": "Magnitude of label-preserving augmentations during test (e.g., flip probability, crop scale range, color jitter). Keep weaker than training or strictly label-preserving; avoid transforms that can change class semantics.",
+      "aggregation_method": "How to combine predictions: mean (default), geometric mean, or median; mean is common; median can be more robust to occasional bad TTAs.",
+      "prediction_space": "Aggregate probabilities (post-sigmoid/softmax) vs logits. Probabilities are simplest; logits averaging can be better calibrated when models are similar.",
+      "batch_size": "Inference batch size. Maximize for throughput within memory; keep consistent for stable performance; does not change results if deterministic.",
+      "determinism_seed": "Optional seed control for reproducible TTA sampling; useful for debugging, not necessary for best performance."
+    },
+    "when_to_use": "Effective for image classification (binary or multi-class) when models are trained with stochastic augmentations and predictions are sensitive to viewpoint/scale/illumination. Particularly useful with limited data, class imbalance, noisy labels, or high input variability where ensembling reduces variance. Also beneficial when CV is already used for training and you can afford K×T inference cost.",
+    "when_not_to_use": "Avoid when inference latency/compute is strict (e.g., real-time systems), or when augmentations are not reliably label-preserving (e.g., orientation-specific classes, text recognition where flips break semantics). Provides limited benefit if the model is already highly invariant (e.g., trained on massive data with strong regularization) or if test-time distribution is very different such that augmentations worsen domain shift.",
+    "example_impact": "Public leaderboard performance reported as ~0.91 (AUC) for the overall approach; out-of-fold ROC-AUC reported as 0.986 using stored OOF predictions."
+  },
+  "source": {
+    "notebook_id": "10014309",
+    "notebook_title": "Melanoma Competiton: Aug + ResNet/EffNet (LB 0.91)",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/andradaolteanu_melanoma-competiton-aug-resnet-effnet-lb-0-91/melanoma-competiton-aug-resnet-effnet-lb-0-91.ipynb",
+    "competition": "SIIM-ISIC Melanoma Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:11:22.843943",
+  "version": "3.0"
+}

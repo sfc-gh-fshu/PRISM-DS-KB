@@ -1,0 +1,108 @@
+{
+  "id": "2df9a56f6364e14c",
+  "meta_tags": [
+    "dynamic_padding",
+    "multi_gpu",
+    "bucketing"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "NLP/Text_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Length-bucketed dynamic padding + multi-GPU batch splitting",
+    "problem_type": "Slow and memory-inefficient inference on long, variable-length text sequences",
+    "applicability": "When serving transformer classifiers/LLMs on large test sets with high variance in sequence length; especially effective with long context windows (1k-4k tokens)",
+    "risk_warning": "Careful bookkeeping needed to restore original order; multi-thread/process orchestration can introduce nondeterminism or GPU underutilization if batches are unbalanced",
+    "expected_improvement": "1.3-2.5× faster wall-clock inference (sometimes more) compared to unsorted fixed-padding pipelines",
+    "conditions": {
+      "max_samples": 100000000,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.6,
+      "compatible_models": [
+        "transformers",
+        "pytorch"
+      ],
+      "incompatible_models": [
+        "cpu_only_pipelines"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Sort or bucket examples by token length, pad to the longest in-batch, and split the dataset across available GPUs to keep each device saturated with minimal wasted padding."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "log_loss",
+        "accuracy"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "engineering_time"
+      ],
+      "trade_off_description": "Minimal direct metric gains, but major practical gains by allowing stronger inference settings under time limits.",
+      "expected_improvement": "Primarily improves feasibility/throughput; enables using longer max_length or optional TTA without timing out"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "scalable",
+      "memory_efficient",
+      "throughput"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "transformers",
+      "numpy",
+      "pandas",
+      "concurrent.futures (or multiprocessing)"
+    ],
+    "code_snippet": "def run_parallel_inference(examples, tokenizer, models, devices, batch_size, max_length):\n    # examples: list of {\"id\":..., \"text\":...}\n    tok = []\n    for ex in examples:\n        out = tokenizer(ex[\"text\"], truncation=True, max_length=max_length, padding=False)\n        tok.append({\"id\": ex[\"id\"], \"input_ids\": out[\"input_ids\"], \"attention_mask\": out[\"attention_mask\"], \"len\": len(out[\"input_ids\"])})\n    tok.sort(key=lambda x: x[\"len\"], reverse=True)\n\n    shards = [tok[i::len(devices)] for i in range(len(devices))]\n\n    def worker(shard, model, device):\n        preds = {}\n        model.to(device).eval()\n        for i in range(0, len(shard), batch_size):\n            batch = shard[i:i+batch_size]\n            batch_inputs = tokenizer.pad(\n                {\"input_ids\": [b[\"input_ids\"] for b in batch],\n                 \"attention_mask\": [b[\"attention_mask\"] for b in batch]},\n                padding=\"longest\", return_tensors=\"pt\"\n            ).to(device)\n            with torch.no_grad(), torch.cuda.amp.autocast():\n                logits = model(**batch_inputs).logits\n            for b, logit in zip(batch, logits.detach().cpu()):\n                preds[b[\"id\"]] = logit\n        return preds\n\n    from concurrent.futures import ThreadPoolExecutor\n    with ThreadPoolExecutor(max_workers=len(devices)) as ex:\n        out = ex.map(worker, shards, models, devices)\n    merged = {}\n    for d in out:\n        merged.update(d)\n    return merged",
+    "usage_example": "logits_by_id = run_parallel_inference(examples, tokenizer, models=[model0, model1], devices=[cuda0, cuda1], batch_size=bs, max_length=L)",
+    "integration_notes": "Use after text normalization and tokenization rules are finalized, and after loading the trained model(s). This is an inference-time optimization: it changes batching/sharding and padding behavior but not model weights; ensure you restore original example ordering when writing predictions.",
+    "strategy_description": "To maximize LLM inference throughput on variable-length text, sort inputs by sequence length, batch them, and pad each batch only to its longest example (dynamic padding). Then shard the sorted batches across multiple GPUs using simple data-parallel inference so each GPU processes a similar total token load. This reduces wasted compute from padding and increases GPU utilization by running multiple forward passes concurrently.",
+    "pseudocode": "1. Preprocess raw text into model-ready strings (normalize whitespace, join segments, etc.)\n2. Tokenize each example with truncation (no padding) to produce input_ids and attention_mask\n3. Compute sequence_length per example (e.g., len(input_ids))\n4. Sort all examples by sequence_length (typically descending)\n5. Split sorted examples into N shards for N GPUs, balancing total tokens:\n   a. Simple: take alternating rows (0::N, 1::N, ...)\n   b. Better: greedy bin-pack by length to equalize sum(length)\n6. On each GPU worker:\n   a. Iterate over its shard in batches\n   b. For each batch, dynamically pad to the longest sequence in that batch\n   c. Run model forward pass under no_grad + mixed precision (if supported)\n   d. Store logits/probabilities aligned to original example ids\n7. Gather outputs from all GPU workers and restore original ordering\n8. (Optional) Test-time augmentation: run a second pass with a deterministic input permutation and average probabilities",
+    "key_parameters": {
+      "max_length": "Maximum token length after truncation; set to model context or a task-driven cap (e.g., 512–4096). Larger increases compute/memory nonlinearly.",
+      "batch_size": "Number of examples per forward pass per GPU; tune to maximize GPU utilization without OOM (often 1–32 depending on length/model).",
+      "num_gpus": "Number of GPUs used for data-parallel inference; throughput typically scales ~linearly until I/O or CPU collation becomes bottleneck.",
+      "sorting_order": "Descending length tends to stabilize memory usage and reduces tail-latency; ascending can help if you want early quick results.",
+      "padding_strategy": "Dynamic padding to batch max length (recommended); optional pad_to_multiple_of (e.g., 8/16) may improve tensor-core efficiency on some hardware.",
+      "sharding_strategy": "Alternating split is simple and often good after sorting; token-sum balancing (bin packing) is better when length distribution is heavy-tailed.",
+      "mixed_precision": "Use autocast (fp16/bf16) when supported to speed up matmul and reduce memory; validate numerics for classification logits.",
+      "num_workers_cpu": "Threads/processes for CPU-side collation/tokenization; increase if GPU idle due to input pipeline."
+    },
+    "when_to_use": "Effective when inference inputs have highly variable lengths (long-tail distributions), padding overhead is significant, and you have access to multiple GPUs. Especially useful for transformer-based sequence classification / scoring where batch padding dominates FLOPs and memory, and you need high-throughput offline inference over large test sets.",
+    "when_not_to_use": "Avoid or deprioritize when inputs are nearly uniform length (little padding waste), when inference is latency-critical for single requests (sorting adds buffering/latency), when GPU count is 1 (still use dynamic padding, but sharding doesn’t apply), or when the overhead is dominated by tokenization/CPU I/O rather than model compute.",
+    "example_impact": "Submission runtime reported around ~4 hours for full inference at a long context setting (max_length=2048) without TTA; length-sorting + dynamic padding + 2-GPU parallelism used to boost throughput."
+  },
+  "source": {
+    "notebook_id": "61923525",
+    "notebook_title": "[Inference] Gemma-2 9b 4-bit QLoRA",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/emiz6413_inference-gemma-2-9b-4-bit-qlora/inference-gemma-2-9b-4-bit-qlora.ipynb",
+    "competition": "LMSYS - Chatbot Arena Human Preference Predictions",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:13:39.732745",
+  "version": "3.0"
+}

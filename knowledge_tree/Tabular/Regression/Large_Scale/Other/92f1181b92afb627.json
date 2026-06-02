@@ -1,0 +1,105 @@
+{
+  "id": "92f1181b92afb627",
+  "meta_tags": [
+    "streaming",
+    "chunked_ingestion",
+    "unified_store"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Tabular/Regression/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Batch-wise conversion to an indexed SQLite (or similar) dataset",
+    "problem_type": "Large-scale data spread across many files where end-to-end RAM loading is infeasible",
+    "applicability": "When examples are split across many shard files and you need efficient random access by an ID, repeatable dataloading, and scalable feature joins (e.g., metadata + measurements)",
+    "risk_warning": "SQLite write speed can be a bottleneck; ensure proper indexing, chunked inserts, and avoid excessive concurrent writes. Also confirm dtype fidelity during conversion.",
+    "expected_improvement": "10-50% faster end-to-end iteration time and fewer OOM failures (indirectly improving model quality via more reliable experiments)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 50000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.3,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when the limiting factor is I/O + memory, and when you benefit from one unified dataset abstraction for both training and inference."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Initial conversion time and disk usage increase.",
+      "expected_improvement": "Mostly indirect: enables more robust training/inference runs and quicker iteration rather than directly boosting a metric"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "scalable",
+      "memory_efficient",
+      "io_optimized"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "pyarrow",
+      "sqlite3",
+      "sqlalchemy",
+      "tqdm"
+    ],
+    "code_snippet": "import sqlite3\nimport pandas as pd\n\n\ndef shards_to_sqlite(meta_iter, load_detail_shard, db_path, pk_col):\n    con = sqlite3.connect(db_path)\n    cur = con.cursor()\n    cur.execute(f\"CREATE TABLE IF NOT EXISTS meta ({pk_col} INTEGER PRIMARY KEY)\")\n    cur.execute(f\"CREATE TABLE IF NOT EXISTS detail ({pk_col} INTEGER)\")\n    cur.execute(f\"CREATE INDEX IF NOT EXISTS idx_detail_pk ON detail({pk_col})\")\n\n    for meta_chunk in meta_iter:  # yields DataFrames\n        meta_chunk.to_sql('meta', con, if_exists='append', index=False)\n        shard_ids = meta_chunk['shard_id'].unique() if 'shard_id' in meta_chunk else [None]\n        for sid in shard_ids:\n            detail_df = load_detail_shard(sid)\n            detail_df = detail_df[detail_df[pk_col].isin(meta_chunk[pk_col])]\n            detail_df.to_sql('detail', con, if_exists='append', index=False)\n        con.commit()\n\n    con.close()\n\n\n# Streaming read pattern (batch keys -> fetch detail rows)\ndef fetch_batch(con, pk_col, keys):\n    q = f\"SELECT * FROM detail WHERE {pk_col} IN ({','.join(['?']*len(keys))})\"\n    return pd.read_sql_query(q, con, params=list(keys))",
+    "usage_example": "shards_to_sqlite(meta_iter=meta_batches, load_detail_shard=load_shard_fn, db_path='data.db', pk_col='id')",
+    "integration_notes": "Place this as an initial data engineering step before model training/inference. After conversion, your dataset/dataloader should read from the indexed store (meta + detail) to assemble per-sample inputs on the fly, enabling stable streaming, fast subset selection, and reproducible batching.",
+    "strategy_description": "Convert many large shard files (e.g., Parquet/CSV) into a single on-disk, indexed store (commonly SQLite/LMDB/HDF5) so training/inference can stream mini-batches by key without repeatedly opening/reading many files. This improves throughput and stability by enabling random access, reducing filesystem overhead, and supporting chunked writes/reads that fit within memory. The approach typically creates separate tables/collections for per-example metadata/labels and per-example variable-length records, linked by a shared index.",
+    "pseudocode": "1. Define primary key column pk (unique per example) and identify:\n   a. meta fields (one row per pk)\n   b. detail fields (many rows per pk; e.g., time series / events / interactions)\n2. Initialize on-disk store at store_path\n   - Create meta table with pk as PRIMARY KEY\n   - Create detail table with pk as INDEX (or composite index)\n3. Stream meta shards in chunks to limit RAM:\n   for meta_chunk in read_meta_in_batches(meta_files, batch_size_rows):\n       assert meta_chunk[pk] are unique within chunk\n       write_rows(store_path, table='meta', rows=meta_chunk, upsert_or_append=True)\n\n       shard_ids = unique_shard_ids(meta_chunk)  # how to locate corresponding detail shard(s)\n       for shard_id in shard_ids:\n           detail_df = read_detail_shard(shard_id)\n           detail_df = filter_to_pks(detail_df, meta_chunk[pk])\n           detail_df = optional_enrichment(detail_df)  # joins, type casts, normalization flags\n           write_rows(store_path, table='detail', rows=detail_df, append=True)\n\n       commit_transaction()\n4. Create indexes:\n   - meta(pk)\n   - detail(pk)\n   - optional: detail(pk, time) or other access patterns\n5. Build streaming dataset/dataloader:\n   - Given a list of pks, query meta for labels/features\n   - Query detail rows WHERE pk IN batch_pks\n   - Assemble variable-length records per pk (groupby pk)\n   - Yield batches to model\n6. For inference:\n   - Iterate pks from meta table (or external list)\n   - Stream detail rows per batch\n   - Write predictions to disk incrementally",
+    "key_parameters": {
+      "store_backend": "On-disk format (sqlite, lmdb, hdf5, parquet_dataset). Use SQLite for simplicity/portability; LMDB for very high-throughput key-value access.",
+      "batch_size_rows": "Rows per chunk when reading/writing meta to control RAM. Typical: 1e4–5e5 depending on row width and memory.",
+      "transaction_size": "How often to commit writes. Larger improves speed but risks bigger rollbacks on failure; typical: commit per chunk or every N chunks.",
+      "indexes": "Which indexes to create (e.g., detail(pk), meta(pk), composite indexes). More indexes speed reads but slow writes and increase disk.",
+      "write_mode": "append vs upsert for meta. Use upsert if shards can overlap; append if guaranteed disjoint.",
+      "compression_or_pragmas": "Backend tuning (e.g., SQLite journal_mode/WAL, synchronous level, cache_size). Tune for write speed during conversion and read speed during training.",
+      "num_workers": "Parallel dataloader workers. Increase until storage becomes bottleneck; typical: 2–16.",
+      "prefetch_factor": "How many batches to prefetch per worker; improves throughput at cost of RAM.",
+      "selection_keys": "Optional subset of primary keys for train/valid/test splits; use lists/CSVs to avoid scanning full tables."
+    },
+    "when_to_use": "When raw data is split across many files/shards, per-sample records are variable-length, and training/inference needs repeated random access or streaming mini-batches. Especially helpful when filesystem open/seek overhead dominates, when memory cannot hold all shards, or when you need consistent indexing for reproducible splits and fast subset selection.",
+    "when_not_to_use": "Avoid if the dataset already fits in memory, if access is purely sequential over a small number of files (streaming is already efficient), or if conversion time/disk amplification is unacceptable. Also avoid SQLite if you require heavy concurrent writers or extremely high write throughput without careful tuning—consider LMDB or parquet dataset partitioning instead.",
+    "example_impact": "Not quantified in the source notebook (no before/after runtime or metric comparison reported)."
+  },
+  "source": {
+    "notebook_id": "34679754",
+    "notebook_title": "graphnet_baseline_submission",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/rasmusrse_graphnet-baseline-submission/graphnet-baseline-submission.ipynb",
+    "competition": "IceCube - Neutrinos in Deep Ice",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:15:43.115322",
+  "version": "3.0"
+}

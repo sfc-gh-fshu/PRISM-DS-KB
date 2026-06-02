@@ -1,0 +1,105 @@
+{
+  "id": "68e645661a6a8add",
+  "meta_tags": [
+    "structured_outputs",
+    "retrieval",
+    "prompt_budgeting"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Long_Text",
+    "solution_family": "Other",
+    "path": "NLP/Question_Answering/Long_Text/Other"
+  },
+  "preview_card": {
+    "method_name": "Structured retrieval planning + snippet-merging",
+    "problem_type": "Efficiently finding the minimal, sufficient evidence in a large text/code corpus before generation",
+    "applicability": "Useful when you can only feed the model selective evidence: ask the model to output a structured plan (filepaths + search strings), then retrieve matching snippets with surrounding context and merge overlapping windows to reduce duplication.",
+    "risk_warning": "Search-string retrieval is brittle (misses semantic matches); overly strict banned-file filters can hide important files; context window size needs tuning to avoid losing key logic.",
+    "expected_improvement": "5-25% improvement in patch correctness via higher signal-to-noise context",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Force structured selection output (e.g., XML/JSON), then retrieve only matching spans with N lines of context and merge overlapping spans to keep prompts compact."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May miss required information if search terms are incomplete",
+      "expected_improvement": "Improves downstream generation quality by reducing irrelevant tokens and repetition"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "fast",
+      "memory_efficient",
+      "scalable"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "a chat-capable LLM (any provider)",
+      "tokenizer utility (optional, for budgeting)",
+      "filesystem access / document store",
+      "regex/string matching utilities",
+      "structured-output parser (JSON/XML)",
+      "optional: patch/diff parser or syntax validator for verification"
+    ],
+    "code_snippet": "def plan_and_retrieve(question, file_list, llm, context_lines=12, max_gap=0):\n    plan_text = llm.generate(\n        prompt=f\"Question:\\n{question}\\n\\nFiles:\\n{file_list}\\n\\nReturn JSON: {{entries:[{{filepath, queries:[...]}}]}}\"\n    )\n    plan = parse_json(plan_text).get(\"entries\", [])\n\n    evidence_blocks = []\n    for entry in plan:\n        path, queries = entry.get(\"filepath\"), entry.get(\"queries\", [])\n        if not path or not queries or not is_file(path):\n            continue\n        lines = read_lines(path)\n        windows = []\n        for i, line in enumerate(lines):\n            if any(q in line for q in queries):\n                windows.append((max(0, i - context_lines), min(len(lines) - 1, i + context_lines)))\n        windows.sort()\n        merged = []\n        for s, e in windows:\n            if not merged or s > merged[-1][1] + max_gap:\n                merged.append([s, e])\n            else:\n                merged[-1][1] = max(merged[-1][1], e)\n        for s, e in merged:\n            snippet = \"\\n\".join(f\"{k+1:4d} | {lines[k].rstrip()}\" for k in range(s, e + 1))\n            evidence_blocks.append(f\"[file]: {path}\\n{snippet}\")\n\n    return \"\\n\\n\".join(evidence_blocks)\n",
+    "usage_example": "evidence_text = plan_and_retrieve(question_text, directory_listing_text, llm)",
+    "integration_notes": "Fits in the inference/agent loop between (1) corpus discovery (listing/indexing) and (2) final answer/patch generation. The structured planning step is an LLM call; snippet extraction and window merging are deterministic preprocessing. Optionally add a verification stage after generation to rank candidates and reduce invalid outputs.",
+    "strategy_description": "This strategy constrains long-context retrieval by first asking the model to output a structured “file→query strings” plan, then extracting only the matching snippets (with configurable context lines) from those files, and finally merging overlapping/adjacent windows into compact evidence blocks. It works by converting open-ended repository search into a deterministic, auditable retrieval step that dramatically reduces tokens sent to downstream generation while preserving the most relevant local context. The same pattern applies to any long-text/codebase QA or agentic editing task where you must locate evidence before producing an answer or patch.",
+    "pseudocode": "1. Build an indexable view of the corpus\n   a. List files (optionally filter out irrelevant paths/extensions)\n   b. Keep a directory_string (or metadata) describing available files\n\n2. Constrained retrieval planning (LLM)\n   a. Prompt LLM with: (task/question) + (directory_string)\n   b. Require STRICT structured output:\n      retrieval_plan = [{filepath: \"...\", queries: [\"...\", \"...\"]}, ...]\n   c. Parse the structured output; discard invalid entries\n\n3. Targeted snippet extraction (deterministic)\n   For each entry in retrieval_plan:\n     a. Load file text\n     b. Find all line positions where any query string matches\n     c. For each match, extract a window:\n        [match_line - context_lines, match_line + context_lines]\n\n4. Merge context windows\n   For each file:\n     a. Sort windows by start line\n     b. Merge overlapping windows and those within max_gap lines\n     c. Emit merged snippets with line numbers and file headers\n\n5. Downstream generation with retrieved evidence\n   a. Provide (task/question) + (merged snippet bundle) to LLM\n   b. Generate final answer/patch\n\n6. (Optional) Verification loop\n   a. Validate generated output format\n   b. If applicable, run a cheap dry-run check (e.g., parseability)\n   c. Ask LLM to judge success using the same evidence bundle\n   d. Select the best candidate based on verification votes/checks",
+    "key_parameters": {
+      "structured_output_schema": "Defines the required plan format (e.g., JSON/XML with filepath + list of query strings). Use a strict schema to enable robust parsing; reject/repair outputs that do not conform.",
+      "file_filter_rules": "Which files/paths to include or exclude (e.g., skip binaries, caches, vendor dirs). Start conservative to reduce noise; relax if retrieval misses key files.",
+      "num_plans_or_samples": "How many independent retrieval plans to generate (self-consistency). Typical: 1–8; higher improves recall but increases compute.",
+      "context_lines": "Number of lines before/after each match to include. Typical: 5–30; increase for diffuse logic, decrease for token budget.",
+      "max_gap": "Merge windows that are within this many lines. Typical: 0–20; higher yields fewer, larger chunks; lower yields more granular evidence.",
+      "max_evidence_tokens": "Cap on total tokens of retrieved snippets passed downstream; implement truncation/priority (e.g., earliest matches, more specific queries).",
+      "query_string_specificity": "Prefer longer, more unique substrings (function signatures, error messages). Reduces false positives and keeps evidence compact.",
+      "generation_params": "Sampling controls (temperature/top_p/min_p/max_tokens) for planning and for final generation; planning usually benefits from moderate diversity, final patch/answer from lower variance."
+    },
+    "when_to_use": "Use when the source context is too large to fit in the model window (large repos, long documents) and you need high-precision evidence for QA, debugging, or agentic editing. Especially effective when relevant information is localized around distinctive strings (function names, error text, config keys) and you can extract line-based or span-based snippets. Also useful when you want auditable retrieval (show which files/lines were used) and deterministic preprocessing to control token budget.",
+    "when_not_to_use": "Avoid when answers require holistic understanding of the entire corpus (global patterns, architecture-level reasoning) that cannot be captured by sparse string matches. Also less effective when the corpus is mostly unstructured without stable anchors (e.g., scanned text/OCR noise) or when relevant evidence is not easily retrievable via substring search (semantic paraphrases) unless you augment with embeddings/semantic search. If the model can already ingest the full context window reliably, this adds unnecessary complexity.",
+    "example_impact": "Not reported in the source notebook (no quantitative before/after metric was logged)."
+  },
+  "source": {
+    "notebook_id": "73413301",
+    "notebook_title": "Starter notebook - Select-Patch-Verify",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/huikang_starter-notebook-select-patch-verify/starter-notebook-select-patch-verify.ipynb",
+    "competition": "Konwinski Prize",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:17:34.098941",
+  "version": "3.0"
+}

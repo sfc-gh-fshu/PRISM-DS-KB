@@ -1,0 +1,102 @@
+{
+  "id": "cf3c8aeed398e399",
+  "meta_tags": [
+    "leakage-prevention",
+    "oof",
+    "supervised-features"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Cross_Validation",
+    "solution_family": "Stratified_KFold",
+    "path": "Tabular/Classification/Cross_Validation/Stratified_KFold"
+  },
+  "preview_card": {
+    "method_name": "Out-of-fold target encoding",
+    "problem_type": "Target leakage from supervised encodings/aggregations computed using the same rows they are used to train/evaluate",
+    "applicability": "Whenever you create supervised features (target encoding, aggregated target stats, likelihood encoding). Especially important when categories are rare or the dataset is small/medium where leakage effects are large",
+    "risk_warning": "More compute and bookkeeping; must ensure validation fold encodings are computed only from the corresponding training fold; for multiclass/regression need appropriate aggregation; for time-ordered data use time-based folds instead",
+    "expected_improvement": "Prevents illusory CV gains; often yields 0.5-5% reduction in generalization gap vs leaky encoding",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": 1,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Generate encoded values for each row using statistics computed without that row (via K-fold out-of-fold computation) and apply fold-trained mappings to validation/test."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Main trade-off is runtime/complexity rather than metric degradation.",
+      "expected_improvement": "Often stabilizes CV and improves leaderboard reliability; direct metric lift depends on how severe leakage would have been"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "validation"
+    ],
+    "quick_tags": [
+      "robust",
+      "anti-leakage",
+      "cv"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.model_selection import StratifiedKFold\n\ndef oof_target_encode(X_train, y_train, X_test, cat_cols, n_splits=5,\n                      min_samples_leaf=20, smoothing=10, noise_level=0.0, random_state=0):\n    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)\n    X_tr_enc = pd.DataFrame(index=X_train.index)\n    X_te_enc = pd.DataFrame(index=X_test.index)\n    prior = float(np.mean(y_train))\n\n    for c in cat_cols:\n        oof = pd.Series(index=X_train.index, dtype=float)\n        for tr_idx, va_idx in skf.split(X_train, y_train):\n            tr_x, tr_y = X_train.iloc[tr_idx][c], y_train.iloc[tr_idx]\n            stats = pd.concat([tr_x, tr_y], axis=1).groupby(c)[tr_y.name].agg(['mean','count'])\n            w = 1.0 / (1.0 + np.exp(-(stats['count'] - min_samples_leaf) / smoothing))\n            enc = prior * (1 - w) + stats['mean'] * w\n            mapped = X_train.iloc[va_idx][c].map(enc).fillna(prior).astype(float)\n            if noise_level:\n                mapped *= (1 + noise_level * np.random.randn(len(mapped)))\n            oof.iloc[va_idx] = mapped.values\n        X_tr_enc[c + '_te'] = oof\n\n        stats_full = pd.concat([X_train[c], y_train], axis=1).groupby(c)[y_train.name].agg(['mean','count'])\n        w_full = 1.0 / (1.0 + np.exp(-(stats_full['count'] - min_samples_leaf) / smoothing))\n        enc_full = prior * (1 - w_full) + stats_full['mean'] * w_full\n        X_te_enc[c + '_te'] = X_test[c].map(enc_full).fillna(prior).astype(float)\n\n    return X_tr_enc, X_te_enc\n",
+    "usage_example": "X_train_te, X_test_te = oof_target_encode(X_train, y_train, X_test, cat_cols)",
+    "integration_notes": "Apply during feature engineering after basic cleaning/imputation and before model training. Use the OOF-encoded training features for fitting and cross-validation; use the full-data-fitted mapping only to transform held-out test/inference data. Ensure the CV splitter matches your evaluation protocol (stratified for classification, group/time-aware when needed).",
+    "strategy_description": "Out-of-fold (OOF) target encoding replaces each categorical level with a smoothed estimate of the target mean computed only from the corresponding training folds, preventing target leakage. For each CV split, category-to-target statistics are learned on the fold’s training portion and then applied to its validation portion; the concatenated OOF encodings can be safely used for model training. Smoothing shrinks rare categories toward the global target mean to reduce overfitting, and optional noise regularizes further for robust generalization.",
+    "pseudocode": "1. Choose categorical columns to encode (often high-cardinality; optionally include all categoricals).\n2. Initialize an empty matrix/df X_oof_encoded with same rows as X_train.\n3. Create stratified K-fold splits (for classification) to preserve class ratio.\n4. For each categorical column c in cat_cols:\n   a. Compute global_mean = mean(y_train).\n   b. For each (train_idx, val_idx) in CV splits:\n      i. Fit fold_stats on X_train[c][train_idx] and y_train[train_idx]:\n         - For each category k: count_k, mean_k\n      ii. Compute smoothing weight w_k = sigmoid((count_k - min_samples_leaf) / smoothing)\n      iii. Compute encoded_k = global_mean * (1 - w_k) + mean_k * w_k\n      iv. Transform X_train[c][val_idx] by mapping categories to encoded_k; unseen -> global_mean\n      v. (Optional) Add small Gaussian noise to the encoded values in the training OOF portion.\n   c. Store the fold-wise transformed values into X_oof_encoded[c + '_te'] at val_idx.\n5. Fit final category stats on full training data for each c (same procedure as 4b-i to 4b-iii).\n6. Transform X_test[c] using full-data stats; unseen -> global_mean.\n7. Use encoded columns (optionally drop original categorical columns, or keep both if model can benefit).\n8. Train downstream model on X_oof_encoded (and other features), evaluate with CV, and predict using X_test_encoded.",
+    "key_parameters": {
+      "n_splits": "Number of CV folds for OOF encoding. Typical: 5 or 10; more folds reduce bias but increase variance/runtime.",
+      "shuffle": "Whether to shuffle before splitting. Usually True to avoid order artifacts.",
+      "random_state": "Seed for reproducibility when shuffle=True.",
+      "min_samples_leaf": "Count threshold controlling when a category’s own mean becomes reliable. Typical: 10–200 depending on dataset size; larger for noisier targets or many categories.",
+      "smoothing": "Strength/scale of shrinkage toward global mean. Typical: 5–50; higher -> more shrinkage for moderate counts.",
+      "noise_level": "Std multiplier for multiplicative/additive noise regularization on training encodings. Typical: 0.0–0.05; keep 0 for deterministic pipelines.",
+      "handle_unknown": "Strategy for unseen categories at transform time. Recommended: map to global_mean (or a reserved value if model supports it).",
+      "encode_cols": "Which categorical columns to encode (e.g., high-cardinality only). Rule of thumb: apply when unique values are large relative to rows."
+    },
+    "when_to_use": "Use for tabular supervised learning with categorical features, especially high-cardinality or ordinal-unknown categories where one-hot encoding would explode dimensionality. Particularly effective with limited data per category, imbalanced classification (use stratified folds), and when using models that benefit from continuous features (linear models, tree/boosting, neural nets).",
+    "when_not_to_use": "Avoid naive (non-OOF) target encoding on training data because it leaks labels and inflates validation scores. Also consider alternatives when categories are very low-cardinality (one-hot is fine), when the target is extremely noisy and categories have tiny counts (may overfit even with smoothing), or when strong temporal/group leakage exists (use time-based or group-aware splits instead of random stratified splits).",
+    "example_impact": "Across 5 stratified folds, encoded categories achieved higher ROC-AUC than raw categories (raw: ~0.50 mean AUC after symmetry adjustment; encoded: >0.50 mean AUC per feature), demonstrating predictive signal gain from target encoding with smoothing/noise."
+  },
+  "source": {
+    "notebook_id": "389160",
+    "notebook_title": "Python target encoding for categorical features",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/ogrellier_python-target-encoding-for-categorical-features/python-target-encoding-for-categorical-features.ipynb",
+    "competition": "Porto Seguro’s Safe Driver Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:01:36.499278",
+  "version": "3.0"
+}

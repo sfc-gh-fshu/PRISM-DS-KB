@@ -1,0 +1,113 @@
+{
+  "id": "d410b28b325c41c7",
+  "meta_tags": [
+    "temporal_joins",
+    "lag_features",
+    "group_aggregations"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Aggregation",
+    "path": "Time_Series/Forecasting/Feature_Engineering/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Time-aligned joins and lagged aggregated features from auxiliary tables",
+    "problem_type": "Forecasting with multiple related data sources arriving at different cadences (exogenous signals, metadata, group-level measurements)",
+    "applicability": "Use when you have auxiliary time-indexed tables (e.g., weather, prices, events, client metadata) and need to merge them onto the prediction grid; especially effective with hierarchical/grouped series where both global and group-local aggregates are informative.",
+    "risk_warning": "Incorrect alignment (timezone, horizon offsets, leakage via future timestamps) is a common failure mode; group-level aggregates must be computed only from past data for the prediction timestamp.",
+    "expected_improvement": "2-10% error reduction when exogenous drivers are strong.",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Most useful when you can construct lagged/rolling/aggregate signals from auxiliary data without leaking future information."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "mae",
+        "rmse"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Heavier feature pipelines can increase inference latency and memory usage.",
+      "expected_improvement": "2-10% MAE/RMSE reduction"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "exogenous_features",
+      "time_alignment",
+      "hierarchical_aggregates"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "scikit-learn",
+      "lightgbm (optional)",
+      "polars (optional for faster joins)",
+      "holidays (optional for calendar events)"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\nclass TemporalFeatureAugmenter:\n    def __init__(self, time_col, entity_cols, lag_steps=(24, 48, 168), base_lag=48):\n        self.time_col, self.entity_cols = time_col, entity_cols\n        self.lag_steps, self.base_lag = list(lag_steps), base_lag\n\n    def add_time_features(self, df):\n        t = pd.to_datetime(df[self.time_col])\n        df = df.copy()\n        df[\"hour\"] = t.dt.hour\n        df[\"dow\"] = t.dt.weekday\n        df[\"sin_hour\"] = np.sin(2*np.pi*df[\"hour\"]/24)\n        df[\"cos_hour\"] = np.cos(2*np.pi*df[\"hour\"]/24)\n        return df\n\n    def add_lags(self, df, y_col):\n        df = df.sort_values(self.entity_cols + [self.time_col]).copy()\n        g = df.groupby(self.entity_cols, sort=False)\n        for L in self.lag_steps:\n            df[f\"y_lag_{L}\"] = g[y_col].shift(L)\n        df[\"y_lag_mean\"] = df[[f\"y_lag_{L}\" for L in self.lag_steps[:3]]].mean(axis=1)\n        df[\"y_lag_std\"] = df[[f\"y_lag_{L}\" for L in self.lag_steps[:3]]].std(axis=1)\n        df[\"baseline\"] = df.get(f\"y_lag_{self.base_lag}\")\n        return df\n\n    def join_aux(self, main_df, aux_df, on_keys, aux_time_col, shift=None, how=\"left\"):\n        aux = aux_df.copy()\n        if shift is not None:\n            aux[aux_time_col] = pd.to_datetime(aux[aux_time_col]) + pd.Timedelta(shift)\n        return main_df.merge(aux, left_on=on_keys, right_on=on_keys, how=how)\n",
+    "usage_example": "fe = TemporalFeatureAugmenter(time_col='timestamp', entity_cols=['entity_id']); X = fe.add_time_features(X); X = fe.add_lags(X, y_col='target')",
+    "integration_notes": "Fits in feature_engineering after basic cleaning and timestamp normalization, and before model training. In production/inference, requires a stateful data store (or appended history) so lag/rolling features and time-aligned auxiliary joins can be computed using only information available up to prediction time.",
+    "strategy_description": "Augment a time-indexed training table by joining multiple auxiliary sources (e.g., metadata, external signals) after aligning them onto the same time grid, then create predictive temporal context via lag features and lagged aggregates computed within each entity/segment. This works because many forecasting targets are strongly autocorrelated and driven by exogenous factors whose influence is time-dependent; time-aligned joins expose contemporaneous drivers while lags/rolling stats capture persistence, seasonality, and recent trends. Optionally, predict a delta to a strong baseline (e.g., last-known value) to simplify the learning problem and stabilize scale across segments.",
+    "pseudocode": "1. Inputs:\n   - main_df with keys: [time_col, entity_cols..., row_id], optional target y\n   - aux_sources: list of (aux_df, join_keys, time_col_in_aux, aggregation spec, time_shift rules)\n2. Build basic time features from time_col:\n   - hour/day/week/month, weekday, cyclical encodings (sin/cos)\n3. For each auxiliary source:\n   a. If aux has multiple measurements per (time, entity), aggregate to desired grain (global and/or per-entity): mean/sum/etc.\n   b. Apply time alignment:\n      - shift aux time by known publication delay or forecast horizon mapping\n      - (optional) filter aux rows to the relevant horizon window\n   c. Join aux features onto main_df using (entity keys + aligned time) or (aligned time only)\n4. Create autoregressive target-derived features (train-time only; inference uses last-known targets):\n   a. For each lag L in lag_hours:\n      - within each entity segment, add y(t-L)\n   b. For each grouping level (entity, entity-rolled-up, global):\n      - compute aggregated y(t-L) (e.g., sum/mean across related entities)\n   c. Add lagged statistics over a lag set (mean/std/min/max) and ratios between selected lags\n5. Optional baseline-delta modeling:\n   - define baseline b(t) = y(t - L0) or another naive forecast\n   - train model to predict residual r(t) = y(t) - b(t)\n   - at inference: y_hat(t) = clip(b(t) + r_hat(t), lower=0 if needed)\n6. Finalize:\n   - cast categoricals, downcast floats, drop leak-prone columns (raw timestamps if undesired)\n   - ensure the same feature schema for train and inference\n7. Train model (any tabular regressor) on engineered features; deploy with an online feature store that appends new observations and regenerates features per batch.",
+    "key_parameters": {
+      "time_grain": "Resolution to which all sources are aligned (e.g., hourly, 15-min). Must match prediction timestamps.",
+      "join_keys": "Entity identifiers used for local joins (e.g., region, customer type). Choose keys that exist in both main and auxiliary tables.",
+      "publication_delay_or_time_shift": "How far to shift auxiliary timestamps to match availability at prediction time (e.g., +k hours/days). Prevents look-ahead leakage.",
+      "horizon_filter": "If auxiliary contains multiple horizons (e.g., forecast lead times), filter to the window most relevant to the target horizon; typical: a narrow band around the desired lead time.",
+      "lag_set": "List of lags for autoregressive features; common: [24h, 48h, 72h, 7d, 14d] depending on seasonality and data length.",
+      "rolling_window_sizes": "Windows for rolling aggregates (in steps or time), e.g., 3, 6, 24, 168; trade off responsiveness vs noise.",
+      "grouping_levels_for_aggregates": "Which hierarchical rollups to include (entity-level, parent-level, global) to capture shared structure.",
+      "stats_functions": "Aggregations to compute over lag/rolling sets (mean/std/min/max/quantiles). Start with mean+std.",
+      "ratio_pairs": "Selected (lag_a, lag_b) pairs for ratios to capture regime shifts; avoid dividing by near-zero (add epsilon).",
+      "epsilon": "Small constant for safe division in ratios (e.g., 1e-3 to 1e-6 depending on target scale).",
+      "baseline_lag_L0": "Lag used for baseline in delta modeling; often the most recent reliably available lag (e.g., 24–72 hours).",
+      "missing_value_policy": "How to fill missing lags/aux joins (e.g., 0 for baseline, median for exogenous, or model-native missing handling).",
+      "memory_downcasting": "Cast float64->float32 and encode categoricals; improves speed for large time-series tables."
+    },
+    "when_to_use": "Use when the prediction table can be keyed by time (and optionally entity) and you have additional sources that influence the target but arrive at different times or granularities. Particularly effective for multi-entity forecasting with strong daily/weekly seasonality, autoregression, and exogenous drivers (weather/prices/events), and when inference happens in batches/online so a rolling feature store can maintain recent history.",
+    "when_not_to_use": "Avoid when timestamps are unreliable/unavailable, the target has little temporal autocorrelation, or auxiliary sources cannot be aligned without heavy leakage risk. Also less helpful when history is extremely short (insufficient to compute lags/rolls), when joins are too sparse/noisy (many nulls), or when the system cannot guarantee consistent feature availability at inference.",
+    "example_impact": "Not reported in the source notebook (no explicit metric delta provided)."
+  },
+  "source": {
+    "notebook_id": "49146273",
+    "notebook_title": "Enefit: Target Diff",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/vitalykudelya_enefit-target-diff/enefit-target-diff.ipynb",
+    "competition": "Enefit - Predict Energy Behavior of Prosumers",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Missing_Values"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:17:46.137196",
+  "version": "3.0"
+}

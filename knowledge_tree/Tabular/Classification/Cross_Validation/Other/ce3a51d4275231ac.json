@@ -1,0 +1,105 @@
+{
+  "id": "ce3a51d4275231ac",
+  "meta_tags": [
+    "target-alignment",
+    "leakage",
+    "cohort-filtering"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Cross_Validation",
+    "solution_family": "Other",
+    "path": "Tabular/Classification/Cross_Validation/Other"
+  },
+  "preview_card": {
+    "method_name": "Label-aligned cohort filtering and granularity matching",
+    "problem_type": "Training data contains many entities without labels and/or mismatched feature granularity (row-level features but entity-level targets), causing noise, leakage, or label misalignment",
+    "applicability": "Useful when labels exist only for a subset of entities/sessions and the raw table includes extra entities, extra time periods, or multiple candidate label timestamps; especially important for behavioral logs where the prediction point is a specific session/window",
+    "risk_warning": "Over-filtering can reduce data and harm generalization if unlabeled entities are representative of test; incorrect cutoff definition can silently leak future events and inflate CV but fail on leaderboard",
+    "expected_improvement": "1-5% relative improvement from reducing label noise and preventing leakage-driven overfitting",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 200,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Ensure each training row corresponds exactly to the labeled unit (entity/session/window). Filter or restructure data so unlabeled entities and post-cutoff events do not introduce noise or leakage."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "recall"
+      ],
+      "trade_off_description": "If unlabeled data is informative and can be leveraged semi-supervised, filtering may reduce recall/robustness; consider as a baseline before more complex methods.",
+      "expected_improvement": "Often yields more reliable CV (reduced CV-LB gap) and modest gains in kappa/F1"
+    },
+    "code_stages": [
+      "data_cleaning",
+      "feature_engineering",
+      "validation"
+    ],
+    "quick_tags": [
+      "leakage_prevention",
+      "robust_cv",
+      "high_signal"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "scikit-learn"
+    ],
+    "code_snippet": "def build_aligned_table(event_df, label_df, entity_col, key_cols, time_col=None, cutoff_df=None):\n    # 1) filter to labeled entities\n    labeled = set(label_df[entity_col].unique())\n    event_df = event_df[event_df[entity_col].isin(labeled)].copy()\n\n    # 2) optional cutoff to avoid future leakage\n    if time_col is not None and cutoff_df is not None:\n        event_df[time_col] = pd.to_datetime(event_df[time_col])\n        cutoff_df[time_col] = pd.to_datetime(cutoff_df[time_col])\n        event_df = event_df.merge(cutoff_df[key_cols + [time_col]], on=key_cols, how='left', suffixes=('', '_cut'))\n        event_df = event_df[event_df[time_col] <= event_df[f\"{time_col}_cut\"]].drop(columns=[f\"{time_col}_cut\"])\n\n    # 3) aggregate to target granularity\n    num_cols = event_df.select_dtypes(include=['number']).columns.difference(key_cols)\n    agg = {c: ['sum', 'mean'] for c in num_cols}\n    features = event_df.groupby(key_cols, as_index=False).agg(agg)\n    features.columns = ['_'.join([x for x in col if x]) for col in features.columns.to_flat_index()]\n\n    # 4) align with labels\n    aligned = label_df.merge(features, on=key_cols, how='left')\n    return aligned\n",
+    "usage_example": "train_table = build_aligned_table(event_df, label_df, entity_col='entity_id', key_cols=['entity_id', 'sample_id'], time_col='timestamp', cutoff_df=cutoffs)",
+    "integration_notes": "Apply early in the pipeline: after basic cleaning/parsing of raw logs, before modeling. This step produces the modeling table; then apply encoding/imputation, followed by leakage-aware cross-validation and model training.",
+    "strategy_description": "This strategy prevents target leakage and label misalignment by restricting training data to only entities that have a known label, then aggregating event-level logs into a feature table at the same granularity as the target (e.g., one row per entity or per entity-time window). It works because many tabular problems originate from transactional/event logs where the model target is defined at an entity level; aligning features to that same level avoids mixing unlabeled entities and avoids using post-outcome events. The resulting aligned dataset is suitable for standard classifiers and cross-validation without inadvertent leakage through duplicated or mismatched rows.",
+    "pseudocode": "1. Determine target granularity keys (e.g., entity_id, optionally session_id / time_window_id) from label table.\n2. Filter raw event log to only labeled entities:\n   a. labeled_entities = unique(label_df[entity_id])\n   b. event_df = event_df[event_df[entity_id] in labeled_entities]\n3. (Optional but recommended) Define a cutoff per labeled sample to avoid future leakage:\n   a. cutoff_df = per-sample cutoff timestamp (e.g., label time)\n   b. event_df = event_df[event_df[timestamp] <= cutoff_df matched by keys]\n4. Feature engineering at the label granularity:\n   a. Create time-derived features from timestamp (month, hour, weekday, etc.)\n   b. Create count-based features (event counts, unique event types)\n   c. Create numeric aggregates (sum/mean/max) for durations or values\n   d. Create categorical summaries (last/first observed category)\n   e. For high-cardinality event types, one-hot encode then aggregate (sum) within each group\n5. Aggregate events into one row per target key:\n   features_df = aggregate(event_df, groupby=target_keys, aggregations=agg_spec)\n6. Align features with targets:\n   train_table = left_join(label_df, features_df, on=target_keys)\n7. Build test table at the same granularity:\n   a. Aggregate test events by the same key definition\n   b. Ensure train/test have identical feature columns (excluding target)\n8. Encode categorical columns consistently:\n   a. Fit encoders on concatenated train+test categorical columns (or use fitted encoders from train and map unknowns)\n9. Validate with leakage-aware CV:\n   a. Use stratified CV for classification; if entity appears multiple times, use group-based splitting\n   b. Train model on aggregated features and evaluate on aligned folds",
+    "key_parameters": {
+      "target_keys": "Columns that define the label granularity (e.g., entity_id or entity_id+period). Must match label definition exactly.",
+      "filter_to_labeled_entities": "Boolean; usually True. Filters event logs to entities present in labels to avoid training on unlabeled behavior distributions.",
+      "time_cutoff_strategy": "How to prevent using post-outcome events (e.g., <= label timestamp, <= start of prediction window). Use whenever logs extend beyond target definition.",
+      "agg_spec": "Dictionary of feature aggregations (counts, sums, means, last/first, nunique). Start with simple stats; expand iteratively.",
+      "event_type_encoding": "One-hot then sum for event-type counts, or frequency encoding for very high-cardinality. Control with max_categories / min_frequency.",
+      "categorical_summary_rule": "How to summarize categorical fields within group (e.g., last observed, mode). 'Last' is common when sequence order matters.",
+      "cv_strategy": "StratifiedKFold for class balance; GroupKFold/StratifiedGroupKFold when multiple rows per entity to avoid entity leakage across folds.",
+      "missing_fill_strategy": "How to handle entities/samples with sparse logs after aggregation (e.g., fill 0 for counts, median for continuous)."
+    },
+    "when_to_use": "Use when raw data is event/transaction-level but the target is defined at a coarser level (entity, entity-session, entity-period), especially when there are many entities in the raw logs that do not have labels. Particularly effective for tabular classification/regression built from clickstream/gameplay/IoT/financial logs where you must summarize behavior into fixed-length feature vectors.",
+    "when_not_to_use": "Avoid when the target is inherently event-level (one label per event row) or when the learning task requires sequence modeling (the order of events is crucial and cannot be summarized safely). Also avoid filtering to labeled entities if your deployment population includes unlabeled-like entities and you need the model to generalize to that distribution (in that case, keep them only for unsupervised feature scaling/encoding but not for supervised fitting).",
+    "example_impact": "Not reported in the source notebook (no before/after metric comparison for this specific alignment/filtering step)."
+  },
+  "source": {
+    "notebook_id": "6381213",
+    "notebook_title": "XGBoost & Feature Selection DSBowl 🥣 🥣",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/shahules_xgboost-feature-selection-dsbowl/xgboost-feature-selection-dsbowl.ipynb",
+    "competition": "2019 Data Science Bowl",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels",
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:03:17.329026",
+  "version": "3.0"
+}

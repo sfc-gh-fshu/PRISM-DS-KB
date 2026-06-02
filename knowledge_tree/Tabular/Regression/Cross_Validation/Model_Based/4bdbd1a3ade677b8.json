@@ -1,0 +1,116 @@
+{
+  "id": "4bdbd1a3ade677b8",
+  "meta_tags": [
+    "log_transform",
+    "skewness",
+    "model_selection"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Cross_Validation",
+    "solution_family": "Model_Based",
+    "path": "Tabular/Regression/Cross_Validation/Model_Based"
+  },
+  "preview_card": {
+    "method_name": "Skew-aware transforms + K-fold CV-driven model selection/tuning",
+    "problem_type": "Heavy-tailed targets/features causing poor fit under squared-error-like objectives and unstable generalization",
+    "applicability": "Best when target is strictly positive and right-skewed (prices, counts, durations) and/or many numeric predictors are right-skewed; especially effective with RMSE/RMSLE-type metrics and linear/GBM models",
+    "risk_warning": "Transforms change the error surface and require inverse-transform at inference; if target can be zero/negative, log requires shifting; over-transforming features can remove meaningful scale for some models",
+    "expected_improvement": "Commonly 2-10% RMSE/RMSLE improvement on heavy-tailed regression versus no transform; CV improves model choice stability",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 300,
+      "max_features": null,
+      "min_features": 5,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost",
+        "catboost",
+        "sklearn-linear",
+        "sklearn-svr"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": false,
+      "description": "Apply log1p (or Box-Cox/Yeo-Johnson) to skewed target/features and use K-fold CV to compare baselines and guide hyperparameter tuning."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "rmsle"
+      ],
+      "secondary_metrics": [
+        "mae"
+      ],
+      "trade_off_metrics": [
+        "interpretability"
+      ],
+      "trade_off_description": "Predictions need inverse transform; coefficients/feature effects become less directly interpretable on original scale.",
+      "expected_improvement": "2-10% relative improvement in RMSE/RMSLE"
+    },
+    "code_stages": [
+      "eda",
+      "feature_engineering",
+      "validation",
+      "hyperparameter_tuning",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "high-impact",
+      "cv",
+      "skew-robust"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scipy",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nfrom scipy.stats import skew\nfrom sklearn.model_selection import KFold, cross_val_score\nfrom sklearn.pipeline import Pipeline\nfrom sklearn.compose import ColumnTransformer\nfrom sklearn.impute import SimpleImputer\nfrom sklearn.preprocessing import OneHotEncoder, FunctionTransformer\nfrom sklearn.metrics import mean_squared_error, make_scorer\n\ndef rmse(y_true, y_pred):\n    return np.sqrt(mean_squared_error(y_true, y_pred))\n\ndef fit_cv_with_log_target(X, y, model, num_cols, cat_cols, k=10, seed=42, skew_thr=0.5):\n    skewed = [c for c in num_cols if abs(skew(X[c].dropna())) > skew_thr]\n    log1p_tf = FunctionTransformer(lambda a: np.log1p(np.clip(a, 0, None)), feature_names_out='one-to-one')\n\n    num_pipe = Pipeline([('imp', SimpleImputer(strategy='median')),\n                         ('log', ColumnTransformer([( 'log', log1p_tf, skewed)], remainder='passthrough'))])\n    cat_pipe = Pipeline([('imp', SimpleImputer(strategy='most_frequent')),\n                         ('oh', OneHotEncoder(handle_unknown='ignore'))])\n\n    pre = ColumnTransformer([('num', num_pipe, num_cols), ('cat', cat_pipe, cat_cols)])\n    pipe = Pipeline([('pre', pre), ('model', model)])\n\n    y_t = np.log1p(y)\n    cv = KFold(n_splits=k, shuffle=True, random_state=seed)\n    scores = -cross_val_score(pipe, X, y_t, cv=cv, scoring='neg_mean_squared_error')\n    return np.sqrt(scores).mean()\n",
+    "usage_example": "cv_rmse = fit_cv_with_log_target(X_train, y_train, model=regressor, num_cols=num_cols, cat_cols=cat_cols)",
+    "integration_notes": "Place after basic cleaning (type fixes, missing-value strategy, categorical encoding plan) and before model training. Perform skew detection and fitting of any transform strictly within each CV fold to prevent leakage. Keep the target transform/inverse-transform coupled to the trained model so post-processing (inverse) is always applied consistently when generating predictions.",
+    "strategy_description": "This strategy reduces non-normality and heteroscedasticity in tabular regression by applying a monotonic power transform (commonly log1p or Box-Cox/Yeo-Johnson) to the target and to highly right-skewed numeric features. The transforms make the learning problem closer to “additive + homoscedastic noise,” often improving RMSE and stabilizing cross-validation. Model selection is performed with K-fold CV on the transformed target, followed by hyperparameter tuning on the best-performing model and an inverse-transform of predictions back to the original target scale.",
+    "pseudocode": "1. Split features/target: X, y\n2. Identify numeric feature columns\n3. Compute skewness per numeric feature on training data\n4. Select skewed_features = {col | abs(skew(col)) > skew_threshold}\n5. Fit/choose feature transform:\n   a. If using log: for each col in skewed_features, set X[col] = log1p(max(X[col], 0)) (handle negatives separately)\n   b. If using power transform: fit transformer on training data, then transform\n6. Transform target:\n   a. y_t = log1p(y) if y is strictly non-negative and right-skewed\n   b. else y_t = PowerTransform(y) (e.g., Yeo-Johnson)\n7. Define KFold(n_splits=k, shuffle=True, random_state=seed)\n8. For each candidate model in model_list:\n   a. For each fold (train_idx, val_idx):\n      i. Fit preprocessing (imputation/encoding + skew transforms) using ONLY fold-train\n      ii. Fit model on X_train_fold, y_t_train_fold\n      iii. Predict y_t_pred on X_val_fold\n      iv. Compute RMSE on transformed scale (or RMSLE if appropriate)\n   b. Store mean and std of CV RMSE\n9. Pick best model family by lowest mean CV RMSE\n10. Hyperparameter tuning:\n   a. Run randomized/grid search with CV using same folds and scoring\n   b. Select params minimizing mean CV RMSE\n11. Train final model on full training data with chosen preprocessing + best params\n12. Predict on new data to get y_t_pred\n13. Inverse-transform predictions:\n   a. If log1p used: y_pred = expm1(y_t_pred)\n   b. If power transform used: y_pred = inverse_transform(y_t_pred)\n14. (Optional) Clip negative predictions to 0 if target is non-negative",
+    "key_parameters": {
+      "skew_threshold": "Absolute skewness cutoff to decide which numeric features to transform. Common: 0.5 (lenient), 0.75 (moderate), 1.0 (strict).",
+      "feature_transform": "Transform for skewed numeric features. Options: 'log1p' (fast, works for non-negative), Box-Cox (requires strictly positive), Yeo-Johnson (handles zero/negative).",
+      "target_transform": "Typically 'log1p' for positive, heavy-tailed targets; otherwise Yeo-Johnson. Must store inverse transform for post-processing.",
+      "k_folds": "Number of folds for K-fold CV. Common: 5–10; higher reduces variance but increases compute.",
+      "shuffle": "Whether to shuffle before splitting folds. Usually True for i.i.d. tabular data.",
+      "random_state": "Seed for reproducibility in CV and tuning; any fixed integer.",
+      "scoring": "Metric optimized during CV. For continuous regression: RMSE on transformed target (neg MSE with sqrt), or RMSLE when errors are relative.",
+      "tuning_method": "RandomizedSearchCV (faster) vs GridSearchCV (exhaustive). Random search is preferred for large spaces.",
+      "n_iter": "Number of random configurations for randomized search. Typical 25–200 depending on compute and model.",
+      "early_stopping": "For boosting models: early stopping rounds/patience to prevent overfit; typical 50–500 with a validation fold."
+    },
+    "when_to_use": "Use for tabular regression when the target is right-skewed/heavy-tailed, residual variance grows with the target (heteroscedasticity), and/or many numeric predictors are highly skewed (e.g., counts, sizes, monetary amounts). Especially helpful for linear models, SVR, and boosting models that benefit from more symmetric distributions and stabilized variance. Works well with moderate-to-large sample sizes where K-fold CV is feasible.",
+    "when_not_to_use": "Avoid when the target naturally takes negative values and you cannot use a transform supporting negatives (or you need interpretability strictly on original scale). Also less useful when the target distribution is already close to symmetric with roughly constant variance, or when your evaluation metric is defined strictly on the original scale and transforms distort what you care about (unless you validate carefully). Do not apply log to features with many negatives without shifting/using Yeo-Johnson.",
+    "example_impact": "Not reported numerically in the source notebook; the notebook demonstrates improved normality via QQ-plot after log1p and uses 10-fold CV RMSE for model selection, but does not state before/after RMSE deltas attributable solely to the transforms."
+  },
+  "source": {
+    "notebook_id": "14365653",
+    "notebook_title": "Beginners_Prediction_Top3%🌃💲",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/marto24_beginners-prediction-top3/beginners-prediction-top3.ipynb",
+    "competition": "House Prices - Advanced Regression Techniques",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Cross_Validation",
+    "Hyperparameter_Tuning"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:07:33.872535",
+  "version": "3.0"
+}

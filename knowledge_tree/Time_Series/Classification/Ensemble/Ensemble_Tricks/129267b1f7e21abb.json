@@ -1,0 +1,106 @@
+{
+  "id": "129267b1f7e21abb",
+  "meta_tags": [
+    "preload_models",
+    "xla",
+    "mean_ensemble"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Ensemble",
+    "solution_family": "Ensemble_Tricks",
+    "path": "Time_Series/Classification/Ensemble/Ensemble_Tricks"
+  },
+  "preview_card": {
+    "method_name": "Fast ensemble inference (preload + compiled preprocessing + mean aggregation)",
+    "problem_type": "Need higher accuracy from multiple models under strict inference time limits",
+    "applicability": "Works when multiple checkpoints/folds provide complementary errors and you can afford memory to keep them loaded; especially helpful in notebook/submission environments with significant model load overhead",
+    "risk_warning": "Diminishing returns after a few models; memory can become the bottleneck; compiled graphs can complicate debugging and may not speed up all ops; ensure consistent preprocessing across models",
+    "expected_improvement": "1-5% relative metric gain from ensembling (sometimes more) with 10-40% less overhead vs repeatedly loading models",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.3,
+      "compatible_models": [
+        "tf_keras",
+        "pytorch"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Keep checkpoints in memory, compile key preprocessing/inference routines when possible, and aggregate predictions (e.g., mean) for robust performance."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "log_loss",
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "inference_time",
+        "memory"
+      ],
+      "trade_off_description": "More models increase compute and memory; beyond a point, accuracy gains may not justify runtime.",
+      "expected_improvement": "Typical ensemble gains of 0.5-2 points absolute on many leaderboard metrics"
+    },
+    "code_stages": [
+      "inference",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "ensemble",
+      "speed_optimized",
+      "production_minded"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "tensorflow",
+      "numpy"
+    ],
+    "code_snippet": "import numpy as np\nimport tensorflow as tf\n\ntf.config.optimizer.set_jit(True)\n\n@tf.function(jit_compile=True)\ndef make_windows(x, win, hop):\n    return tf.signal.frame(x, frame_length=win, frame_step=hop, pad_end=True)\n\ndef ensemble_predict_one(raw_array, models, win, hop, batch_size=16):\n    windows = make_windows(tf.convert_to_tensor(raw_array, tf.float32), win, hop)\n    ds = tf.data.Dataset.from_tensor_slices(windows).batch(batch_size)\n    preds_sum = None\n    for batch in ds:\n        batch_sum = 0.0\n        for m in models:\n            batch_sum += m(batch, training=False)\n        batch_avg = batch_sum / float(len(models))\n        preds_sum = batch_avg if preds_sum is None else tf.concat([preds_sum, batch_avg], axis=0)\n    return preds_sum.numpy()\n",
+    "usage_example": "y_pred = ensemble_predict_one(x_raw, models, win=window_len, hop=hop_len, batch_size=infer_bs)",
+    "integration_notes": "Use at inference time after training and checkpoint selection. Place compilation setup before loading/iterating over inputs, preload all ensemble checkpoints once, then run the windowing/preprocessing + forward pass in a tight loop. Aggregation (averaging) happens immediately after model outputs and before any postprocessing/output formatting.",
+    "strategy_description": "Compile the inference hot paths (preprocessing + model forward pass) and keep all ensemble members preloaded in memory so repeated predictions avoid Python overhead, graph retracing, and repeated disk I/O. Then compute per-sample predictions for each model and aggregate them via simple averaging to improve accuracy while maintaining acceptable latency. This works because compilation (e.g., XLA/JIT) accelerates repeated tensor operations, and caching models amortizes load costs across many batches.",
+    "pseudocode": "1. Enable inference acceleration:\n   a. Turn on JIT/XLA (or equivalent compiler) if available\n   b. Ensure deterministic seeds only if required\n2. Define/prepare preprocessing for inference:\n   a. Load raw input sample\n   b. Split each long sample into fixed-length frames/windows\n   c. Convert frames to tensors and batch them\n   d. (Optional) Cache static resources (e.g., transforms) and use fixed shapes when possible\n3. Preload ensemble models:\n   a. Enumerate checkpoint paths\n   b. Load N models into a list (no recompilation/training state)\n4. Compile hot functions:\n   a. Wrap frame-maker and/or model forward pass in a compiled function\n   b. Warm up once with a dummy batch to trigger compilation\n5. Inference loop:\n   For each input item:\n     a. Create frames/windows => batch_tensor\n     b. Initialize pred_sum = 0\n     c. For each model in models:\n          i. pred = model(batch_tensor, training=False)\n         ii. pred_sum += pred\n     d. pred_avg = pred_sum / num_models\n     e. Store pred_avg aligned to each frame/window id\n6. Write predictions to the required output format.\n7. (Optional) Measure throughput and adjust batch/window sizes to meet latency constraints.",
+    "key_parameters": {
+      "jit_compile": "Whether to compile hot paths (True/False). Use True when the same ops repeat many times; may increase first-run latency due to compilation.",
+      "num_models": "Number of ensemble members to average. Typical 2-10; more improves stability but increases latency/memory.",
+      "inference_batch_size": "Frames/windows per forward pass. Tune to maximize device utilization without OOM; often 1-64 depending on model and hardware.",
+      "window_duration_or_length": "Size of each inference window/frame. Controls temporal resolution and compute; common to match training window or a divisor of the sequence length.",
+      "window_hop_or_stride": "Step between windows. Larger stride speeds up inference but may miss short events; smaller stride increases compute.",
+      "dtype_policy": "float32 vs mixed precision. Mixed precision can speed up GPU inference but requires numeric stability checks.",
+      "model_call_mode": "Ensure inference mode (training=False) to disable dropout/BN updates; critical for stable predictions and speed.",
+      "aggregation_method": "Mean (default), weighted mean (if models have different quality), or logit-mean. Mean of probabilities is simplest; logit-mean can be better calibrated in some cases.",
+      "preload_to_memory": "Keep models loaded for the whole run (True). Reduces disk I/O and repeated graph building; requires enough RAM/VRAM."
+    },
+    "when_to_use": "Effective when you have many repeated inference calls over similar-shaped inputs (e.g., sliding windows over long sequences), and when ensemble inference is desired but must be throughput-aware. Especially useful on accelerators (GPU/TPU) where compiled graphs outperform eager execution, and when model load time would otherwise dominate runtime (many files/items to score).",
+    "when_not_to_use": "Avoid when you only run inference on a handful of samples (compile/warmup overhead can outweigh gains), when input shapes vary wildly causing frequent retracing/compilation, or when memory cannot hold multiple models simultaneously. Also be cautious if your preprocessing uses non-Tensor operations that cannot be compiled and becomes the bottleneck.",
+    "example_impact": "Not quantified with a before/after metric in the source notebook; only an end-to-end submission runtime estimate is reported after optimization."
+  },
+  "source": {
+    "notebook_id": "36186604",
+    "notebook_title": "BirdCLEF23: Pretraining is All you Need [Infer]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/awsaf49_birdclef23-pretraining-is-all-you-need-infer/birdclef23-pretraining-is-all-you-need-infer.ipynb",
+    "competition": "BirdCLEF 2023",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:13:40.983665",
+  "version": "3.0"
+}

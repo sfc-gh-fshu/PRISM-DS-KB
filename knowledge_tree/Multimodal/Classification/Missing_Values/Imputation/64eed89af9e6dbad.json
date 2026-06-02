@@ -1,0 +1,102 @@
+{
+  "id": "64eed89af9e6dbad",
+  "meta_tags": [
+    "masking",
+    "sequence_padding",
+    "normalization"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Classification",
+    "challenge": "Missing_Values",
+    "solution_family": "Imputation",
+    "path": "Multimodal/Classification/Missing_Values/Imputation"
+  },
+  "preview_card": {
+    "method_name": "Mask-first sequence cleaning and length standardization",
+    "problem_type": "Variable-length sequential inputs with missing segments and inconsistent sampling density",
+    "applicability": "Works well when examples are sequences of varying length and some timesteps or subparts are absent/corrupted; especially when the downstream model expects fixed-shape tensors (CNN/Transformer/TCN) and you need stable batch training/inference.",
+    "risk_warning": "Naively dropping timesteps can remove informative “silent” periods; resizing can distort timing; fixed windows may truncate long sequences or over-pad short ones—choose window size via length distribution and validate timing sensitivity.",
+    "expected_improvement": "1-5% relative metric improvement from more stable training and fewer spurious correlations with missingness",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 1000,
+      "max_features": 100000,
+      "min_features": 10,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Use explicit masks to filter/ignore invalid timesteps, then normalize and resize/pad sequences to a fixed length for efficient batching."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1",
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Aggressive filtering/resizing can reduce precision if temporal cues are distorted.",
+      "expected_improvement": "More consistent validation performance; reduced metric variance across folds/runs"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "feature_engineering"
+    ],
+    "quick_tags": [
+      "scalable",
+      "robust_to_missing",
+      "batch_friendly"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "tensorflow"
+    ],
+    "code_snippet": "import tensorflow as tf\n\n@tf.function\ndef mask_resize_pad(seq, mean, std, L, mask_value=0.0):\n    # seq: (T, F) with NaNs for missing\n    valid = tf.math.logical_not(tf.reduce_all(tf.math.is_nan(seq), axis=-1))\n    seq = tf.boolean_mask(seq, valid)\n    T = tf.shape(seq)[0]\n\n    # normalize (ignore NaNs by temporary fill)\n    seq = (tf.where(tf.math.is_nan(seq), mean, seq) - mean) / (std + 1e-6)\n\n    # pad or resize to fixed length\n    def do_pad():\n        pad = tf.fill([L - T, tf.shape(seq)[1]], tf.constant(float('nan'), seq.dtype))\n        return tf.concat([seq, pad], axis=0)\n\n    def do_resize():\n        x = seq[None, ..., None]          # (1, T, F, 1)\n        x = tf.image.resize(x, [L, tf.shape(seq)[1]])\n        return x[0, ..., 0]\n\n    seq = tf.cond(T < L, do_pad, do_resize)\n\n    # finalize: NaN -> mask_value (for Masking layer)\n    seq = tf.where(tf.math.is_nan(seq), tf.cast(mask_value, seq.dtype), seq)\n    return seq  # (L, F)\n",
+    "usage_example": "X_fixed = mask_resize_pad(X_seq, feature_mean, feature_std, L=128)",
+    "integration_notes": "Apply during data_preprocessing/feature_engineering after reading raw sequences and before batching/model input. Compute normalization statistics on training data only (ignoring missing) and reuse them for validation/test. If using models that support masking, replace padded regions with a consistent mask_value and add a Masking layer (or pass an attention mask) before temporal encoders.",
+    "strategy_description": "This strategy normalizes variable-length time series by first removing frames that are entirely missing/invalid using a mask, then resampling the remaining sequence to a fixed temporal window. Short sequences are padded and long sequences are resized (time-warped) so downstream models can train/infer with a consistent input shape, while mask-aware filtering prevents padded/missing regions from dominating statistics or attention. It works well for multimodal landmark/sensor streams with intermittent dropouts because it converts irregular, partially missing sequences into stable tensors without discarding whole examples.",
+    "pseudocode": "1. Inputs: sequence X with shape (T, F) where T varies per sample; optional modality splits.\n2. Build a validity mask per frame:\n   a. For each frame t, mark valid if at least one critical subset of features is present (not all missing) OR if a chosen modality has non-missing signal.\n3. Filter out invalid frames: X_valid = X[mask].\n4. (Optional) Split X_valid into modalities and reshape to (T_valid, J_m, C) per modality.\n5. Normalize each modality with precomputed mean/std (computed on training set) ignoring missing values.\n6. Resize/pad each modality to a fixed length L:\n   a. If T_valid < L: pad with NaN (or a sentinel) to length L.\n   b. Else: temporally resize/interpolate to length L.\n7. Concatenate modalities into one tensor; flatten per-frame features if needed.\n8. Replace NaNs/sentinels with 0.0 so a Masking layer (mask_value=0) can ignore padded positions.\n9. Return fixed-shape tensor X_fixed of shape (L, D) and (if needed) a padded target sequence y_fixed.",
+    "key_parameters": {
+      "fixed_window_length (L)": "Target number of frames after normalization; common values 64–256 depending on motion speed and compute budget.",
+      "valid_frame_rule": "How to decide a frame is usable (e.g., 'any non-missing in critical features', or 'sum(abs(features))>0'); choose to match failure modes of your sensors.",
+      "padding_value": "Value used during padding before final replacement (NaN recommended to avoid affecting interpolation/normalization).",
+      "final_mask_value": "Value used after NaN replacement for model masking (commonly 0.0). Ensure real data rarely equals this exactly after normalization.",
+      "resize_method": "Interpolation scheme for temporal resizing (linear for continuous landmarks; nearest for discrete signals).",
+      "normalization_stats": "Per-modality (or global) mean/std computed on training data ignoring missing; use epsilon like 1e-6 to avoid divide-by-zero.",
+      "max_target_length": "If targets are sequences (e.g., CTC), pad/truncate labels to a fixed maximum for batching."
+    },
+    "when_to_use": "Use when inputs are variable-length sequential features (video landmarks, wearable sensors, audio frames, event streams) and you need fixed-size tensors for batching or deployment. Especially effective when missingness occurs in contiguous stretches (dropouts) and when your model benefits from consistent temporal resolution (Conv1D/Transformer encoders). Works well with moderate-to-large datasets where global normalization statistics are stable.",
+    "when_not_to_use": "Avoid when exact timing/duration is critical and temporal warping would harm the label alignment (e.g., precise onset detection) unless you use alignment-aware methods. Also avoid if missingness carries strong semantic meaning you want the model to see explicitly (then add a missingness channel instead of filtering). If most sequences are extremely short relative to L, heavy padding may waste compute and reduce signal-to-noise unless you use efficient masking.",
+    "example_impact": "Not reported in the source notebook (no before/after metric provided)."
+  },
+  "source": {
+    "notebook_id": "41517512",
+    "notebook_title": "ASLFR CTC based on prev comp 1st place",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/saidineshpola_aslfr-ctc-based-on-prev-comp-1st-place/aslfr-ctc-based-on-prev-comp-1st-place.ipynb",
+    "competition": "Google - American Sign Language Fingerspelling Recognition",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Missing_Values",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:07:34.985793",
+  "version": "3.0"
+}

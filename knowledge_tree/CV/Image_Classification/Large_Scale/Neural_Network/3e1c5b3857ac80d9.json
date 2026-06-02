@@ -1,0 +1,106 @@
+{
+  "id": "3e1c5b3857ac80d9",
+  "meta_tags": [
+    "gradient_accumulation",
+    "mixed_precision",
+    "oom_mitigation"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Neural_Network",
+    "path": "CV/Image_Classification/Large_Scale/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Gradient accumulation for memory-constrained training",
+    "problem_type": "Training large neural networks or high-resolution inputs when GPU memory prevents the desired batch size",
+    "applicability": "Works well when you need a larger effective batch size for stable optimization but can only fit small micro-batches; especially common in vision transformers/large CNNs and high-res CV tasks",
+    "risk_warning": "Training becomes slower (more forward/backward passes per weight update); must ensure the effective batch size aligns with LR scheduling (often scale LR with effective batch size); accumulation interacts with BatchNorm (micro-batches can hurt BN statistics unless frozen/SyncBN/alternatives)",
+    "expected_improvement": "Often 0.2-2.0% absolute accuracy (or equivalent metric) vs downsizing model/input due to OOM, primarily by enabling higher capacity/resolution rather than improving per-step efficiency",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "pytorch_cnn",
+        "vision_transformer",
+        "timm_models",
+        "fastai_vision_learner"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use smaller micro-batches that fit in memory, accumulate gradients for N steps to emulate a larger batch; commonly paired with fp16/bf16."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy",
+        "log_loss"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "Increases wall-clock time and can complicate LR/batchnorm tuning.",
+      "expected_improvement": "Avoids 1-5% relative degradation that would occur from reducing resolution/model size; sometimes adds ~0.5-2% relative gain from enabling larger inputs/backbones"
+    },
+    "code_stages": [
+      "training_loop",
+      "hyperparameter_tuning"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "scalable",
+      "gpu"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "torchvision (optional)",
+      "cuda-enabled GPU runtime (for mixed precision)",
+      "fastai (optional, if using its GradientAccumulation callback)"
+    ],
+    "code_snippet": "import torch\n\nclass AccumTrainer:\n    def __init__(self, model, optimizer, loss_fn, accumulation_steps=2, mixed_precision=True, max_norm=None):\n        self.model, self.opt, self.loss_fn = model, optimizer, loss_fn\n        self.acc_steps, self.mp, self.max_norm = accumulation_steps, mixed_precision, max_norm\n        self.scaler = torch.cuda.amp.GradScaler(enabled=mixed_precision)\n\n    def train_one_epoch(self, train_loader, device):\n        self.model.train()\n        self.opt.zero_grad(set_to_none=True)\n        for i, (X, y) in enumerate(train_loader):\n            X, y = X.to(device), y.to(device)\n            with torch.cuda.amp.autocast(enabled=self.mp):\n                loss = self.loss_fn(self.model(X), y) / self.acc_steps\n            self.scaler.scale(loss).backward()\n            do_step = ((i + 1) % self.acc_steps == 0) or (i + 1 == len(train_loader))\n            if do_step:\n                if self.max_norm is not None:\n                    self.scaler.unscale_(self.opt)\n                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.max_norm)\n                self.scaler.step(self.opt)\n                self.scaler.update()\n                self.opt.zero_grad(set_to_none=True)\n",
+    "usage_example": "trainer = AccumTrainer(model, optimizer, loss_fn, accumulation_steps=4, mixed_precision=True)",
+    "integration_notes": "Integrate inside the training_loop at the point where loss.backward() and optimizer.step() occur: accumulate gradients for several micro-batches, then step the optimizer once. During hyperparameter_tuning, treat (micro_batch_size, accumulation_steps) as coupled parameters defining effective_batch_size; ensure LR and any scheduler are tuned with respect to effective_batch_size, not micro_batch_size alone.",
+    "strategy_description": "Gradient accumulation simulates training with a larger effective batch size by splitting it into multiple smaller micro-batches that fit in GPU memory, accumulating gradients across steps before performing one optimizer update. This reduces peak memory usage (smaller activation/gradient tensors per micro-batch) while keeping optimization behavior close to the larger batch regime. It is often paired with mixed precision to further cut memory and improve throughput, enabling larger models and/or higher-resolution inputs under strict VRAM limits.",
+    "pseudocode": "1. Choose target effective batch size: effective_bs\n2. Choose micro-batch size that fits GPU memory: micro_bs\n3. Set accumulation_steps = effective_bs / micro_bs (round up if needed)\n4. Initialize model, optimizer, scaler (if mixed precision)\n5. For epoch in 1..E:\n   a. Set model.train()\n   b. optimizer.zero_grad()\n   c. For step, (X_batch, y_batch) in enumerate(train_loader(micro_bs)):\n        i.  with autocast(enabled=mixed_precision):\n              preds = model(X_batch)\n              loss = loss_fn(preds, y_batch)\n              loss = loss / accumulation_steps   # normalize so gradient scale matches\n        ii. scaler.scale(loss).backward() (or loss.backward() if not using scaler)\n        iii. if (step + 1) % accumulation_steps == 0 OR step is last batch:\n               - (optional) clip_grad_norm(model.parameters(), max_norm)\n               - scaler.step(optimizer) / optimizer.step()\n               - scaler.update() (if using scaler)\n               - optimizer.zero_grad()\n   d. Run validation/evaluation as usual\n6. If memory still too high, reduce micro_bs or increase accumulation_steps; if training unstable, tune LR to match effective batch behavior.",
+    "key_parameters": {
+      "effective_batch_size": "Total batch size you want to simulate (e.g., 32–1024). Larger can stabilize gradients but may require LR tuning; pick based on baseline recipe or scaling rule.",
+      "micro_batch_size": "Per-step batch size that fits in VRAM (often 1–64 depending on model/input). Primary knob for memory; smaller uses less memory but increases steps/overhead.",
+      "accumulation_steps": "Number of micro-batches to accumulate before optimizer.step(). Typically effective_bs / micro_bs (common values: 2, 4, 8, 16). Increase to fit memory; too large can slow training and change optimization dynamics.",
+      "mixed_precision": "Whether to use FP16/BF16 autocast + gradient scaling. Usually enabled on modern GPUs to cut memory and speed up training; disable if encountering NaNs/overflow not resolved by scaling.",
+      "loss_normalization": "Divide loss by accumulation_steps before backward to keep gradient magnitude consistent with non-accumulated training.",
+      "learning_rate": "May need adjustment when changing effective batch size. Common heuristics: keep LR constant for same effective_bs; or apply linear scaling when increasing effective_bs substantially.",
+      "grad_clip_norm": "Optional (e.g., 0.5–5.0) to prevent exploding gradients, especially helpful with large models, high resolution, or mixed precision."
+    },
+    "when_to_use": "Use when GPU memory limits prevent using desired model size, input resolution, or batch size; when you want a larger effective batch for optimization stability; and when training vision or transformer-style models where activations dominate VRAM. Especially useful for large-scale image classification, detection/segmentation, or any setting where higher resolution materially improves performance but increases memory.",
+    "when_not_to_use": "Avoid when training is already throughput-limited and memory is sufficient (accumulation adds overhead); when batch-norm behavior is critical (micro-batches can degrade BN statistics unless using SyncBN/GroupNorm/FreezeBN); or when you require true large-batch semantics for layers that depend on batch composition. Also less helpful if the bottleneck is compute time or data loading rather than memory.",
+    "example_impact": "In the source notebook, increasing accumulation reduced observed GPU memory usage for the same model/input: roughly ~5GB at accum=1, ~4GB at accum=2, and lower with accum=4, enabling larger architectures and/or larger image sizes to run within ~16GB VRAM."
+  },
+  "source": {
+    "notebook_id": "28077898",
+    "notebook_title": "Scaling Up: Road to the Top, Part 3",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/jhoward_scaling-up-road-to-the-top-part-3/scaling-up-road-to-the-top-part-3.ipynb",
+    "competition": "Paddy Doctor: Paddy Disease Classification",
+    "medal": "silver",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Hyperparameter_Tuning"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:07:29.864408",
+  "version": "3.0"
+}

@@ -1,0 +1,108 @@
+{
+  "id": "447760fc90c600bf",
+  "meta_tags": [
+    "missingness_not_at_random",
+    "conditional_imputation",
+    "train_test_consistency"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Image_Classification",
+    "challenge": "Missing_Values",
+    "solution_family": "Imputation",
+    "path": "Multimodal/Image_Classification/Missing_Values/Imputation"
+  },
+  "preview_card": {
+    "method_name": "Missingness profiling + conditional imputation",
+    "problem_type": "Tabular metadata with non-random missingness that can bias training or shift train/test distributions",
+    "applicability": "Works well when missing values correlate with other columns (e.g., demographics, acquisition site) or with the label, and when the metadata will be used as model inputs or for stratified sampling",
+    "risk_warning": "If you impute using information that is not available at inference (or leaks label information), you can inflate offline scores and hurt generalization; also avoid fitting encoders/imputers separately on train and test to prevent inconsistent mappings",
+    "expected_improvement": "0.2-2% AUC improvement (often larger stability gains than raw metric lift)",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": 3,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Profile missingness patterns, then impute using conditional distributions (e.g., within target strata during training analysis, or using correlated covariates), and ensure the same preprocessing is applied consistently at inference."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "calibration"
+      ],
+      "trade_off_description": "Aggressive or overly simplistic imputation can harm probability calibration and downstream thresholding.",
+      "expected_improvement": "More stable validation AUC and reduced fold-to-fold variance; small average AUC lift"
+    },
+    "code_stages": [
+      "data_cleaning",
+      "eda",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "fast",
+      "robustness",
+      "leakage_aware"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "scipy (optional, for chi-square)",
+      "scikit-learn (optional, for mutual_info and CV)"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\nclass ContextImputer:\n    def __init__(self, context_cols, min_group_size=50, add_indicators=True):\n        self.context_cols = list(context_cols)\n        self.min_group_size = min_group_size\n        self.add_indicators = add_indicators\n        self.stats_ = {}  # {feature: {tuple(context_values): fill_value, '__global__': fill}}\n\n    def fit(self, X, features):\n        X = X.copy()\n        for f in features:\n            g = X.groupby(self.context_cols, dropna=False)[f]\n            if pd.api.types.is_numeric_dtype(X[f]):\n                per_group = g.median()\n                global_fill = X[f].median()\n            else:\n                per_group = g.agg(lambda s: s.dropna().mode().iloc[0] if s.dropna().size else np.nan)\n                global_fill = X[f].dropna().mode().iloc[0] if X[f].dropna().size else np.nan\n            counts = g.size()\n            valid = counts[counts >= self.min_group_size].index\n            self.stats_[f] = {k: per_group.loc[k] for k in valid}\n            self.stats_[f][\"__global__\"] = global_fill\n        return self\n\n    def transform(self, X, features):\n        X = X.copy()\n        for f in features:\n            if self.add_indicators:\n                X[f + \"__was_missing\"] = X[f].isna().astype(\"int8\")\n            keys = list(map(tuple, X[self.context_cols].itertuples(index=False, name=None)))\n            fills = [self.stats_[f].get(k, self.stats_[f][\"__global__\"]) for k in keys]\n            X[f] = X[f].fillna(pd.Series(fills, index=X.index))\n        return X\n",
+    "usage_example": "X_train = ContextImputer(context_cols=['context_a','context_b']).fit(X_train, features=['feat1','feat2']).transform(X_train, features=['feat1','feat2'])",
+    "integration_notes": "Fits in data_cleaning/data_preprocessing after basic type casting and before categorical encoding/scaling. Perform missingness EDA first to choose context variables; for modeling with cross-validation, compute imputation statistics on each train fold and apply to its validation fold (especially if using the target as context) to prevent leakage.",
+    "strategy_description": "This strategy imputes missing values using context derived from missingness analysis: instead of filling with a single global value, it computes imputation values within meaningful strata (e.g., by target class, by correlated features, or by latent groups) so the filled values better match the conditional distribution of the data. It works because missingness is often not random (MAR/MNAR proxies), and conditioning on variables related to the missingness mechanism reduces bias and distribution shift. The approach combines EDA-driven diagnostics (missingness maps, group comparisons) with rule-based or statistics-based imputers (mode/median) per stratum.",
+    "pseudocode": "1. Input: train_df, test_df (optional), target_col (optional), feature_cols\n2. For each feature f in feature_cols:\n   a. Compute missing_rate_train = mean(isnull(train_df[f]))\n   b. If missing_rate_train is small and f is ignorable -> consider simple imputation; else continue\n   c. Identify candidate context variables C:\n      - If target_col exists: include target_col\n      - Add variables with high association to f missingness:\n        i. For each candidate c in (feature_cols excluding f):\n           - score = association(isnull(train_df[f]), train_df[c])\n        ii. Keep top-k context vars by score (and with low missingness themselves)\n   d. Diagnose missingness mechanism:\n      - Compare distributions of key variables between rows where f is missing vs not missing\n      - If differences are substantial, proceed with context-aware imputation\n   e. Define strata S as groups formed by selected context variables (e.g., by target and/or binned numeric context)\n   f. For each stratum s in S:\n      - Compute impute_value_s:\n         * If f is numeric: median (or mean if symmetric), optionally clipped to plausible bounds\n         * If f is categorical: mode (most frequent), optionally with minimum count threshold\n      - Store mapping: imputer[f][s] = impute_value_s\n   g. Define fallback value:\n      - numeric: global median; categorical: global mode; or 'missing' category\n3. Apply imputation:\n   a. For each row r in train_df where f is missing:\n      - Determine its stratum s from context vars\n      - Fill with imputer[f][s] if available else fallback\n   b. For test_df: compute strata using test context vars, but ALWAYS use statistics derived from train_df (no leakage)\n4. (Optional) Add missingness indicator columns f__was_missing for models that can use them\n5. Validate:\n   - Re-check missingness is resolved\n   - Ensure no target leakage (imputation rules derived only from training folds in CV)\n6. Persist cleaned datasets / proceed to encoding and modeling",
+    "key_parameters": {
+      "missing_rate_threshold": "Only apply context-aware imputation when missingness is non-trivial or shows distributional differences; typical: 0.005–0.05 (0.5%–5%).",
+      "top_k_context_features": "Number of correlated/context variables used to define strata; typical: 1–3 to avoid sparse groups.",
+      "association_metric": "How to rank context variables vs missingness indicator; use chi-square/Cramér's V for categorical, point-biserial/correlation ratio for numeric, or mutual information; pick one consistent metric.",
+      "numeric_imputer_stat": "Statistic per stratum for numeric features; usually 'median' (robust) or 'mean' if near-normal; recommended default: median.",
+      "categorical_imputer_stat": "Statistic per stratum for categorical features; usually 'mode'; consider minimum support thresholds.",
+      "min_group_size": "Minimum rows required in a stratum to trust its statistic; typical: 20–200 depending on dataset size; otherwise back off to coarser stratum or global.",
+      "binning_for_numeric_context": "If using numeric context variables for strata, bin them (quantiles or fixed width) to reduce sparsity; typical: 5–10 quantile bins.",
+      "fallback_strategy": "What to do when a stratum is unseen/small: global statistic, parent stratum, or explicit 'Unknown/Missing' category.",
+      "add_missingness_indicators": "Whether to add boolean flags for originally-missing entries; often helps tree/linear models; default: true.",
+      "cv_safe_imputation": "Whether to compute imputation statistics within each training fold and apply to its validation fold; strongly recommended for target-stratified imputation; default: true."
+    },
+    "when_to_use": "Use when missingness is plausibly systematic (MAR/MNAR proxy), evidenced by different distributions between missing vs non-missing rows, or when missingness correlates with other fields (including the target). Particularly effective in tabular classification/regression with mixed numeric/categorical features, moderate-to-large sample sizes, and when global imputation would distort subgroup distributions (e.g., demographic or acquisition-related subpopulations).",
+    "when_not_to_use": "Avoid when missingness is extremely rare and EDA shows no meaningful differences (simple imputation is sufficient), when strata would be too sparse (small datasets or many context variables), or when using target-based strata without CV-safe computation (risk of leakage/overfitting). Also avoid if the feature is missing completely at random and subgrouping adds variance without reducing bias.",
+    "example_impact": "Not reported in the source notebook (no before/after metric provided); impact was demonstrated qualitatively via missingness analysis and targeted imputations rather than measured AUC change."
+  },
+  "source": {
+    "notebook_id": "9970220",
+    "notebook_title": "🧬SIIM Melanoma Competition: EDA + Augmentations",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/andradaolteanu_siim-melanoma-competition-eda-augmentations/siim-melanoma-competition-eda-augmentations.ipynb",
+    "competition": "SIIM-ISIC Melanoma Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Missing_Values",
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:11:32.520333",
+  "version": "3.0"
+}

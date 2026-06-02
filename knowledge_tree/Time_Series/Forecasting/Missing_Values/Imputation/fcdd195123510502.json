@@ -1,0 +1,108 @@
+{
+  "id": "fcdd195123510502",
+  "meta_tags": [
+    "groupby_time",
+    "interpolation",
+    "rolling_windows"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "Missing_Values",
+    "solution_family": "Imputation",
+    "path": "Time_Series/Forecasting/Missing_Values/Imputation"
+  },
+  "preview_card": {
+    "method_name": "Group-wise interpolation + rolling lag statistics",
+    "problem_type": "Time-indexed tabular data with many missing sensor/telemetry variables and strong temporal autocorrelation",
+    "applicability": "Works well when features are measured regularly over time per entity/group (e.g., site/device/user), missingness is intermittent, and recent history is predictive; rolling mean/max/min/std over short and long windows captures local and seasonal context",
+    "risk_warning": "Interpolation can leak information if performed across train/validation boundaries; must apply interpolation separately within each fold/time-split; rolling features can be expensive on large data and can introduce leakage if not strictly backward-looking",
+    "expected_improvement": "1-6% relative improvement versus no lag features or naive imputation",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Within each entity/group, interpolate continuous features along time, then compute backward-looking rolling statistics for multiple window sizes."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "mae"
+      ],
+      "secondary_metrics": [
+        "rmsle"
+      ],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "Feature computation increases preprocessing time/memory; incorrect folding can inflate CV",
+      "expected_improvement": "Commonly improves error 1-6% by stabilizing missing inputs and adding temporal context"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "feature_engineering",
+      "validation"
+    ],
+    "quick_tags": [
+      "time_series",
+      "missing_data",
+      "lag_features"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef impute_and_roll(df, group_key, time_col, value_cols, windows=(3, 72), shift=1):\n    df = df.sort_values([group_key, time_col]).copy()\n    # Stage 1: within-group interpolation\n    df[value_cols] = (df.groupby(group_key, group_keys=False)[value_cols]\n                        .apply(lambda g: g.interpolate(limit_direction='both')))\n    # Stage 2: rolling stats\n    gb = df.groupby(group_key, group_keys=False)\n    for w in windows:\n        rolled = gb[value_cols].rolling(window=w, min_periods=1)\n        mean = rolled.mean().reset_index(level=0, drop=True)\n        std = rolled.std().reset_index(level=0, drop=True)\n        if shift:\n            mean, std = mean.groupby(df[group_key]).shift(shift), std.groupby(df[group_key]).shift(shift)\n        df[[f\"{c}_mean_w{w}\" for c in value_cols]] = mean.to_numpy()\n        df[[f\"{c}_std_w{w}\" for c in value_cols]] = std.to_numpy()\n    return df\n",
+    "usage_example": "df_feat = impute_and_roll(df, group_key='group_id', time_col='timestamp', value_cols=num_cols, windows=(3, 48, 168), shift=1)",
+    "integration_notes": "Apply after basic timestamp parsing/sorting and before model training. Perform interpolation and rolling feature computation on the feature table (often exogenous covariates) prior to merging into the main modeling dataset. In validation, compute features in a leakage-safe manner (prefer time-based splits; if computing on full history, ensure rolling windows are past-only and that any interpolation does not use future values relative to the prediction timestamp).",
+    "strategy_description": "Handle missing values in grouped time series in two stages: first, perform within-group interpolation to reconstruct plausible values using temporal continuity; second, engineer rolling-window lag/summary features so models can leverage short- and long-term context even when raw signals are noisy or partially imputed. This works because interpolation restores a complete baseline signal per entity, while rolling statistics provide robust, smoothed context that reduces sensitivity to pointwise imputation error and captures local dynamics.",
+    "pseudocode": "1. Inputs: time_series_df with columns [group_id, timestamp, numeric_features...]\n2. Ensure timestamps are sorted within each group:\n   - sort by [group_id, timestamp]\n3. Stage 1 (within-group imputation):\n   For each group in groupby(group_id):\n     a. For each numeric feature:\n        - interpolate along time (method='linear' or time-aware)\n        - set limit_direction='both' to fill leading/trailing gaps\n        - optionally cap max_gap to avoid bridging very long gaps\n   - recombine groups\n4. (Optional) Verify remaining missingness; decide fallback (e.g., group median) for features that are entirely missing within some groups.\n5. Stage 2 (rolling lag/summary features):\n   For each group in groupby(group_id):\n     a. For each numeric feature and each window in windows:\n        - compute rolling mean, std, min, max (and optionally median, quantiles)\n        - use min_periods to control behavior at start of series\n        - align features to avoid leakage (use past-only window; shift by 1 if current timestamp must not use current value)\n6. Merge engineered features back to the main modeling table keyed by [group_id, timestamp].\n7. Validation:\n   - prefer time-aware splits (blocked or forward-chaining) so that interpolation/rolling do not leak future info\n   - if using standard KFold, ensure feature computation is done in a way that does not use validation-period future values for training-period rows.\n8. Train model using original + engineered features; monitor impact and adjust windows/statistics.",
+    "key_parameters": {
+      "group_key": "Column(s) defining independent time series (entity/site/device). Required for within-group interpolation and rolling features.",
+      "timestamp_col": "Datetime-like column used for sorting and time order. Must be monotonic within each group after sorting.",
+      "interpolation_method": "How to interpolate within group (e.g., 'linear', 'time', spline). Start with 'linear' or 'time' for regular sampling.",
+      "limit_direction": "Direction for filling edge NaNs ('forward', 'backward', 'both'). 'both' fills leading/trailing gaps; use with caution for extrapolation.",
+      "max_gap_or_limit": "Maximum consecutive missing steps to fill (e.g., 6–48 for hourly data) to avoid unrealistic long-bridge interpolation. If unknown, start with no limit and validate.",
+      "rolling_windows": "List of window sizes (in steps) for context (e.g., short=3–6, medium=24, long=72–168 for hourly). Use multiple scales when patterns exist at different horizons.",
+      "rolling_stats": "Which summaries to compute (mean/min/max/std are common). Add quantiles if heavy-tailed; keep minimal to reduce overfitting.",
+      "min_periods": "Minimum observations in a window to compute stats (0/1 for maximum coverage; >1 to reduce noise). Typical: 1.",
+      "shift_for_leakage": "Whether to shift rolling features by 1 step to ensure they only use strictly past information. Recommended true for forecasting/causal setups.",
+      "dtype_downcast": "Optional numeric downcasting (e.g., float32/float16) after feature creation to reduce memory; validate precision sensitivity."
+    },
+    "when_to_use": "When you have panel/grouped time series (many entities) with missing values in numeric covariates, relatively regular sampling frequency, and models that benefit from recent-history context (tree boosting, linear models, neural nets). Especially effective when missingness is moderate and values evolve smoothly enough that interpolation is plausible, and when there are short/medium-term temporal dependencies captured by rolling summaries.",
+    "when_not_to_use": "Avoid when missingness is structurally informative (e.g., sensor outage indicates an event), when series are extremely sparse/irregular (interpolation becomes arbitrary), or when large gaps are common and bridging them would create misleading trends. Also avoid leakage: if you cannot guarantee rolling/interpolation uses only information available at prediction time (e.g., interpolating using future observations in a strict forecasting setting), this can inflate validation scores and hurt deployment performance.",
+    "example_impact": "Not reported quantitatively in the source notebook (no before/after metric comparison provided)."
+  },
+  "source": {
+    "notebook_id": "6236424",
+    "notebook_title": "ASHRAE: Training LGBM by meter type",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/corochann_ashrae-training-lgbm-by-meter-type/ashrae-training-lgbm-by-meter-type.ipynb",
+    "competition": "ASHRAE - Great Energy Predictor III",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Missing_Values",
+    "Trend_Seasonality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:59:34.553826",
+  "version": "3.0"
+}

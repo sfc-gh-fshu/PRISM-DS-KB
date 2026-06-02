@@ -1,0 +1,109 @@
+{
+  "id": "61e8240b2c6e6a4c",
+  "meta_tags": [
+    "external_data",
+    "schema_alignment",
+    "data_provenance"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Image_Classification",
+    "challenge": "Small_Dataset",
+    "solution_family": "Other",
+    "path": "Multimodal/Image_Classification/Small_Dataset/Other"
+  },
+  "preview_card": {
+    "method_name": "External data merging with unified metadata schema",
+    "problem_type": "Limited labeled training data for supervised learning (often with distribution shift across sources)",
+    "applicability": "Works well when multiple public/private datasets cover the same label space (or can be mapped to it) and you can standardize identifiers, labels, and core metadata into one canonical table for training/validation.",
+    "risk_warning": "High risk of label mismatch, covariate shift, leakage via duplicates across sources, and inconsistent metadata categories; naive merging can reduce validation reliability and hurt leaderboard performance.",
+    "expected_improvement": "1-6% AUC improvement (can be larger when original dataset is small or class is rare)",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Most useful when you can build a single training index that points to images/records across sources and maintain provenance ('source') for later analysis or reweighting."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "If external labels are noisy or shifted, precision may drop and CV may become over-optimistic without strong leakage controls.",
+      "expected_improvement": "2-10% improvement in generalization for rare classes when external data truly adds diversity"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_cleaning",
+      "feature_engineering",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "high_impact",
+      "requires_curation"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "opencv-python",
+      "scikit-image",
+      "tqdm"
+    ],
+    "code_snippet": "import pandas as pd\nimport numpy as np\n\ndef merge_external_data(main_df, external_dfs, label_maps, schema_maps,\n                        dup_clusters=None, prefer_source=None):\n    def standardize(df, label_map, schema_map, source_name):\n        out = pd.DataFrame()\n        out[\"id\"] = df[schema_map[\"id\"]].astype(str)\n        out[\"y\"] = df[schema_map[\"label\"]].map(label_map).astype(\"Int64\")\n        out[\"source\"] = source_name\n        for k, v in schema_map.get(\"meta\", {}).items():\n            out[k] = df[v]\n        return out\n\n    tables = [main_df.copy()]\n    for (src_name, df), lm, sm in zip(external_dfs, label_maps, schema_maps):\n        tables.append(standardize(df, lm, sm, src_name))\n    all_df = pd.concat(tables, ignore_index=True)\n\n    if dup_clusters is not None:\n        drop_ids = set()\n        keep_rows = []\n        for cluster in dup_clusters:\n            cluster_df = all_df[all_df[\"id\"].isin(cluster)]\n            if prefer_source and prefer_source in cluster_df[\"source\"].values:\n                canon = cluster_df[cluster_df[\"source\"] == prefer_source].iloc[0]\n            else:\n                canon = cluster_df.dropna(subset=[\"y\"]).iloc[0]\n            keep_rows.append(canon)\n            drop_ids |= (set(cluster) - {canon[\"id\"]})\n        all_df = all_df[~all_df[\"id\"].isin(drop_ids)]\n        all_df = pd.concat([all_df, pd.DataFrame(keep_rows)], ignore_index=True)\n\n    all_df = all_df.drop_duplicates(subset=[\"id\"], keep=\"first\").reset_index(drop=True)\n    return all_df",
+    "usage_example": "df_all = merge_external_data(df_main_std, external_dfs, label_maps, schema_maps, dup_clusters=dup_clusters, prefer_source=\"main\")",
+    "integration_notes": "Fit this after raw data ingestion/initial parsing and before model training. Perform schema harmonization and label alignment during data_cleaning/feature_engineering, do de-duplication before any cross-validation split, and apply input standardization/caching during data_preprocessing. Create group-aware stratified folds after the final merged table is finalized to prevent leakage across sources.",
+    "strategy_description": "Augment a limited labeled training set by merging one or more external datasets that contain the same prediction target (or a mappable proxy) after harmonizing schemas, label definitions, and metadata conventions. This increases effective sample size and diversity, improving generalization, but requires careful de-duplication and consistent label alignment to avoid leakage and label noise. The approach typically also standardizes the raw inputs (e.g., image size/color space) so all sources can be fed into a single training pipeline.",
+    "pseudocode": "1. Load primary dataset: df_main with columns [id, y, optional metadata...]\n2. Load each external dataset: df_ext_i with its own [id_i, labels_i, metadata_i, filepaths_i]\n3. For each df_ext_i:\n   a. Define label_mapping_i to convert labels_i -> y in main label space\n   b. Rename/transform metadata fields to a unified schema (normalize categories, units, missing values)\n   c. Create a standardized record table with columns: [id, y, source, group_id(optional), unified_metadata...]\n4. Concatenate all standardized record tables into df_all\n5. Resolve overlaps / duplicates:\n   a. Detect duplicates by shared ids and/or perceptual hash/embedding similarity and/or provided duplicate lists\n   b. For each duplicate cluster, choose a canonical record and reconcile fields (prefer higher-quality source; majority vote; non-missing preference)\n   c. Drop non-canonical duplicates to prevent leakage and double-counting\n6. Standardize raw inputs across sources (optional but common for images):\n   a. Read each sample, convert color space consistently, resize/crop to target_size\n   b. Save to a unified cache or store standardized filepaths\n7. Post-merge validation:\n   a. Inspect class balance overall and by source\n   b. Inspect metadata distributions and missingness\n8. Create train/validation splits:\n   a. If group_id exists (e.g., patient/entity), use stratified group k-fold to prevent group leakage\n   b. Save fold assignments for reproducibility\n9. Train downstream model using df_all (and folds), optionally with source-aware sampling/weights.",
+    "key_parameters": {
+      "label_mapping": "Rules to map each external dataset's label taxonomy into the main task labels (must be unambiguous). For binary tasks, ensure positive/negative definitions match; otherwise exclude ambiguous classes.",
+      "schema_map": "Dictionary of unified field names and per-source transforms (category normalization, unit conversion, parsing). Keep only fields that are reliable across sources.",
+      "duplicate_detection_method": "How duplicates are identified: (a) exact id match, (b) filename match, (c) provided duplicate clusters, (d) perceptual hash (pHash/aHash), or (e) embedding + nearest-neighbor + clustering. Use stronger methods when id overlap is unknown.",
+      "duplicate_resolution_policy": "How to pick canonical sample and reconcile metadata/labels: prefer primary dataset; prefer non-missing; majority vote; prioritize trusted sources. Ensure deterministic behavior.",
+      "target_input_size": "Standardized input resolution/shape for model ingestion (e.g., 224–1024 for images). Larger sizes preserve detail but increase compute and overfitting risk on small models.",
+      "color_space_and_normalization": "Consistent decoding (RGB/BGR), scaling, and normalization. Mismatches cause domain artifacts.",
+      "group_id_definition": "Entity key to avoid leakage (e.g., subject/patient/product). If unavailable externally, consider hashing metadata or leaving as unique per sample.",
+      "fold_count_k": "Number of folds for CV (commonly 5–10). More folds reduce variance but increase compute.",
+      "source_sampling_or_weights": "Optional weighting to prevent a large external source from dominating (e.g., cap per-source counts, reweight loss, or balanced sampling)."
+    },
+    "when_to_use": "Use when the labeled dataset is small/imbalanced, the task is sensitive to visual/semantic diversity, and external datasets exist with compatible label definitions. Especially effective when the main dataset’s evaluation distribution is similar to at least one external source, and when you can prevent leakage via robust de-duplication and group-aware splitting.",
+    "when_not_to_use": "Avoid when external labels are not reliably aligned (different definition of the target), when duplicates/leakage cannot be ruled out, or when domain shift is extreme (external data distribution differs strongly from the target domain) and you cannot apply domain adaptation or careful reweighting. Also avoid if external data includes near-identical samples of the evaluation set or test set, which can inflate CV and harm leaderboard reliability.",
+    "example_impact": "Not reported in the source notebook (no metric before/after was provided)."
+  },
+  "source": {
+    "notebook_id": "9867966",
+    "notebook_title": "[Merge External Data]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/shonenkov_merge-external-data/merge-external-data.ipynb",
+    "competition": "SIIM-ISIC Melanoma Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Small_Dataset",
+    "Imbalanced_Data"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:15:23.928333",
+  "version": "3.0"
+}

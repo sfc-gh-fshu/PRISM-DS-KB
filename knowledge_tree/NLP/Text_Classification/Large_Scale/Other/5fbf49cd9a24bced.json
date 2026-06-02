@@ -1,0 +1,106 @@
+{
+  "id": "5fbf49cd9a24bced",
+  "meta_tags": [
+    "dynamic_padding",
+    "bucketing",
+    "batch_size_scheduling"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "NLP/Text_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Length-aware batching for fast transformer inference",
+    "problem_type": "High-latency / memory-limited inference on variable-length text inputs",
+    "applicability": "Most effective when sequence lengths vary widely and inference is constrained by padding waste, VRAM, or time limits (common in Kaggle/online evaluation and production batch scoring)",
+    "risk_warning": "Requires careful bookkeeping to restore original order; aggressive batch sizes can cause OOM; sorting may reduce cache locality for downstream post-processing if not managed",
+    "expected_improvement": "20-60% inference speedup and/or ability to use larger effective batch sizes at the same VRAM",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.6,
+      "compatible_models": [
+        "transformers",
+        "llm_sequence_classification"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Sort samples by token length, pad to the longest in-batch (not global max), and optionally use smaller batches for long sequences and larger batches for short sequences."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "logloss",
+        "auc",
+        "accuracy"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Primary gain is computational, indirectly improving achievable validation/inference complexity.",
+      "expected_improvement": "Usually neutral on model quality, but enables ensembling/TTA or larger models within fixed runtime"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "memory_efficient",
+      "gpu_optimized"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "transformers",
+      "torch",
+      "numpy",
+      "pandas"
+    ],
+    "code_snippet": "def optimized_infer(texts, tokenizer, model, device, bucket_edges=(1024,), batch_sizes=(2, 16)):\n    import numpy as np\n    import torch\n\n    items = []\n    for i, t in enumerate(texts):\n        enc = tokenizer(t, truncation=True)\n        items.append((i, enc[\"input_ids\"], enc.get(\"attention_mask\"), len(enc[\"input_ids\"])))\n\n    items.sort(key=lambda x: x[3], reverse=True)  # length sort\n\n    def bucket_id(L):\n        for k, edge in enumerate(bucket_edges):\n            if L > edge:\n                return k\n        return len(bucket_edges)\n\n    preds = np.empty(len(texts), dtype=np.float32)\n    for b in range(len(bucket_edges) + 1):\n        bucket = [it for it in items if bucket_id(it[3]) == b]\n        if not bucket:\n            continue\n        bs = batch_sizes[min(b, len(batch_sizes) - 1)]\n        for s in range(0, len(bucket), bs):\n            batch = bucket[s:s+bs]\n            idxs, ids, masks, _ = zip(*batch)\n            padded = tokenizer.pad({\"input_ids\": list(ids), \"attention_mask\": list(masks)},\n                                   padding=\"longest\", return_tensors=\"pt\")\n            with torch.no_grad(), torch.cuda.amp.autocast(enabled=device.type == \"cuda\"):\n                out = model(**{k: v.to(device) for k, v in padded.items()}).logits\n                p = out.softmax(-1)[:, 1].detach().cpu().numpy()\n            preds[list(idxs)] = p\n    return preds",
+    "usage_example": "probs = optimized_infer(text_list, tokenizer, model, device)",
+    "integration_notes": "Fits in the inference stage after tokenization (or during tokenization if you cache lengths) and before post-processing/thresholding. If doing ensembling or TTA, apply the same length-sorting + dynamic padding per pass, then merge predictions and finally restore original order using stored indices.",
+    "strategy_description": "This strategy increases LLM/transformer inference throughput by minimizing wasted computation on padding tokens. It sorts requests by sequence length, forms batches of similarly-sized sequences, and pads each batch only to its own longest sequence (dynamic padding), reducing average tokens processed. It can further split data into length buckets and use different batch sizes per bucket to keep GPU memory stable and maximize utilization; optionally, it parallelizes inference across multiple GPUs by sharding batches.",
+    "pseudocode": "1. Prepare a list of inference items (texts or pre-tokenized sequences).\n2. Tokenize all items and record sequence_length for each item.\n3. Attach an original_index to each item for later reordering.\n4. Sort items by sequence_length descending (or ascending).\n5. (Optional) Create length buckets using thresholds (e.g., long vs short) to allow different batch sizes.\n6. For each bucket:\n   a. Choose batch_size for this bucket (smaller for longer sequences).\n   b. Split bucket into mini-batches.\n   c. For each mini-batch:\n      i. Dynamically pad to the longest sequence in the mini-batch.\n      ii. Move tensors to device.\n      iii. Run model forward pass (optionally mixed precision).\n      iv. Convert logits to probabilities or predictions; store outputs.\n7. (Optional multi-GPU) Shard the sorted list into N interleaved splits and run step 6 in parallel on N devices.\n8. Merge all outputs and reorder by original_index.\n9. Return predictions aligned to the original input order.",
+    "key_parameters": {
+      "length_sort_order": "Ascending or descending length sort; either works, but descending often stabilizes early memory usage. Default: descending.",
+      "bucket_boundaries": "Token-length thresholds to create buckets (e.g., [512, 1024, 2048]); more buckets can improve efficiency but adds complexity. Start with 2 buckets (short/long).",
+      "batch_size_per_bucket": "Batch size chosen per bucket; longer sequences require smaller batches. Tune to GPU memory; typical pattern: long=1-4, short=8-64.",
+      "max_sequence_length": "Tokenizer/model truncation length; higher increases compute and memory. Set to model limit or task-appropriate cap.",
+      "dynamic_padding": "Pad each batch to its longest sequence (\"longest\"), not to global max; should be enabled for variable-length inputs.",
+      "pad_to_multiple_of": "Optional padding multiple (e.g., 8/16/32) for Tensor Core efficiency; may slightly increase padding but improve speed.",
+      "num_devices": "Number of GPUs used; if >1, shard workload across devices to scale throughput.",
+      "sharding_strategy": "How to split work across devices (interleaved or contiguous). Interleaving often balances lengths better after sorting.",
+      "mixed_precision": "Use autocast (fp16/bf16) when supported to improve throughput and reduce memory; validate numerical stability for classification.",
+      "num_workers_parallel": "CPU thread/process workers to orchestrate multi-device inference; typically equals num_devices."
+    },
+    "when_to_use": "Use when doing batch inference for transformer/LLM models with highly variable input lengths (e.g., chat logs, documents, multilingual text) and padding overhead is significant. Especially effective when running on GPU(s) where compute is dominated by attention over padded tokens, and when you can reorder inference requests (offline/batch setting).",
+    "when_not_to_use": "Avoid when inference must preserve original order in a streaming/real-time setting with strict latency constraints and reordering is not allowed, or when all sequences are already similar length (minimal padding waste). Also less helpful if your framework already performs efficient bucketing automatically, or if batch size is forced to 1.",
+    "example_impact": "The source notebook reports achieving an LB score of 0.684 and explicitly times the inference loop (prints elapsed time), but it does not provide before/after throughput numbers for this optimization."
+  },
+  "source": {
+    "notebook_id": "73716328",
+    "notebook_title": "[WSDM Cup] LB:0.684 Only Gemma-2 9b 4-bit",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/takaito_wsdm-cup-lb-0-684-only-gemma-2-9b-4-bit/wsdm-cup-lb-0-684-only-gemma-2-9b-4-bit.ipynb",
+    "competition": "WSDM Cup - Multilingual Chatbot Arena",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:15:13.126143",
+  "version": "3.0"
+}

@@ -1,0 +1,107 @@
+{
+  "id": "278d2da64c59b694",
+  "meta_tags": [
+    "candidate_generation",
+    "two_stage_pipeline",
+    "approximate_search"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Ranking",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Ranking/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Global-descriptor shortlisting + local matching verification",
+    "problem_type": "Quadratic explosion of candidate pairs in pairwise image matching / retrieval-style verification tasks",
+    "applicability": "When you must evaluate relationships between many images (or items) but only a sparse subset are true matches; especially effective when global representations are cheap and local verification is expensive",
+    "risk_warning": "Overly aggressive shortlisting can drop true matches and fragment clusters; global embeddings may be domain-shifted and require calibration; computing embeddings for all items can still be heavy without batching/caching",
+    "expected_improvement": "5-30x reduction in matching workload with small recall loss (often <1-5% if tuned)",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 50,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.2,
+      "compatible_models": [],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a fast global embedding to select top-K/thresholded candidates per item, then run expensive verification only on shortlisted pairs."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "recall"
+      ],
+      "trade_off_description": "Compute savings can come at the cost of missed true positives; mitigate with minimum top-K per item and fallback to exhaustive for small sets.",
+      "expected_improvement": "Often improves end-to-end score indirectly by enabling stronger local verification under time limits; recall may drop 1-5% if shortlist is too strict"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "fast",
+      "compute_saving"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "opencv-python (or alternative for geometry/RANSAC)",
+      "a global descriptor model (any embedding backbone)",
+      "a local feature detector/descriptor (e.g., SIFT/SuperPoint/ALIKED)",
+      "a matcher (e.g., LightGlue/NN matching)",
+      "h5py (optional, for caching features/matches)"
+    ],
+    "code_snippet": "def retrieval_then_verify(image_paths, embed_fn, local_fn, match_fn, ransac_fn,\n                          dist_th, min_k, exhaustive_th, min_matches, min_inliers):\n    import numpy as np\n    n = len(image_paths)\n    if n <= exhaustive_th:\n        pairs = {(i, j) for i in range(n) for j in range(i+1, n)}\n    else:\n        E = np.stack([embed_fn(p) for p in image_paths])\n        E = E / (np.linalg.norm(E, axis=1, keepdims=True) + 1e-9)\n        D = np.sqrt(((E[:, None, :] - E[None, :, :]) ** 2).sum(-1))\n        pairs = set()\n        for i in range(n):\n            cand = np.where(D[i] <= dist_th)[0]\n            cand = cand[cand != i]\n            if cand.size < min_k:\n                cand = np.argsort(D[i])[1:min_k+1]\n            for j in cand:\n                a, b = (i, int(j)) if i < j else (int(j), i)\n                pairs.add((a, b))\n    feats = [local_fn(p) for p in image_paths]  # (kpts, desc)\n    verified = []\n    for i, j in pairs:\n        m = match_fn(feats[i], feats[j])\n        if len(m) < min_matches:\n            continue\n        inliers = ransac_fn(feats[i][0], feats[j][0], m)\n        if inliers >= min_inliers:\n            verified.append((i, j))\n    return verified",
+    "usage_example": "verified_pairs = retrieval_then_verify(image_paths, embed_fn, local_fn, match_fn, ransac_fn, dist_th=0.6, min_k=20, exhaustive_th=30, min_matches=25, min_inliers=30)",
+    "integration_notes": "Fits in inference/post-processing for large-scale image matching: run after loading images and before any global reconstruction/pose-graph optimization. Cache global embeddings and local features to disk to amortize cost across repeated runs; pass the verified match graph to geometric estimation (relative pose), clustering, or SfM.",
+    "strategy_description": "Use a two-stage pipeline to avoid O(N^2) local matching: first retrieve a small set of likely-overlapping image candidates per query using fast global descriptors, then run expensive local feature matching and geometric verification only on those shortlisted pairs. This works because global descriptors quickly approximate scene/view similarity, while local matching + geometry (e.g., RANSAC) confirms true correspondence and rejects visually similar but non-overlapping pairs. The result is drastically reduced compute and memory while preserving most true matches needed for downstream SfM/pose estimation.",
+    "pseudocode": "1. Inputs: image_paths, retrieval_model, local_feature_model, matcher_model, params\n2. If num_images <= exhaustive_threshold:\n     candidate_pairs = all_pairs(num_images)\n   Else:\n     a. For each image i:\n          global_vec[i] = L2_normalize( retrieval_model(image[i]) )\n     b. Compute similarity/distance matrix between all global_vec\n     c. For each image i:\n          candidates_i = { j != i | dist(i,j) <= dist_threshold }\n          If |candidates_i| < min_candidates_per_image:\n              candidates_i = topK_smallest_dist(i, K=min_candidates_per_image)\n          Add (min(i,j), max(i,j)) for all j in candidates_i to candidate_pairs\n     d. Deduplicate candidate_pairs\n3. (Optional but common) Precompute local features for all images:\n     for each image i:\n         keypoints[i], descriptors[i] = local_feature_model(image[i])\n4. For each (i, j) in candidate_pairs:\n     a. matches_ij = matcher_model(descriptors[i], descriptors[j], keypoints[i], keypoints[j])\n     b. If num_matches(matches_ij) < min_raw_matches: continue\n     c. (Geometric verification) Estimate geometry (e.g., F/E/H) with RANSAC using matched keypoints\n     d. If num_inliers < min_inliers or inlier_ratio < min_inlier_ratio: continue\n     e. Store verified correspondences for downstream tasks (SfM, pose graph, clustering)\n5. Output: verified_pairs + verified_matches (and optionally estimated geometry per pair)",
+    "key_parameters": {
+      "exhaustive_threshold": "If N <= this, skip retrieval and match all pairs. Typical: 10–50 depending on budget.",
+      "dist_threshold": "Global-descriptor distance/similarity cutoff for candidate selection. Tune to be strict to reduce pairs; typical approach: pick a percentile of distances or validate on a small set.",
+      "min_candidates_per_image": "Guarantees coverage when retrieval is too strict; ensures each image has at least K candidates. Typical: 10–50.",
+      "global_descriptor_type": "Embedding model and pooling (e.g., CLS, MAC, GeM). Choose one robust to viewpoint/illumination; always L2-normalize.",
+      "resize_for_retrieval": "Resolution used for global descriptors. Lower is faster but less accurate; typical: 224–512 short side for transformers/CNNs.",
+      "local_feature_max_keypoints": "Caps local keypoints per image to control time/memory. Typical: 1k–8k.",
+      "local_feature_resize": "Resize for keypoint detection/matching; larger improves recall but increases cost. Typical: 640–1600 max side.",
+      "min_raw_matches": "Drop pairs with too few tentative matches before RANSAC. Typical: 15–50.",
+      "ransac_reproj_threshold": "Inlier threshold in pixels (or normalized units). Typical: 0.5–4 px depending on resolution/noise.",
+      "min_inliers": "Minimum RANSAC inliers to accept a pair. Typical: 20–100.",
+      "use_mutual_nn_or_confidence_filter": "Match filtering to reduce outliers before RANSAC (mutual NN, ratio test, matcher confidence)."
+    },
+    "when_to_use": "When you have many images (hundreds to tens of thousands) and local matching each possible pair is too expensive; when images contain repeated structures and you need geometric verification; when downstream steps (SfM, clustering, relative pose) benefit from a sparse but reliable match graph; when you can compute global descriptors cheaply on GPU/CPU and cache local features.",
+    "when_not_to_use": "When the dataset is very small (matching all pairs is feasible); when global descriptors are unreliable (e.g., extreme viewpoint changes, textureless scenes) and strict retrieval would miss true overlaps unless you raise min_candidates significantly; when you only need nearest-neighbor retrieval without geometry; when compute is dominated by I/O and you cannot amortize feature caching.",
+    "example_impact": "Not reported numerically in the source notebook; the notebook demonstrates reduced pair count via shortlisting and then verifies pairs via local matching + RANSAC, but no before/after metric or runtime deltas are provided."
+  },
+  "source": {
+    "notebook_id": "79905538",
+    "notebook_title": "Baseline: DINOv2+ALIKED+LightGLUE",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/octaviograu_baseline-dinov2-aliked-lightglue/baseline-dinov2-aliked-lightglue.ipynb",
+    "competition": "Image Matching Challenge 2025",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:09:06.390200",
+  "version": "3.0"
+}

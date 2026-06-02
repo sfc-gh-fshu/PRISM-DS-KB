@@ -1,0 +1,116 @@
+{
+  "id": "c244c93c02b074a1",
+  "meta_tags": [
+    "perplexity",
+    "candidate_ranking",
+    "llm_scoring"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Ranking",
+    "challenge": "Small_Dataset",
+    "solution_family": "Neural_Network",
+    "path": "NLP/Ranking/Small_Dataset/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "LLM log-likelihood (perplexity) scoring for ranking candidates",
+    "problem_type": "Selecting the best candidate text (prompt/answer/summary) when labeled data is scarce or when direct generation is unreliable",
+    "applicability": "Works well when you can enumerate a small set of candidate outputs and want to pick the most fluent/most probable under an instruction-tuned causal LM; especially useful in retrieval/reranking, prompt selection, constrained decoding alternatives, or when outputs must follow a template",
+    "risk_warning": "Perplexity often correlates with fluency more than correctness; length bias and prompt-format sensitivity can distort scores; requires careful masking (ignore padding) and consistent tokenization/truncation across candidates",
+    "expected_improvement": "1-10% relative improvement in ranking metrics (e.g., MRR/Recall@k) compared with heuristic or random selection",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 1,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 2.5,
+      "compatible_models": [
+        "llama",
+        "mistral",
+        "gemma",
+        "gpt-neox",
+        "falcon"
+      ],
+      "incompatible_models": [
+        "encoder-only (bert-style) without LM head"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use an autoregressive LM to compute token-level cross-entropy on each candidate (optionally only on the completion span) and rank by lowest loss."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "mrr",
+        "ndcg",
+        "recall@k"
+      ],
+      "secondary_metrics": [
+        "exact_match"
+      ],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Compute cost scales with (#candidates × sequence_length); may need batching/quantization.",
+      "expected_improvement": "0.01-0.05 absolute MRR improvement when candidates are close and heuristic ranking is weak"
+    },
+    "code_stages": [
+      "model_definition",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "reranking",
+      "robust_baseline",
+      "label_free"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "transformers",
+      "accelerate",
+      "bitsandbytes",
+      "numpy"
+    ],
+    "code_snippet": "import torch\nimport numpy as np\nfrom transformers import AutoTokenizer, AutoModelForCausalLM\n\ndef rank_by_nll(context_text, candidate_texts, model, tokenizer, max_length=2048):\n    samples = [context_text + candidate for candidate in candidate_texts]\n    tok = tokenizer(samples, return_tensors='pt', padding=True, truncation=True,\n                    max_length=max_length, add_special_tokens=False)\n    tok = {k: v.to(model.device) for k, v in tok.items()}\n\n    with torch.no_grad():\n        logits = model(**tok).logits  # [B, T, V]\n\n    labels = tok['input_ids'].clone()\n    labels[tok['attention_mask'] == 0] = -100\n\n    shift_logits = logits[:, :-1, :].contiguous()\n    shift_labels = labels[:, 1:].contiguous()\n\n    loss_fct = torch.nn.CrossEntropyLoss(reduction='none')\n    token_loss = loss_fct(shift_logits.transpose(1, 2), shift_labels)  # [B, T-1]\n    valid = (shift_labels != -100).float()\n    seq_loss = (token_loss * valid).sum(1) / valid.sum(1).clamp_min(1.0)\n\n    best_idx = int(torch.argmin(seq_loss).item())\n    return best_idx, seq_loss.detach().cpu().numpy()\n",
+    "usage_example": "best_idx, losses = rank_by_nll(context_text, candidate_texts, model, tokenizer)",
+    "integration_notes": "Use during inference-time selection/reranking after you have produced or retrieved a finite candidate set. Upstream steps typically include candidate generation (heuristics, retrieval, smaller model) and context construction; downstream steps may include thresholding on loss margin, ensembling with other rankers, or returning the top-k candidates.",
+    "strategy_description": "Score each candidate text (or label verbalization) by computing its negative log-likelihood under a pretrained causal language model given a fixed context, then rank candidates by lowest average token loss (equivalently lowest perplexity). This reframes selection as an LLM-scoring problem rather than generation, which is often more stable on small datasets and avoids decoding randomness. The method works because well-matched candidates are assigned higher probability by the model when conditioned on the same evidence/context.",
+    "pseudocode": "1. Prepare a list of candidate_texts to choose from (e.g., prompt candidates, answer options, rewrites).\n2. Define a function build_input(context, candidate) -> combined_text using a consistent template (optionally chat-style).\n3. Load tokenizer and causal LM (optionally quantized) and set pad_token + left padding for batching.\n4. For each example i in dataset:\n   a. For each candidate c in candidate_texts:\n      i. combined = build_input(context_i, c)\n   b. Batch-tokenize all combined texts with padding+truncation -> input_ids, attention_mask\n   c. Run model forward to get logits for all sequences\n   d. Compute per-sequence average cross-entropy over next-token prediction:\n      - shift logits/labels by 1 token\n      - ignore padded positions via attention_mask (set labels to -100)\n      - reduce by mean over valid tokens\n   e. Select candidate with minimal loss (or minimal exp(loss) if using perplexity)\n5. Output best_candidate per example; optionally keep full ranking or margins for calibration.",
+    "key_parameters": {
+      "base_model_name_or_path": "Causal LM checkpoint used for scoring. Larger/instruction-tuned models often score better but are slower; choose based on budget.",
+      "context_candidate_template": "How context and candidate are concatenated (plain text vs chat template). Must be consistent across candidates; include separators/roles if model expects them.",
+      "max_length": "Tokenizer truncation length. Set high enough to include the informative context+candidate; typical 512–4096 depending on model and GPU.",
+      "padding_side": "Use 'left' for causal LMs when batching variable-length sequences to keep rightmost tokens aligned; reduces wasted compute on long contexts.",
+      "loss_reduction": "Per-sequence mean token loss is standard; sum can bias toward shorter/longer candidates. Prefer mean over non-masked tokens.",
+      "candidate_length_normalization": "If candidates vary greatly in length, use mean loss per token (recommended) to avoid favoring short texts.",
+      "quantization": "4-bit/8-bit quantization (e.g., NF4, bfloat16 compute) trades minimal accuracy loss for large memory/speed gains; useful for large models.",
+      "batch_size_per_example": "Number of candidates scored at once. Tune to GPU memory; scoring all candidates in one batch is efficient.",
+      "device_map": "Auto-sharding across GPUs/CPU. Use 'auto' when available; otherwise place model on a single device."
+    },
+    "when_to_use": "When you must select the best option among a small/moderate set of candidate texts per example (ranking/choice), especially with limited labeled data or when generation is unreliable. Works well when the context strongly constrains the correct choice and candidates are human-constructed or come from a generator/heuristic set. Particularly useful for prompt selection, answer-option ranking, retrieval reranking with a generative LM, or choosing among rewrites.",
+    "when_not_to_use": "Avoid when the candidate set is extremely large (thousands+) per example unless you add a pre-filter stage, because LM scoring is compute-heavy. Not ideal if the correct output requires novel generation rather than picking from candidates, or when the model’s pretraining distribution mismatches the domain severely (scores become uninformative). Also risky if truncation removes key context, or if candidates have systematic length/style differences that bias likelihood.",
+    "example_impact": "Not reported in the source notebook (no metric deltas provided)."
+  },
+  "source": {
+    "notebook_id": "51853165",
+    "notebook_title": "Perplexity Baseline [Phi-2,Gemma-7b-it]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/itahiro_perplexity-baseline-phi-2-gemma-7b-it/perplexity-baseline-phi-2-gemma-7b-it.ipynb",
+    "competition": "LLM Prompt Recovery",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Small_Dataset",
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:08:55.841166",
+  "version": "3.0"
+}

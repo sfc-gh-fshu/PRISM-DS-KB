@@ -1,0 +1,106 @@
+{
+  "id": "2bce00289e186c8c",
+  "meta_tags": [
+    "slice_selection",
+    "masking",
+    "throughput"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Segmentation/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Selective channel/slice loading with valid-region masking",
+    "problem_type": "Training/inference on large images or multi-channel/3D inputs that exceed memory or time budgets",
+    "applicability": "Useful when inputs have redundant channels/slices (e.g., spectral bands, temporal frames, depth slices) and when parts of the image are known to be invalid/empty; enables faster iteration and larger batch sizes without changing the core model",
+    "risk_warning": "Dropping channels/slices can remove signal; must confirm informativeness via quick ablations; masks must be applied consistently to avoid label noise from invalid pixels",
+    "expected_improvement": "20-70% lower memory footprint and IO time; often enables 1.2-2× larger batch sizes or more training steps within the same budget",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.6,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow",
+        "cnn",
+        "3d_cnn"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Load a carefully chosen subset of channels/slices and restrict sampling to valid pixels/regions to cut IO/memory and avoid training on meaningless areas."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "iou",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "recall"
+      ],
+      "trade_off_description": "If the subset selection is wrong, performance may drop due to lost context or signal.",
+      "expected_improvement": "Primarily improves iteration speed; indirect metric gains from enabling more experiments/training time"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "fast_io",
+      "memory_efficient",
+      "budget_friendly"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\nfrom torch.utils.data import Dataset, DataLoader\n\nclass PatchCoordDataset(Dataset):\n    def __init__(self, volume, target_map, coords, r):\n        self.volume, self.target_map, self.coords, self.r = volume, target_map, coords, r\n    def __len__(self):\n        return len(self.coords)\n    def __getitem__(self, i):\n        y, x = self.coords[i]\n        r = self.r\n        patch = self.volume[:, y-r:y+r+1, x-r:x+r+1]  # [C/Z, ph, pw]\n        yv = self.target_map[y, x]\n        return patch.unsqueeze(0), yv.float().view(1)\n\ndef build_coords(valid_mask, r, region_mask=None):\n    h, w = valid_mask.shape\n    in_bounds = np.zeros_like(valid_mask, dtype=bool)\n    in_bounds[r:h-r, r:w-r] = True\n    m = valid_mask & in_bounds\n    if region_mask is not None:\n        m &= region_mask\n    return np.argwhere(m)\n\n# usage: volume = load_selected_slices(...)\n# coords = build_coords(valid_mask, r)\n# loader = DataLoader(PatchCoordDataset(volume, y_map, coords, r), batch_size=bs, shuffle=True)",
+    "usage_example": "loader = DataLoader(PatchCoordDataset(volume, y_map, build_coords(valid_mask, r), r), batch_size=bs, shuffle=True)",
+    "integration_notes": "Use during data_loading to load only selected channels/slices (and optionally cast/normalize), and during data_preprocessing to construct validity/border masks and coordinate lists. Feed the coordinate-based dataset into training and inference so the model processes only informative, valid regions; scatter predictions back into full-resolution outputs after inference.",
+    "strategy_description": "Reduce compute and memory in large-scale volumetric/segmentation pipelines by (1) loading only a small, informative subset of channels/slices instead of the full stack, and (2) restricting training/inference to valid pixels/regions using boolean masks (and optional border exclusion) so the model never processes empty/invalid areas. This works because many channels/slices are redundant or low-signal while invalid regions add cost and noise; focusing on informative depth and valid coordinates preserves signal while drastically cutting I/O, RAM/VRAM, and training iterations.",
+    "pseudocode": "1. Choose an informative subset of channels/slices:\n   a. Define start_index (or list of indices) and num_slices to load\n   b. Load only selected slices/channels from disk into tensor V  # shape: [C or Z, H, W]\n   c. Normalize / cast to efficient dtype (e.g., float16/float32)\n\n2. Build validity mask and coordinate list:\n   a. Load/compute valid_mask (True where data is valid)\n   b. Optionally exclude borders so patches stay in-bounds:\n      valid_mask &= in_bounds_mask(patch_radius)\n   c. Optionally create train/val spatial split masks (e.g., region A for val)\n   d. pixels_train = argwhere(valid_mask & train_region_mask)\n      pixels_val   = argwhere(valid_mask & val_region_mask)\n\n3. Dataset yields only necessary subvolumes/patches:\n   For each (y, x) in pixels_*:\n     patch = V[:, y-r:y+r+1, x-r:x+r+1]\n     target = y_label[y, x] (or patch label)\n     return patch, target\n\n4. Train loop:\n   a. Use DataLoader over coordinate list (shuffle for train)\n   b. Forward model on patches only\n   c. Compute loss and optimize\n\n5. Efficient inference:\n   a. Iterate over pixels_val (or all valid pixels)\n   b. Predict in batches of patches\n   c. Scatter predictions back into full-size output map at corresponding coordinates\n   d. Apply threshold/post-processing only on valid pixels",
+    "key_parameters": {
+      "slice_indices_or_range": "Which channels/slices to load (e.g., central slices or indices found via validation). Typical: 5–32 slices depending on redundancy and VRAM.",
+      "num_slices (Z_DIM/C_DIM)": "Depth/channel count used by the model. Smaller reduces memory/compute; start with 8–16 for 3D stacks and tune.",
+      "slice_start (Z_START)": "Start offset for contiguous slice loading if using a range; commonly choose central region to avoid low-signal extremes.",
+      "patch_radius (BUFFER)": "Half-size of spatial patch around a pixel (r). Controls context vs cost. Typical r=16–64 for high-res imagery; ensure borders excluded accordingly.",
+      "valid_mask_definition": "Rule for valid pixels (provided mask, nonzero intensity, quality flags). Must align with what 'real data' means.",
+      "border_exclusion": "Whether to drop pixels within r of the boundary to avoid padding/branchy logic. Usually enabled for speed and simplicity.",
+      "sampling_density": "Use all valid pixels or subsample (random/stratified) to control steps/epoch; common when valid area is huge.",
+      "batch_size": "Chosen to saturate GPU without OOM. Often increases after reducing slices/patch size.",
+      "dtype": "float32 for stability; float16/bfloat16 for speed/VRAM if using AMP."
+    },
+    "when_to_use": "When inputs are large (high-resolution images, 3D stacks, hyperspectral/multi-channel data) and many regions are invalid/background, or when full channel/depth loading is redundant. Especially effective for pixel-wise tasks (segmentation, detection-as-classification, dense labeling) where only a subset of pixels contribute meaningful supervision and where patch-based training is acceptable.",
+    "when_not_to_use": "Avoid if every channel/slice is known to be essential (e.g., complementary modalities) and removing them harms accuracy, or if the task requires full-image/global context (e.g., large-structure segmentation without patch aggregation). Also less helpful when the dataset is already small or fully dense/valid, where mask filtering doesn’t reduce much work.",
+    "example_impact": "No quantitative metric improvement reported; the notebook notes the approach \"saves memory\" by loading only a subset of slices and reduces work by training/inferencing only on masked, in-bounds pixels."
+  },
+  "source": {
+    "notebook_id": "35510203",
+    "notebook_title": "Vesuvius Challenge: Ink Detection tutorial",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/jpposma_vesuvius-challenge-ink-detection-tutorial/vesuvius-challenge-ink-detection-tutorial.ipynb",
+    "competition": "Vesuvius Challenge - Ink Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "High_Dimensionality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:58:08.316431",
+  "version": "3.0"
+}

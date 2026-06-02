@@ -1,0 +1,109 @@
+{
+  "id": "51b9c2fdd04ae8f1",
+  "meta_tags": [
+    "mixed_precision",
+    "input_pipeline",
+    "vectorized_postprocessing"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Named_Entity_Recognition",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "NLP/Named_Entity_Recognition/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "End-to-end throughput optimization for token classification",
+    "problem_type": "Training/inference bottlenecks due to heavy tokenization/packing and large sequence tensors",
+    "applicability": "GPU/accelerator training where input pipeline and post-processing can dominate runtime; especially useful when experimenting with multiple backbones or longer sequence lengths",
+    "risk_warning": "Mixed precision can cause numeric instability if outputs/loss are not kept in float32; caching/shuffling must not break determinism if reproducibility is required; vectorized filtering must preserve alignment invariants",
+    "expected_improvement": "20-80% wall-clock speedup and/or 1.5-3× larger batch sizes, enabling more epochs/experiments within fixed time",
+    "conditions": {
+      "max_samples": 20000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.6,
+      "compatible_models": [
+        "transformer_token_classifier",
+        "bert",
+        "deberta",
+        "roberta"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use mixed precision; build streaming datasets with map/cache/shuffle/prefetch; and do post-processing (masking, filtering, argmax) with vectorized array ops to avoid Python loops."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "If not numerically safe, may slightly degrade scores; otherwise mostly upside.",
+      "expected_improvement": "Indirect: enables more tuning/longer context/bigger batches; commonly yields 0.5-3% absolute F-score via better experimentation budget"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "training_loop",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "gpu_accelerated",
+      "latency_reduction"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "tensorflow",
+      "keras",
+      "numpy"
+    ],
+    "code_snippet": "import tensorflow as tf\nimport numpy as np\nimport keras\n\nkeras.mixed_precision.set_global_policy('mixed_float16')\n\ndef build_ds(X, y=None, batch_size=8, training=False):\n    AUTO = tf.data.AUTOTUNE\n    ds = tf.data.Dataset.from_tensor_slices((X, y) if y is not None else X)\n    ds = ds.map(preprocess_fn, num_parallel_calls=AUTO)\n    if training:\n        ds = ds.cache()\n        ds = ds.shuffle(4096)\n        opt = tf.data.Options(); opt.experimental_deterministic = False\n        ds = ds.with_options(opt)\n    ds = ds.batch(batch_size, drop_remainder=training)\n    return ds.prefetch(AUTO)\n\n# After model.predict(): probs -> ids, then vectorized filtering\npred_ids = np.argmax(pred_probs, axis=-1)\nmask = (pred_ids != background_id) & (token_to_word_id >= 0) & is_first_subtoken\nkept_word_ids = token_to_word_id[mask]\nkept_labels = pred_ids[mask]",
+    "usage_example": "train_ds = build_ds(X_train, y_train, batch_size=B, training=True)",
+    "integration_notes": "Apply mixed precision and distribution setup before model construction/compilation. Use the optimized tf.data pipeline during data_loading/data_preprocessing for both training_loop and inference. Run vectorized post_processing immediately after inference to convert dense token predictions into sparse entity predictions/records.",
+    "strategy_description": "Maximize end-to-end training and inference throughput by combining mixed-precision compute, an optimized tf.data input pipeline, and vectorized (NumPy/ops) post-processing. Mixed precision accelerates matmul-heavy transformer workloads and reduces memory footprint, enabling larger batch sizes. Efficient tf.data (parallel map, caching, batching, prefetching, non-deterministic shuffling) keeps accelerators fed, while vectorized post-processing avoids Python loops that become bottlenecks when generating token-level predictions at scale.",
+    "pseudocode": "1. Configure runtime for performance\n   a. Set global random seed\n   b. If multiple accelerators exist: enable data-parallel distribution\n   c. Enable mixed precision policy (e.g., mixed_float16)\n\n2. Build an efficient tf.data pipeline\n   a. Create Dataset from in-memory arrays / file sources\n   b. Use map(parse_and_tokenize, num_parallel_calls=AUTOTUNE)\n      - tokenize text\n      - pack/pad to fixed sequence length\n      - build model inputs (token_ids, padding_mask, etc.)\n      - (optional) align word-level labels to token-level labels with ignore_index for non-scoring positions\n   c. If training:\n      - cache (memory or local disk) if dataset fits / preprocessing is expensive\n      - shuffle with a sufficiently large buffer\n      - set dataset option deterministic=False for higher throughput\n   d. batch(batch_size, drop_remainder=True for training)\n   e. prefetch(AUTOTUNE)\n\n3. Build model with mixed-precision-safe output\n   a. Create transformer backbone\n   b. Add token-level classification head\n   c. Ensure final softmax/logits are float32 to stabilize loss/metrics under mixed precision\n\n4. Train with throughput-friendly settings\n   a. Use an optimizer compatible with mixed precision (most are)\n   b. Use callbacks/schedules that avoid per-step Python overhead (epoch-based scheduler is fine)\n   c. Fit on tf.data datasets\n\n5. Inference at scale\n   a. Use a larger inference sequence length if it reduces number of windows/chunks\n   b. Use larger batch size until memory-bound\n   c. Predict on tf.data dataset\n\n6. Vectorized post-processing (avoid Python loops over tokens)\n   a. Convert probabilities -> class ids using argmax\n   b. Create boolean masks (all vectorized):\n      - keep only first sub-token per word (e.g., token_to_word_id changes)\n      - drop special/padding positions (ignore_index / pad id)\n      - drop background label (e.g., 'O')\n   c. Apply mask to gather (document_id, token_index, label_id) triples\n   d. Map label ids -> label strings and write submission/output",
+    "key_parameters": {
+      "mixed_precision_policy": "Controls compute dtype (e.g., 'mixed_float16' on modern GPUs). Use float16/bfloat16 depending on hardware; keep final outputs in float32 for numeric stability.",
+      "train_batch_size": "Throughput lever; increase until GPU/TPU memory is nearly full. Typical range: 4–64 for transformer token classification depending on seq_len/model size.",
+      "infer_batch_size": "Increase for faster prediction; often larger than training if gradients are not stored. Tune to memory limit.",
+      "train_sequence_length": "Max tokens per example in training; longer increases compute quadratically for attention. Typical: 256–2048 depending on task and model.",
+      "infer_sequence_length": "Often set larger than training to reduce chunking overhead; ensure model supports it and quality remains acceptable.",
+      "num_parallel_calls": "tf.data parallelism; usually AUTOTUNE. Increase only if CPU becomes bottleneck.",
+      "cache": "Whether to cache preprocessed dataset. Use in-memory cache if it fits; otherwise consider on-disk or disable for very large datasets.",
+      "shuffle_buffer_size": "Randomization vs memory. Typical: 1k–100k elements; larger gives better shuffle but uses more RAM.",
+      "drop_remainder": "True during training for stable shapes and better XLA/graph compilation; False during inference to keep all examples.",
+      "deterministic": "Set to False during training to improve pipeline throughput; keep True for strict reproducibility if needed.",
+      "postprocess_ignore_index": "Label/value to ignore for loss/metrics and filtering (commonly -100 for labels, -1 for token-to-word mapping)."
+    },
+    "when_to_use": "Use when training/inference is bottlenecked by GPU utilization, when sequences are long (token classification/NER, span tagging), when preprocessing/tokenization is non-trivial, or when generating large volumes of token-level outputs where Python loops become slow. Especially beneficial with transformer backbones on modern accelerators that support fast float16/bfloat16.",
+    "when_not_to_use": "Avoid mixed precision if hardware lacks fast FP16/BF16 support or if you observe numeric instability (NaNs) that cannot be resolved by keeping outputs/loss in float32. Avoid caching if the dataset is too large for memory/disk constraints or if preprocessing is already cheap. Vectorized post-processing may be harder when output logic is highly sequential/stateful (e.g., complex decoding with dependencies) where a compiled decoder (e.g., CRF/Viterbi) is more appropriate.",
+    "example_impact": "Not quantified in the source notebook; it states mixed precision and distributed execution are used to \"turbocharge performance\" but provides no before/after throughput or metric deltas."
+  },
+  "source": {
+    "notebook_id": "50896954",
+    "notebook_title": "PII Data Detection: KerasNLP Starter Notebook",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/awsaf49_pii-data-detection-kerasnlp-starter-notebook/pii-data-detection-kerasnlp-starter-notebook.ipynb",
+    "competition": "The Learning Agency Lab - PII Data Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:17:50.411665",
+  "version": "3.0"
+}

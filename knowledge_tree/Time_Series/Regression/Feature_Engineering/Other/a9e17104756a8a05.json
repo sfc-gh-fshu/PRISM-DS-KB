@@ -1,0 +1,107 @@
+{
+  "id": "a9e17104756a8a05",
+  "meta_tags": [
+    "post_hoc_calibration",
+    "multioutput",
+    "uncertainty"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Regression",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Other",
+    "path": "Time_Series/Regression/Feature_Engineering/Other"
+  },
+  "preview_card": {
+    "method_name": "Per-target post-hoc scaling and uncertainty calibration",
+    "problem_type": "Multi-output regression where a base model is systematically biased per output dimension and predictive uncertainty needs calibration",
+    "applicability": "Useful when outputs are correlated/ordered (e.g., channels, horizons, wavelengths) and the model under/over-predicts consistently per output; also when a submission requires both mean and uncertainty",
+    "risk_warning": "Can leak if learned on full training without proper CV; multiplicative scaling fails when bias is additive or non-linear; uncertainty scaling should be validated with a proper calibration metric (e.g., NLL/coverage)",
+    "expected_improvement": "0.5-5% improvement on error metrics; large improvements on uncertainty-aware metrics when calibration is poor",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 200,
+      "max_features": null,
+      "min_features": 1,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.05,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Fit simple per-output correction factors on out-of-fold predictions, then apply to predictions; propagate the same correction to predicted uncertainties where appropriate."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "mae"
+      ],
+      "secondary_metrics": [
+        "nll"
+      ],
+      "trade_off_metrics": [
+        "generalization"
+      ],
+      "trade_off_description": "May overfit output-wise noise if corrections are estimated without cross-validation.",
+      "expected_improvement": "0.5-5% improvement in RMSE/MAE; potentially 5-20% in NLL if sigmas were miscalibrated"
+    },
+    "code_stages": [
+      "validation",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "simple",
+      "high_leverage",
+      "calibration"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\n\nclass PerOutputScaler:\n    def __init__(self, method=\"least_squares\", clip=(0.95, 1.05), tol=0.01,\n                 sigma_mode=\"tempered\", alpha=1.0, eps=1e-8):\n        self.method, self.clip, self.tol = method, clip, tol\n        self.sigma_mode, self.alpha, self.eps = sigma_mode, alpha, eps\n        self.scale_ = None\n\n    def fit(self, y_true, y_pred):\n        y_true, y_pred = np.asarray(y_true), np.asarray(y_pred)\n        D = y_true.shape[1]\n        scale = np.ones(D)\n        for d in range(D):\n            yt, yp = y_true[:, d], y_pred[:, d]\n            if self.method == \"least_squares\":\n                s = (yt @ yp) / (yp @ yp + self.eps)\n            else:  # ratio_mean\n                s = np.mean(yt / np.clip(yp, self.eps, None))\n            if self.clip is not None:\n                s = float(np.clip(s, self.clip[0], self.clip[1]))\n            if abs(s - 1.0) < self.tol:\n                s = 1.0\n            scale[d] = s\n        self.scale_ = scale\n        return self\n\n    def transform(self, y_pred, sigma_pred=None):\n        y_pred = np.asarray(y_pred) * self.scale_\n        if sigma_pred is None:\n            return y_pred\n        if self.sigma_mode == \"linear\":\n            sigma_scale = self.scale_\n        elif self.sigma_mode == \"tempered\":\n            sigma_scale = 1.0 + self.alpha * (self.scale_ - 1.0)\n        else:\n            sigma_scale = np.ones_like(self.scale_)\n        return y_pred, np.asarray(sigma_pred) * sigma_scale",
+    "usage_example": "scaler = PerOutputScaler().fit(y_valid, y_pred_valid); y_test_cal, sigma_test_cal = scaler.transform(y_pred_test, sigma_pred_test)",
+    "integration_notes": "Fit the scale factors during validation (ideally using out-of-fold predictions) after the base model is trained and before final inference packaging. Apply the learned per-output scales in inference/post-processing to both predicted means and uncertainty outputs, and persist the scales alongside the model for consistent deployment.",
+    "strategy_description": "Learn multiplicative calibration factors for each regression output by analyzing systematic residual bias on a validation set (or via cross-validation). Apply these factors to rescale both predicted means and their associated uncertainty estimates to better match observed targets and improve calibration. This works when a model captures relative shape well but is consistently over/under-scaled per output dimension, and when uncertainty should track the same scaling behavior.",
+    "pseudocode": "1. Split data into K folds (or train/validation split).\n2. Train base model(s) that output:\n   - mean predictions: y_pred (N x D)\n   - uncertainty estimates: sigma_pred (N x D)  [optional but recommended]\n3. Collect out-of-fold predictions for all training rows:\n   a. For each fold k:\n      i. Fit model on train folds\n      ii. Predict on validation fold -> y_pred_val, sigma_pred_val\n      iii. Store predictions aligned to original indices\n4. Estimate per-output multiplicative scale factors scale[d]:\n   Option A (ratio-of-means; robust):\n     scale[d] = robust_mean( y_true[:,d] / clip(y_pred[:,d], eps) )\n   Option B (least-squares scalar fit):\n     scale[d] = argmin_s mean( (y_true[:,d] - s*y_pred[:,d])^2 )\n             = sum(y_true*y_pred)/sum(y_pred^2)\n   Option C (constrained/regularized):\n     scale[d] = clip(scale[d], lower, upper)\n     if |scale[d]-1| < tol -> scale[d]=1\n5. Calibrate inference outputs:\n   - y_pred_cal[:,d] = y_pred_test[:,d] * scale[d]\n6. Calibrate uncertainty consistently:\n   - sigma_pred_cal[:,d] = sigma_pred_test[:,d] * f(scale[d])\n     where f is typically scale itself, or a tempered mapping to avoid over-amplification.\n7. (Optional) Re-check calibration on a holdout set using:\n   - RMSE/MAE improvement\n   - coverage of prediction intervals using calibrated sigmas\n8. Persist scale factors for reproducible inference and post-processing.",
+    "key_parameters": {
+      "calibration_split_or_folds": "How residual patterns are estimated. Use K-fold (e.g., 5-10) for small/medium data; single validation split (e.g., 10-30%) for large data.",
+      "scale_estimator": "How to compute scale per output: 'ratio_mean' (robust to additive noise when predictions are positive), 'least_squares' (optimal for multiplicative bias under MSE), or 'median_ratio' (more robust to outliers).",
+      "eps": "Small constant to avoid division by zero in ratio-based scales (e.g., 1e-8 to 1e-4 depending on target magnitude).",
+      "tol_snap_to_one": "If |scale-1| < tol, set to 1 to reduce noise (typical 0.005 to 0.02).",
+      "clip_range": "Bounds for scales to prevent extreme corrections (e.g., [0.95, 1.05] mild; [0.9, 1.1] moderate).",
+      "sigma_scaling_fn": "Mapping from mean scale to sigma scale: 'linear' => f(s)=s, 'tempered' => f(s)=1+alpha*(s-1), or 'none' to leave sigmas unchanged.",
+      "alpha_temper": "Strength of sigma scaling when using tempered mapping (e.g., 0 to 10; higher increases sigma sensitivity to scaling).",
+      "robust_aggregation": "If using robust_mean, choose trimmed mean/winsorization percentile (e.g., trim 1-10%) to reduce outlier influence."
+    },
+    "when_to_use": "Use when you have multi-output regression (or per-target outputs) and observe consistent over/under-prediction patterns per output dimension across many samples. Especially helpful when predictions are roughly correct in shape/time dynamics but biased in magnitude, and when you also submit or consume uncertainty estimates that should remain consistent with rescaled predictions. Works best with enough validation/OoF samples per output to estimate stable scale factors.",
+    "when_not_to_use": "Avoid when bias is primarily additive (constant offset) rather than multiplicative, when predictions frequently cross/approach zero and ratio-based scaling becomes unstable, or when the relationship between predictions and targets is highly non-stationary (scales differ by subgroup/time regime) unless you model conditional scales. Also avoid if uncertainty estimates come from a principled probabilistic model where rescaling would break likelihood consistency without re-fitting.",
+    "example_impact": "Not quantified in the source notebook; the notebook reports adding per-output scaling to predictions and applying corresponding scaling to uncertainty estimates, but does not provide a numeric metric delta."
+  },
+  "source": {
+    "notebook_id": "68437405",
+    "notebook_title": "NeurIPS - Scale Sigmas",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/gromml_neurips-scale-sigmas/neurips-scale-sigmas.ipynb",
+    "competition": "NeurIPS - Ariel Data Challenge 2024",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:14:31.413621",
+  "version": "3.0"
+}

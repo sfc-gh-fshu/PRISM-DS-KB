@@ -1,0 +1,108 @@
+{
+  "id": "3ea212d1aab844f8",
+  "meta_tags": [
+    "groupwise_imputation",
+    "non_random_missingness",
+    "regularization_for_small_groups"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Missing_Values",
+    "solution_family": "Imputation",
+    "path": "Tabular/Classification/Missing_Values/Imputation"
+  },
+  "preview_card": {
+    "method_name": "Conditional (group-wise) imputation from proxy segments",
+    "problem_type": "Non-random missingness in an important numerical feature where a single global imputation value would add bias",
+    "applicability": "Works well when you can derive a proxy categorical segment (from existing columns or light feature extraction) that meaningfully partitions the population so that within-segment averages/medians are more accurate than the global statistic",
+    "risk_warning": "Can leak information if the grouping variable is target-derived; brittle if groups are tiny (high variance); requires careful handling of rare categories (merge to 'Other' or regularize to global mean)",
+    "expected_improvement": "0.5-3% AUC improvement",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": 5,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm",
+        "catboost",
+        "sklearn.linear_model.LogisticRegression",
+        "sklearn.ensemble.RandomForestClassifier"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Prefer when missingness is systematic and you can form stable segments; use median/robust stats and fallback smoothing for small groups."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [
+        "logloss"
+      ],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "If segments overfit (small groups), generalization can worsen, reducing precision on rare cases.",
+      "expected_improvement": "Typically improves calibration/logloss and AUC by reducing imputation bias; modest downstream gains"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing",
+      "validation"
+    ],
+    "quick_tags": [
+      "practical",
+      "robust",
+      "interpretable"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pyspark.sql",
+      "pyspark.sql.functions",
+      "pyspark.ml (optional, for pipeline integration)"
+    ],
+    "code_snippet": "from pyspark.sql import functions as F\n\ndef fit_group_imputer(df_train, group_col, target_col, stat='mean', min_n=20):\n    agg_fn = {'mean': F.mean, 'median': F.expr}[stat] if stat == 'median' else F.mean\n    if stat == 'median':\n        grp = df_train.groupBy(group_col).agg(F.expr(f'percentile_approx({target_col}, 0.5)').alias('g'))\n        glob = df_train.select(F.expr(f'percentile_approx({target_col}, 0.5)').alias('v')).first()['v']\n    else:\n        grp = df_train.groupBy(group_col).agg(F.count('*').alias('n'), F.mean(target_col).alias('g'))\n        glob = df_train.select(F.mean(target_col).alias('v')).first()['v']\n    return grp, glob\n\ndef transform_group_imputer(df, grp_stats, group_col, target_col, global_value, min_n=20):\n    joined = df.join(grp_stats, on=group_col, how='left')\n    fill_val = F.when(F.col(target_col).isNull() & (F.col('g').isNotNull()) & (F.coalesce(F.col('n'), F.lit(min_n)) >= min_n), F.col('g'))\\\n                .when(F.col(target_col).isNull(), F.lit(global_value))\\\n                .otherwise(F.col(target_col))\n    return joined.withColumn(target_col, fill_val).drop('g', 'n')",
+    "usage_example": "grp_stats, glob = fit_group_imputer(train_df, group_col='group_key', target_col='x'); test_df = transform_group_imputer(test_df, grp_stats, 'group_key', 'x', glob)",
+    "integration_notes": "Apply after basic type cleaning and feature derivation (so grouping keys exist), but before encoding/scaling and model training. In cross-validation, fit group statistics on each training fold and transform the corresponding validation fold to prevent leakage. Store the learned group statistics and global fallback for reproducible inference.",
+    "strategy_description": "This strategy imputes missing values by conditioning on a domain-relevant grouping feature (or a derived proxy) and filling with group-level summary statistics (e.g., mean/median for numeric, mode for categorical). It works because missingness and plausible values often depend on latent subpopulations; using within-group statistics preserves heterogeneity better than global imputation. To avoid leakage, compute group statistics on the training split (or per CV fold) and apply them to validation/test, with a global fallback for unseen groups or sparse groups.",
+    "pseudocode": "1. Identify columns with missing values: missing_cols\n2. Choose one or more grouping keys for each missing column using domain knowledge (or a derived proxy feature)\n3. Split data into train/valid (or set up K-fold CV)\n4. For each fold (or once on train split):\n   a. For each target column c in missing_cols:\n      i. Compute group_stat[c] = aggregate(train_fold, by=group_key[c], stat=mean/median/mode)\n      ii. Compute global_stat[c] = aggregate(train_fold, stat=mean/median/mode)\n      iii. Optionally apply smoothing/shrinkage for small groups\n   b. Impute on train_fold (if needed) and valid_fold:\n      i. For each row with missing c:\n         - if group_key value exists in group_stat and group has enough samples: fill with group_stat\n         - else fill with global_stat\n5. (Optional) Add missingness indicator columns: is_missing_c\n6. Continue with encoding/scaling, model training, and evaluation\n7. Persist the fitted imputer statistics to reuse on test/inference",
+    "key_parameters": {
+      "group_key": "Feature(s) used to define subpopulations for conditional imputation. Choose domain-relevant categorical/ordinal features; can be a single column or a tuple of columns (risk: sparsity increases with more keys).",
+      "statistic": "Summary used within each group. Numeric: 'median' (robust) or 'mean' (efficient). Categorical: 'mode'. Recommended: median for skewed distributions; mean for near-normal.",
+      "min_group_count": "Minimum samples required to trust a group statistic; otherwise fall back to global. Typical range: 10–100 depending on dataset size.",
+      "smoothing_strength": "Shrinkage toward the global statistic to stabilize small groups. Example: smoothed = (n*group + alpha*global)/(n+alpha). alpha in [10, 500].",
+      "fallback_strategy": "What to do for unseen groups or insufficient group size. Options: global statistic, higher-level grouping (backoff), or model-based imputation.",
+      "add_missing_indicators": "Whether to add binary flags for missingness (often helps when missingness is informative). Values: true/false."
+    },
+    "when_to_use": "Use when (1) missing values are common and plausibly depend on identifiable subgroups, (2) you have categorical/ordinal features that segment the population meaningfully, (3) you want a simple, explainable imputation that preserves group differences, and (4) you can compute statistics without target leakage (train-only or fold-only). Especially effective for tabular classification/regression with moderate to large sample sizes and stable group patterns.",
+    "when_not_to_use": "Avoid when (1) grouping keys create very sparse groups (high cardinality with low counts), (2) missingness is completely random and unrelated to any feature (group stats add noise), (3) strong temporal ordering exists and group statistics would leak future information unless computed with strict time-based splits, or (4) the missing value mechanism requires more complex modeling (e.g., depends on many continuous variables) where iterative/model-based imputation is better.",
+    "example_impact": "Not reported in the source notebook (no before/after metric for this imputation step)."
+  },
+  "source": {
+    "notebook_id": "10836133",
+    "notebook_title": "Pyspark for Data Science",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/tientd95_pyspark-for-data-science/pyspark-for-data-science.ipynb",
+    "competition": "Titanic - Machine Learning from Disaster",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Missing_Values",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:16:13.182779",
+  "version": "3.0"
+}

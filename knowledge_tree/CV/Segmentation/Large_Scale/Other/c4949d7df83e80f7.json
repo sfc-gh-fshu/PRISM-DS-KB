@@ -1,0 +1,105 @@
+{
+  "id": "c4949d7df83e80f7",
+  "meta_tags": [
+    "streaming_inference",
+    "batchwise",
+    "serialization"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Segmentation/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Streaming inference with incremental saving",
+    "problem_type": "Large-scale segmentation inference where storing all predicted masks/heatmaps at once exceeds RAM/VRAM",
+    "applicability": "Use when outputs are high-resolution dense tensors (masks, heatmaps, logits) and test sets are large; especially when post-processing/encoding can be done per-image",
+    "risk_warning": "I/O can become the bottleneck; ensure deterministic ordering and avoid data loader shuffling during inference. Bugs often arise from mismatched filenames vs batches.",
+    "expected_improvement": "Enables feasible inference (otherwise OOM); indirect score gains by allowing higher resolution, TTA, or larger test sets",
+    "conditions": {
+      "max_samples": 100000000,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "unet",
+        "deeplab",
+        "fcn",
+        "mask_rcnn",
+        "yolov8-seg"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Stream predictions batch-by-batch; immediately post-process/encode and write results to disk to cap memory usage."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "iou"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "More wall-clock time due to extra passes (TTA) and disk I/O.",
+      "expected_improvement": "Often unlocks higher-res/TTA that can yield 1-3% absolute IoU/F1 improvement"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "scalable",
+      "oom_prevention"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch (or equivalent DL framework)",
+      "tqdm (optional for progress)",
+      "pandas or csv (optional for tabular serialization)"
+    ],
+    "code_snippet": "import csv\nimport torch\n\n@torch.no_grad()\ndef stream_predict(model, data_loader, postprocess_fn, out_path, device='cuda'):\n    model.eval()\n    with open(out_path, 'w', newline='') as f:\n        writer = csv.writer(f)\n        writer.writerow(['sample_id', 'prediction'])\n        for batch in data_loader:\n            x, sample_ids = batch['inputs'].to(device), batch['ids']\n            y = model(x)\n            y = torch.sigmoid(y)  # or softmax/identity\n            y_cpu = y.detach().cpu()\n            for i, sid in enumerate(sample_ids):\n                compact = postprocess_fn(y_cpu[i])\n                writer.writerow([sid, compact])\n            del x, y, y_cpu\n",
+    "usage_example": "stream_predict(model, test_loader, postprocess_fn=encode_to_string, out_path='predictions.csv')",
+    "integration_notes": "Fits in the inference and post-processing stages. Run after model training/loading and after defining any test-time augmentation/ensembling logic; the reduction/encoding step should occur immediately after each forward pass (or after aggregating TTA per batch) and before storing results. If using TTA, aggregate within the batch (small stack/mean) and still serialize per-sample to keep memory bounded.",
+    "strategy_description": "Run inference in small batches and immediately reduce/serialize each sample’s output (e.g., encode masks, write to disk, or append lightweight records) instead of collecting full-resolution dense predictions in memory. This avoids out-of-memory failures when outputs are large (e.g., segmentation logits/probability maps) or the dataset is huge. The approach works because peak memory becomes proportional to one batch (plus model activations) rather than the entire dataset’s predictions.",
+    "pseudocode": "1. Put model in eval/inference mode; disable gradients.\n2. Create an output sink (CSV writer / database writer / sharded files / callback function) that can accept one sample at a time.\n3. For each batch from data_loader:\n   a. Move batch inputs to device.\n   b. Forward pass to get batch_outputs (optionally apply activation like sigmoid/softmax).\n   c. For each sample in the batch:\n      i. Post-process output to a compact representation (e.g., threshold + connected components + run-length encoding; or argmax + compression).\n      ii. Serialize result immediately (append row to CSV / write JSONL / save compressed array) and free per-sample intermediates.\n   d. Explicitly release batch tensors (and optionally empty GPU cache if needed).\n4. After all batches, finalize/close writers and (optionally) merge shard files into one submission/manifest.",
+    "key_parameters": {
+      "batch_size": "Controls peak memory and throughput. Start as large as fits GPU/CPU RAM; reduce until no OOM (common ranges: 1–32 depending on resolution).",
+      "num_workers": "Data-loader parallelism. Increase to improve throughput, but too high can increase RAM usage and I/O contention (common: 0–8).",
+      "output_precision": "Store outputs as float16/uint8/bool instead of float32 when possible to reduce memory and disk (e.g., probabilities->float16, masks->uint8/bool).",
+      "serialization_format": "How outputs are persisted: CSV/JSONL for small encodings; NPZ/HDF5/Parquet for arrays; sharded files for very large sets.",
+      "shard_size": "Number of samples per output file to balance filesystem overhead and recoverability (e.g., 500–5000).",
+      "postprocess_fn": "Per-sample reduction function (e.g., thresholding, component filtering, encoding). Higher aggressiveness reduces size but may hurt accuracy.",
+      "device_transfer_strategy": "Whether to post-process on GPU or CPU. GPU keeps speed but may increase VRAM; CPU reduces VRAM but may bottleneck."
+    },
+    "when_to_use": "Use when inference produces large dense tensors per sample (segmentation, heatmaps, multi-label maps, volumetric outputs) and/or the evaluation/test set is large enough that storing all predictions would exceed memory. Especially helpful with TTA/ensembling where naive approaches multiply output size, or when framework helpers default to returning a full prediction array.",
+    "when_not_to_use": "Avoid if you need all predictions simultaneously for global calibration, ranking-based post-processing across the entire dataset, or joint operations like full-dataset uncertainty estimation. Also less beneficial when outputs are small (e.g., single-class logits) or the dataset is tiny, where collecting all predictions is safe and simpler.",
+    "example_impact": "Enabled inference to run without memory errors for large dense pixel-mask outputs by predicting batch-by-batch and processing each mask immediately (no aggregate metric improvement reported)."
+  },
+  "source": {
+    "notebook_id": "1571658",
+    "notebook_title": "Unet34 submission (TTA + new data)",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/iafoss_unet34-submission-tta-0-699-new-public-lb/unet34-submission-tta-0-699-new-public-lb.ipynb",
+    "competition": "Airbus Ship Detection Challenge",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:59:43.598050",
+  "version": "3.0"
+}

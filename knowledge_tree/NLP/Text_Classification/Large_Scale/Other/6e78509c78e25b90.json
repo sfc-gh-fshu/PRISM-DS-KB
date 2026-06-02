@@ -1,0 +1,112 @@
+{
+  "id": "6e78509c78e25b90",
+  "meta_tags": [
+    "length_sorting",
+    "dynamic_padding",
+    "mixed_precision",
+    "multi_gpu_replication"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "NLP/Text_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Padding- and device-efficient LLM inference pipeline",
+    "problem_type": "Slow or memory-limited inference on large datasets with long variable-length sequences",
+    "applicability": "Works when you have multiple GPUs and variable-length inputs; especially effective for transformer inference where padding dominates compute and memory",
+    "risk_warning": "Multi-GPU concurrency can introduce nondeterminism and tricky device placement bugs; mixed precision may cause small numeric drift; sorting by length can complicate restoring original order if not handled carefully.",
+    "expected_improvement": "1.5-3.0x inference speedup and reduced OOM rate vs. unsorted single-GPU batching",
+    "conditions": {
+      "max_samples": 20000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.5,
+      "compatible_models": [
+        "transformers_causal_lm",
+        "transformers_sequence_classifier"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when sequence lengths vary widely and you can exploit length bucketing/sorting plus multiple devices; applicable to both classification and generation scoring."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "throughput"
+      ],
+      "secondary_metrics": [
+        "stability"
+      ],
+      "trade_off_metrics": [
+        "reproducibility"
+      ],
+      "trade_off_description": "May reduce determinism and increase implementation complexity; metric quality usually unchanged unless precision is too aggressive.",
+      "expected_improvement": "Typically reduces wall-clock inference time by 30-70% (or more with multiple GPUs)"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "memory_efficient",
+      "multi_gpu"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "transformers",
+      "numpy",
+      "pandas",
+      "concurrent.futures (or multiprocessing)",
+      "accelerate (optional)",
+      "bitsandbytes (optional for quantization)",
+      "peft (optional for adapter weights)"
+    ],
+    "code_snippet": "def multi_gpu_length_sorted_infer(examples, build_model, tokenizer, num_gpus, bs, amp_dtype=\"fp16\"):\n    # examples: list of dicts with pre-tokenized 'input_ids' and 'attention_mask'\n    for ex in examples:\n        ex[\"seq_len\"] = len(ex[\"input_ids\"])\n    examples_sorted = sorted(examples, key=lambda d: d[\"seq_len\"], reverse=True)\n    shards = [examples_sorted[i::num_gpus] for i in range(num_gpus)]\n\n    def worker(shard, gpu_id):\n        device = f\"cuda:{gpu_id}\"\n        model = build_model().to(device).eval()\n        preds = []\n        for k in range(0, len(shard), bs):\n            batch = shard[k:k+bs]\n            batch_tensors = dynamic_pad_collate(batch, tokenizer)  # pads to longest in batch\n            batch_tensors = {k: v.to(device) for k, v in batch_tensors.items()}\n            with torch.no_grad(), torch.autocast(\"cuda\", dtype=(torch.float16 if amp_dtype==\"fp16\" else torch.bfloat16)):\n                logits = model(**batch_tensors).logits\n            preds.extend(torch.softmax(logits, dim=-1).float().cpu().tolist())\n        return preds\n\n    from concurrent.futures import ThreadPoolExecutor\n    with ThreadPoolExecutor(max_workers=num_gpus) as ex:\n        out = list(ex.map(worker, shards, range(num_gpus)))\n    return [p for shard_preds in out for p in shard_preds]\n",
+    "usage_example": "predictions = multi_gpu_length_sorted_infer(examples, build_model, tokenizer, num_gpus=2, bs=4, amp_dtype=\"bf16\")",
+    "integration_notes": "Use after tokenization/preprocessing and before final formatting of outputs. Length sorting requires you to track original indices if you must preserve original order. Combine with quantization and/or adapter loading during model construction; keep CPU-side collation efficient to avoid starving GPUs.",
+    "strategy_description": "Maximize large LLM inference throughput by (1) replicating the same model on multiple GPUs and running batches in parallel, (2) sorting requests by sequence length to reduce padding waste, (3) using a padding-efficient collator so each batch pads only to its longest sequence, and (4) enabling mixed precision (AMP) to increase tensor core utilization and reduce memory bandwidth. This works because attention/MLP compute and memory scale with token count; minimizing padded tokens and overlapping GPU work directly increases tokens/sec at fixed hardware.",
+    "pseudocode": "1. Load tokenizer once (CPU).\n2. Preprocess all examples into tokenized sequences; store input_ids and attention_mask; compute seq_len per example.\n3. Sort the dataset by seq_len (typically descending) to group similar lengths.\n4. Partition sorted examples into N shards (N = number of GPUs), e.g., round-robin or contiguous splits.\n5. For each GPU i in [0..N-1]:\n   a. Load an identical copy of the model onto GPU i (optionally quantized weights + lightweight adapter weights).\n   b. Set model to eval mode and disable caching if it increases memory.\n6. Define an inference_worker(examples_shard, model_i, device_i):\n   a. Iterate over shard in batches.\n   b. Collate with dynamic padding to the longest sequence in the batch.\n   c. Move batch tensors to device_i.\n   d. Run forward pass under no_grad + autocast (fp16/bf16).\n   e. Convert logits to probabilities (softmax) and store predictions.\n7. Run inference_worker concurrently across GPUs (one thread/process per GPU).\n8. Concatenate predictions, restore original ordering if needed, and write outputs.\n9. (Optional) Tune batch size per GPU to maximize utilization without OOM.",
+    "key_parameters": {
+      "num_gpus": "Number of GPUs to replicate across; typically = available GPUs. More GPUs increases throughput near-linearly if CPU tokenization/collation is not the bottleneck.",
+      "batch_size_per_gpu": "Micro-batch size on each GPU; tune to maximize utilization without OOM. Start small (1–8) for long-context; increase for shorter sequences.",
+      "max_seq_length": "Upper bound on tokens per example; affects memory and speed. Set to the longest needed while avoiding excessive truncation.",
+      "length_sort_order": "Descending often works well to keep early batches large (higher memory) and simplify tuning; ascending can reduce peak memory. Choose based on stability.",
+      "sharding_strategy": "Round-robin balances lengths better after sorting; contiguous splits are simpler but may create imbalance if lengths drift.",
+      "padding_strategy": "Dynamic padding to 'longest in batch' is key. Optionally pad_to_multiple_of (e.g., 8/16) for better tensor core efficiency if it doesn’t add too much waste.",
+      "mixed_precision_dtype": "fp16 or bf16; bf16 is safer numerically on supported GPUs. Use AMP autocast to reduce memory and improve throughput.",
+      "quantization_mode (optional)": "4-bit/8-bit weight quantization can reduce memory and allow larger batch sizes; may slightly affect accuracy and can change kernel performance.",
+      "num_workers_cpu (optional)": "Threads/processes for CPU-side collation/tokenization; increase if GPU is underfed (low utilization)."
+    },
+    "when_to_use": "When doing offline or batch inference for transformer/LLM models with variable-length inputs, especially long-context requests where padding waste is large. Most effective when you have multiple GPUs and the same model can fit on each device (possibly via quantization), and when GPU time dominates end-to-end latency.",
+    "when_not_to_use": "Avoid if you only have one GPU/CPU, or if the model cannot fit on each GPU (replication infeasible). Less helpful for real-time single-request latency where batching and sorting are constrained, or when inputs are already fixed-length so padding waste is minimal. Also avoid aggressive mixed precision if the task is highly numerically sensitive and you observe instability.",
+    "example_impact": "Not reported in the source notebook (no before/after throughput or metric delta was provided)."
+  },
+  "source": {
+    "notebook_id": "62477629",
+    "notebook_title": "🦙SFT Llama-3-8B Inference",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/shelterw_sft-llama-3-1-8b-instruct-inference/sft-llama-3-1-8b-instruct-inference.ipynb",
+    "competition": "LMSYS - Chatbot Arena Human Preference Predictions",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:56:22.830372",
+  "version": "3.0"
+}

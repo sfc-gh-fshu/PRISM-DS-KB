@@ -1,0 +1,105 @@
+{
+  "id": "e15f1735121a85b0",
+  "meta_tags": [
+    "hierarchies",
+    "groupby",
+    "panel_forecasting"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "High_Cardinality",
+    "solution_family": "Aggregation",
+    "path": "Time_Series/Forecasting/High_Cardinality/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Hierarchical aggregation features (entity + group-level signals)",
+    "problem_type": "Panel forecasting with many sparse series and shared behavior across related entities",
+    "applicability": "Use when you have natural hierarchies (e.g., item/category, user/segment, store/region) and many series are sparse; group-level histories provide strong priors for low-signal entities.",
+    "risk_warning": "Group leakage can occur if group aggregates inadvertently include the target row’s future information; aggregation tables can be large; must align indices carefully to avoid mis-joins.",
+    "expected_improvement": "1-6% improvement on forecasting error, larger for sparse/intermittent series",
+    "conditions": {
+      "max_samples": 100000000,
+      "min_samples": 50000,
+      "max_features": 10000,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Add features computed on aggregated series at higher hierarchy levels (e.g., per-item totals, per-group totals) and join them back to each base entity to improve signal-to-noise."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "memory"
+      ],
+      "trade_off_description": "More aggregation tables and joins increase memory usage and engineering complexity.",
+      "expected_improvement": "1-6% lower error by improving cold/sparse entities"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "sparse_series",
+      "hierarchical",
+      "robust"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "scikit-learn",
+      "lightgbm"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef build_level_mats(df, key_cols, time_col, y_col, exo_col=None, agg='sum'):\n    g = df.groupby(key_cols + [time_col], as_index=False).agg({y_col: agg, **({exo_col: 'sum'} if exo_col else {})})\n    Y = g.pivot(index=key_cols, columns=time_col, values=y_col).sort_index(axis=1)\n    E = None\n    if exo_col:\n        E = g.pivot(index=key_cols, columns=time_col, values=exo_col).reindex(Y.index).reindex(Y.columns, axis=1).fillna(0)\n    return Y.fillna(0), E\n\ndef rolling_feats(Y, E, t, windows=(7, 28), decay=0.9, prefix=''):\n    X = {}\n    for w in windows:\n        hist = Y.loc[:, (Y.columns < t)].iloc[:, -w:]\n        X[f'{prefix}mean_{w}'] = hist.mean(1).values\n        X[f'{prefix}std_{w}'] = hist.std(1).values\n        X[f'{prefix}decay_mean_{w}'] = (hist * (decay ** np.arange(hist.shape[1])[::-1])).sum(1).values\n        if E is not None:\n            ex = E.loc[hist.index, hist.columns].astype(bool)\n            X[f'{prefix}mean_if_exo_{w}'] = (hist.where(ex)).mean(1).values\n    return pd.DataFrame(X, index=Y.index)\n\ndef broadcast_to_base(X_level, base_to_level_map, level_key):\n    X_level = X_level.reset_index().set_index(level_key)\n    return base_to_level_map.join(X_level, on=level_key).drop(columns=[level_key])",
+    "usage_example": "X = X_base.join(X_item_level_broadcast).join(X_store_level_broadcast)",
+    "integration_notes": "Use during feature_engineering after basic cleaning and key normalization, and before model training. Build level-wise aggregated matrices once per refresh cycle, then generate features for each anchor time (train/val/test) and broadcast higher-level features back to base rows. Ensure strict time alignment to prevent leakage (only use history available before the anchor time).",
+    "strategy_description": "Construct multi-level (hierarchical) time-series features by augmenting each base series (lowest granularity key) with analogous features computed on higher-level aggregates (e.g., item-level, store-level, category-level, or other groupings). This works because sparse/noisy base series often benefit from shared patterns captured at coarser resolutions, improving generalization and robustness, especially under high-cardinality keys. The model learns to blend local signals (series-specific recency/seasonality/promo effects) with global signals (group-level trends and seasonalities).",
+    "pseudocode": "1. Define base_key = (entity_id_1, entity_id_2, ...) that identifies each lowest-level time series.\n2. Define hierarchy_levels = [\n     level_0: base_key,\n     level_1: group_key_1 (e.g., entity_id_2),\n     level_2: group_key_2 (e.g., (entity_group_attr, entity_id_1)),\n     ...\n   ]\n3. Pivot raw events into wide matrices per level:\n   a. For each level in hierarchy_levels:\n      - Aggregate target over duplicates at that level and timestamp (sum/mean as appropriate).\n      - Create Y_level: rows = level key, cols = timestamps, values = target (fill missing with 0 or NaN depending on meaning).\n      - Create E_level: same shape for exogenous signals (e.g., promotions/price/availability), aligned to timestamps.\n4. Define a feature function FEATS(Y_mat, E_mat, anchor_time):\n   - Compute rolling-window statistics over multiple lookback windows (mean/median/min/max/std, decayed mean, diffs).\n   - Compute conditional stats split by exogenous state (e.g., mean when E=1 vs E=0).\n   - Compute counts/recency features (days with sales, last nonzero position, etc.).\n   - Optionally compute day-of-week seasonal averages using periodic sampling.\n   - Optionally add forward-looking exogenous counts/flags if known at prediction time.\n5. For each training anchor_time in a backtesting schedule:\n   a. X_base, y = FEATS(Y_level0, E_level0, anchor_time) where y is the next H-step targets.\n   b. For each higher level k>0:\n      - X_k = FEATS(Y_levelk, E_levelk, anchor_time) (no labels at this level).\n      - Broadcast X_k back to base rows by mapping each base_key row to its corresponding group_key_k.\n      - Prefix feature names with the level name to avoid collisions.\n   c. Concatenate X = [X_base, X_level1_broadcast, X_level2_broadcast, ...] (+ static attributes if available).\n   d. Append X, y to the training set.\n6. Repeat step 5 for validation/test anchor_time(s) using the same hierarchy definitions and broadcasting.\n7. Train a model (e.g., tree boosting) on concatenated features; for multi-horizon forecasting, train one model per horizon step or a multi-output model.\n8. Evaluate with a time-series-appropriate metric and confirm improvements vs base-only features.",
+    "key_parameters": {
+      "hierarchy_levels": "Which aggregation levels to include (e.g., base, single-entity, entity+category). Start with 1–3 higher levels; too many can add noise and memory cost.",
+      "aggregation_function": "How to aggregate targets/exogenous at higher levels (sum for volume-like targets; mean for rate-like targets).",
+      "lookback_windows": "List of rolling windows (e.g., [3, 7, 14, 28, 56, 140]). Include short + long to capture recency and longer seasonality; tune based on data frequency.",
+      "decay_factor": "Exponential decay for recency-weighted features (typical 0.85–0.99). Lower emphasizes recency more.",
+      "seasonal_periods": "Periodic sampling for seasonal means (e.g., day-of-week using freq=period). Use when strong weekly/monthly seasonality exists.",
+      "missing_value_policy": "Whether to fill missing with 0 vs NaN; use NaN when 'missing' means 'unknown' and 0 when it means 'no activity'.",
+      "broadcast_join_type": "How to map higher-level features back to base (left join on mapping; handle unseen groups with global defaults).",
+      "training_anchors": "Number and spacing of rolling-origin training snapshots; more anchors improve robustness but increase compute.",
+      "forecast_horizon_H": "Prediction horizon length; decide per-step models vs single multi-output model."
+    },
+    "when_to_use": "When you have many related time series identified by high-cardinality keys, especially with sparse, intermittent, or noisy individual series. Most effective when series share structure via natural hierarchies (product/category, location/region, user/segment) and when you have enough history to compute stable aggregate statistics at higher levels.",
+    "when_not_to_use": "Avoid if there is no meaningful hierarchy (aggregates do not correlate with base series), if data are extremely short so rolling features are unreliable, or if aggregation causes severe leakage (e.g., using future information or aggregating across entities that should be isolated). Also reconsider if memory/latency constraints prevent maintaining multiple wide matrices.",
+    "example_impact": "Public score: 0.506, Private score: 0.511 (as reported in the notebook title)."
+  },
+  "source": {
+    "notebook_id": "540956",
+    "notebook_title": "1st Place LGB Model(public:0.506, private:0.511)",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/shixw125_1st-place-lgb-model-public-0-506-private-0-511/1st-place-lgb-model-public-0-506-private-0-511.py",
+    "competition": "Corporación Favorita Grocery Sales Forecasting",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "High_Cardinality",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:18:47.706079",
+  "version": "3.0"
+}

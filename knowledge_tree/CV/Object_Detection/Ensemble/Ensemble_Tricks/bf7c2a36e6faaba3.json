@@ -1,0 +1,110 @@
+{
+  "id": "bf7c2a36e6faaba3",
+  "meta_tags": [
+    "wbf",
+    "soft_nms",
+    "nms"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Object_Detection",
+    "challenge": "Ensemble",
+    "solution_family": "Ensemble_Tricks",
+    "path": "CV/Object_Detection/Ensemble/Ensemble_Tricks"
+  },
+  "preview_card": {
+    "method_name": "Box-level ensembling with fusion/suppression",
+    "problem_type": "Multiple detectors produce overlapping/duplicate boxes; naive averaging is not defined for sets of variable-length predictions",
+    "applicability": "Works well when you have several reasonably strong detectors (different folds/seeds/augmentations/architectures) whose errors are partially uncorrelated; especially effective when localization noise differs across models",
+    "risk_warning": "Fusion can increase false positives if skip thresholds are too low; requires careful normalization of box coordinates and consistent class labeling. Can be compute-heavy at inference with many models.",
+    "expected_improvement": "1-5% mAP improvement depending on diversity/strength of models",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 200,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "efficientdet",
+        "yolov5",
+        "fasterrcnn",
+        "retinanet",
+        "detr"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Combine predictions across models using geometric suppression/fusion rather than score averaging; validate with the exact metric and thresholds used for submission."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map",
+        "iou"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Inference latency grows roughly linearly with number of models plus fusion overhead.",
+      "expected_improvement": "Improves localization stability and reduces duplicates, increasing mAP at mid/high IoU thresholds"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "inference_time",
+      "requires_multiple_models"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scipy (optional for optimization)",
+      "ensemble-boxes (weighted boxes fusion / nms / soft-nms utilities)",
+      "scikit-optimize (optional for Bayesian hyperparameter optimization)"
+    ],
+    "code_snippet": "def fuse_ensemble(model_preds, image_size, method='wbf', iou_thr=0.5, skip_box_thr=0.0, sigma=0.5, weights=None):\n    # model_preds: list of dicts per model: {'boxes_xyxy': (N,4), 'scores': (N,), 'labels': (N,)}\n    boxes_list, scores_list, labels_list = [], [], []\n    for p in model_preds:\n        b = p['boxes_xyxy'].astype(float)\n        b[:, [0, 2]] /= (image_size[0] - 1)\n        b[:, [1, 3]] /= (image_size[1] - 1)\n        boxes_list.append(b.tolist())\n        scores_list.append(p['scores'].tolist())\n        labels_list.append(p.get('labels', [1] * len(p['scores'])))\n\n    if method == 'wbf':\n        fb, fs, fl = weighted_boxes_fusion(boxes_list, scores_list, labels_list, weights=weights,\n                                           iou_thr=iou_thr, skip_box_thr=skip_box_thr)\n    elif method == 'nms':\n        fb, fs, fl = nms(boxes_list, scores_list, labels_list, weights=weights, iou_thr=iou_thr)\n    elif method == 'soft_nms':\n        fb, fs, fl = soft_nms(boxes_list, scores_list, labels_list, weights=weights,\n                              iou_thr=iou_thr, thresh=skip_box_thr, sigma=sigma)\n    else:\n        raise ValueError('Unknown method')\n\n    fb = np.array(fb)\n    fb[:, [0, 2]] *= (image_size[0] - 1)\n    fb[:, [1, 3]] *= (image_size[1] - 1)\n    return fb, np.array(fs), np.array(fl)",
+    "usage_example": "fused_boxes, fused_scores, fused_labels = fuse_ensemble(per_image_model_preds, image_size=(W,H), method='wbf', iou_thr=0.45, skip_box_thr=0.4)",
+    "integration_notes": "Fits in the inference/post-processing stage: run each detector normally, convert boxes into a shared coordinate system, then apply box-level fusion, then evaluate/format outputs. Hyperparameter tuning should be done using out-of-fold/holdout predictions and the exact official metric implementation before running on final test/unlabeled data.",
+    "strategy_description": "This strategy ensembles multiple object detectors (e.g., different CV folds, seeds, architectures, or training recipes) by merging their predicted bounding boxes at the box level using fusion/suppression methods such as Weighted Boxes Fusion (WBF), Soft-NMS, or classic NMS. It works because independent models tend to make complementary localization and confidence errors; fusing overlapping boxes can improve both recall and localization while reducing duplicate detections. To avoid overfitting fusion hyperparameters, tune them on out-of-fold/holdout predictions and evaluate using the exact task metric (including IoU thresholds, matching rules, and score handling).",
+    "pseudocode": "1. Train M detectors with diversity (different folds/seeds/augmentations/backbones) and save checkpoints.\n2. Create an evaluation split not used in training any of the M detectors (OOF/holdout).\n3. For each image in evaluation split:\n   a. Run inference for all M detectors.\n   b. Convert each model’s boxes to a common format (e.g., xyxy) and coordinate space (original image size).\n   c. Apply per-model score filtering (score_threshold).\n   d. Store per-image: ground_truth_boxes and list_of_model_predictions (boxes, scores, labels).\n4. Define a box-fusion function Fuse(method, model_preds, fusion_params):\n   a. If WBF: cluster boxes by IoU >= iou_thr; compute weighted average coordinates using scores (and optional model weights); output fused score.\n   b. If NMS: suppress boxes with IoU >= iou_thr keeping highest-score.\n   c. If Soft-NMS: decay scores of overlapping boxes using sigma; drop boxes below skip_box_thr.\n   d. Return fused_boxes, fused_scores, fused_labels.\n5. Define MetricEval(ground_truth, fused_predictions):\n   a. For each IoU threshold in metric_thresholds:\n      - Match predictions to GT greedily by descending score (or metric-specific rule).\n      - Compute precision-like score (TP/(TP+FP+FN)) or task-specific measure.\n   b. Average across thresholds/images per official metric.\n6. Hyperparameter tuning (grid/random/Bayesian optimization) on evaluation split:\n   a. Sample fusion_params (e.g., iou_thr, skip_box_thr, sigma).\n   b. For each image: fused = Fuse(method, model_preds, fusion_params).\n   c. score = MetricEval(all_gt, all_fused).\n   d. Select fusion_params maximizing score.\n7. Final inference on test/unlabeled data:\n   a. Run all M detectors.\n   b. Fuse with best fusion_params.\n   c. Convert boxes to required output format; write submission/inference outputs.",
+    "key_parameters": {
+      "method": "Fusion/suppression algorithm: 'weighted_boxes_fusion' (often best for ensembling), 'nms' (fast baseline), 'soft_nms' (good when many close objects), 'non_maximum_weighted' (hybrid).",
+      "score_threshold": "Pre-filter per-model detections before fusion (typical 0.05–0.5). Lower increases recall but can add noise/slow fusion.",
+      "iou_thr": "IoU threshold for clustering (WBF) or suppression (NMS/Soft-NMS). Typical 0.3–0.7; lower merges more boxes, higher keeps more separate detections.",
+      "skip_box_thr": "Minimum score to keep a box in fusion output (WBF/NMW) or after Soft-NMS decay. Typical 0.0–0.6; tune jointly with iou_thr.",
+      "sigma": "Soft-NMS Gaussian decay strength (typical 0.3–0.8). Higher = gentler decay.",
+      "weights": "Optional per-model weights in fusion (e.g., proportional to validation score). Use when some models are clearly better; otherwise uniform.",
+      "box_format": "Ensure consistent box format ('xyxy' or 'xywh') across models and metric. Mismatches silently break fusion/metric.",
+      "coordinate_normalization": "Many WBF implementations expect normalized coords [0,1]; normalize by image width/height and de-normalize after fusion.",
+      "max_detections": "Optional cap on number of boxes per image after fusion; align with downstream constraints/metric expectations."
+    },
+    "when_to_use": "When you have multiple reasonably strong detectors whose errors are not perfectly correlated (different folds/seeds/augmentations/architectures), and the evaluation metric is sensitive to localization and duplicates. Especially effective on datasets with moderate object sizes and where models often predict multiple overlapping boxes for the same object. Works best when you can generate out-of-fold predictions to tune fusion parameters under the exact metric.",
+    "when_not_to_use": "Avoid if you only have one model (no diversity), if inference latency/memory is extremely constrained, or if ground-truth evaluation is unavailable (can’t tune fusion reliably). Also less helpful when objects are extremely crowded and heavily overlapping in a way that violates the fusion method’s assumptions (may incorrectly merge distinct objects) unless carefully tuned.",
+    "example_impact": "Best fused holdout score reported in the notebook was 0.6953 (using optimized WBF parameters iou_thr≈0.44, skip_box_thr≈0.43)."
+  },
+  "source": {
+    "notebook_id": "9738834",
+    "notebook_title": "[Bayesian optimization WBF] EfficientDet",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/shonenkov_bayesian-optimization-wbf-efficientdet/bayesian-optimization-wbf-efficientdet.ipynb",
+    "competition": "Global Wheat Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:11:09.399827",
+  "version": "3.0"
+}

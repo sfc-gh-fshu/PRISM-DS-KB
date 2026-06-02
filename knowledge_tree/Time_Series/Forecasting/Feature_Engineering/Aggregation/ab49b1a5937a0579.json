@@ -1,0 +1,104 @@
+{
+  "id": "ab49b1a5937a0579",
+  "meta_tags": [
+    "joins",
+    "grain_alignment",
+    "multi_table"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Aggregation",
+    "path": "Time_Series/Forecasting/Feature_Engineering/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Keyed merging + aggregation to prediction grain",
+    "problem_type": "Forecasting with multiple auxiliary tables that have different granularities (e.g., station-level, entity-level, daily vs hourly) and potential column-name collisions",
+    "applicability": "Works well when you must train a supervised model on a single feature matrix but signals arrive from heterogeneous sources (weather, prices, client metadata, logs) that require joins and aggregations to match the target resolution",
+    "risk_warning": "Join-key mistakes (timezones, offsets, leakage via using future rows), silent row duplication from many-to-many joins, and feature collisions if columns are not consistently renamed; aggregation choices can remove useful variance if too coarse",
+    "expected_improvement": "1-10% relative metric improvement versus using only the main table (depends on auxiliary signal strength)",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": 10,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.4,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use consistent join keys; rename columns by source; aggregate higher-frequency or multi-location sources to the exact (time, entity) grain used for prediction before merging."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "mae",
+        "rmse"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "More feature prep time and higher risk of leakage/duplication if joins are not audited.",
+      "expected_improvement": "Often improves MAE/RMSE by adding exogenous signals; magnitude varies widely"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "leakage_risk",
+      "high_impact"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy"
+    ],
+    "code_snippet": "import pandas as pd\n\ndef unify_sources(base_df, sources, keys, agg_funcs, suffixes, time_shifts=None):\n    time_shifts = time_shifts or {}\n    out = base_df.copy()\n\n    for name, df in sources.items():\n        df = df.copy()\n        # 1) timestamp standardization\n        df[keys[-1]] = pd.to_datetime(df[keys[-1]])\n        if name in time_shifts:\n            df[keys[-1]] = df[keys[-1]] + time_shifts[name]\n\n        # 2) aggregate to prediction grain if needed\n        value_cols = [c for c in df.columns if c not in keys]\n        if df.duplicated(keys).any() and value_cols:\n            df = df.groupby(keys)[value_cols].agg(agg_funcs).reset_index()\n            if isinstance(df.columns, pd.MultiIndex):\n                df.columns = [\"_\".join([x for x in col if x]) for col in df.columns]\n\n        # 3) suffix non-key columns\n        suff = suffixes.get(name, f\"_{name}\")\n        rename = {c: f\"{c}{suff}\" for c in df.columns if c not in keys}\n        df = df.rename(columns=rename)\n\n        # 4) left join\n        out = out.merge(df, on=keys, how=\"left\")\n\n    return out\n",
+    "usage_example": "model_df = unify_sources(base_df=X, sources=source_dict, keys=grain_keys, agg_funcs=['mean'], suffixes=suffix_map, time_shifts=offset_map)",
+    "integration_notes": "Place this in data_preprocessing/feature_engineering after basic cleaning and timestamp parsing, but before train/validation splitting and model fitting. Perform leakage-safe time alignment before merges, and validate that merges do not increase row count (which indicates grain mismatch).",
+    "strategy_description": "This strategy builds a single modeling table from multiple time-dependent data sources by enforcing consistent join keys, renaming columns with source-specific suffixes to prevent collisions, and aggregating each source to the model’s prediction grain. It works because models typically expect one row per prediction entity-time, so aligning all auxiliary signals to that same grain (via groupby/aggregation and time alignment) avoids leakage, reduces duplication, and produces stable, interpretable features.",
+    "pseudocode": "1. Define prediction grain keys K (e.g., entity_id(s) + timestamp at desired resolution) and identify each source table’s native grain.\n2. For each source table S:\n   a. Parse/standardize timestamps (timezone, rounding/flooring to resolution).\n   b. Create/standardize join keys to match K (derive entity keys, map geo->region, etc.).\n   c. If S is finer-grained than K (multiple rows per key), aggregate to K using chosen statistics.\n   d. Rename all non-key columns with a suffix indicating the source (e.g., _src1, _src2).\n   e. (Optional) Flatten multi-index columns produced by aggregation.\n3. If any source is delivered with a systematic reporting/availability lag:\n   a. Shift timestamps or create aligned “as-of” timestamps so features represent information available at prediction time.\n4. Start from the base table at grain K (the table you will predict on).\n5. Left-join each processed source table onto the base table using K (or a subset of K if appropriate).\n6. Validate joins:\n   a. Ensure row count remains equal to base table (no unintended row multiplication).\n   b. Check missing-rate per source; decide on imputation or indicator flags.\n7. Output the unified modeling table and feature list (exclude identifiers, raw coordinates, and leakage-prone columns).",
+    "key_parameters": {
+      "prediction_grain_keys": "Defines the unique row identity for modeling (entity keys + time key). Must match the evaluation/prediction unit. Example: [entity_id, timestamp].",
+      "time_resolution": "Granularity of the modeling timestamp (e.g., hourly/daily). Choose to match target definition; common values: 15min, 1H, 1D.",
+      "aggregation_functions": "Stats used when collapsing sources to the prediction grain (e.g., mean/min/max/std/median/sum). Start with ['mean']; add others if signal varies within grain.",
+      "suffix_map": "Mapping from source name to column suffix (e.g., {'weather':'_w','prices':'_p'}). Ensures no collisions and preserves provenance.",
+      "join_type": "Usually 'left' from base to sources to preserve prediction rows. Inner joins can silently drop rows and bias training.",
+      "time_alignment_offsets": "Per-source timestamp shifts (positive/negative) to reflect availability lags and avoid leakage. Values typically in hours/days.",
+      "groupby_drop_keys": "Columns to exclude from aggregation/groupby keys (e.g., raw station id) to prevent over-fragmentation; keep only grain keys.",
+      "missing_value_policy": "How to handle nulls after merging (e.g., leave as NaN for tree models, or impute + add missing indicators).",
+      "cardinality_casting": "Whether to cast low/medium-cardinality identifiers to categorical for models that support it (e.g., GBMs)."
+    },
+    "when_to_use": "Use when you have multiple auxiliary time series (weather, prices, telemetry, events) that need to be joined to a main target table, especially when sources have different spatial/entity granularity, multiple records per timestamp, or reporting lags. Particularly effective for tabular ML on forecasting problems where the model expects one row per entity-time and benefits from aggregated context features.",
+    "when_not_to_use": "Avoid (or heavily modify) when the modeling approach is sequence-native (e.g., transformer/RNN using raw sequences) and you want to preserve full temporal resolution rather than aggregating. Also avoid naive joins when you cannot guarantee correct time alignment (availability at prediction time), since misalignment can introduce leakage or degrade performance due to label-feature mismatch.",
+    "example_impact": "Single-fold MAE improved from 90.76 to 72.96 after incorporating improved multi-source merging with consistent naming and aggregation (as reported across notebook iterations)."
+  },
+  "source": {
+    "notebook_id": "45652831",
+    "notebook_title": "⚡Enefit│XGBoost│starter⚡",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/rafiko1_enefit-xgboost-starter/enefit-xgboost-starter.ipynb",
+    "competition": "Enefit - Predict Energy Behavior of Prosumers",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Missing_Values"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:02:37.622618",
+  "version": "3.0"
+}

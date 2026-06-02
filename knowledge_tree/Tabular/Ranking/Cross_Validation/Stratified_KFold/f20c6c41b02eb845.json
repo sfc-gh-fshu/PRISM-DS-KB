@@ -1,0 +1,108 @@
+{
+  "id": "f20c6c41b02eb845",
+  "meta_tags": [
+    "group-metric",
+    "variance-penalty",
+    "stratification"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Ranking",
+    "challenge": "Cross_Validation",
+    "solution_family": "Stratified_KFold",
+    "path": "Tabular/Ranking/Cross_Validation/Stratified_KFold"
+  },
+  "preview_card": {
+    "method_name": "Group-stratified CV + group-dispersion regularization",
+    "problem_type": "Models that must perform consistently across subpopulations (fairness or robustness constraints in the metric)",
+    "applicability": "Best when the official metric aggregates per-group performance or penalizes inter-group variance, and when some groups are small or have different label distributions",
+    "risk_warning": "Over-regularizing can reduce overall accuracy; requires correct group labeling and careful stratification to avoid leakage; small groups may create high-variance estimates",
+    "expected_improvement": "0.5-3% improvement on metrics that penalize across-group variance",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm",
+        "catboost",
+        "pytorch"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Stratify folds on group (or group×key-slice) to preserve distribution; during training, compute per-group loss and penalize the dispersion (e.g., std/variance) to encourage uniform performance."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "c-index",
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "overall_score"
+      ],
+      "trade_off_description": "May slightly reduce best-group performance or global score if groups truly differ in signal/noise.",
+      "expected_improvement": "Often reduces worst-group error by 5-20% relative (and improves variance-penalized leaderboard metrics)"
+    },
+    "code_stages": [
+      "validation",
+      "training_loop",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "fairness",
+      "robust_cv",
+      "group_regularization"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "torch (or another autograd framework)"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.model_selection import StratifiedKFold\nimport torch\n\ndef train_fair_cv(X, y, s, model_fn, loss_fn, optimizer_fn, n_splits=5, lambda_fair=0.1):\n    strat_key = np.asarray(s).astype(str)\n    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=42)\n    oof = np.zeros(len(y), dtype=float)\n\n    for tr_idx, va_idx in skf.split(X, strat_key):\n        model = model_fn()\n        opt = optimizer_fn(model)\n        Xtr, ytr, str_ = X[tr_idx], y[tr_idx], s[tr_idx]\n        Xva, yva = X[va_idx], y[va_idx]\n\n        for _ in range(10):  # epochs\n            xb = torch.tensor(Xtr, dtype=torch.float32)\n            yb = torch.tensor(ytr)\n            sb = torch.tensor(str_)\n            pred = model(xb).squeeze(-1)\n            per_sample = loss_fn(pred, yb, reduction='none')\n\n            group_losses = []\n            for g in torch.unique(sb):\n                m = (sb == g)\n                if m.any():\n                    group_losses.append(per_sample[m].mean())\n            gl = torch.stack(group_losses)\n            total = per_sample.mean() + lambda_fair * gl.std(unbiased=False)\n\n            opt.zero_grad(); total.backward(); opt.step()\n\n        with torch.no_grad():\n            oof[va_idx] = model(torch.tensor(Xva, dtype=torch.float32)).squeeze(-1).cpu().numpy()\n\n    return oof\n",
+    "usage_example": "oof_pred = train_fair_cv(X, y, sensitive_group, model_fn, loss_fn, optimizer_fn, n_splits=5, lambda_fair=0.1)",
+    "integration_notes": "Validation: replace standard KFold with StratifiedKFold using a stratification key that includes the sensitive attribute (and optionally label strata) to keep fold group composition consistent. Training loop: compute per-sample loss, aggregate per sensitive group, and add a dispersion penalty (e.g., std) to the batch loss before backprop. Post-processing: optionally calibrate/ensemble predictions, but keep any thresholding/ranking consistent across groups unless explicitly applying a fairness constraint.",
+    "strategy_description": "Train and validate a model with fairness awareness by (1) stratifying cross-validation splits on a sensitive attribute (optionally combined with label/other key strata) so each fold has similar group representation, and (2) adding a group-dispersion penalty to the training objective that discourages large differences in loss across sensitive groups. This works by reducing evaluation variance caused by under-represented groups and explicitly optimizing for more uniform performance, often improving the competition-style fairness metric that rewards high mean group performance and penalizes group variance.",
+    "pseudocode": "1. Inputs: features X, targets y, sensitive attribute s (categorical), base_loss_fn, model, optimizer\n2. Build stratification key for CV:\n   - strat_key = combine(s, optional_other_strata)  # e.g., s + binned(y) or s + label\n3. Create StratifiedKFold using strat_key\n4. For each fold (train_idx, val_idx):\n   a. Fit any preprocessors on X[train_idx]; transform X_train, X_val\n   b. Train for epochs:\n      i. Sample minibatch (x_b, y_b, s_b)\n      ii. preds = model(x_b)\n      iii. base_losses = base_loss_fn(preds, y_b, reduction='none')\n      iv. For each group g in unique(s_b):\n           group_loss[g] = mean(base_losses where s_b==g)\n      v. mean_loss = mean over groups of group_loss[g] (or mean(base_losses))\n      vi. group_dispersion = std(group_loss[g])  # or variance, or max-min\n      vii. total_loss = mean_loss + lambda_fair * group_dispersion\n      viii. Backprop + optimizer step\n   c. Validate:\n      - Compute per-group metric on X_val\n      - Aggregate with a fairness-aware summary (e.g., mean(group_metric) - sqrt(var(group_metric)))\n   d. Store OOF predictions\n5. Post-processing (optional):\n   - If using ensembling or rank-based metrics, combine fold/test predictions consistently (e.g., average or rank-average)\n6. Report both overall metric and group-wise metrics to monitor fairness/accuracy tradeoff",
+    "key_parameters": {
+      "n_splits": "Number of CV folds. Typical: 5-10. More folds stabilize group estimates but increase runtime.",
+      "stratification_key": "What you stratify on. Recommended: sensitive_group alone if labels are continuous; sensitive_group + label (or binned label) for classification/strong label imbalance.",
+      "lambda_fair": "Strength of fairness penalty. Typical: 0.01-0.5 depending on base loss scale; tune to avoid large accuracy drop.",
+      "group_dispersion_fn": "How to measure disparity across groups: std(group_loss) (smooth, common), var(group_loss), max(group_loss)-min(group_loss) (strong), or CVaR-style tail mean.",
+      "min_group_count_in_batch": "Batching safeguard. If some groups rarely appear per batch, compute group losses on larger batches, use stratified batch sampling, or compute penalty on accumulated batch stats. Typical: ensure >=2 groups and a minimum samples/group.",
+      "reduction_for_base_loss": "Use per-sample losses (reduction='none') so you can aggregate per group correctly.",
+      "fairness_on_loss_vs_metric": "Penalty on training loss (differentiable) vs. penalty on a differentiable surrogate of the evaluation metric. Prefer loss-based for simplicity.",
+      "group_weighting": "Optionally weight groups equally (uniform over groups) rather than by frequency to avoid majority-group domination."
+    },
+    "when_to_use": "Use when you have a known sensitive attribute (e.g., demographic groups) and need robust, group-balanced validation or an objective that rewards equitable performance across groups. Especially helpful with group imbalance, heterogeneous feature distributions across groups, or fairness-aware leaderboard metrics (mean across groups penalized by variance). Works for tabular classification/regression/ranking as long as you can compute a per-sample differentiable loss.",
+    "when_not_to_use": "Avoid when you do not have a reliable sensitive attribute, when groups are extremely tiny (penalty becomes noisy/unstable), or when strict accuracy on the majority population is the only objective. Also avoid if your base model/training loop cannot expose per-sample loss (some high-level APIs) unless you can implement custom loss computation.",
+    "example_impact": "In the source notebook, this fairness-aware setup (stratifying CV on sensitive groups and adding a group-variance penalty) achieved a leaderboard score around 0.691–0.692 for the pairwise-ranking component and improved cross-validated fairness metric after applying an additional post-processing mask."
+  },
+  "source": {
+    "notebook_id": "76901383",
+    "notebook_title": "[0.692] CIBMTR | Weights Ranking Ensemble",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/yongsukprasertsuk_0-693-cibmtr-weights-ranking-ensemble/0-693-cibmtr-weights-ranking-ensemble.ipynb",
+    "competition": "CIBMTR - Equity in post-HCT Survival Predictions",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:11:27.872787",
+  "version": "3.0"
+}

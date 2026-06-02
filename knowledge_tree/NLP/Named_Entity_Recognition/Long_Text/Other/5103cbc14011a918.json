@@ -1,0 +1,107 @@
+{
+  "id": "5103cbc14011a918",
+  "meta_tags": [
+    "amp",
+    "dynamic_padding",
+    "fast_tokenizer",
+    "oom_prevention"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Named_Entity_Recognition",
+    "challenge": "Long_Text",
+    "solution_family": "Other",
+    "path": "NLP/Named_Entity_Recognition/Long_Text/Other"
+  },
+  "preview_card": {
+    "method_name": "Fast & safe transformer inference under strict compute limits",
+    "problem_type": "Transformer inference on long documents where notebook/runtime constraints cause OOM/timeouts",
+    "applicability": "Works well when inputs are long (e.g., >512 tokens), inference must run inside constrained environments (Kaggle/hosted notebooks), and the model is a token-level classifier/NER/segmentation-like NLP task",
+    "risk_warning": "Mixed precision can cause small numerical drift; custom tokenizer swaps can break if library versions differ; overly large max_length or batch_size can still OOM",
+    "expected_improvement": "30-70% wall-clock reduction and fewer OOM/timeouts with minimal metric change",
+    "conditions": {
+      "max_samples": 500000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.5,
+      "compatible_models": [
+        "transformers",
+        "pytorch"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use fast tokenizers, dynamic per-batch padding, AMP autocast, smaller effective batch sizes, and explicit cache/GC cleanup to keep long-sequence inference stable."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Main benefit is preventing failed submissions and enabling more models/ensembles within limits.",
+      "expected_improvement": "0-1% metric change (primarily infrastructure improvement)"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "fast",
+      "memory_efficient",
+      "scalable"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "transformers",
+      "numpy",
+      "pandas",
+      "joblib",
+      "psutil"
+    ],
+    "code_snippet": "def fast_long_infer(text_list, tokenizer, model, max_seq_len=2048, batch_size=4, amp=True):\n    # 1) Pre-tokenize with offsets (parallelize outside for large corpora)\n    samples = []\n    for i, text in enumerate(text_list):\n        enc = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)\n        samples.append({\"id\": i, \"input_ids\": enc[\"input_ids\"], \"offsets\": enc[\"offset_mapping\"]})\n\n    # 2) Dynamic-padding collate\n    def collate(batch):\n        ids = [b[\"id\"] for b in batch]\n        seqs = [[tokenizer.cls_token_id] + b[\"input_ids\"][: max_seq_len - 2] + [tokenizer.sep_token_id] for b in batch]\n        maxlen = max(len(s) for s in seqs)\n        pad_id = tokenizer.pad_token_id\n        attn = [[1] * len(s) + [0] * (maxlen - len(s)) for s in seqs]\n        seqs = [s + [pad_id] * (maxlen - len(s)) for s in seqs]\n        return ids, torch.tensor(seqs), torch.tensor(attn)\n\n    loader = torch.utils.data.DataLoader(samples, batch_size=batch_size, shuffle=False, collate_fn=collate)\n    model.eval().to(\"cuda\")\n\n    all_probs = {}\n    with torch.no_grad():\n        for ids, input_ids, attn in loader:\n            input_ids, attn = input_ids.cuda(), attn.cuda()\n            with torch.cuda.amp.autocast(enabled=amp):\n                logits = model(input_ids, attention_mask=attn).logits\n                probs = logits.softmax(-1).float().cpu()\n            for k, p in zip(ids, probs):\n                all_probs[int(k)] = p  # store per-doc tensor on CPU\n    return all_probs",
+    "usage_example": "probs_by_doc = fast_long_infer(text_list, tokenizer, model, max_seq_len=2048, batch_size=4, amp=True)",
+    "integration_notes": "Use after text cleaning/normalization and before span decoding/post-processing. Dynamic padding and AMP are inference-time optimizations; token-to-span reconstruction via offsets occurs after collecting token-level probabilities/logits. Memory management (CPU offload, compression, gc/empty_cache) is most important when running multiple checkpoints or large max_seq_len.",
+    "strategy_description": "Speed up and stabilize transformer inference for long-text sequence labeling by combining fast tokenization, dynamic per-batch padding, mixed-precision execution, and explicit memory hygiene. This reduces wasted compute from padding to a global max length, lowers GPU memory pressure, and prevents inference-time crashes/timeouts when processing long documents or running ensembles. The approach also supports chunking/streaming and CPU-side compression of logits to keep RAM/GPU usage bounded.",
+    "pseudocode": "1. Initialize environment for fast tokenizer if model family requires custom fast tokenizer assets\n2. Load tokenizer (prefer *Fast* variant) and model in eval mode\n3. Pre-tokenize texts in parallel:\n   a. For each document: encode without special tokens, request offset mappings\n   b. Store {doc_id, input_ids, offsets, raw_text}\n4. Create Dataset that:\n   a. Adds special tokens (CLS/SEP)\n   b. Truncates to max_seq_len\n   c. Builds attention_mask\n5. Create CollateFn that dynamically pads to batch_max_len (not global max) and returns tensors\n6. Create DataLoader with sequential sampling, small/medium batch_size, and appropriate num_workers\n7. For each checkpoint in an ensemble:\n   a. Load weights into model; move to GPU if available\n   b. For each batch:\n      - Move tensors to GPU\n      - With no_grad + autocast(fp16/bf16): run forward pass\n      - Optionally run multi-GPU data parallel\n      - Move probabilities/logits to CPU immediately\n      - Optionally compress (e.g., uint8) and/or pad/pack to fixed length for easy stacking\n   c. Clear GPU cache and run garbage collection\n8. Aggregate ensemble outputs (mean/sum) in CPU memory\n9. Convert token-level outputs to word/span outputs using offset mappings:\n   a. Map token scores to character positions via offsets\n   b. Aggregate to word/span scores (e.g., mean over chars)\n   c. Decode to spans using BIO/IOB logic\n10. Apply optional post-processing thresholds (length/probability) as task-appropriate\n11. Write final predictions",
+    "key_parameters": {
+      "max_seq_len": "Maximum tokens per document chunk; higher improves recall for long docs but increases latency/memory. Typical 512–4096 depending on GPU memory and model type.",
+      "batch_size": "Controls throughput vs OOM risk; for long sequences often 1–16. Tune to keep GPU utilization high without exceeding memory.",
+      "use_fast_tokenizer": "Use fast tokenizer implementations to speed encoding and enable efficient offset mappings; set to true whenever available.",
+      "num_workers": "DataLoader worker processes for CPU-side collation/token padding; typical 0–8 depending on CPU cores and environment limits.",
+      "dynamic_padding": "Pad each batch to its max length instead of global max; almost always 'on' for variable-length long-text inference.",
+      "mixed_precision": "Enable autocast fp16/bf16 to reduce memory and speed up matmuls; fp16 typical on NVIDIA GPUs, bf16 on newer hardware.",
+      "logit_compression": "Store outputs as uint8/float16 on CPU to reduce RAM when ensembling many models; e.g., scale probabilities to [0,255] uint8.",
+      "pin_memory": "Can speed host-to-device copies; often true, but may be disabled if it increases RAM pressure.",
+      "multi_gpu": "Use data parallelism only if multiple GPUs are available; otherwise keep single-GPU for simplicity and lower overhead.",
+      "gc_and_empty_cache_frequency": "How often to call gc.collect()/cuda.empty_cache(); typically after each checkpoint or large stage to prevent fragmentation."
+    },
+    "when_to_use": "Effective for transformer-based token classification/sequence labeling on variable-length or very long documents, especially when inference must fit strict runtime/memory limits (e.g., deployment, batch scoring, or large ensembles). Particularly useful when the length distribution is wide, making global padding very wasteful, and when you need offset mappings for span reconstruction.",
+    "when_not_to_use": "Avoid if sequences are all similar length (dynamic padding yields little gain), if the tokenizer/model lacks reliable offset mappings (or you don’t need span alignment), or if numerical fidelity is critical and mixed precision/compression could affect downstream thresholds. Also less beneficial for very small datasets where preprocessing overhead dominates.",
+    "example_impact": "Reported inference stability improvements that avoided runtime/timeout errors; one large transformer checkpoint inference reduced to ~17 minutes per model in the source notebook."
+  },
+  "source": {
+    "notebook_id": "25168787",
+    "notebook_title": "【Infer】Fast Ensemble models",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/librauee_infer-fast-ensemble-models/infer-fast-ensemble-models.ipynb",
+    "competition": "Feedback Prize - Evaluating Student Writing",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Long_Text",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:06:00.766810",
+  "version": "3.0"
+}

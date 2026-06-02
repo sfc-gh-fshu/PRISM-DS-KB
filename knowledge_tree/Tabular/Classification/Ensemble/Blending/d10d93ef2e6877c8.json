@@ -1,0 +1,106 @@
+{
+  "id": "d10d93ef2e6877c8",
+  "meta_tags": [
+    "blending",
+    "weight_optimization",
+    "per_class_weights"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Ensemble",
+    "solution_family": "Blending",
+    "path": "Tabular/Classification/Ensemble/Blending"
+  },
+  "preview_card": {
+    "method_name": "Optimized blending using OOF predictions",
+    "problem_type": "Single model plateau or complementary error patterns across strong tabular learners",
+    "applicability": "Works when you have at least two well-performing, diverse models (e.g., XGBoost and LightGBM) and you can store OOF probabilities for robust weight fitting; especially effective for multiclass/multilabel metrics computed per class",
+    "risk_warning": "If weights are tuned on non-OOF (in-fold) predictions, it overfits; also ensure prediction scales are compatible (calibration/ranking), and optimize weights on the same metric as the competition",
+    "expected_improvement": "0.3-2.0% AUC / logloss improvement from ensembling two strong GBDT models; can be higher if models are more diverse",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Compute OOF probabilities for each model, then optimize nonnegative blend weights (global or per class) directly against the CV metric; apply the same weights to test predictions."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Can slightly hurt a subset of classes if per-class weight tuning is noisy; mitigate with regularization (e.g., constrain weights, use fewer degrees of freedom).",
+      "expected_improvement": "Typical 0.3-2.0% improvement on AUC/logloss with two strong models; sometimes improves tail classes"
+    },
+    "code_stages": [
+      "validation",
+      "ensemble",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "robust",
+      "leaderboard_boost",
+      "oof_required"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "scipy"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.model_selection import StratifiedKFold\nfrom sklearn.metrics import roc_auc_score\nfrom scipy.optimize import minimize\n\ndef oof_preds(model_fn, X, y, X_test, cv):\n    n, k = X.shape[0], len(np.unique(y))\n    oof = np.zeros((n, k)); test = np.zeros((X_test.shape[0], k))\n    for tr, va in cv.split(X, y):\n        m = model_fn(); m.fit(X[tr], y[tr])\n        oof[va] = m.predict_proba(X[va])\n    m = model_fn(); m.fit(X, y); test = m.predict_proba(X_test)\n    return oof, test\n\ndef fit_weights_per_class(oof_list, y_onehot):\n    m, k = len(oof_list), y_onehot.shape[1]\n    W = np.zeros((m, k))\n    for c in range(k):\n        def obj(w):\n            w = np.maximum(w, 0); w = w / (w.sum() + 1e-12)\n            p = sum(w[j] * oof_list[j][:, c] for j in range(m))\n            return -roc_auc_score(y_onehot[:, c], p)\n        w0 = np.ones(m) / m\n        w = minimize(obj, w0, method=\"Nelder-Mead\").x\n        w = np.maximum(w, 0); W[:, c] = w / (w.sum() + 1e-12)\n    return W\n",
+    "usage_example": "W = fit_weights_per_class([oof1, oof2], y_onehot); blended_test = (W[0]*test1 + W[1]*test2)",
+    "integration_notes": "Use after you have finalized base model training recipes and a trustworthy CV strategy. Generate OOF predictions during validation, then optimize blend weights as an ensemble step, and finally apply the learned weights to full-data-fitted test predictions during post-processing before exporting probabilities.",
+    "strategy_description": "OOF-based blending trains multiple base models with cross-validation, stores their out-of-fold (OOF) predicted probabilities, and learns optimal blending weights on the OOF predictions to maximize a validation metric. Because the weights are fit on predictions for samples not seen by the corresponding fold models, the blend is less prone to overfitting than tuning weights on in-fold predictions. Optionally optimizing weights per class/label is especially effective when different models excel on different classes, leading to consistent leaderboard gains over any single model or naive averaging.",
+    "pseudocode": "1. Choose base models M1..Mm that output probabilities (or scores monotonic with probability).\n2. Define CV splitter (e.g., StratifiedKFold for classification).\n3. For each model j in 1..m:\n   a. Initialize oof_pred_j with shape (n_train, n_classes)\n   b. For each (train_idx, val_idx) in CV splits:\n      i. Fit model_j on (X_train[train_idx], y_train[train_idx])\n      ii. Predict probabilities on X_train[val_idx] -> p\n      iii. Store oof_pred_j[val_idx] = p\n   c. Fit model_j on full training data; predict probabilities on test -> test_pred_j\n4. (Optional) Calibrate/normalize each model’s probabilities across models:\n   - e.g., apply per-class MinMax scaling to oof_pred_j and test_pred_j using scaler fit on oof_pred_j.\n5. Learn blending weights using only OOF predictions:\n   Option A (global weights):\n     - Solve: maximize metric(y_train, sum_j w_j * oof_pred_j) s.t. w_j >= 0 and sum_j w_j = 1\n   Option B (per-class/per-label weights):\n     - For each class c:\n         maximize metric(binary_y_c, sum_j w_{j,c} * oof_pred_j[:, c]) with same constraints\n6. Apply learned weights to test predictions:\n   - blended_test[:, c] = sum_j w_{j,c} * test_pred_j[:, c]  (or w_j for global)\n7. Validate:\n   - Report OOF metric of each base model and of blended OOF to ensure improvement.\n8. Use blended_test as final submission/inference probabilities.",
+    "key_parameters": {
+      "cv_folds": "Number of folds for OOF (typically 5-10). More folds reduces variance but increases compute.",
+      "cv_splitter": "Use stratification for classification (StratifiedKFold) and group-aware splitters when leakage risk exists (GroupKFold).",
+      "base_models": "Diverse probability-producing models (e.g., gradient boosting + linear + NN). Diversity matters more than sheer count.",
+      "weight_constraints": "Common: non-negative weights and sum-to-1 for stability; allow negatives only if you have strong regularization/holdout.",
+      "weight_optimization_method": "Grid/random search (few models), scipy.optimize (Nelder-Mead/SLSQP), or constrained least squares; choose based on constraints and smoothness.",
+      "per_class_weights": "Boolean; enable when metric decomposes per class/label or when models show complementary class performance.",
+      "probability_normalization": "None / MinMax / rank-transform / calibration (Platt/isotonic). Use when models’ probability scales differ substantially.",
+      "objective_metric": "Must match leaderboard metric (e.g., ROC-AUC, logloss). For multilabel, optimize per label and average."
+    },
+    "when_to_use": "When you have 2+ reasonably strong but diverse models for tabular classification and a reliable CV scheme aligned with evaluation; especially effective with class imbalance, multiclass/multilabel tasks, or when different models perform better on different classes. Use when you can afford CV inference to generate OOF predictions and want a low-risk ensemble improvement over naive averaging.",
+    "when_not_to_use": "Avoid when CV is unreliable or leaky (OOF becomes optimistic), when you only have one model (no diversity), when the evaluation metric is non-decomposable and extremely noisy with small data, or when probability outputs are invalid/miscalibrated and you cannot normalize/calibrate. Also less helpful if all models are highly correlated and similarly strong/weak across classes.",
+    "example_impact": "OOF ROC-AUC improved to ~0.88887 for the tuned single model, and the OOF ROC-AUC for the blended model improved further (exact blended score printed in the notebook as 'oof roc-auc score for blend of models')."
+  },
+  "source": {
+    "notebook_id": "51813776",
+    "notebook_title": "Steel Plate EDA & XGBoost is all you need",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/lucamassaron_steel-plate-eda-xgboost-is-all-you-need/steel-plate-eda-xgboost-is-all-you-need.ipynb",
+    "competition": "Steel Plate Defect Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:02:13.262062",
+  "version": "3.0"
+}

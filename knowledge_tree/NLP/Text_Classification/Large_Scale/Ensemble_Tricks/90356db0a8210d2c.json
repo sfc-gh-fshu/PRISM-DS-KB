@@ -1,0 +1,110 @@
+{
+  "id": "90356db0a8210d2c",
+  "meta_tags": [
+    "dynamic_padding",
+    "bucketing",
+    "checkpoint_ensemble"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Ensemble_Tricks",
+    "path": "NLP/Text_Classification/Large_Scale/Ensemble_Tricks"
+  },
+  "preview_card": {
+    "method_name": "Sequence bucketing + epoch-weighted prediction averaging",
+    "problem_type": "Large-scale sequence models slowed by padding waste and prone to variance across epochs/checkpoints",
+    "applicability": "Works well when text lengths vary widely (short + long examples), and when training multiple seeds is expensive; especially helpful for RNNs/CNNs with quadratic/linear dependence on sequence length",
+    "risk_warning": "Custom collators can introduce subtle shape bugs; dynamic lengths can interact with positional assumptions; checkpoint averaging can over-smooth if early epochs are underfit",
+    "expected_improvement": "10-40% training speedup; 0.5-2% AUC improvement from reduced padding noise and mild ensembling",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 20000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.7,
+      "compatible_models": [
+        "lstm",
+        "gru",
+        "cnn_text",
+        "transformer"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Batch examples with similar lengths (or dynamically crop padding to batch max) to reduce compute waste; average predictions across multiple epochs/checkpoints (optionally weighted toward later epochs) for lower variance."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "logloss"
+      ],
+      "secondary_metrics": [
+        "f1"
+      ],
+      "trade_off_metrics": [
+        "inference_time"
+      ],
+      "trade_off_description": "Checkpoint ensembling increases inference time proportional to number of saved checkpoints.",
+      "expected_improvement": "Often improves generalization slightly and enables more experimentation under fixed compute budgets"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "training_loop",
+      "inference",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "compute_efficient",
+      "scalable",
+      "variance_reduction"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch"
+    ],
+    "code_snippet": "import torch\nfrom torch.utils.data import DataLoader\n\nclass DynamicPadCollate:\n    def __init__(self, seq_idx=0, len_idx=1, y_idx=2, choose_len_fn=None):\n        self.seq_idx, self.len_idx, self.y_idx = seq_idx, len_idx, y_idx\n        self.choose_len_fn = choose_len_fn or (lambda L: int(L.max().item()))\n    def __call__(self, batch):\n        cols = list(zip(*batch))\n        seq = torch.stack(cols[self.seq_idx])\n        L = torch.stack(cols[self.len_idx])\n        y = torch.stack(cols[self.y_idx])\n        T = self.choose_len_fn(L)\n        seq = seq[:, :T]\n        return (seq, L), y\n\ndef checkpoint_ensemble(pred_list, weights=None):\n    w = torch.ones(len(pred_list)) if weights is None else torch.tensor(weights)\n    w = w / w.sum()\n    return sum(pi * wi for pi, wi in zip(pred_list, w))\n",
+    "usage_example": "train_loader = DataLoader(train_ds, batch_size=B, shuffle=True, collate_fn=DynamicPadCollate())",
+    "integration_notes": "Apply after tokenization and an initial global padding/truncation step (to create tensors), but before the model forward pass via a DataLoader collate_fn that slices batches to their effective max length. Checkpoint ensembling is integrated at the end of each epoch (or selected checkpoints): run inference, store predictions, then average them to produce final predictions; optionally average across multiple seeds/models after that.",
+    "strategy_description": "For variable-length text sequences, reduce wasted compute and stabilize training by dynamically padding each mini-batch only up to that batch’s maximum sequence length (sequence bucketing). During training, save lightweight prediction snapshots at multiple epochs (or checkpoints) and ensemble them with a weighted average to improve generalization without training separate models. This works because shorter effective sequence lengths speed up RNN/Transformer computation and reduce gradient noise from excessive padding, while checkpoint ensembling approximates an ensemble across training trajectories at near-zero extra training cost.",
+    "pseudocode": "1. Preprocess text and tokenize into integer sequences: seqs_train, seqs_test\n2. Compute length arrays: len_train = [len(s) for s in seqs_train], len_test = ...\n3. Create fixed-size tensors once using a global max_len_cap:\n   a. X_train_full = pad(seqs_train, max_len_cap)\n   b. X_test_full  = pad(seqs_test,  max_len_cap)\n4. Build datasets that include both padded sequences and true lengths:\n   train_ds = (X_train_full, len_train, y_train)\n   test_ds  = (X_test_full,  len_test)\n5. Define a batch collator for dynamic padding:\n   a. Given a batch, read batch_lengths\n   b. choose_len = aggregation(batch_lengths)  # typically max\n   c. Slice sequences to [:, :choose_len]\n   d. Return (X_batch_sliced, y_batch)\n6. Train loop with checkpoint prediction capture:\n   a. for epoch in 1..E:\n        train_one_epoch(model, train_loader_with_collator)\n        preds_epoch = predict(model, test_loader_with_collator)\n        store preds_epoch\n   b. Combine stored predictions:\n        final_preds = weighted_average(preds_over_epochs, weights=checkpoint_weights)\n7. (Optional) Repeat steps 6 with multiple random seeds/models and average final_preds across runs.",
+    "key_parameters": {
+      "max_len_cap": "Global upper bound for padding/truncation before dynamic slicing; set to a high percentile of sequence lengths (e.g., 95–99th) or a task-driven cap. Too high wastes memory; too low truncates signal.",
+      "bucket_strategy": "How batches are formed to make lengths similar (improves gains). Options: (a) simple random + dynamic pad, (b) sortish sampler, (c) explicit buckets by length. Use buckets/sortish for best speedups.",
+      "choose_length_fn": "Function used inside collator to pick batch pad length; usually max(batch_lengths), sometimes percentile(batch_lengths) to reduce sensitivity to outliers (ensure you still keep labels aligned).",
+      "batch_size": "Often can be increased after dynamic padding because average tokens per batch drops; tune to GPU memory.",
+      "checkpoint_frequency": "How often to capture predictions for ensembling (every epoch, every N steps, or best-K by validation metric). Every epoch is simplest.",
+      "checkpoint_weights": "Weights for combining checkpoints; common choices: uniform, linearly increasing, exponentially increasing to favor later epochs. Increasing weights often works well if training is stable.",
+      "num_checkpoints": "Number of saved epochs/checkpoints used in ensemble; typically 3–10. More gives diminishing returns.",
+      "num_seeds_or_models": "Optional extra diversity (2–5) if budget allows; combine with checkpoint ensembling for stronger ensembles.",
+      "mixed_precision": "If available, pairs well with dynamic padding for throughput; ensure numerics are stable."
+    },
+    "when_to_use": "Use when inputs are variable-length sequences with substantial length variance and padding is a significant fraction of tokens (common in NLP). Especially effective for RNNs/GRUs/LSTMs and also helpful for Transformers when padding dominates attention cost. Checkpoint ensembling is useful when validation performance fluctuates or you want a cheap boost without training many independent models.",
+    "when_not_to_use": "Avoid if sequences are already nearly uniform length (little padding waste), or if your model requires fixed-length positional constraints that you cannot safely truncate/slice per batch. Skip checkpoint ensembling if training is extremely unstable/divergent (later checkpoints may be worse) or if inference-time latency must be minimal and you cannot afford multi-checkpoint prediction averaging.",
+    "example_impact": "Not reported in the source notebook (no quantitative before/after metric provided)."
+  },
+  "source": {
+    "notebook_id": "3963668",
+    "notebook_title": "PreText-LSTM-Tuning v3",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/cristinasierra_pretext-lstm-tuning-v3/pretext-lstm-tuning-v3.ipynb",
+    "competition": "Jigsaw Unintended Bias in Toxicity Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Ensemble"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:16:47.089498",
+  "version": "3.0"
+}

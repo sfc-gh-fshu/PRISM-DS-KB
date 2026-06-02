@@ -1,0 +1,118 @@
+{
+  "id": "5ab4e650e5496679",
+  "meta_tags": [
+    "blending",
+    "weight_optimization",
+    "threshold_tuning"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Ensemble",
+    "solution_family": "Blending",
+    "path": "Tabular/Classification/Ensemble/Blending"
+  },
+  "preview_card": {
+    "method_name": "Weight-optimized probability blending + metric-aligned threshold tuning",
+    "problem_type": "Multiple diverse models produce complementary errors; default 0.5 threshold is not optimal for the competition metric",
+    "applicability": "Binary or multiclass (one-vs-rest) classification when you have OOF/validation probabilities from several reasonably strong models and want a principled blend without full stacking complexity",
+    "risk_warning": "If weights/threshold are tuned on the same validation folds used to evaluate, results may be optimistic; prefer nested CV or use OOF across all folds and tune once. Negative weights can be unstable; consider constraints or regularization.",
+    "expected_improvement": "0.5-2.5% accuracy/AUC improvement over best single model; larger gains (1-5%) when base models are diverse",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 2000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm",
+        "catboost",
+        "logistic_regression",
+        "random_forest",
+        "svm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Train diverse base learners, collect OOF probabilities, learn blend weights by directly optimizing the target metric on OOF, then choose an operating threshold that maximizes the metric (accuracy/F1/etc.) on OOF before predicting test."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy",
+        "auc"
+      ],
+      "secondary_metrics": [
+        "log_loss"
+      ],
+      "trade_off_metrics": [
+        "precision",
+        "recall"
+      ],
+      "trade_off_description": "Threshold tuning can shift the precision/recall balance; optimizing accuracy may reduce recall for the minority class (or vice versa).",
+      "expected_improvement": "0.5-2.5% accuracy/AUC over best single model"
+    },
+    "code_stages": [
+      "model_definition",
+      "validation",
+      "ensemble",
+      "post_processing",
+      "inference"
+    ],
+    "quick_tags": [
+      "strong_baseline",
+      "model_diversity",
+      "metric_aligned"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scikit-learn",
+      "optuna",
+      "cmaes"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.metrics import accuracy_score\n\ndef best_threshold(y_true, prob, grid=1001):\n    ts = np.linspace(0, 1, grid)\n    scores = [accuracy_score(y_true, (prob >= t).astype(int)) for t in ts]\n    return ts[int(np.argmax(scores))]\n\ndef optimize_blend(oof_probs_list, y_true, sampler_fn, n_trials=500):\n    M = len(oof_probs_list)\n    oof = np.vstack(oof_probs_list).T  # (N, M)\n    best = {\"score\": -np.inf, \"w\": None, \"t\": 0.5}\n    for _ in range(n_trials):\n        w = sampler_fn(M)              # propose weights, shape (M,)\n        blend = (oof * w).sum(axis=1) / (np.sum(w) + 1e-12)\n        t = best_threshold(y_true, blend)\n        score = accuracy_score(y_true, (blend >= t).astype(int))\n        if score > best[\"score\"]:\n            best.update({\"score\": score, \"w\": w, \"t\": t})\n    return best\n\n# sampler_fn example: lambda M: np.random.uniform(0, 1, size=M)",
+    "usage_example": "best = optimize_blend(oof_probs_list, y_valid, sampler_fn=lambda M: np.random.uniform(0,1,M), n_trials=1000)",
+    "integration_notes": "Fits after individual model training/validation when you have stored validation (preferably OOF) predicted probabilities for each base model. The weight optimization happens in the ensemble stage, and threshold tuning is a post-processing step applied to blended probabilities. In inference, apply the learned weights to test probabilities and then apply the tuned threshold to produce final class labels.",
+    "strategy_description": "This strategy learns optimal blending weights for an ensemble by directly optimizing a target metric on out-of-fold/validation predicted probabilities, then separately tunes the probability-to-classification threshold to maximize that same metric. It works because base models often have complementary error patterns, and a weighted average of calibrated (or semi-calibrated) probabilities can outperform any single model. Threshold tuning is critical when the best decision boundary for the evaluation metric differs from the default 0.5 cutoff.",
+    "pseudocode": "1. Train multiple base classifiers and collect out-of-fold (OOF) predicted probabilities for each model: oof_probs[m][i] = P(y=1|x_i) for validation instances.\n2. Define an objective function that takes a candidate weight vector w and produces blended probabilities:\n   blended_prob[i] = weighted_average_m(oof_probs[m][i], weights=w)\n3. For each candidate w:\n   a. Find the best classification threshold t on blended_prob to maximize the target metric on the validation set.\n   b. Convert probabilities to labels using t and compute the metric.\n4. Use an optimizer (e.g., CMA-ES / Bayesian optimization / random search with constraints) to find weights w* that maximize the validation metric.\n5. With w* fixed, re-tune the threshold t* on OOF blended probabilities (optionally across all folds) to maximize the metric.\n6. For inference:\n   a. Train base models on full training data (or keep CV-trained models and average their test probabilities).\n   b. Get test probabilities from each base model.\n   c. Blend test probabilities using w*.\n   d. Apply t* to output final class predictions.",
+    "key_parameters": {
+      "base_models": "Set/diversity of learners included in the blend. Prefer heterogeneous models (e.g., linear + tree boosting + bagging). More models can help but increases optimization dimensionality.",
+      "oof_scheme": "How validation predictions are generated (e.g., StratifiedKFold with 5–10 folds). Must avoid leakage; OOF is preferred over a single holdout.",
+      "weight_bounds": "Allowed range for weights (commonly [0,1] with sum-to-1; or allow negatives like [-1,1] when models are correlated). If allowing negatives, consider regularization or constraints to reduce instability.",
+      "weight_constraint": "Whether weights must sum to 1. Sum-to-1 improves interpretability and stabilizes optimization; unconstrained can fit better but may overfit.",
+      "optimizer": "Search method for weights (CMA-ES, TPE/Bayesian, random/grid, constrained convex optimization). CMA-ES often works well for continuous weights in 5–30 dimensions.",
+      "n_trials": "Number of optimization evaluations for weights (typical 200–5000 depending on #models and noise; higher for more models).",
+      "metric": "Competition/business metric to optimize (e.g., accuracy, F1, balanced accuracy). Threshold tuning must match the same metric.",
+      "threshold_search": "Method to tune threshold: scan unique probabilities, fixed grid (e.g., 0.0–1.0 step 0.001), or metric-specific approach (PR curve for F1).",
+      "threshold_per_fold_vs_global": "Tune threshold per fold (can overfit) or tune one global threshold on pooled OOF predictions (recommended).",
+      "probability_calibration": "Optional calibration (Platt/isotonic) before blending if base probabilities are poorly calibrated; can improve blending/threshold stability."
+    },
+    "when_to_use": "Use when you have multiple reasonably strong probabilistic classifiers and a metric that depends on the final class decision (accuracy/F1/recall/precision) or benefits from threshold tuning. Especially effective when models are diverse (different algorithms/features/seeds) and you can produce leak-free OOF predictions via CV. Works well on medium-to-large tabular datasets where single-model gains are saturating.",
+    "when_not_to_use": "Avoid when you only have one model (no ensemble benefit), when you cannot generate proper OOF/validation predictions (high leakage risk), or when the dataset is extremely small (weight/threshold optimization will overfit). Also be cautious if the evaluation metric is threshold-free (e.g., ROC-AUC) where threshold tuning is irrelevant (though weight optimization can still help).",
+    "example_impact": "Notebook reports ensemble validation Accuracy around ~0.80+ with optimized blending and tuned cutoff (exact before/after deltas not explicitly provided)."
+  },
+  "source": {
+    "notebook_id": "37922855",
+    "notebook_title": "🛸 Space Titanic| EDA|Advanced Feature Engineering",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/arunklenin_space-titanic-eda-advanced-feature-engineering/space-titanic-eda-advanced-feature-engineering.ipynb",
+    "competition": "Spaceship Titanic",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Cross_Validation",
+    "Hyperparameter_Tuning"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:04:23.007701",
+  "version": "3.0"
+}

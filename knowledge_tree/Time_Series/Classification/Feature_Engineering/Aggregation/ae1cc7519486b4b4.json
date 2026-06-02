@@ -1,0 +1,105 @@
+{
+  "id": "ae1cc7519486b4b4",
+  "meta_tags": [
+    "cumulative_stats",
+    "recency_features",
+    "online_features"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Aggregation",
+    "path": "Time_Series/Classification/Feature_Engineering/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Online/statistical history features (cumulative rates, counts, recency, deltas)",
+    "problem_type": "Binary classification with repeated entities over time where past behavior predicts future outcomes",
+    "applicability": "Works well when data has user/item (or device/account/product) identifiers with multiple events per entity and a natural temporal order; especially effective when outcomes depend on both long-term propensity (cumulative mean) and short-term context (time gaps, recent changes).",
+    "risk_warning": "High leakage risk if aggregations include current/future rows or if validation splitting breaks temporal ordering; can overfit for low-frequency entities without smoothing; maintaining online updates at inference can be complex.",
+    "expected_improvement": "2-10% AUC improvement",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 50000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.3,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Compute cumulative means/sums/counts using shifted targets (or lagged labels), plus recency/time-gap and delta features; optionally add entity-pair attempt counts. Use smoothing/backoff for sparse entities."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May reduce precision slightly if sparse-entity noise is not smoothed; can worsen generalization if leakage occurs.",
+      "expected_improvement": "2-10% AUC uplift; often improves calibration and recall for frequent entities"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "scalable",
+      "leakage_sensitive"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef add_leakage_safe_aggregates(df, entity_col, item_col, time_col, y_col, prior=None, alpha=0.0):\n    df = df.sort_values([entity_col, time_col]).copy()\n    if prior is None:\n        prior = df[y_col].mean()\n\n    # entity-level\n    prev_y = df.groupby(entity_col)[y_col].shift(1)\n    ent_sum = prev_y.groupby(df[entity_col]).cumsum().fillna(0.0)\n    ent_cnt = prev_y.groupby(df[entity_col]).cumcount()\n    df[\"ent_cnt\"] = ent_cnt.astype(\"int32\")\n    df[\"ent_rate\"] = (ent_sum + alpha * prior) / (ent_cnt + alpha).replace(0, np.nan)\n    df[\"ent_rate\"] = df[\"ent_rate\"].fillna(prior).astype(\"float32\")\n\n    # entity-item pair\n    key = [entity_col, item_col]\n    prev_y2 = df.groupby(key)[y_col].shift(1)\n    pair_sum = prev_y2.groupby([df[entity_col], df[item_col]]).cumsum().fillna(0.0)\n    pair_cnt = prev_y2.groupby([df[entity_col], df[item_col]]).cumcount()\n    df[\"pair_attempt\"] = (pair_cnt + 1).astype(\"int16\")\n    df[\"pair_rate\"] = (pair_sum + alpha * prior) / (pair_cnt + alpha).replace(0, np.nan)\n    df[\"pair_rate\"] = df[\"pair_rate\"].fillna(prior).astype(\"float32\")\n\n    return df\n",
+    "usage_example": "df_feat = add_leakage_safe_aggregates(df, entity_col='entity_id', item_col='item_id', time_col='event_time', y_col='target')",
+    "integration_notes": "Place in feature_engineering after basic cleaning (dtype casting, missing value handling) and after ensuring a correct causal sort key. For model training, compute these features on the training sequence only (and within each CV split if doing non-temporal validation). For inference in a streaming or batched-label setting, compute features from maintained running statistics, then update those statistics only after ground-truth labels for the previous batch become available.",
+    "strategy_description": "Create leakage-safe historical aggregation features by computing entity- and entity-pair behavior summaries only from past events relative to each row (e.g., prior success rate, prior counts, prior averages of auxiliary signals). This converts sparse, high-cardinality IDs into dense signals that reflect learned behavior over time while preventing target leakage by using shifted/cumulative statistics. It works well in sequential tabular classification because many outcomes depend on evolving user/item proficiency and difficulty that are not captured by static attributes.",
+    "pseudocode": "Input: df with columns [entity_id, item_id, timestamp/order, target y, optional aux cols]\nOutput: df with leakage-safe historical features\n\n1. Sort df by (entity_id, time_col) (stable sort).\n2. For each entity_id:\n   a. prev_y = shift(y, 1)\n   b. entity_correct_cum = cumsum(prev_y)\n   c. entity_count_cum = cumcount(prev_y)  # number of prior interactions\n   d. entity_rate = entity_correct_cum / max(entity_count_cum, 1)\n3. For each (entity_id, item_id) pair (or other pair like (entity_id, group_id)):\n   a. pair_prev_y = shift(y, 1) within the pair\n   b. pair_count = cumcount(pair_prev_y)\n   c. pair_correct = cumsum(pair_prev_y)\n   d. pair_rate = pair_correct / max(pair_count, 1)\n   e. pair_attempt_index = pair_count + 1  # 1,2,3,... attempt number\n4. Optional time-delta features (still leakage-safe):\n   a. prev_time = shift(time_col, 1) within entity\n   b. delta_time = time_col - prev_time; fill missing with 0\n   c. entity_delta_time_mean = map(entity_id -> mean(delta_time) computed on train only) OR compute online with running mean.\n5. Optional auxiliary historical means (binary/continuous aux):\n   a. prev_aux = shift(aux_col, 1) within entity\n   b. aux_cum = cumsum(prev_aux); aux_mean = aux_cum / max(cumcount(prev_aux), 1)\n6. Handle cold-start rows:\n   a. Fill undefined rates with a prior (e.g., global mean of y) or 0.5; counts with 0.\n7. Training-time vs inference-time:\n   a. Training: compute features row-wise using shift/cumsum on the full training sequence.\n   b. Inference/streaming: maintain dictionaries keyed by entity and entity-pair for (sum, count, last_time, aux_sum, aux_count) and update AFTER predicting each row once true y becomes available.\n8. Feed engineered features (rates, counts, deltas, attempt index) into the classifier along with static features.",
+    "key_parameters": {
+      "time_col": "Column representing event order (timestamp or sequence index). Must reflect causality; sort within each entity by this. If ties exist, use a stable secondary key. Required.",
+      "entity_keys": "List of keys for single-entity aggregates (e.g., user_id). Typically 1 high-cardinality identifier.",
+      "pair_keys": "List of key-tuples for interaction aggregates (e.g., (user_id,item_id), (user_id,category_id)). Use for repeat interactions; keep small to control memory.",
+      "target_prior": "Value used for cold-start rates when count==0 (commonly global mean of y; alternatively 0.5).",
+      "smoothing_alpha": "Optional Bayesian smoothing strength for rates: smoothed = (sum + alpha*prior)/(count+alpha). Recommended 1–50 depending on sparsity.",
+      "min_count_clip": "Optional lower bound to avoid noisy rates (e.g., if count<k then back off to prior). Typical k=1–20.",
+      "store_dtype_precision": "Downcast feature dtypes (float16/32, int16/32) to reduce memory; choose based on model tolerance.",
+      "online_update_granularity": "At inference, when labels arrive in batches, update stats only for rows with known labels, then compute next batch features from updated stats."
+    },
+    "when_to_use": "Use when data is event-based with repeated entities (users, devices, accounts) and/or repeated entity-item interactions, and the target depends on historical behavior (learning, preference, propensity). Especially effective with high-cardinality IDs where one-hot encoding is infeasible, and with tree/GBDT models that benefit from dense numeric features. Works well when events are time-ordered and you can enforce causality.",
+    "when_not_to_use": "Avoid when there is no meaningful temporal order (iid samples), when entities rarely repeat (almost all unique IDs), or when the production/inference setting cannot replicate the same update rule (no access to past outcomes). Also avoid naive full-dataset groupby target means without shifting/online logic, as that leaks future information and inflates validation scores.",
+    "example_impact": "In the source notebook, the overall system (including leakage-safe historical aggregates used as core features) achieved ~0.781 AUC on the leaderboard."
+  },
+  "source": {
+    "notebook_id": "13498821",
+    "notebook_title": "Riiid LGBM bagging2 + SAKT =0.781",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/ammarnassanalhajali_riiid-lgbm-bagging2-sakt-0-781/riiid-lgbm-bagging2-sakt-0-781.ipynb",
+    "competition": "Riiid Answer Correctness Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "High_Cardinality",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:09:44.593595",
+  "version": "3.0"
+}

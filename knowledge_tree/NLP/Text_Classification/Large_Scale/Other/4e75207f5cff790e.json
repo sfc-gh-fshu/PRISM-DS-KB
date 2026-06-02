@@ -1,0 +1,109 @@
+{
+  "id": "4e75207f5cff790e",
+  "meta_tags": [
+    "tfrecord",
+    "caching",
+    "tfdata"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "NLP/Text_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "File-based feature caching for large NLP fine-tuning",
+    "problem_type": "Large-scale text training/inference where on-the-fly tokenization and feature creation becomes a throughput bottleneck",
+    "applicability": "Useful when datasets are large, repeated experiments are needed, or when using accelerators/estimators expecting efficient input pipelines; also reduces train/serve skew by reusing identical featurization",
+    "risk_warning": "Requires disk space and careful versioning (tokenizer/max_len/label schema); cached features can become stale if preprocessing changes",
+    "expected_improvement": "1.5-5x faster input throughput; fewer OOM/timeout failures; indirect metric gains via enabling larger sweeps",
+    "conditions": {
+      "max_samples": 50000000,
+      "min_samples": 50000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.7,
+      "compatible_models": [
+        "tf_estimator",
+        "tensorflow",
+        "transformers_with_tfdata"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Cache tokenized/encoded features to disk and build streaming dataset readers for efficient, reproducible pipelines."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "disk_usage"
+      ],
+      "trade_off_description": "Consumes disk and adds pipeline complexity",
+      "expected_improvement": "Primarily speed/stability gains; enables more experiments that can yield 1-3% metric improvements"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "training_loop",
+      "inference"
+    ],
+    "quick_tags": [
+      "scalable",
+      "reproducible",
+      "throughput"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "tensorflow",
+      "numpy",
+      "pandas",
+      "a tokenizer library (e.g., HuggingFace tokenizers/transformers or equivalent)"
+    ],
+    "code_snippet": "import tensorflow as tf\n\ndef write_tfrecord(texts, labels, tokenizer, max_len, path):\n    w = tf.io.TFRecordWriter(path)\n    for x, y in zip(texts, labels):\n        enc = tokenizer(x, truncation=True, padding='max_length', max_length=max_len)\n        feat = {\n            'input_ids': tf.train.Feature(int64_list=tf.train.Int64List(value=enc['input_ids'])),\n            'attention_mask': tf.train.Feature(int64_list=tf.train.Int64List(value=enc['attention_mask'])),\n            'labels': tf.train.Feature(int64_list=tf.train.Int64List(value=list(y))),\n        }\n        ex = tf.train.Example(features=tf.train.Features(feature=feat))\n        w.write(ex.SerializeToString())\n    w.close()\n\ndef make_dataset(tfrecord_path, max_len, num_labels, training, batch_size):\n    spec = {\n        'input_ids': tf.io.FixedLenFeature([max_len], tf.int64),\n        'attention_mask': tf.io.FixedLenFeature([max_len], tf.int64),\n        'labels': tf.io.FixedLenFeature([num_labels], tf.int64),\n    }\n    def parse(rec):\n        x = tf.io.parse_single_example(rec, spec)\n        x = {k: tf.cast(v, tf.int32) for k, v in x.items()}\n        y = tf.cast(x.pop('labels'), tf.float32)\n        return x, y\n    ds = tf.data.TFRecordDataset(tfrecord_path)\n    if training:\n        ds = ds.shuffle(10000).repeat()\n    return ds.map(parse, num_parallel_calls=tf.data.AUTOTUNE).batch(batch_size).prefetch(tf.data.AUTOTUNE)\n",
+    "usage_example": "train_ds = make_dataset('train.tfrecord', max_len=128, num_labels=K, training=True, batch_size=32)",
+    "integration_notes": "Fits after raw text cleaning/normalization and tokenizer selection, and before the training loop. Produce serialized artifacts once (or per featurization version), then reuse the same parsing/input pipeline for training, evaluation, and inference to guarantee consistent featurization and minimize Python overhead.",
+    "strategy_description": "Serialize your text featurization output (e.g., token IDs, attention masks, segment IDs, labels) into an on-disk binary format such as TFRecords, then train/evaluate/predict by streaming those records through a tf.data pipeline. This removes Python-side tokenization/feature building from the hot path, reducing input bottlenecks and making preprocessing identical across train/validation/test. It also improves reproducibility by “locking” the featurization logic into versioned artifacts that can be reused for inference at scale.",
+    "pseudocode": "1. Define a deterministic text→features function:\n   a. Tokenize raw text into subword tokens\n   b. Truncate/pad to max_seq_length\n   c. Build input_ids, attention_mask, token_type_ids (if applicable)\n   d. Attach label vector (or dummy labels for test)\n2. Convert splits to Example objects (guid, text, labels).\n3. For each split in {train, val, test}:\n   a. For each example:\n      i. features = text_to_features(example, tokenizer, max_seq_length)\n      ii. Serialize features to a record (e.g., tf.train.Example)\n   b. Write all records to a TFRecord file (or sharded files).\n4. Build an input pipeline:\n   a. Create TFRecordDataset(input_files)\n   b. Parse each record with a fixed schema (FixedLenFeature)\n   c. Cast to desired dtypes (often int32)\n   d. If training: repeat + shuffle\n   e. Batch (optionally drop_remainder for accelerators)\n   f. Prefetch\n5. Use the same parser/schema for train/eval/test so featurization is consistent.\n6. Training loop:\n   - model.fit/train(estimator.train) using the TFRecord input_fn\n7. Inference:\n   - model.predict on TFRecord input_fn; postprocess predictions and join back to IDs if needed",
+    "key_parameters": {
+      "max_seq_length": "Maximum tokenized length; higher captures more context but increases memory/latency. Typical values: 64–512 (often 128/256 for comments/reviews).",
+      "file_format": "Serialized dataset container (TFRecord recommended for TensorFlow; alternatives: Arrow/Parquet/WebDataset). Choose one with fast sequential reads and good sharding support.",
+      "feature_schema": "Exact names/shapes/dtypes stored per record (e.g., input_ids[int32, L], attention_mask[int32, L], token_type_ids[int32, L], labels[int32, C]). Must be identical across all splits.",
+      "shard_size": "Number/size of shards to improve parallel reads (e.g., 50MB–500MB per shard). More shards can increase parallelism but add file overhead.",
+      "shuffle_buffer": "Buffer size for shuffling TFRecordDataset; typical 1k–100k depending on RAM and dataset size.",
+      "batch_size": "Controls throughput and memory; tune for device (GPU/TPU) and sequence length.",
+      "drop_remainder": "If true, ensures fixed batch shapes (often required/beneficial on TPUs); if false, keeps last partial batch (better for evaluation completeness).",
+      "num_parallel_reads": "Parallel TFRecord reading threads; often AUTO_TUNE or 2–16 depending on storage.",
+      "num_parallel_calls": "Parallel map/parse calls; often AUTO_TUNE.",
+      "prefetch": "Enable prefetch(AUTOTUNE) to overlap input and compute; almost always recommended.",
+      "determinism": "Whether to enforce deterministic order (for reproducibility) vs allowing nondeterministic optimizations (for speed)."
+    },
+    "when_to_use": "Use when tokenization/feature construction is expensive (transformer NLP, long sequences), when training/inference is slowed by Python preprocessing, when datasets are large enough that repeated featurization is wasteful, or when you need guaranteed identical preprocessing across train/validation/test and across multiple runs or machines.",
+    "when_not_to_use": "Avoid when the dataset is small and preprocessing cost is negligible, when you frequently iterate on featurization parameters (serialization overhead becomes friction), or when your stack is not TensorFlow-based and TFRecords would add unnecessary complexity (use the native equivalent, e.g., Arrow/Parquet).",
+    "example_impact": "Not quantified in the source notebook (no before/after timing or metric deltas were reported)."
+  },
+  "source": {
+    "notebook_id": "3585853",
+    "notebook_title": "Toxic comment classification using BERT",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/javaidnabi_toxic-comment-classification-using-bert/toxic-comment-classification-using-bert.ipynb",
+    "competition": "Toxic Comment Classification Challenge",
+    "medal": "silver",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:05:08.776289",
+  "version": "3.0"
+}

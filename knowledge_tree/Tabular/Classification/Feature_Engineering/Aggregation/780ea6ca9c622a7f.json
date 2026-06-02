@@ -1,0 +1,106 @@
+{
+  "id": "780ea6ca9c622a7f",
+  "meta_tags": [
+    "cumulative_features",
+    "groupby_stats",
+    "leakage_control"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Aggregation",
+    "path": "Tabular/Classification/Feature_Engineering/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Leakage-safe historical aggregates (counts/means/variances) at multiple granularities",
+    "problem_type": "Tabular classification where outcomes depend on repeated entities (users/items/sessions) and their history",
+    "applicability": "Works well when rows belong to recurring entities and there is an inherent order (time, event index) so you can compute past-only statistics such as cumulative mean/attempt count, per-entity and per-entity-pair rates, and context-level aggregates",
+    "risk_warning": "High leakage risk if aggregates use future information (must be computed with shifts/cumulative logic or within proper CV folds); can overfit for rare entities without smoothing; memory can grow quickly with entity-pairs",
+    "expected_improvement": "1-5% AUC improvement",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 50000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when you can define entity keys (e.g., user, item, session) and compute past-only cumulative statistics at those levels and their interactions."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May reduce calibration or precision for cold-start entities if not smoothed/regularized.",
+      "expected_improvement": "1-5% AUC lift from stronger priors on entity behavior"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "validation",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "high_impact",
+      "leakage_sensitive"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.model_selection import KFold\n\ndef oof_entity_agg(df, y, key_cols, n_splits=5, prior_weight=20.0):\n    df = df.copy()\n    global_mean = float(np.mean(y))\n    oof_mean = np.full(len(df), np.nan, dtype=float)\n    oof_count = np.zeros(len(df), dtype=float)\n\n    kf = KFold(n_splits=n_splits, shuffle=True, random_state=42)\n    for tr_idx, va_idx in kf.split(df):\n        tr = df.iloc[tr_idx]\n        tr_y = y[tr_idx]\n        tmp = tr.assign(_y=tr_y).groupby(key_cols)['_y'].agg(['sum', 'count'])\n        tmp['mean'] = (tmp['sum'] + prior_weight * global_mean) / (tmp['count'] + prior_weight)\n        va_keys = pd.MultiIndex.from_frame(df.iloc[va_idx][key_cols])\n        mapped = tmp.reindex(va_keys)\n        oof_mean[va_idx] = mapped['mean'].to_numpy()\n        oof_count[va_idx] = mapped['count'].fillna(0).to_numpy()\n\n    df[f\"{'_'.join(key_cols)}_oof_mean\"] = np.nan_to_num(oof_mean, nan=global_mean)\n    df[f\"{'_'.join(key_cols)}_oof_count\"] = oof_count\n    return df\n",
+    "usage_example": "X_fe = oof_entity_agg(X_train, y_train.values, key_cols=['entity_id'], n_splits=5, prior_weight=50.0)",
+    "integration_notes": "Run during feature engineering before model training. If doing cross-validation for model evaluation, ensure OOF features are computed inside the same CV loop (or precomputed with a compatible split) to avoid leakage. For deployment, compute final aggregation tables on all training data (or maintain online-updated dictionaries) and apply them during inference with sensible fallbacks.",
+    "strategy_description": "Create historical aggregation features (e.g., counts, sums, means, variances, last-seen gaps) for high-cardinality entities and entity-pairs, but compute them in an out-of-fold (OOF) manner so each row only uses information available from other rows (or earlier rows) rather than its own target. This reduces target leakage while capturing stable behavioral priors such as an entity’s baseline success rate and interaction-specific difficulty. These features often boost performance for tree models and linear models by injecting strong, low-noise signals derived from repeated events.",
+    "pseudocode": "1. Choose entity keys and entity-pair keys (e.g., key_A, key_B, (key_A,key_B)) for which you want historical behavior features.\n2. Decide which aggregations to compute for each key: count, sum(target), mean(target), var(target), time-gap stats, etc.\n3. Initialize OOF feature columns to missing.\n4. Split training rows into K folds (use GroupKFold by entity if needed, or TimeSeriesSplit if temporal).\n5. For each fold k:\n   a. train_idx, valid_idx = indices for fold k\n   b. stats = compute_aggregations(df[train_idx], by=key(s), target=y)\n   c. df.loc[valid_idx, oof_features] = map stats onto df.loc[valid_idx] by key(s)\n   d. For unseen keys in valid, fill with global priors (e.g., global mean, 0 count).\n6. (Optional) Apply smoothing to means:\n   smoothed_mean = (sum + prior_weight * global_mean) / (count + prior_weight)\n7. After OOF generation, fit the final model on full training data using these OOF features.\n8. For inference, recompute stats on full training data (or maintain streaming dictionaries) and map to test rows; fallback to global priors for unseen keys.",
+    "key_parameters": {
+      "keys": "Which entities/entity-pairs to aggregate over (single high-cardinality IDs and meaningful interactions). Typical: 1–5 keys/pairs depending on memory/time.",
+      "aggregations": "Which statistics to compute (count, sum, mean, variance/std, min/max, recency/lag). Start with count+mean; add variance/recency if sequential behavior matters.",
+      "cv_scheme": "How to split folds to match deployment reality. Use KFold for i.i.d., GroupKFold to prevent leakage across groups, TimeSeriesSplit for temporal prediction.",
+      "n_splits": "Number of folds (commonly 5–10). More folds reduce bias but increase compute.",
+      "smoothing_prior_weight": "Strength of shrinkage toward global mean (e.g., 5–200). Higher for rare categories.",
+      "min_count_threshold": "If count < threshold, replace with smoothed/global stats (e.g., 1–20) to reduce noise.",
+      "fallback_values": "Defaults for unseen keys (global_mean for rates, 0 for counts/sums, dataset-level average for numeric aggregates).",
+      "online_update_mode": "Batch mapping vs. streaming dictionary updates (streaming needed when test arrives sequentially)."
+    },
+    "when_to_use": "Use when the dataset contains repeated events tied to high-cardinality categorical entities (users, items, accounts, devices) and/or meaningful entity interactions, and the target has consistent historical patterns. Especially effective with tree-based models on medium-to-large tabular data where simple row-level features underfit behavior heterogeneity.",
+    "when_not_to_use": "Avoid when each key appears only once or very few times (aggregates become noise), when the problem is purely i.i.d. with no entity structure, or when strict temporal causality is required but you cannot enforce time-aware aggregation/splitting. Also less useful if strong leakage-safe embeddings already capture the same signal.",
+    "example_impact": "Not reported in the source notebook (no explicit before/after metric for these features)."
+  },
+  "source": {
+    "notebook_id": "13484703",
+    "notebook_title": "SAKT + Riiid LGBM bagging2",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/leadbest_sakt-riiid-lgbm-bagging2/sakt-riiid-lgbm-bagging2.ipynb",
+    "competition": "Riiid Answer Correctness Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "High_Cardinality",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:07:04.651094",
+  "version": "3.0"
+}

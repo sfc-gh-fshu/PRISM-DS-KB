@@ -1,0 +1,104 @@
+{
+  "id": "1bcc029d9c501d17",
+  "meta_tags": [
+    "groupby_aggregations",
+    "robust_statistics",
+    "sequence_to_tabular"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Aggregation",
+    "path": "Time_Series/Classification/Feature_Engineering/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Entity/session aggregation features for event streams",
+    "problem_type": "Predicting a label per entity/session from irregular event logs with variable length and noisy timing",
+    "applicability": "Works well when raw data is a sequence of events per id (clickstream, telemetry, app usage) and the target is at id/session level; especially when sequences have heterogeneous lengths and timestamps are informative but noisy",
+    "risk_warning": "Aggregations can discard ordering information; leakage risk if aggregating beyond the allowed prediction cutoff; large groupby operations can be slow/memory-heavy without careful dtypes and filtering",
+    "expected_improvement": "2-10% AUC improvement",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 500,
+      "max_features": 5000,
+      "min_features": 5,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.6,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Create per-entity features such as quantiles of time deltas, mean/std of dwell/hover durations, and event subset counts/sums to convert variable-length sequences into fixed-length vectors."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May reduce precision if aggregates over-generalize rare behaviors.",
+      "expected_improvement": "More stable recall/robustness from quantile-based summaries vs. raw means"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "robust",
+      "works_on_variable_length_sequences"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef session_aggregate(events_df, entity_col, time_col, numeric_cols, cond_specs=None,\n                      quantiles=(0.25, 0.5, 0.75), delta_cap=None, fill_value=-1):\n    df = events_df.sort_values([entity_col, time_col]).copy()\n    dt = df.groupby(entity_col)[time_col].diff().fillna(0)\n    dt = dt.clip(lower=0, upper=delta_cap) if delta_cap is not None else dt.clip(lower=0)\n    df[\"delta_t\"] = dt\n    df[\"delta_t_next\"] = df.groupby(entity_col)[\"delta_t\"].shift(-1)\n\n    agg = {}\n    for q in quantiles:\n        agg[(\"delta_t\", f\"q{q}\")] = lambda x, qq=q: x.quantile(qq)\n    for c in numeric_cols:\n        agg[(c, \"mean\")] = \"mean\"\n        agg[(c, \"std\")] = \"std\"\n\n    base = df.groupby(entity_col).agg(**{f\"{k0}_{k1}\": (k0, v) for (k0, k1), v in agg.items()})\n\n    feats = [base]\n    if cond_specs:\n        for j, spec in enumerate(cond_specs):\n            mask = np.ones(len(df), dtype=bool)\n            for col, val in spec:\n                mask &= (df[col] == val)\n            g = df.loc[mask].groupby(entity_col)\n            feats.append(pd.DataFrame({\n                f\"cond{j}_sum_dt_next\": g[\"delta_t_next\"].sum(),\n                f\"cond{j}_mean_dt\": g[\"delta_t\"].mean(),\n                f\"cond{j}_count\": g.size()\n            }))\n\n    out = pd.concat(feats, axis=1).fillna(fill_value)\n    return out",
+    "usage_example": "X_agg = session_aggregate(events_df, entity_col='entity_id', time_col='t', numeric_cols=['x1','x2'], cond_specs=[[('event_type','A')]])",
+    "integration_notes": "Use after basic log cleaning (type casting, sorting, deduping) and before model training. If you select conditional patterns using labels or global frequencies, do it within a CV loop to avoid leakage. The resulting entity-level table can be merged with other static/tabular features and then fed into a classifier.",
+    "strategy_description": "Aggregate raw event logs into fixed-length, session-level numeric feature vectors by computing robust statistics (e.g., counts, means, sums, standard deviations, and quantiles) over time and value fields. This converts variable-length sequences into tabular features suitable for standard classifiers while preserving information about intensity, timing, and distributional shape of behavior. Quantiles and capped deltas make features resilient to outliers and irregular sampling, improving generalization on noisy log data.",
+    "pseudocode": "1. Inputs: events_df with columns [entity_id, timestamp/order, categorical fields, numeric fields], optional labels y at entity_id level.\n2. Sort events_df by [entity_id, timestamp/order].\n3. Create time-delta features:\n   a. delta_t = diff(timestamp) per entity_id\n   b. delta_t = clip(delta_t, lower=0, upper=cap_value)\n   c. delta_t_next = shift(delta_t, -1) per entity_id\n4. Build base per-entity aggregates (unconditional):\n   a. For each numeric field in base_numeric_fields:\n      - compute mean/std/sum/min/max (as relevant)\n      - compute quantiles (e.g., q in {0.3, 0.5, 0.8})\n   b. For event count fields:\n      - total_events = count rows per entity_id\n      - unique_categories = nunique per chosen categorical field(s)\n5. Build conditional aggregates for selected event conditions (optional but common):\n   a. Define a list of conditions, each condition is either:\n      - single predicate: (cat_col == value)\n      - conjunction of two predicates: (cat_col1 == value1 AND cat_col2 == value2)\n   b. For each condition:\n      - sum_delta_next = sum(delta_t_next) over events satisfying condition per entity_id\n      - mean_delta = mean(delta_t) over events satisfying condition per entity_id (optional)\n      - count_events = count events satisfying condition per entity_id (optional)\n6. Join all aggregates into a single entity-level feature table.\n7. Impute missing aggregates (entities with no matching events for a condition) with a sentinel (e.g., -1) or 0 depending on semantics.\n8. Cast to numeric dtypes, train classifier on aggregated features.\n9. At inference, repeat steps 2–7 on test events and apply the trained model.",
+    "key_parameters": {
+      "delta_time_cap": "Upper bound for time deltas to reduce outlier impact; common choices: 95th–99.9th percentile of deltas, or a fixed domain-informed max.",
+      "quantiles": "Which quantiles to compute for numeric/time-delta fields; typical: [0.25, 0.5, 0.75] or [0.3, 0.5, 0.8].",
+      "base_aggregations": "Set of unconditional aggregations per entity (mean/std/sum/min/max/count/nunique); start with mean+std+count, add more if data is rich.",
+      "condition_list_size": "How many conditional patterns to aggregate; larger captures more signal but increases dimensionality and overfitting risk. Typical: 20–300 depending on data size.",
+      "condition_complexity": "Allow single-predicate vs two-predicate conditions; two-predicate increases specificity but raises sparsity.",
+      "include_mean_delta_for_conditions": "Whether to add mean(delta_t) for each condition; adds timing information, useful when event spacing matters.",
+      "include_count_for_conditions": "Whether to add counts for each condition; often highly predictive baseline.",
+      "missing_value_strategy": "Sentinel (-1) vs 0; use -1 when 'missing because condition never occurred' is meaningful, 0 when true absence should be neutral.",
+      "dtype_downcast": "Use float32/float16 to reduce memory; keep enough precision (float32 recommended for model input)."
+    },
+    "when_to_use": "When you have variable-length event/click/log sequences per entity (user/session/device/case) and need a strong tabular baseline for classification/regression. Especially effective when events are noisy, lengths vary widely, and timing/recency or repeated actions carry signal. Works well with tree-based models (GBDT/CatBoost/LightGBM/XGBoost) and moderate-to-large datasets where you can afford many aggregate features.",
+    "when_not_to_use": "Avoid when the prediction depends on fine-grained order patterns that aggregates cannot capture (e.g., precise subsequence motifs), or when sequences are very short and aggregates are uninformative. Also risky on very small datasets with many conditional aggregates (high overfitting), or when timestamps are unreliable/meaningless (delta features add noise).",
+    "example_impact": "Not reported in the source notebook (no baseline vs improved metric values provided)."
+  },
+  "source": {
+    "notebook_id": "37070367",
+    "notebook_title": "CatBoost",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/vadimkamaev_catboost/catboost.ipynb",
+    "competition": "Predict Student Performance from Game Play",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:57:06.686043",
+  "version": "3.0"
+}

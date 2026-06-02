@@ -1,0 +1,107 @@
+{
+  "id": "7439d63162c0294f",
+  "meta_tags": [
+    "caching",
+    "offline_preprocessing",
+    "io_bound"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Image_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Offline caching of preprocessed inputs (e.g., to .npy) for throughput",
+    "problem_type": "Inference/training bottlenecks caused by repeatedly parsing slow on-disk formats and doing redundant preprocessing",
+    "applicability": "Useful when raw data are stored in heavy formats (parquet, json, audio containers) and the same deterministic transforms are applied repeatedly across runs/folds",
+    "risk_warning": "Cache invalidation risk (stale preprocessing when transforms change); extra disk usage; must ensure deterministic, lossless conversion where needed",
+    "expected_improvement": "2-10x faster data loading; indirect metric gain by enabling larger ensembles/more experimentation",
+    "conditions": {
+      "max_samples": 50000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.5,
+      "compatible_models": [
+        "pytorch_dataloader",
+        "tensorflow_dataset",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "When parsing raw formats is slow, perform a one-time conversion to a compact array/tensor representation and load that during training/inference to reduce I/O overhead."
+    },
+    "metric_impact": {
+      "primary_metrics": [],
+      "secondary_metrics": [
+        "training_time",
+        "inference_time"
+      ],
+      "trade_off_metrics": [
+        "disk_usage"
+      ],
+      "trade_off_description": "Increases disk footprint; mistakes in cached preprocessing can systematically harm scores",
+      "expected_improvement": "Typically 2-10x throughput improvement, enabling more folds/ensembles and better iteration"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "throughput",
+      "scalable",
+      "io_optimization"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "pandas (optional, if raw files are tabular)",
+      "tqdm (optional)"
+    ],
+    "code_snippet": "import os\nfrom pathlib import Path\nimport numpy as np\nimport torch\nfrom torch.utils.data import Dataset\n\ndef build_cache(sample_ids, raw_dir, cache_dir, reader_fn, convert_fn, ext_in, ext_out=\"npy\"):\n    cache_dir = Path(cache_dir); cache_dir.mkdir(parents=True, exist_ok=True)\n    for sid in sample_ids:\n        out_path = cache_dir / f\"{sid}.{ext_out}\"\n        if out_path.exists():\n            continue\n        raw = reader_fn(Path(raw_dir) / f\"{sid}.{ext_in}\")\n        arr = convert_fn(raw).astype(np.float32, copy=False)\n        np.save(out_path, arr)\n\nclass CachedArrayDataset(Dataset):\n    def __init__(self, sample_ids, cache_dir, transform=None):\n        self.sample_ids = list(sample_ids)\n        self.cache_dir = Path(cache_dir)\n        self.transform = transform\n    def __len__(self):\n        return len(self.sample_ids)\n    def __getitem__(self, i):\n        arr = np.load(self.cache_dir / f\"{self.sample_ids[i]}.npy\")\n        if self.transform: arr = self.transform(arr)\n        x = torch.from_numpy(arr)\n        return x",
+    "usage_example": "build_cache(sample_ids, raw_dir, cache_dir, reader_fn, convert_fn, ext_in=\"parquet\")",
+    "integration_notes": "Fits before data_loading for training/inference: run a one-time (or versioned) preprocessing job to materialize cache files, then point Dataset/DataLoader to the cache directory. Keep only lightweight, deterministic transforms in the dataset, and run stochastic augmentations at runtime if needed. For inference ensembles, reuse the same cached tensors across all model checkpoints to eliminate repeated raw parsing.",
+    "strategy_description": "This strategy preconverts expensive-to-read raw artifacts (e.g., parquet/CSV/audio/image containers) into lightweight tensor-ready files (e.g., .npy/.pt) so that inference and training data loaders do minimal work per batch. It works by shifting heavy parsing/decoding and one-time structural reshaping to a preprocessing stage, drastically reducing per-sample I/O overhead and CPU bottlenecks during scalable inference. The result is more stable throughput, better GPU utilization, and simpler runtime pipelines (especially for multi-worker loaders).",
+    "pseudocode": "1. Identify the raw file format(s) that are slow to load/parse per sample (e.g., parquet, wav, large JSON).\n2. Decide the cached representation:\n   a. dtype (e.g., float32)\n   b. shape convention (e.g., (H,W,C) or (C,H,W))\n   c. file format (.npy, .npz, .pt, memmap)\n3. Offline/one-time preprocessing pass:\n   for sample_id in sample_index:\n     raw = read_raw(raw_dir / f\"{sample_id}.{raw_ext}\")\n     arr = convert_to_array(raw)\n     arr = handle_missing_or_padding(arr)\n     arr = cast_dtype(arr, float32)\n     save(cache_dir / f\"{sample_id}.{cache_ext}\", arr)\n4. Dataset/DataLoader:\n   a. In __getitem__, load cached tensor/array file (fast)\n   b. Apply lightweight per-sample transforms (e.g., normalization, log/clip, resize, augment)\n   c. Return tensor and label/metadata\n5. Inference/training:\n   a. Use multi-worker DataLoader with pinned memory\n   b. Run model forward pass; aggregate outputs\n6. Maintenance:\n   a. Add a cache version key based on preprocessing parameters\n   b. Rebuild cache when raw data or preprocessing parameters change",
+    "key_parameters": {
+      "cache_format": "File type used for cached tensors (common: .npy, .npz, .pt). Use .npy for fastest simple arrays; .pt when storing tensors/metadata together.",
+      "dtype": "Numeric precision for cached arrays (typically float32; consider float16 to reduce disk but validate accuracy).",
+      "shape_convention": "Saved array layout (HWC vs CHW). Pick the one that minimizes runtime transposes; often save as HWC if using image augment libs, CHW if feeding directly to PyTorch.",
+      "compression": "Whether to compress cache (none, np.savez_compressed, zstd, etc.). Compression saves disk but can reintroduce CPU overhead; prefer uncompressed for max throughput.",
+      "num_workers": "DataLoader worker processes/threads; tune to saturate disk and CPU (often 2–8 locally; higher on servers).",
+      "prefetch_factor": "Batches prefetched per worker; increase if GPU is starved, decrease if RAM constrained.",
+      "pin_memory": "Enable pinned memory for faster host→GPU transfer (typically true for CUDA).",
+      "cache_versioning": "String/hash of preprocessing steps (e.g., clip/log/resize parameters) to avoid stale caches.",
+      "storage_location": "Cache directory on fast local SSD vs network storage; local SSD strongly preferred for scalable inference."
+    },
+    "when_to_use": "Use when raw samples are expensive to parse/deserialize (columnar files, compressed containers, audio decoding, large text-to-array transforms), when inference/training repeatedly scans the same artifacts, or when GPU utilization is low due to input pipeline bottlenecks. Particularly effective for large-scale inference, cross-validation ensembles, or iterative experimentation where the same preprocessing is reused.",
+    "when_not_to_use": "Avoid when raw loading is already fast, when preprocessing is highly dynamic per epoch and cannot be cached meaningfully, or when storage is too limited to hold an additional cached copy. Also be cautious if caching would bake in information that should remain stochastic (e.g., heavy random augmentations) or if data is streamed and not revisited.",
+    "example_impact": "Not reported in the source notebook (no quantitative timing/metric deltas provided)."
+  },
+  "source": {
+    "notebook_id": "49397081",
+    "notebook_title": "HMS-HBAC: ResNet34d Baseline [Inference]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/ttahara_hms-hbac-resnet34d-baseline-inference/hms-hbac-resnet34d-baseline-inference.ipynb",
+    "competition": "HMS - Harmful Brain Activity Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:55:58.005463",
+  "version": "3.0"
+}

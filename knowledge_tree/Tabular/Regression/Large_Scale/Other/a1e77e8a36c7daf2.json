@@ -1,0 +1,100 @@
+{
+  "id": "a1e77e8a36c7daf2",
+  "meta_tags": [
+    "parallelism",
+    "parquet",
+    "feature_pipeline"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Tabular/Regression/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Parallel feature extraction over data partitions",
+    "problem_type": "Large-scale datasets stored as many files/partitions where serial feature generation is a bottleneck",
+    "applicability": "Useful when raw data is naturally partitioned (by entity, date, shard) and feature logic is independent per partition; common in parquet-based pipelines and event/time-series problems.",
+    "risk_warning": "I/O contention can negate speedups; memory spikes when concatenating results; ensure deterministic processing and consistent schemas across partitions; consider chunking and garbage collection.",
+    "expected_improvement": "2-10× faster feature generation wall-clock time, enabling more iteration",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.3,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Compute features independently per shard/entity in parallel, write/collect intermediate outputs, and concatenate into the final training table."
+    },
+    "metric_impact": {
+      "primary_metrics": [],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "engineering_complexity"
+      ],
+      "trade_off_description": "Adds pipeline complexity and potential nondeterminism if not carefully managed.",
+      "expected_improvement": "Indirect: faster iteration can yield substantial downstream score gains by enabling more feature/model experiments"
+    },
+    "code_stages": [
+      "data_loading",
+      "feature_engineering",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "iteration_speed",
+      "pipeline"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "joblib"
+    ],
+    "code_snippet": "from joblib import Parallel, delayed\nimport pandas as pd\n\n\ndef compute_partition_features(partition_id, loader_fn):\n    df_part = loader_fn(partition_id)           # load partition data only\n    feats = (df_part.groupby([\"partition_id\", \"group_id\"])\n                   .agg({\"value\": [\"mean\", \"std\", \"sum\"]}))\n    feats.columns = [f\"value_{a}\" for a in [\"mean\", \"std\", \"sum\"]]\n    feats = feats.reset_index()\n    return feats\n\n\ndef build_feature_table(partition_ids, loader_fn, n_jobs=-1):\n    parts = Parallel(n_jobs=n_jobs, prefer=\"processes\")(\n        delayed(compute_partition_features)(pid, loader_fn) for pid in partition_ids\n    )\n    return pd.concat(parts, ignore_index=True)\n",
+    "usage_example": "feature_df = build_feature_table(partition_ids, loader_fn, n_jobs=-1)",
+    "integration_notes": "Fits in feature_engineering after basic data_loading/index preparation. Typically: (1) read base index/labels, (2) compute per-partition features in parallel, (3) concatenate, (4) merge into train/test tables, then (5) data_preprocessing (imputation, dtype enforcement, encoding) and model training.",
+    "strategy_description": "Compute features independently for each data partition (e.g., file, group, entity, shard) in parallel, then concatenate all per-partition outputs into a single feature table for modeling. This works because many tabular feature engineering workloads are embarrassingly parallel: partitions are independent, so CPU cores can be utilized concurrently, reducing wall-clock time without changing results. The concatenation step produces a consistent, row-aligned feature dataset keyed by identifiers for downstream joins and training.",
+    "pseudocode": "1. Define a function compute_partition_features(partition_id, data_source, mode):\n   a. Load only the data belonging to partition_id (from file or filtered rows)\n   b. Sort/order if time-dependent features are computed\n   c. Compute per-row derived signals needed for aggregation (e.g., deltas/log-returns)\n   d. Aggregate to the modeling grain (e.g., per (partition_id, group_id)) using summary stats\n   e. Return a DataFrame with keys + engineered feature columns\n\n2. Define build_feature_table(partition_ids, mode):\n   a. Run compute_partition_features for each partition_id in parallel\n   b. Collect the resulting list of DataFrames\n   c. Concatenate into one DataFrame (reset index)\n   d. Optionally enforce dtypes and fill missing values\n   e. Return the full feature table\n\n3. For train and test (or multiple splits):\n   a. Determine the list of partition_ids present\n   b. full_features = build_feature_table(partition_ids, mode)\n   c. Merge full_features into the base label/index table on the key columns\n\n4. Proceed with preprocessing (categoricals, scaling if needed) and model training.",
+    "key_parameters": {
+      "partition_key": "What defines an independent unit of computation (e.g., entity_id, file_id, shard_id). Should make partitions mostly independent and reasonably balanced in size.",
+      "n_jobs": "Number of parallel workers. Use -1 for all cores or set to (cores-1) to keep system responsive; tune to avoid I/O saturation.",
+      "backend": "Parallelization backend (e.g., 'loky' processes vs 'threading'). Use processes for CPU-heavy Python code; threads can work if computation releases the GIL or is I/O-bound.",
+      "batch_size": "How many partitions each worker processes per batch. Increase to reduce scheduling overhead when partitions are tiny; decrease when partitions are large/variable.",
+      "prefer": "Hint for joblib (e.g., 'processes' vs 'threads'). Prefer processes for heavy feature math; threads for heavy I/O.",
+      "memory_budget_per_worker": "Upper bound on memory each worker may use; influences how many concurrent workers you can run safely.",
+      "feature_grain_keys": "Keys used to aggregate and later merge (e.g., (partition_key, group_key)). Must uniquely identify rows in the final feature table."
+    },
+    "when_to_use": "Use when feature engineering can be done independently per partition (files, entities, time windows) and the dataset is large enough that single-thread feature computation is a bottleneck. Especially effective when partitions fit in memory individually, aggregation is local to each partition, and there are many partitions to keep workers busy.",
+    "when_not_to_use": "Avoid when features require global statistics across all partitions (unless you implement a two-pass approach), when partitions are extremely imbalanced (one giant partition dominates), when storage/I/O is the bottleneck (too many workers can slow down reads), or when per-partition overhead dwarfs computation (very small partitions).",
+    "example_impact": "Not reported numerically in the source notebook (no before/after timing or score change attributed specifically to parallel per-partition computation)."
+  },
+  "source": {
+    "notebook_id": "18381343",
+    "notebook_title": "LGB Starter",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/manels_lgb-starter/lgb-starter.ipynb",
+    "competition": "Optiver Realized Volatility Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:10:16.532472",
+  "version": "3.0"
+}

@@ -1,0 +1,103 @@
+{
+  "id": "1036520b4e2c52db",
+  "meta_tags": [
+    "temporal_smoothing",
+    "segment_extraction",
+    "min_duration_filter"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Threshold_Tuning",
+    "solution_family": "Threshold_Tuning",
+    "path": "Time_Series/Classification/Threshold_Tuning/Threshold_Tuning"
+  },
+  "preview_card": {
+    "method_name": "Temporal post-processing for event extraction",
+    "problem_type": "Frame-/timestep-level classification where the evaluation is event/interval based or where predictions are temporally noisy",
+    "applicability": "Works when classes occur in contiguous runs and short bursts are likely false positives; applies to sensor events, activity detection, anomaly intervals, clickstream sessions, etc.; especially useful when metrics reward correct intervals rather than pointwise accuracy",
+    "risk_warning": "Over-smoothing can merge nearby distinct events; thresholds may need calibration per class and per domain; minimum-duration filters can hurt detection of genuinely brief events",
+    "expected_improvement": "3-15% improvement in event-level F1 on noisy per-timestep predictions",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm",
+        "catboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Apply a small rolling mean/median to probabilities, select class per timestep with per-class thresholds, then convert label changes into segments and drop very short segments."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Can reduce precision if thresholds are too low or smoothing is too weak; can reduce recall for short true events if min-duration is too high",
+      "expected_improvement": "Often increases event-level recall while controlling false positives via duration filtering"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "post_processing",
+      "event_detection",
+      "noise_robust"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef probs_to_segments(prob_df, time_index, group_id, class_thresholds, window=5, min_len=3, default_thr=0.3):\n    # prob_df: DataFrame [T x C], group_id: array-like length T\n    sm = prob_df.rolling(window=window, center=True, min_periods=1).mean()\n    winner = sm.to_numpy().argmax(1)\n    wprob = sm.to_numpy().max(1)\n    classes = prob_df.columns.to_numpy()\n    thr = np.array([class_thresholds.get(c, default_thr) for c in classes])\n    active = wprob >= thr[winner]\n    label = np.where(active, winner, -1)\n\n    out = []\n    df = pd.DataFrame({\"t\": time_index, \"g\": group_id, \"lab\": label})\n    for g, sub in df.sort_values(\"t\").groupby(\"g\", sort=False):\n        labs = sub[\"lab\"].to_numpy()\n        ts = sub[\"t\"].to_numpy()\n        change = np.r_[True, labs[1:] != labs[:-1]]\n        idx = np.flatnonzero(change)\n        for k, i in enumerate(idx):\n            lab = labs[i]\n            if lab < 0: \n                continue\n            start = ts[i]\n            stop = ts[idx[k+1]] if k+1 < len(idx) else (ts[-1] + 1)\n            if (stop - start) >= min_len:\n                out.append((g, classes[lab], start, stop))\n    return pd.DataFrame(out, columns=[\"group\", \"class\", \"start\", \"stop\"])\n",
+    "usage_example": "segments = probs_to_segments(prob_df, time_index, group_id, class_thresholds, window=7, min_len=5)",
+    "integration_notes": "Apply after model inference that produces per-timestep probabilities (optionally after ensembling across models/folds). This is a post-processing step immediately before generating the final event/segment output format and before any metric computation that expects intervals.",
+    "strategy_description": "This strategy converts per-timestep class probabilities from a time-series classifier into discrete event segments suitable for event-detection evaluation. It reduces frame-level noise by temporally smoothing probabilities, then applies per-class probability thresholds to decide whether any class is active at each timestep. Finally, it groups consecutive active timesteps into contiguous segments and removes implausibly short segments to suppress spurious detections.",
+    "pseudocode": "Inputs: prob_df[T x C] (per-timestep probabilities for C classes), time_index[T] (frame/time ids), meta[T] (sequence identifiers like video/session + entity ids), class_thresholds{class->thr}, smooth_window, min_duration\n\n1. Temporal smoothing (per class):\n   smoothed = rolling_mean(prob_df, window=smooth_window, center=True, min_periods=1)\n\n2. Per-timestep winning class:\n   winner_class = argmax(smoothed over classes)            # length T\n   winner_prob  = max(smoothed over classes)               # length T\n\n3. Apply per-class thresholds:\n   active_mask[t] = (winner_prob[t] >= class_thresholds[winner_class[t]])\n   label[t] = winner_class[t] if active_mask[t] else NONE\n\n4. Split by sequence identity (recommended):\n   For each sequence group g in meta (e.g., each recording/entity pair):\n     a. Take label_g and time_index_g in chronological order\n     b. Find change points where label changes vs previous timestep\n     c. For each run where label != NONE:\n          start = time_index at run start\n          stop  = time_index at next change point (or end+1)\n          emit segment (sequence_id, class=label, start, stop)\n\n5. Minimum-duration filtering:\n   For each emitted segment:\n     duration = stop - start (in frames or time units)\n     keep only if duration >= min_duration\n\n6. Output: segments table with columns (sequence_id fields..., class, start, stop)",
+    "key_parameters": {
+      "smooth_window": "Size of the temporal smoothing kernel/window (odd integers often convenient). Typical range: 3–31 timesteps. Larger values reduce jitter but increase latency and can merge nearby events.",
+      "smoothing_type": "How probabilities are smoothed (e.g., centered moving average, median filter, Gaussian, Savitzky–Golay). Moving average is a strong baseline; median helps with impulsive noise.",
+      "class_thresholds": "Per-class probability cutoffs used to accept the winning class at each timestep. Typical range: 0.1–0.9; often lower for rare/short events and higher for common/noisy classes. Tune on a validation set to optimize event-level F1.",
+      "default_threshold": "Fallback threshold for classes without explicit tuning. Typical range: 0.2–0.5.",
+      "min_duration": "Minimum segment length to keep (in timesteps or seconds). Typical range: 2–20 timesteps depending on labeling granularity; prevents 1–2 step spikes from becoming events.",
+      "merge_gap": "Optional: merge two segments of the same class separated by <= gap timesteps. Typical range: 0–10. Useful if the model drops briefly within an event.",
+      "tie_breaking": "Optional: if multiple classes exceed thresholds, choose argmax, or choose class with highest (p - threshold) margin. Argmax is simplest.",
+      "time_unit_handling": "If timestamps are irregular, compute duration using actual time deltas rather than frame counts; set min_duration accordingly (seconds)."
+    },
+    "when_to_use": "Use when your model outputs dense per-timestep probabilities but the evaluation/consumption requires discrete event intervals (start/stop). Especially helpful when probabilities are noisy, classes have different calibration/priors, events have a minimum plausible duration, or the metric is segment/event-level (F1, IoU-based matching, etc.).",
+    "when_not_to_use": "Avoid when the task is truly per-timestep classification (no segmentation needed), when events can legitimately be single-timestep impulses (min-duration filtering would remove true positives), or when probability calibration is extremely poor and argmax+threshold becomes unstable (consider calibration or sequence models like HMM/CRF instead).",
+    "example_impact": "Not reported in the source notebook (no before/after metric comparison provided)."
+  },
+  "source": {
+    "notebook_id": "98948959",
+    "notebook_title": "MABe extra trees GPU",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/mattiaangeli_mabe-extra-trees-gpu/mabe-extra-trees-gpu.ipynb",
+    "competition": "MABe Challenge - Social Action Recognition in Mice",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels",
+    "Threshold_Tuning"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:04:39.478081",
+  "version": "3.0"
+}

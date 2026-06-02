@@ -1,0 +1,116 @@
+{
+  "id": "5b2a11f864dd9cfe",
+  "meta_tags": [
+    "pretraining",
+    "fine_tuning",
+    "gradual_unfreezing"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Small_Dataset",
+    "solution_family": "Neural_Network",
+    "path": "Tabular/Classification/Small_Dataset/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Auxiliary-task pretraining + head swap + gradual unfreezing",
+    "problem_type": "Limited labeled data for the primary targets, but availability of related auxiliary targets/tasks that can regularize representation learning",
+    "applicability": "Works when you have extra labels (even noisier or secondary) that share input structure with the main task (multi-label/multi-task settings); helpful for deep models prone to overfitting on the scored/primary objective",
+    "risk_warning": "Auxiliary tasks must be related; otherwise negative transfer can hurt. Requires careful checkpointing and consistent preprocessing. Gradual unfreezing adds implementation complexity and can be sensitive to learning rates",
+    "expected_improvement": "1-6% relative improvement in logloss/AUC vs training only on primary labels (varies widely with auxiliary-task relevance)",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 5000,
+      "max_features": 50000,
+      "min_features": 20,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "pytorch_mlp",
+        "tensorflow_mlp"
+      ],
+      "incompatible_models": [
+        "most_tree_based_models"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Pretrain a shared backbone on auxiliary targets, then replace the final layer for the main targets and fine-tune, optionally unfreezing layers progressively to stabilize transfer."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "logloss",
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time",
+        "stability"
+      ],
+      "trade_off_description": "Training becomes longer and more sensitive to hyperparameters/checkpoint selection.",
+      "expected_improvement": "Can reduce logloss materially when auxiliary labels are informative and primary labels are scarce"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop",
+      "validation",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "transfer_learning",
+      "multi_task",
+      "regularization"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "torch"
+    ],
+    "code_snippet": "import copy\nimport torch\nimport torch.nn as nn\n\nclass FineTuneUnfreezer:\n    def __init__(self, blocks, epochs):\n        self.blocks = blocks  # list of nn.Modules top->bottom\n        self.step = max(1, epochs // max(1, len(blocks)))\n    def freeze_all(self):\n        for b in self.blocks:\n            for p in b.parameters(): p.requires_grad = False\n    def maybe_unfreeze(self, epoch):\n        k = epoch // self.step\n        for i in range(min(k, len(self.blocks))):\n            for p in self.blocks[i].parameters(): p.requires_grad = True\n\ndef two_stage_train(make_model, X_tr, y_tr_primary, y_tr_aux, X_va, y_va_primary, train_one_stage):\n    y_all_tr = torch.cat([y_tr_primary, y_tr_aux], dim=1)\n    model_all = make_model(out_dim=y_all_tr.size(1))\n    model_all = train_one_stage(model_all, X_tr, y_all_tr, X_va, None)  # validate however you prefer\n\n    model_ft = copy.deepcopy(model_all)\n    model_ft.replace_head(out_dim=y_tr_primary.size(1))\n    unfreezer = FineTuneUnfreezer(model_ft.trunk_blocks_topdown(), epochs=20)\n    unfreezer.freeze_all()\n\n    for epoch in range(20):\n        unfreezer.maybe_unfreeze(epoch)\n        train_one_stage(model_ft, X_tr, y_tr_primary, X_va, y_va_primary, epoch=epoch)\n\n    return model_ft",
+    "usage_example": "final_model = two_stage_train(make_model, X_train, y_primary_train, y_aux_train, X_valid, y_primary_valid, train_one_stage)",
+    "integration_notes": "Apply after basic preprocessing/encoding and before final ensembling. Stage A uses the same feature pipeline as Stage B; keep feature extraction identical to avoid representation shift. Use the same CV splits for both stages to prevent leakage, save best checkpoints per fold, then ensemble predictions across folds (and optionally across multiple random seeds) for robust OOF and test-time estimates.",
+    "strategy_description": "Train a neural network in two stages: first pretrain a shared feature extractor on a broader multi-task objective that includes auxiliary labels to learn generalizable representations, then swap the output head for the primary label set and fine-tune on the main task. During fine-tuning, gradually unfreeze earlier layers (starting from the top) to avoid catastrophic forgetting and stabilize optimization on small datasets. This typically improves generalization by leveraging extra supervision while keeping the final training aligned with the true evaluation targets.",
+    "pseudocode": "1. Prepare features X and two label matrices: y_primary (main targets) and y_aux (auxiliary targets)\n2. Define a base MLP model with a shared trunk (feature extractor) and a final linear head\n3. Stage A (pretraining):\n   a. Create y_all = concat(y_primary, y_aux)\n   b. Initialize model_all with head size = dim(y_all)\n   c. For each CV split:\n      i. Train model_all on (X_train, y_all_train) using BCEWithLogits (optionally label smoothing)\n      ii. Save best checkpoint by validation loss\n4. Stage B (fine-tuning):\n   a. Load best pretrained checkpoint\n   b. Replace head to output dim(y_primary)\n   c. Freeze trunk layers initially; keep new head trainable\n   d. For epoch = 0..E-1:\n      i. If epoch hits an unfreeze boundary: unfreeze one additional trunk block (top-down)\n      ii. Train for one epoch on (X_train, y_primary_train)\n      iii. Validate on (X_valid, y_primary_valid); save best checkpoint\n5. Inference:\n   a. Predict probabilities with sigmoid for each fold model\n   b. Average fold predictions (and optionally average across multiple random seeds)\n6. Report OOF metric and generate final predictions via ensemble averaging",
+    "key_parameters": {
+      "auxiliary_label_source": "Which extra labels/tasks to include in pretraining; should be correlated or share feature semantics with the primary targets.",
+      "pretrain_epochs": "Number of epochs for stage A; typical 10–50 depending on dataset size; use early stopping by validation loss.",
+      "finetune_epochs": "Number of epochs for stage B; typical 10–50; often similar to pretraining.",
+      "unfreeze_schedule": "How frequently to unfreeze layers (e.g., every E / num_blocks epochs); unfreeze from top (closest to head) to bottom.",
+      "freeze_scope": "Which layers to freeze (usually all trunk blocks + normalization layers initially; always keep new head trainable).",
+      "loss_function": "For multi-label classification use BCEWithLogitsLoss; label smoothing (e.g., 0.0–0.01) can help calibration/generalization.",
+      "optimizer": "Adam/AdamW; LR typically 1e-4 to 3e-3; consider lower LR during fine-tuning than pretraining.",
+      "weight_decay": "L2 regularization; typical 1e-6 to 1e-3 for tabular nets; may differ between stages.",
+      "lr_schedule": "OneCycleLR or cosine decay; important for fast convergence; tune max_lr and warmup fraction.",
+      "batch_size": "Commonly 64–512 for tabular; trade off stability vs speed.",
+      "model_capacity": "Hidden sizes, depth, dropout; for small datasets prefer moderate capacity + dropout (0.1–0.6).",
+      "ensemble_seeds": "Number of random seeds to average; 3–10 commonly improves stability at extra compute cost.",
+      "cv_scheme": "Use K-fold (optionally group-aware) to match leakage constraints; K typically 5–10."
+    },
+    "when_to_use": "When you have a small-to-medium labeled dataset for tabular multi-label (or multi-task) classification and can obtain additional related supervision (auxiliary labels, weak labels, or broader task set). Especially effective when the primary task has many labels with sparse positives and the model benefits from shared representation learning. Useful when you can afford two training stages and want better calibration and OOF stability via ensembling.",
+    "when_not_to_use": "Avoid when auxiliary labels are unrelated or noisy in a way that biases representations away from the primary task (negative transfer). Less helpful if the primary dataset is already very large (single-stage training suffices) or if you cannot define auxiliary tasks/labels. Also avoid if strict inference-time constraints prevent multi-seed / multi-fold ensembles and the added complexity is not justified.",
+    "example_impact": "CV log_loss is computed at the end of the notebook, but no baseline comparison or before/after numbers are provided; only the final CV log_loss is printed."
+  },
+  "source": {
+    "notebook_id": "12595725",
+    "notebook_title": "Pytorch Transfer Learning with K-Folds by Drug IDs",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/thehemen_pytorch-transfer-learning-with-k-folds-by-drug-ids/pytorch-transfer-learning-with-k-folds-by-drug-ids.ipynb",
+    "competition": "Mechanisms of Action (MoA) Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Small_Dataset",
+    "Overfitting",
+    "Hyperparameter_Tuning"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T05:59:29.380322",
+  "version": "3.0"
+}

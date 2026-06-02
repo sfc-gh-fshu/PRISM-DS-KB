@@ -1,0 +1,108 @@
+{
+  "id": "961397245f66047c",
+  "meta_tags": [
+    "partitioning",
+    "merge-keys",
+    "memory"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Large_Scale",
+    "solution_family": "Aggregation",
+    "path": "Tabular/Regression/Large_Scale/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Partition-wise feature computation with deterministic row keys",
+    "problem_type": "Large datasets where raw files are sharded/partitioned and features must be computed per group/entity",
+    "applicability": "Works when data is naturally partitioned (by user/device/product/sensor) and full-table loads exceed memory; compute features per partition, emit compact per-key outputs, then concatenate and merge via a deterministic composite key",
+    "risk_warning": "I/O bound if many small partitions; must ensure consistent dtypes/columns across partitions; composite key bugs cause silent misalignment",
+    "expected_improvement": "Enables modeling at all (often the difference between OOM and a working pipeline); can cut memory by 2-10× versus loading everything",
+    "conditions": {
+      "max_samples": 200000000,
+      "min_samples": 100000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best for sharded parquet/csv datasets where group-level feature engineering is required under memory constraints"
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "wall_clock_time"
+      ],
+      "trade_off_description": "May increase runtime due to repeated file reads; careful batching mitigates this",
+      "expected_improvement": "0-5% direct metric gain; 50-90% reduction in memory footprint enabling richer features/models"
+    },
+    "code_stages": [
+      "data_loading",
+      "feature_engineering",
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "scalable",
+      "oom-safe",
+      "production-like"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "pyarrow",
+      "glob",
+      "scikit-learn"
+    ],
+    "code_snippet": "import pandas as pd\nimport numpy as np\nfrom glob import glob\n\ndef make_key(entity_id, window_id):\n    return entity_id.astype(str) + \"-\" + window_id.astype(str)\n\ndef process_partition(path, agg_fn):\n    df = pd.read_parquet(path)\n    if \"entity_id\" not in df.columns:\n        entity = path.split(\"=\")[-1]\n        df[\"entity_id\"] = entity\n    feat = (df.groupby([\"entity_id\", \"window_id\"])\n              .apply(agg_fn)\n              .reset_index())\n    feat[\"join_key\"] = make_key(feat[\"entity_id\"], feat[\"window_id\"])\n    return feat.drop(columns=[\"entity_id\", \"window_id\"])\n\ndef build_features(partition_paths, agg_fn):\n    parts = [process_partition(p, agg_fn) for p in partition_paths]\n    feats = pd.concat(parts, ignore_index=True)\n    return feats.groupby(\"join_key\", as_index=False).mean(numeric_only=True)\n",
+    "usage_example": "df_features_train = build_features(glob('data/train_partitions/*'), agg_fn=custom_aggregate_fn)",
+    "integration_notes": "Fits in feature_engineering before data_preprocessing/modeling. After raw data loading (often partition discovery), compute per-partition aggregates, then merge into the row-level train/test index using a stable join key. Perform downstream preprocessing (imputation, scaling, encoding) on the merged feature matrix, then train and run inference.",
+    "strategy_description": "Process large, partitioned tabular time-series data by entity (e.g., customer, device, instrument) to compute aggregated features without loading everything into memory. For each partition, compute per-window summary features and emit a stable composite join key (entity_id + window_id) so the resulting feature table can be consistently merged into both training labels and test rows. This works because it scales linearly with the number of partitions, enables parallelization, and guarantees train/test alignment via deterministic keys.",
+    "pseudocode": "1. Define a deterministic function make_key(entity_id, window_id) -> string/int (stable across train/test).\n2. Collect partition paths for train-side raw data: partition_paths_train.\n3. For each path in partition_paths_train:\n   a. Read partition into df_part (only needed columns).\n   b. Ensure entity_id exists (add it from partition metadata if missing).\n   c. Compute derived per-row signals if needed (e.g., price proxy, returns).\n   d. Group by window_id (and optionally entity_id) and aggregate into df_feat_part.\n   e. Create join_key in df_feat_part using make_key(entity_id, window_id).\n   f. Keep only [join_key, feature_columns] and append to feature_store.\n4. Concatenate all df_feat_part into df_features_train.\n5. Build label table with the same join_key from (entity_id, window_id).\n6. Merge: df_train_model = labels_df JOIN df_features_train ON join_key.\n7. Repeat steps 2–4 for test partitions to produce df_features_test.\n8. Merge df_features_test with the test row index (or required submission index) using join_key.\n9. (Optional) Validate uniqueness: join_key should be unique in features and labels; report missing/duplicate keys.\n10. Train model on df_train_model[feature_columns] -> y; predict on test merged features.",
+    "key_parameters": {
+      "partition_glob_or_manifest": "How partitions are discovered (glob pattern or manifest table). Use a manifest for reproducibility; glob is simpler but less controlled.",
+      "read_columns": "Subset of raw columns to load for speed/memory. Recommended: only columns required for derived signals + grouping keys.",
+      "window_id_definition": "What constitutes an aggregation window (e.g., session id, time bucket, fixed interval). Must match between raw data and label/test indexing.",
+      "make_key_format": "Deterministic join key scheme (e.g., f\"{entity}-{window}\", tuple, or hashed int). Prefer collision-free or use tuple-like keys if supported.",
+      "aggregation_functions": "Which statistics to compute per window (mean/sum/std/quantiles/custom). Start with simple robust stats; add complexity as needed.",
+      "chunking_or_streaming": "Whether to process each partition fully in memory or stream in chunks. Use chunking when partitions are still large.",
+      "parallelism": "Number of workers for per-partition processing. Increase until IO/CPU saturates; ensure deterministic concatenation if required.",
+      "dtype_optimization": "Downcasting numeric types/categoricals to reduce memory. Use cautiously to avoid precision loss for sensitive calculations.",
+      "missing_key_policy": "How to handle windows present in labels/test but missing in features (fillna, drop, or backfill). Default: fill with neutral values and add missing-indicator."
+    },
+    "when_to_use": "Use when raw data is too large to load as a single table, is naturally partitioned by an entity key, and the modeling problem relies on window-level aggregated features (common in regression on event streams or time buckets). Especially effective when train/test rows are indexed by (entity_id, window_id) and you can compute features independently per entity partition.",
+    "when_not_to_use": "Avoid when you need cross-entity features (e.g., global rankings within the same timestamp) that require joint processing across partitions, or when the raw data is not aligned to the same windowing scheme used by labels/test. Also avoid fragile join keys (non-deterministic formatting, floating IDs) that can cause silent mis-merges.",
+    "example_impact": "Naive benchmark achieved R2 = 0.009 and RMSPE = 0.453 on the training join."
+  },
+  "source": {
+    "notebook_id": "17588236",
+    "notebook_title": "Introduction to financial concepts and data",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/jiashenliu_introduction-to-financial-concepts-and-data/introduction-to-financial-concepts-and-data.ipynb",
+    "competition": "Optiver Realized Volatility Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "High_Cardinality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:15:42.898522",
+  "version": "3.0"
+}

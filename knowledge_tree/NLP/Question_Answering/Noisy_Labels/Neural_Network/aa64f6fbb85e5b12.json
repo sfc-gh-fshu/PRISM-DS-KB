@@ -1,0 +1,106 @@
+{
+  "id": "aa64f6fbb85e5b12",
+  "meta_tags": [
+    "offset_mapping",
+    "span_alignment",
+    "string_exactness"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Neural_Network",
+    "path": "NLP/Question_Answering/Noisy_Labels/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Offset-mapped span supervision and text reconstruction",
+    "problem_type": "Need to convert model token-level start/end predictions into an exact character span from the original context string",
+    "applicability": "Any extractive QA setup where evaluation expects the literal substring (including punctuation/whitespace sensitivity) and tokenization may split words/subwords",
+    "risk_warning": "Incorrect handling of special tokens / question vs context token regions can produce misaligned spans; inconsistent whitespace normalization can hurt string-based metrics; multilingual scripts may have tricky token boundaries",
+    "expected_improvement": "2-10% relative improvement vs naive token-join decoding (metric-dependent)",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "bert",
+        "roberta",
+        "xlm-roberta",
+        "deberta",
+        "albert"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use tokenizer-provided offset_mapping to label start/end token indices during training and to map predicted token indices back to exact character spans in the original context during inference."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [
+        "exact_match"
+      ],
+      "trade_off_metrics": [],
+      "trade_off_description": "Minimal trade-off besides a small amount of additional preprocessing/postprocessing logic.",
+      "expected_improvement": "Better exact-string alignment; fewer off-by-one and punctuation errors"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "post_processing",
+      "validation",
+      "inference"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "low_overhead",
+      "metric_aware"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "transformers",
+      "datasets",
+      "numpy"
+    ],
+    "code_snippet": "def decode_best_span(examples, features, start_logits, end_logits, n_best=20, max_ans_len=30):\n    import numpy as np, collections\n    ex_id_to_i = {eid: i for i, eid in enumerate(examples[\"id\"])}\n    feats_per_ex = collections.defaultdict(list)\n    for fi, f in enumerate(features):\n        feats_per_ex[ex_id_to_i[f[\"example_id\"]]].append(fi)\n\n    preds = {}\n    for ex_i, ex in enumerate(examples):\n        context = ex[\"context\"]\n        best = (float(\"-inf\"), \"\")\n        for fi in feats_per_ex[ex_i]:\n            offsets = features[fi][\"offset_mapping\"]\n            s_idx = np.argsort(start_logits[fi])[-n_best:][::-1]\n            e_idx = np.argsort(end_logits[fi])[-n_best:][::-1]\n            for s in s_idx:\n                for e in e_idx:\n                    if e < s or (e - s + 1) > max_ans_len: continue\n                    if s >= len(offsets) or e >= len(offsets): continue\n                    if offsets[s] is None or offsets[e] is None: continue\n                    sc = start_logits[fi][s] + end_logits[fi][e]\n                    a, b = offsets[s][0], offsets[e][1]\n                    txt = context[a:b]\n                    if sc > best[0]: best = (sc, txt)\n        preds[ex[\"id\"]] = best[1]\n    return preds",
+    "usage_example": "pred_strings = decode_best_span(examples, features, start_logits, end_logits, n_best=20, max_ans_len=30)",
+    "integration_notes": "Data preprocessing: tokenize with overflow + return_offsets_mapping; training: convert character-level answer spans to token start/end labels per window; validation/inference: build features retaining example_id and context-only offsets; post-processing: aggregate logits across windows and slice original context by character offsets; evaluation: compute task metric on the decoded substrings.",
+    "strategy_description": "Train an extractive question answering model to predict start/end token indices, then convert those token-level predictions back into exact text substrings using token-to-character offset mappings produced by the tokenizer. This works because modern subword tokenizers can split words and add special tokens, making naive token-joining unreliable; offsets preserve the exact character spans in the original context. During decoding, aggregate candidate spans across overlapping context windows (created via sliding window tokenization) and select the highest-scoring valid span, finally slicing the original context string by the predicted character boundaries.",
+    "pseudocode": "1. Initialize tokenizer for an extractive QA model\n2. Define tokenize_with_overflow(examples):\n   a. Clean questions (e.g., left-strip whitespace)\n   b. Tokenize (question, context) with:\n      - truncation on context side only\n      - max_length\n      - stride (for long contexts)\n      - return_overflowing_tokens = True\n      - return_offsets_mapping = True\n      - padding = fixed length\n   c. Store overflow_to_sample_mapping and offsets\n\n3. Training feature construction (span labeling):\n   For each tokenized feature i:\n     a. Find CLS token index\n     b. Get sample index from overflow_to_sample_mapping\n     c. If no answer available: set start=end=CLS\n     d. Else compute answer_start_char, answer_end_char\n     e. Identify token indices that correspond to context tokens (via sequence_ids)\n     f. If answer chars not fully inside this feature's context char range:\n          start=end=CLS\n        Else:\n          move token_start forward until offsets[token_start].start > answer_start_char, then start_pos = token_start-1\n          move token_end backward until offsets[token_end].end < answer_end_char, then end_pos = token_end+1\n     g. Save start_positions, end_positions\n\n4. Validation/inference feature construction (for decoding):\n   For each tokenized feature i:\n     a. Keep example_id (link back to original example)\n     b. For each token k: set offset_mapping[k]=None if token is not part of context\n\n5. Model training:\n   Train QA model on tokenized training features (start_positions/end_positions)\n\n6. Decoding / post-processing with offsets:\n   Inputs: raw_start_logits, raw_end_logits, features (with offset_mapping, example_id), original examples (with context)\n   For each example:\n     a. Collect all feature indices belonging to this example\n     b. For each feature:\n        - get top-N start indices and top-N end indices by logits\n        - for each (s,e) pair:\n            * skip if offsets[s] or offsets[e] is None\n            * skip if e < s or (e-s+1) > max_answer_length\n            * map to char span: start_char=offsets[s].start, end_char=offsets[e].end\n            * candidate_text = context[start_char:end_char]\n            * candidate_score = start_logit[s] + end_logit[e]\n            * add candidate\n     c. Select best candidate by score; if none, return empty string\n     d. Output prediction string as exact substring of original context\n\n7. (Optional) Evaluation:\n   Compare predicted substring to reference using task metric (e.g., token/word overlap) and analyze errors",
+    "key_parameters": {
+      "max_length": "Max total token length for (question, context) input. Typical 256–512; larger improves recall but increases compute.",
+      "doc_stride": "Overlap (in tokens) between sliding windows for long contexts. Typical 64–256; higher reduces missed answers at window boundaries but increases feature count.",
+      "pad_on_right": "Whether tokenizer pads on the right; controls which sequence is treated as context vs question when truncating. Must match tokenizer configuration.",
+      "n_best_size": "How many top start and end indices to consider per feature during decoding. Typical 10–50; higher improves chance of finding correct span but increases quadratic pairing cost.",
+      "max_answer_length": "Maximum allowed token span length for answers. Typical 15–50 depending on task; prevents selecting overly long spans.",
+      "null_answer_handling": "Whether to allow 'no answer' via CLS scoring (SQuAD2-style). Use if dataset contains unanswerable questions; otherwise can ignore CLS.",
+      "training_window_labeling": "Rule for assigning CLS when the gold span is not fully contained in a window. Standard approach; alternatives include partial-span heuristics but risk noisy labels."
+    },
+    "when_to_use": "Use for extractive span-based NLP tasks where outputs must be exact substrings of an original passage (e.g., reading comprehension, evidence extraction) and contexts may exceed model max length. Particularly important when using subword tokenization and when punctuation/spacing must be preserved exactly in the final output.",
+    "when_not_to_use": "Avoid if the task is abstractive (answers are not guaranteed to be a contiguous substring), if source text is heavily normalized after tokenization (offsets no longer align), or if your preprocessing modifies the context string (e.g., lowercasing, trimming, Unicode normalization) without applying identical changes to the span indices/offset interpretation.",
+    "example_impact": "Achieved ~0.47 mean Jaccard score on a held-out validation split in the source notebook."
+  },
+  "source": {
+    "notebook_id": "19532119",
+    "notebook_title": "ChAII - EDA & Baseline",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/thedrcat_chaii-eda-baseline/chaii-eda-baseline.ipynb",
+    "competition": "chaii - Hindi and Tamil Question Answering",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:10:51.240284",
+  "version": "3.0"
+}

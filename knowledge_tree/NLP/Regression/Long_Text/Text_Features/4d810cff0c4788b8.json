@@ -1,0 +1,112 @@
+{
+  "id": "4d810cff0c4788b8",
+  "meta_tags": [
+    "frozen-embeddings",
+    "multi-encoder",
+    "l2-normalization"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Regression",
+    "challenge": "Long_Text",
+    "solution_family": "Text_Features",
+    "path": "NLP/Regression/Long_Text/Text_Features"
+  },
+  "preview_card": {
+    "method_name": "Frozen multi-encoder embedding features (long-text capable)",
+    "problem_type": "Predicting a continuous/ordinal target from long documents when finetuning large language models is costly or unstable",
+    "applicability": "Works well when you have (a) limited labeled data, (b) long inputs where truncation would drop key signal, and (c) access to pretrained encoders with sufficient context length; especially effective when different encoders capture complementary linguistic signals",
+    "risk_warning": "High-dimensional concatenated embeddings can overfit without strong regularization; embedding extraction is compute/memory heavy; model-specific tokenization and max_length choices can silently truncate inputs; concatenation may benefit from feature scaling/normalization",
+    "expected_improvement": "Often 1-5% relative improvement over single-encoder baselines; can be larger (3-10%) when ensembling diverse encoders on small/medium datasets",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 200,
+      "max_features": 50000,
+      "min_features": 256,
+      "requires_gpu": false,
+      "estimated_time_factor": 3.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when long-text signal matters and you can afford offline embedding extraction; normalize embeddings (e.g., L2) before downstream models."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May worsen generalization if feature dimension grows faster than data size; may increase inference latency",
+      "expected_improvement": "Commonly improves overall discrimination/calibration; gains depend on encoder diversity and document length"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "generalizable",
+      "long_text",
+      "representation_learning",
+      "no_finetune"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "torch",
+      "transformers",
+      "scikit-learn",
+      "tqdm",
+      "cuml (optional, for GPU SVR)"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\nimport torch.nn.functional as F\nfrom transformers import AutoTokenizer, AutoModel\n\ndef embed_texts(texts, model_id, max_len=1024, batch_size=16, device=\"cuda\"):\n    tok = AutoTokenizer.from_pretrained(model_id)\n    mdl = AutoModel.from_pretrained(model_id).to(device).eval()\n    out = []\n    for i in range(0, len(texts), batch_size):\n        batch = texts[i:i+batch_size]\n        enc = tok(batch, padding=True, truncation=True, max_length=max_len, return_tensors=\"pt\")\n        enc = {k: v.to(device) for k, v in enc.items()}\n        with torch.no_grad(), torch.cuda.amp.autocast(enabled=(device.startswith(\"cuda\"))):\n            hs = mdl(**enc).last_hidden_state  # (B, T, H)\n        mask = enc[\"attention_mask\"].unsqueeze(-1).float()\n        pooled = (hs * mask).sum(1) / mask.sum(1).clamp(min=1e-9)\n        out.append(F.normalize(pooled, p=2, dim=1).cpu().numpy())\n    return np.vstack(out)\n\ndef build_concat_features(texts, encoder_specs):\n    feats = [embed_texts(texts, mid, max_len, bs) for (mid, max_len, bs) in encoder_specs]\n    return np.concatenate(feats, axis=1)\n",
+    "usage_example": "Z_train = build_concat_features(train_texts, encoder_specs); Z_test = build_concat_features(test_texts, encoder_specs)",
+    "integration_notes": "Feature engineering: run frozen encoders to compute pooled, normalized embeddings (optionally cached). Data preprocessing: ensure consistent tokenization settings per encoder and consistent normalization before concatenation. Model training/inference: train a downstream regressor on concatenated embeddings using cross-validation; optionally apply ordinal threshold calibration on out-of-fold predictions before final inference outputs.",
+    "strategy_description": "Generate dense, fixed-length document features by running multiple long-context pretrained text encoders in inference mode (no fine-tuning), pooling token representations into a single embedding per document, L2-normalizing each embedding, and concatenating embeddings from all encoders into one feature vector. This works because different pretrained encoders capture complementary semantic and stylistic signals; normalization makes feature scales comparable and stabilizes downstream regression models. The concatenated representation can then be used with classical regressors (e.g., SVR, ridge, GBMs) and optionally post-processed into discrete ordinal labels via learned thresholds.",
+    "pseudocode": "1. Choose a set of pretrained long-context encoders E = {e1..em} with token limit >= desired max_length.\n2. For each encoder ej in E:\n   a. Load tokenizer_j and model_j; set model_j to eval/inference mode; disable gradients.\n   b. For each split S in {train, test}:\n      i. Tokenize texts with truncation to max_length_j and padding.\n      ii. Run model forward pass to get last_hidden_state.\n      iii. Compute pooled embedding per example (e.g., attention-mask mean pooling or [CLS]).\n      iv. L2-normalize each embedding vector.\n      v. Store embeddings: Z_S_j (shape: n_S x d_j). Optionally cache to disk.\n3. Concatenate features across encoders:\n   Z_train = concat([Z_train_1..Z_train_m], axis=1)\n   Z_test  = concat([Z_test_1..Z_test_m], axis=1)\n4. Train a regression model using K-fold CV:\n   a. For each fold k:\n      i. Fit regressor on Z_train[train_idx], y[train_idx]\n      ii. Predict on Z_train[val_idx] -> oof[val_idx]\n      iii. Predict on Z_test -> test_pred_k\n   b. Average test predictions across folds.\n5. (Optional for ordinal targets) Fit monotonic thresholds on OOF predictions to map continuous outputs to discrete ordered labels, maximizing a chosen metric on OOF.\n6. Inference: embed new texts with the same encoders + normalization + concatenation, predict with trained regressor (and apply thresholds if used).",
+    "key_parameters": {
+      "encoder_list": "Which pretrained encoders to use; 2–8 diverse models is common. Mix architectures (DeBERTa/Longformer/BigBird/etc.) to increase complementarity; more models increases compute and feature dimension.",
+      "max_length_per_encoder": "Token truncation length (e.g., 512–4096). Set as high as GPU memory allows; use long-context models if documents are long.",
+      "pooling_method": "How to convert token states to a document vector: attention-mask mean pooling (robust default), CLS pooling (fast but model-dependent), or weighted pooling.",
+      "embedding_normalization": "Typically L2 normalize each document embedding (p=2) before concatenation; improves stability for distance/kernel-based models.",
+      "batch_size": "Inference throughput vs memory; pick the largest that fits. Can vary per encoder depending on hidden size and max_length.",
+      "precision": "FP16/bfloat16 autocast for faster inference; use FP32 if numerical issues appear.",
+      "caching_embeddings": "Whether to save embeddings per encoder to disk to avoid recomputation; recommended when iterating on downstream models/CV.",
+      "downstream_regressor": "SVR (kernel or linear), ridge, elastic net, LightGBM/XGBoost, etc. SVR can work well with thousands of dense features; linear models are strong baselines.",
+      "cv_scheme": "K-fold (5–20) or stratified by target bins for ordinal/discrete targets to maintain label distribution.",
+      "threshold_optimization_steps": "For ordinal post-processing: search granularity/iterations (e.g., step size 1e-3 and 100–1000 iterations) to tune cut points on OOF predictions."
+    },
+    "when_to_use": "Use when you have text regression (or ordinal scoring) with limited labeled data relative to model size, long documents where chunking would lose context, and you want strong performance without fine-tuning. Particularly effective when compute allows running a few pretrained encoders once and then training fast classical models on the resulting fixed features.",
+    "when_not_to_use": "Avoid when documents are extremely short (single-sentence) where simpler TF-IDF/linear baselines may suffice, when you cannot afford GPU inference (multiple encoders + long max_length can be expensive), or when domain shift is large and fine-tuning is necessary to capture task-specific cues. Also avoid concatenating many encoders if sample size is tiny and the downstream model overfits without strong regularization.",
+    "example_impact": "Achieved an overall cross-validation Quadratic Weighted Kappa (QWK) of 0.830 using concatenated embeddings from 6 frozen encoders with an SVR downstream model."
+  },
+  "source": {
+    "notebook_id": "57116187",
+    "notebook_title": "RAPIDS SVR Starter - [CV 0.830 LB 0.800]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/cdeotte_rapids-svr-starter-cv-0-830-lb-0-804/rapids-svr-starter-cv-0-830-lb-0-804.ipynb",
+    "competition": "Learning Agency Lab - Automated Essay Scoring 2.0",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Long_Text",
+    "High_Dimensionality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:57:43.294786",
+  "version": "3.0"
+}

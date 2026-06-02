@@ -1,0 +1,106 @@
+{
+  "id": "049dc639317db776",
+  "meta_tags": [
+    "event_logs",
+    "sequence_to_tabular",
+    "distributional_features"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Aggregation",
+    "path": "Time_Series/Classification/Feature_Engineering/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Entity-level log aggregation (counts + distributional stats + conditional stats)",
+    "problem_type": "Modeling variable-length event sequences for classification when downstream models require fixed-length inputs",
+    "applicability": "Works well when data consists of many events per entity (user/device/session/account) with mixed numeric and categorical fields and you need per-entity predictions",
+    "risk_warning": "Can create very wide feature matrices and correlated features; may overfit without strong validation; compute can be heavy if implemented inefficiently",
+    "expected_improvement": "2-10% AUC improvement",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 500,
+      "max_features": 20000,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Aggregate per-entity features such as event counts, unique counts, and numeric summaries/quantiles; optionally compute conditional summaries (e.g., numeric stats conditioned on event types) to preserve behavioral context."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Richer features can increase variance and hurt precision if validation is weak or leakage exists.",
+      "expected_improvement": "1-6% absolute F1 improvement after adding conditional distributional features"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "high_impact",
+      "log_data"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef aggregate_event_logs(event_log, entity_id, time_col, cat_cols, num_cols,\n                         quantiles=(0.1,0.5,0.9), top_k=50):\n    df = event_log.sort_values([entity_id, time_col]).copy()\n    df[time_col] = pd.to_numeric(df[time_col], errors='coerce')\n    df['time_diff'] = df.groupby(entity_id)[time_col].diff().fillna(0).clip(lower=0)\n\n    for c in cat_cols:\n        df[c] = df[c].fillna('__MISSING__')\n\n    agg = { 'time_diff': ['mean','std','min','max'] }\n    for c in num_cols:\n        agg[c] = ['mean','std','min','max']\n\n    base = df.groupby(entity_id).agg(agg)\n    base.columns = [f\"{a}__{b}\" for a,b in base.columns]\n\n    for q in quantiles:\n        qdf = df.groupby(entity_id)[['time_diff']+list(num_cols)].quantile(q)\n        qdf = qdf.add_prefix(f\"q{q}_\").reset_index().set_index(entity_id)\n        base = base.join(qdf, how='left')\n\n    base['event_count'] = df.groupby(entity_id).size()\n    for c in cat_cols:\n        base[f'unique_{c}'] = df.groupby(entity_id)[c].nunique()\n        top_vals = df[c].value_counts().head(top_k).index\n        counts = (df[df[c].isin(top_vals)]\n                  .pivot_table(index=entity_id, columns=c, values=time_col,\n                              aggfunc='size', fill_value=0))\n        counts.columns = [f\"count_{c}={v}\" for v in counts.columns]\n        base = base.join(counts, how='left')\n\n    return base.fillna(0)\n",
+    "usage_example": "X = aggregate_event_logs(event_log=df_events, entity_id='entity_id', time_col='timestamp', cat_cols=cat_cols, num_cols=num_cols)",
+    "integration_notes": "Fits in feature_engineering/data_preprocessing: run after basic cleaning (type casting, sorting, null handling) and before model training. Save the aggregation specification (selected categorical values, quantiles, fill rules) so the exact same transformation is applied to validation/test/inference. After aggregation, optionally apply feature filtering (drop sparse/constant) and then train a standard tabular model.",
+    "strategy_description": "Convert variable-length event logs (multiple rows per entity/session) into a fixed-length tabular dataset by aggregating events within each entity. This works because many predictive signals in behavioral/time-ordered logs are expressed as distributions (counts, rates, quantiles, variability) over events rather than any single event. The resulting per-entity feature vector can be used with standard tabular classifiers and enables fast training/inference with tree-based models.",
+    "pseudocode": "1. Inputs: event_log with columns [entity_id, timestamp, categorical_fields..., numeric_fields...], and labels y per entity_id\n2. Preprocess events:\n   a. Sort by [entity_id, timestamp]\n   b. Create optional derived time features:\n      - time_diff = clip(timestamp - lag(timestamp within entity), min=0)\n      - coordinate_diffs = abs(current_coord - lag(coord within entity)) (if coordinates exist)\n   c. Fill missing categorical values with explicit token (e.g., \"__MISSING__\")\n3. Define aggregation plan (feature spec):\n   a. Global per-entity: event_count, unique_counts for categorical fields\n   b. Numeric summaries: mean/std/min/max and several quantiles for numeric fields and derived diffs\n   c. Conditional aggregations:\n      - For selected categories (top-K or predefined list): count of events where cat == value\n      - Numeric summaries conditioned on cat == value (e.g., mean/std/quantiles of time_diff)\n4. Groupby entity_id and compute all aggregations -> feature_table (one row per entity)\n5. Postprocess features:\n   a. Replace missing aggregates with 0 or a sentinel (depends on meaning)\n   b. Drop near-constant features and very sparse features (e.g., >90% missing/zero)\n6. Join feature_table with labels on entity_id to produce X, y\n7. Train any tabular model (e.g., gradient boosting trees). Ensure the same aggregation spec is reused at inference.",
+    "key_parameters": {
+      "entity_id_col": "Identifier defining the unit to predict for (e.g., user/session). Must uniquely map to one label row.",
+      "timestamp_col": "Event ordering variable used for sorting and time-difference features; can be numeric time or sequence index.",
+      "categorical_fields": "Which event attributes to summarize via unique counts and conditional counts; choose fields with behavioral meaning and manageable cardinality.",
+      "numeric_fields": "Continuous/event-measure columns to aggregate; include both raw measures and engineered diffs (time/position).",
+      "quantiles": "Which quantiles to compute for numeric distributions. Typical: [0.1, 0.2, 0.4, 0.6, 0.8, 0.9]. More quantiles increase dimensionality.",
+      "conditional_values_selection": "How to pick category values for conditional stats: top-K by frequency (K≈20–200), domain list, or hashing. Higher K captures more detail but increases sparsity.",
+      "missing_categorical_token": "Explicit token for null categories (e.g., '__MISSING__') to avoid dropping events from conditional counts.",
+      "time_diff_clip_range": "Clip negative/huge diffs to stabilize (e.g., min=0, max=1e6). Prevents outliers dominating.",
+      "drop_sparse_threshold": "Remove features with too many missing/zeros (commonly 0.9–0.99) to reduce noise and memory.",
+      "drop_constant_features": "Boolean; drop features with a single unique value across training entities.",
+      "fillna_strategy": "For aggregates: 0 for counts/sums; sentinel or median for numeric stats if undefined (e.g., std with <2 events)."
+    },
+    "when_to_use": "Use when you have event-level logs with multiple rows per entity and need entity-level classification/regression, especially when sequence models are unnecessary or too costly. Works well with medium-to-large datasets where per-entity behavior distributions matter, and with tree-based models that handle many potentially sparse features. Particularly effective when events contain informative categorical types and numeric measures (durations, coordinates, amounts).",
+    "when_not_to_use": "Avoid when the target depends strongly on precise ordering/long-range temporal patterns that cannot be captured by summary stats (e.g., language-like sequences), unless you add richer sequential features. Also avoid if you have extremely few events per entity (aggregates become unstable), or if the number of conditional categories explodes without a principled selection (severe sparsity/memory).",
+    "example_impact": "Not reported in the source notebook (no before/after metric delta provided)."
+  },
+  "source": {
+    "notebook_id": "35005101",
+    "notebook_title": "Simple XGB",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/pourchot_simple-xgb/simple-xgb.ipynb",
+    "competition": "Predict Student Performance from Game Play",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "High_Dimensionality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:57:01.712535",
+  "version": "3.0"
+}

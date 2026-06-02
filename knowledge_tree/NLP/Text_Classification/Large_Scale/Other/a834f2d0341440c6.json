@@ -1,0 +1,108 @@
+{
+  "id": "a834f2d0341440c6",
+  "meta_tags": [
+    "artifact_versioning",
+    "inference_only",
+    "precision_tuning"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "NLP/Text_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Decoupled training vs. inference notebooks with reusable artifacts",
+    "problem_type": "Competition workflow where training is expensive but inference/submission needs to be fast and reproducible",
+    "applicability": "Works well when the platform limits runtime/compute, or when you want rapid submission iteration: train once (possibly off-platform), then run a minimal inference-only pipeline that loads frozen artifacts (tokenizer, label mapping, adapters).",
+    "risk_warning": "Artifact/version mismatches (label encoder classes, tokenizer version, adapter-base compatibility) can silently break predictions. Requires strict versioning and sanity checks.",
+    "expected_improvement": "No direct metric gain; 2-10x faster submission iteration and fewer runtime failures",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.2,
+      "compatible_models": [
+        "transformers_llm_sequence_classifier",
+        "transformers_encoder_classifier",
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Train and export all required artifacts (model/adapters + preprocessing + label mapping), then run a streamlined inference-only job tuned to the available hardware/precision."
+    },
+    "metric_impact": {
+      "primary_metrics": [],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "engineering_complexity"
+      ],
+      "trade_off_description": "Adds MLOps overhead: artifact management, compatibility checks, and reproducibility discipline.",
+      "expected_improvement": "0% metric change; 2-10x faster experimental throughput"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "iteration_speed",
+      "reproducible",
+      "deployment_like"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "torch",
+      "transformers",
+      "datasets",
+      "scikit-learn",
+      "peft"
+    ],
+    "code_snippet": "def run_inference(df_test, artifacts_dir, top_k=3, batch_size=16):\n    import json, numpy as np, torch\n    from transformers import AutoTokenizer, AutoModelForSequenceClassification\n    from peft import PeftModel\n\n    cfg = json.load(open(f\"{artifacts_dir}/preprocess_config.json\"))\n    classes = json.load(open(f\"{artifacts_dir}/classes.json\"))\n\n    tokenizer = AutoTokenizer.from_pretrained(artifacts_dir)\n    base = AutoModelForSequenceClassification.from_pretrained(cfg[\"base_model\"], num_labels=len(classes), device_map=\"auto\")\n    model = PeftModel.from_pretrained(base, artifacts_dir).eval()\n\n    texts = [cfg[\"template\"].format(**row) for row in df_test.to_dict(\"records\")]\n    enc = tokenizer(texts, padding=True, truncation=True, max_length=cfg[\"max_length\"], return_tensors=\"pt\")\n\n    probs_all = []\n    for i in range(0, len(texts), batch_size):\n        batch = {k: v[i:i+batch_size].to(model.device) for k, v in enc.items()}\n        with torch.no_grad():\n            logits = model(**batch).logits\n        probs_all.append(torch.softmax(logits, -1).float().cpu().numpy())\n\n    probs = np.concatenate(probs_all, axis=0)\n    top = np.argsort(-probs, axis=1)[:, :top_k]\n    pred = [[classes[j] for j in row] for row in top]\n    return pred\n",
+    "usage_example": "pred_topk = run_inference(df_test, artifacts_dir=\"/path/to/saved_artifacts\", top_k=3)",
+    "integration_notes": "Fits after data loading and basic cleaning, and after defining a stable text/prompt formatter. Training stage outputs versioned artifacts (tokenizer, label mapping, adapter/checkpoint, preprocessing config). Inference stage loads artifacts, reproduces preprocessing exactly, runs batched forward passes, then applies top-k decoding and output formatting. Keep training and inference in separate modules/notebooks to minimize dependencies and runtime for iteration.",
+    "strategy_description": "Separate the model development workflow into (1) a heavier training pipeline that produces reusable artifacts (tokenizer, label mapping, fine-tuning adapters/checkpoints) and (2) a lightweight inference-only pipeline that loads only what is needed to generate predictions quickly. This speeds iteration because inference notebooks/scripts become small, fast to run, and stable, while training can be done less frequently on stronger hardware. The approach works especially well for large language models where fine-tuning outputs can be saved as compact adapter weights and reused across many inference runs.",
+    "pseudocode": "OFFLINE / TRAINING PIPELINE (run occasionally)\n1. Load raw training data -> df_train\n2. Build label space:\n   a. Create target strings/classes from task definition\n   b. Fit label_encoder on targets; save label_encoder/classes\n3. Build model inputs:\n   a. Define prompt_template or text_formatter(example) -> text\n   b. Optionally compute engineered features used inside the formatter\n4. Split for validation (or CV) for model selection\n5. Tokenize text with tokenizer(max_length, truncation)\n6. Initialize base_model (large pretrained) for classification\n7. Attach parameter-efficient fine-tuning module (e.g., LoRA/QLoRA)\n8. Train with trainer/loop:\n   a. Evaluate periodically with task metric (e.g., MAP@k)\n   b. Save best checkpoint/adapter\n9. Persist artifacts for inference:\n   a. Save adapter weights (or merged model checkpoint)\n   b. Save tokenizer files\n   c. Save label_encoder/classes and any preprocessing config (max_length, template version)\n10. Publish/store artifacts in a versioned location (e.g., model registry/object store)\n\nONLINE / INFERENCE-ONLY PIPELINE (run frequently)\n1. Load inference data -> df_test\n2. Load persisted artifacts:\n   a. tokenizer\n   b. base_model + adapter (or merged checkpoint)\n   c. label classes mapping\n   d. preprocessing config (template version, max_length)\n3. Recreate identical preprocessing:\n   a. Apply the same text_formatter to df_test\n   b. Tokenize with same max_length/truncation\n4. Run batched prediction in half precision if supported:\n   a. logits = model(**batch)\n   b. probs = softmax(logits)\n5. Post-process:\n   a. top_k = argsort(probs)[:k]\n   b. decode top_k indices -> class names via saved mapping\n6. Write predictions to output format (e.g., top-k labels per row)\n7. Keep inference code independent of training code (no Trainer.fit, no data splits, no metric computation except optional sanity checks).",
+    "key_parameters": {
+      "artifact_versioning": "How artifacts are named/stored (e.g., semantic version, timestamp, or run_id). Use strict versioning to ensure preprocessing/template consistency between training and inference.",
+      "peft_method": "Parameter-efficient tuning approach (LoRA, QLoRA, adapters). LoRA ranks commonly 4–32; choose higher for more capacity, lower for faster/cheaper training.",
+      "max_length": "Tokenizer truncation length; typically 128–512 depending on context length needs and latency constraints. Must match between training and inference.",
+      "precision_mode": "Inference numeric type (fp16/bf16/int8). Use bf16 on newer GPUs; fp16 on older consumer GPUs; int8/4bit for constrained VRAM (watch accuracy).",
+      "batch_size_infer": "Controls throughput/VRAM at inference; tune to GPU memory. Typical 8–128 depending on model size and sequence length.",
+      "top_k": "Number of predictions returned (e.g., 1–10). Set to match evaluation metric (MAP@k, Recall@k).",
+      "save_what": "Choose between saving adapter-only (small, fast) vs merged full model (simpler loading, larger storage). Adapter-only is recommended for large LLMs.",
+      "template_id": "A stable identifier for the prompt/text formatting logic. Store it with artifacts to prevent train/infer drift."
+    },
+    "when_to_use": "Use when model training is expensive (large transformer/LLM), but you need frequent submission/production inference iterations; when you can store and reload artifacts reliably; when you use adapter-based fine-tuning so artifacts are compact; when preprocessing/prompt formatting must be identical across runs to avoid silent degradation.",
+    "when_not_to_use": "Avoid when training is cheap and end-to-end runs are already fast; when your deployment environment cannot access the stored artifacts reliably; when preprocessing is highly dynamic per run (making artifact reuse brittle); or when you cannot guarantee consistency of label mapping/tokenizer/template across training and inference.",
+    "example_impact": "Enabled an inference-only workflow while achieving CV MAP@3 ≈ 0.945 (reported)."
+  },
+  "source": {
+    "notebook_id": "87748657",
+    "notebook_title": "Gemma2-9B-it - CV 0.945",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/cdeotte_gemma2-9b-it-cv-0-945/gemma2-9b-it-cv-0-945.ipynb",
+    "competition": "MAP - Charting Student Math Misunderstandings",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:10:34.145996",
+  "version": "3.0"
+}

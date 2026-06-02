@@ -1,0 +1,119 @@
+{
+  "id": "672f14af13bf07a0",
+  "meta_tags": [
+    "onecyclelr",
+    "grad_clip",
+    "dropout_batchnorm"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Overfitting",
+    "solution_family": "Neural_Network",
+    "path": "Tabular/Classification/Overfitting/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Regularized MLP + OneCycleLR + gradient clipping",
+    "problem_type": "Training instability and overfitting in neural networks on tabular data (high-dimensional, noisy, or limited sample size)",
+    "applicability": "Useful when using an MLP for tabular classification/regression; BatchNorm + dropout improves generalization, OneCycleLR speeds convergence and reduces tuning burden, gradient clipping prevents rare exploding gradients",
+    "risk_warning": "BatchNorm can be sensitive to very small batch sizes; OneCycleLR requires correct steps-per-epoch; excessive dropout can underfit; clipping too aggressively can slow learning",
+    "expected_improvement": "0.5-3% better validation loss and fewer failed runs versus fixed LR / unregularized MLP",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 1000,
+      "max_features": 50000,
+      "min_features": 10,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.0,
+      "compatible_models": [
+        "pytorch"
+      ],
+      "incompatible_models": [
+        "xgboost",
+        "lightgbm",
+        "sklearn_linear_models"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": false,
+      "description": "A strong default recipe for tabular MLPs: normalization layers, dropout, adaptive optimizer, OneCycle LR schedule, and gradient clipping."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "logloss",
+        "rmse"
+      ],
+      "secondary_metrics": [
+        "auc"
+      ],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "Slightly more tuning surface (batch size, max LR, dropout) and added training complexity",
+      "expected_improvement": "More stable convergence and modest but consistent generalization gains"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop",
+      "hyperparameter_tuning"
+    ],
+    "quick_tags": [
+      "training_stability",
+      "regularization",
+      "fast_convergence"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "torch"
+    ],
+    "code_snippet": "import torch\nimport torch.nn as nn\nfrom torch.utils.data import DataLoader, TensorDataset\n\ndef fit_one_fold(X_tr, y_tr, X_va, y_va, *, hidden=512, drop=0.5, epochs=20,\n                 bs=64, max_lr=1e-2, wd=1e-6, clip=1000):\n    model = nn.Sequential(\n        nn.Linear(X_tr.shape[1], hidden), nn.BatchNorm1d(hidden), nn.Dropout(drop), nn.PReLU(),\n        nn.Linear(hidden, hidden), nn.BatchNorm1d(hidden), nn.Dropout(drop), nn.PReLU(),\n        nn.Linear(hidden, y_tr.shape[1])\n    ).cuda()\n    opt = torch.optim.Adam(model.parameters(), lr=max_lr, weight_decay=wd)\n    tr_loader = DataLoader(TensorDataset(torch.tensor(X_tr).float(), torch.tensor(y_tr).float()),\n                           batch_size=bs, shuffle=True, drop_last=True)\n    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=max_lr, epochs=epochs,\n                                                steps_per_epoch=len(tr_loader), pct_start=0.1, div_factor=1e3)\n    loss_fn = nn.BCEWithLogitsLoss()\n    model.train()\n    for _ in range(epochs):\n        for xb, yb in tr_loader:\n            xb, yb = xb.cuda(), yb.cuda()\n            opt.zero_grad()\n            loss = loss_fn(model(xb), yb)\n            loss.backward()\n            torch.nn.utils.clip_grad_norm_(model.parameters(), clip)\n            opt.step(); sched.step()\n    return model\n",
+    "usage_example": "model = fit_one_fold(X_train_fold, y_train_fold, X_valid_fold, y_valid_fold, max_lr=1e-2, drop=0.5)",
+    "integration_notes": "Fits during the model_training stage after basic preprocessing (imputation, scaling if needed) and after defining a CV split. Use OOF predictions for metric estimation and optional stacking/blending; average fold predictions for final inference, then optionally average across multiple random seeds.",
+    "strategy_description": "Train a tabular MLP in a way that remains stable and resists overfitting by combining (1) normalization + dropout inside the network, (2) Adam with weight decay, (3) gradient clipping, and (4) a OneCycle learning-rate schedule. This package of regularizers and scheduling allows using relatively high peak learning rates without divergence, often improving generalization on noisy/high-dimensional tabular features. The approach is typically evaluated with (multi-)label-aware cross-validation and optionally seed ensembling to reduce variance.",
+    "pseudocode": "1. Set global seeds for python/numpy/torch and enable deterministic settings.\n2. Split data with K-fold CV (use stratified or multilabel-stratified if applicable).\n3. Define a tabular MLP:\n   a. Input: numeric features (optionally concatenate embeddings for categorical features)\n   b. Stack blocks: Linear -> BatchNorm -> Dropout -> PReLU (repeat 1-3 times)\n   c. Output: logits with size = number of targets/classes\n4. For each seed in seed_list:\n   For each fold in folds:\n     a. Build train/valid datasets and loaders\n     b. Initialize model\n     c. Optimizer = Adam(lr=base_lr, weight_decay=wd)\n     d. Scheduler = OneCycleLR(optimizer, max_lr=peak_lr, epochs=E, steps_per_epoch=len(train_loader), pct_start=warmup_frac, div_factor=init_div)\n     e. For epoch in 1..E:\n         - Train loop:\n           i. Forward pass -> compute loss (BCEWithLogits for multilabel, CE for multiclass)\n           ii. (Optional) divide loss by grad_accum_steps\n           iii. Backprop\n           iv. Clip gradients to max_grad_norm\n           v. Every grad_accum_steps: optimizer.step(); scheduler.step(); optimizer.zero_grad()\n         - Validation loop: forward with no_grad, compute val loss and store probabilities\n         - If val loss improves: save checkpoint and store fold OOF predictions\n     f. Reload best checkpoint and predict on test/holdout\n   Aggregate: average predictions across folds; average again across seeds\n5. Compute CV metric on OOF predictions; return final averaged predictions.",
+    "key_parameters": {
+      "hidden_size": "Width of MLP layers. Typical 128–1024; larger can help on high-dimensional features but increases overfitting risk.",
+      "num_layers": "Number of MLP blocks (Linear+BN+Dropout+Activation). Typical 2–4 for tabular problems.",
+      "dropout": "Dropout probability for regularization. Typical 0.1–0.6; higher for small/noisy datasets.",
+      "batch_norm": "Whether to use BatchNorm1d after linear layers. Usually True for stability; can be less helpful with very small batch sizes.",
+      "activation": "Nonlinearity; PReLU/GeLU/ReLU. PReLU often works well for tabular MLPs.",
+      "optimizer": "Adam or AdamW. AdamW preferred if you want decoupled weight decay; both commonly work.",
+      "weight_decay": "L2 regularization strength. Typical 1e-6–1e-3; tune upward if overfitting.",
+      "onecycle_max_lr": "Peak LR reached by OneCycle. Typical 1e-3–3e-2 depending on batch size/model; start conservative and increase if stable.",
+      "onecycle_pct_start": "Fraction of steps for warmup/increase phase. Typical 0.05–0.3.",
+      "onecycle_div_factor": "Initial LR = max_lr/div_factor. Typical 1e2–1e4 (e.g., 1e3).",
+      "epochs": "Total epochs. Typical 10–50; OneCycle often uses fewer epochs than constant LR training.",
+      "batch_size": "Mini-batch size. Typical 32–512; BN prefers larger batches; adjust LR accordingly.",
+      "max_grad_norm": "Gradient clipping threshold. Typical 1–1000; larger values clip only extreme spikes.",
+      "gradient_accumulation_steps": "Accumulate steps to simulate larger batch. Typical 1–8 when GPU memory limited.",
+      "n_folds": "K-fold count. Typical 5–10; more folds reduce bias but increase compute.",
+      "seed_list": "Seeds for ensembling/variance reduction. Typical 2–5 seeds for a compute/benefit tradeoff."
+    },
+    "when_to_use": "Use for tabular classification (binary, multiclass, or multilabel) with many continuous features and moderate-to-high dimensionality where MLPs can overfit or train unstably. Particularly helpful when you want strong generalization without extensive feature engineering, and when you can afford cross-validation and modest ensembling. Works well when labels are noisy and you need robust training dynamics (LR schedule + clipping).",
+    "when_not_to_use": "Avoid if a tree-based method (GBDT) is clearly dominant and compute is constrained, or if the dataset is extremely small where deep nets overfit even with strong regularization. BatchNorm can underperform with very small batch sizes (e.g., <16) unless you switch to LayerNorm. If your problem is pure regression with heavy-tailed targets, you may need different losses and calibration; OneCycle still helps but the rest should be adapted.",
+    "example_impact": "Not reported numerically in the source notebook (no baseline comparison or before/after metric deltas were provided)."
+  },
+  "source": {
+    "notebook_id": "11531439",
+    "notebook_title": "MoA / PyTorch NN starter",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/yasufuminakama_moa-pytorch-nn-starter/moa-pytorch-nn-starter.ipynb",
+    "competition": "Mechanisms of Action (MoA) Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Overfitting",
+    "Hyperparameter_Tuning"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:57:59.972189",
+  "version": "3.0"
+}

@@ -1,0 +1,104 @@
+{
+  "id": "d2bf82a6247931f0",
+  "meta_tags": [
+    "batching",
+    "frame_sampling",
+    "resize_tradeoff"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Batched video/frame inference with adjustable sampling and resizing",
+    "problem_type": "Large-scale CV inference where per-sample computation is heavy (detection + embedding) and runtime is a constraint",
+    "applicability": "Works when you can trade off compute vs. accuracy via (a) downscaling, (b) sampling fewer frames, and (c) batching frames for GPU utilization; useful for competitions and production pipelines with strict time limits",
+    "risk_warning": "Too aggressive resizing/sampling can miss small objects or brief events; batching increases peak memory; must handle empty detections gracefully",
+    "expected_improvement": "5-20x speedup (wall-clock) with minimal metric loss when tuned; indirect score gains by enabling more experimentation",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Batch frames/crops through detectors/embedders, optionally resize inputs and sample frames evenly; monitor FPS and adjust batch size to fit memory."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Speed/accuracy trade-offs depend on resize and sampling; requires tuning.",
+      "expected_improvement": "No direct metric guarantee; enables more robust pipelines and broader sweeps within time limits"
+    },
+    "code_stages": [
+      "data_loading",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "throughput",
+      "gpu_friendly"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "numpy",
+      "opencv-python",
+      "Pillow",
+      "tqdm"
+    ],
+    "code_snippet": "import torch\nimport numpy as np\n\nclass VideoInferPipeline:\n    def __init__(self, detector, embedder, n_frames=None, stride=None,\n                 det_batch_size=32, resize_scale=None, device=None):\n        self.detector = detector.eval()\n        self.embedder = embedder.eval()\n        self.n_frames = n_frames\n        self.stride = stride\n        self.det_batch_size = det_batch_size\n        self.resize_scale = resize_scale\n        self.device = device or (\"cuda\" if torch.cuda.is_available() else \"cpu\")\n\n    def _sample_idx(self, video_len):\n        if self.n_frames is not None:\n            return np.linspace(0, video_len - 1, self.n_frames).astype(int)\n        if self.stride is not None:\n            return np.arange(0, video_len, self.stride)\n        return np.arange(0, video_len)\n\n    @torch.no_grad()\n    def infer_video(self, frames_iter, video_len):\n        idx = set(self._sample_idx(video_len).tolist())\n        buf, face_batches = [], []\n        for j, frame in enumerate(frames_iter):\n            if j not in idx: continue\n            buf.append(frame)\n            if len(buf) == self.det_batch_size:\n                face_batches.extend(self.detector(buf))\n                buf = []\n        if buf:\n            face_batches.extend(self.detector(buf))\n        face_tensors = [f for f in face_batches if f is not None]\n        if not face_tensors:\n            return None\n        faces = torch.cat(face_tensors).to(self.device)\n        emb = self.embedder(faces)\n        return emb\n",
+    "usage_example": "embeddings = pipeline.infer_video(frames_iter=frame_generator, video_len=num_frames)",
+    "integration_notes": "Fits in the inference stage after basic video loading/decoding and before post-processing/aggregation. Apply frame sampling during data_loading (to reduce decode and memory), run batched detection and embedding during inference (to maximize accelerator efficiency), then aggregate per-frame/per-face outputs into a single prediction during post_processing (e.g., pooling, centroid distance, temporal stats).",
+    "strategy_description": "Increase video inference throughput by (1) sampling a controlled subset of frames (striding) instead of decoding every frame and (2) running face detection and embedding extraction in batches to maximize GPU utilization and amortize I/O overhead. This works because frame-level redundancy in videos is high, while detector/encoder models are most efficient on larger batches; resizing frames before detection further reduces compute with limited accuracy loss. The technique yields a tunable speed–accuracy trade-off via sampling rate, batch size, and resize scale.",
+    "pseudocode": "1. Initialize device (GPU if available)\n2. Initialize face_detector in eval mode\n3. Initialize face_embedder/encoder in eval mode\n4. Define function sample_frame_indices(video_len, n_frames=None, stride=None):\n   a. If n_frames is set: return evenly_spaced_indices(video_len, n_frames)\n   b. Else if stride is set: return range(0, video_len, stride)\n   c. Else: return range(0, video_len)\n5. Define function iter_sampled_frames(video_path, indices, resize_scale=None):\n   a. Open video reader\n   b. For each frame_idx in indices:\n      - seek/grab to frame_idx (or sequential grab + conditional retrieve)\n      - retrieve frame\n      - convert to RGB tensor/image\n      - if resize_scale: resize frame\n      - yield frame\n   c. Close video reader\n6. Define function detect_faces_batched(frames_iter, batch_size):\n   a. buffer = []\n   b. For frame in frames_iter:\n      - buffer.append(frame)\n      - If len(buffer) == batch_size:\n          detections = face_detector(buffer)\n          yield detections\n          buffer = []\n   c. If buffer not empty: yield face_detector(buffer)\n7. Define function embed_faces(detections_stream):\n   a. all_face_tensors = []\n   b. For detections in detections_stream:\n      - for faces_in_frame in detections:\n          * if faces_in_frame is None: continue\n          * append faces_in_frame (already cropped/aligned tensors) to all_face_tensors\n   c. If no faces found: return None\n   d. faces_batch = concat(all_face_tensors) -> device\n   e. embeddings = face_embedder(faces_batch) (no_grad)\n   f. return embeddings\n8. Define function video_to_score(video_path):\n   a. video_len = get_num_frames(video_path)\n   b. indices = sample_frame_indices(video_len, n_frames, stride)\n   c. frames_iter = iter_sampled_frames(video_path, indices, resize_scale)\n   d. detections_stream = detect_faces_batched(frames_iter, det_batch_size)\n   e. embeddings = embed_faces(detections_stream)\n   f. If embeddings is None: return default_score\n   g. Post-process embeddings into a video-level representation (e.g., centroid distances, pooling)\n   h. Map representation to prediction (e.g., logistic head / threshold)\n   i. return prediction\n9. Run inference loop over videos with torch.no_grad(), tracking throughput metrics (frames/sec) and handling failures gracefully",
+    "key_parameters": {
+      "n_frames": "Number of frames sampled per video (evenly spaced). Controls speed/coverage. Typical: 8–64; higher for longer videos or subtle temporal artifacts.",
+      "stride": "Take every k-th frame (alternative to n_frames). Typical: 2–10. Larger stride increases speed but risks missing brief events.",
+      "det_batch_size": "Batch size for the face detector. Larger improves GPU utilization but increases VRAM use. Typical: 16–128 depending on resolution/model.",
+      "embed_batch_size": "Batch size for the embedding model if embeddings are computed in chunks. Typical: 64–512; tune to VRAM.",
+      "resize_scale": "Scale factor applied before detection (e.g., 0.25–1.0). Smaller is faster but may miss small faces; consider 0.5 as a balanced start.",
+      "detector_conf_threshold": "Minimum confidence to keep detections (if supported). Higher reduces false positives and downstream compute; typical 0.8–0.95.",
+      "max_faces_per_frame": "Cap number of faces processed per frame to bound runtime. Typical: 1–5 for single-subject videos; higher for crowds.",
+      "face_margin/alignment": "Cropping margin and alignment settings affecting detection robustness and embedding quality. Increase margin if faces are tightly cropped; typical margin: 0–32 px (or proportional).",
+      "fallback_policy": "What to do when no faces are found (e.g., default probability, skip video, or run alternative detector). Choose based on application risk tolerance."
+    },
+    "when_to_use": "Use when inference must scale to many videos/images and the pipeline includes expensive per-frame processing (detection + embedding/classification). Particularly effective when videos have high temporal redundancy, GPU is available (batching benefits), and a small accuracy drop from frame subsampling/resizing is acceptable. Also useful for any multi-stage CV inference where early stages can be batched and later stages can reuse pooled representations.",
+    "when_not_to_use": "Avoid when the signal is sparse/brief (requires dense frame coverage), when faces/objects are very small (aggressive resizing harms recall), or when hardware constraints prevent meaningful batching (very low VRAM/CPU-only with heavy decode overhead). Also less helpful if the model already operates on full clips end-to-end (3D CNN/transformer) where striding must be coordinated with the model’s temporal receptive field.",
+    "example_impact": "Achieved over 30 frames per second end-to-end (load + detect + embed) as reported in the source notebook description."
+  },
+  "source": {
+    "notebook_id": "7007261",
+    "notebook_title": "Facial recognition model in pytorch",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/timesler_facial-recognition-model-in-pytorch/facial-recognition-model-in-pytorch.ipynb",
+    "competition": "Deepfake Detection Challenge",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:17:31.324559",
+  "version": "3.0"
+}

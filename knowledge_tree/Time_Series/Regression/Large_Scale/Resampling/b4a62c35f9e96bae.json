@@ -1,0 +1,112 @@
+{
+  "id": "b4a62c35f9e96bae",
+  "meta_tags": [
+    "windowing",
+    "data_generator",
+    "online_sampling"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Regression",
+    "challenge": "Large_Scale",
+    "solution_family": "Resampling",
+    "path": "Time_Series/Regression/Large_Scale/Resampling"
+  },
+  "preview_card": {
+    "method_name": "Streaming random-window mini-batch training",
+    "problem_type": "Model training when the raw time series is too large to enumerate all fixed-length training windows or hold many precomputed samples in memory",
+    "applicability": "Works well when you can define a fixed context length (window) to predict a target at/after the window, and the dataset is massive (many possible windows). Especially useful when windows are highly redundant and random sampling provides sufficient coverage.",
+    "risk_warning": "Naive random sampling can leak information if there are regime changes/time boundaries (e.g., events) or if validation is not separated by time/groups. Also can under-sample rare regimes unless sampling is stratified by known segments.",
+    "expected_improvement": "Often enables training that would otherwise be infeasible; when compared to small-subset training, can yield 5-30% relative error reduction depending on how much additional temporal diversity is accessed.",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 100000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "keras",
+        "pytorch",
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Use a generator/dataloader that samples random ending (or starting) indices, constructs windows and labels on the fly, and feeds mini-batches without materializing all windows."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "mae",
+        "rmse"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "Training can be slower per epoch due to dynamic feature computation; careful caching or vectorization may be needed.",
+      "expected_improvement": "5-20% MAE/RMSE improvement versus training on a small fixed subset (when more diverse windows are seen)"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "training_loop",
+      "validation"
+    ],
+    "quick_tags": [
+      "scalable",
+      "memory_efficient",
+      "streaming"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "tensorflow/keras (or pytorch)",
+      "tqdm (optional)"
+    ],
+    "code_snippet": "import numpy as np\n\ndef extract_stats(seg2d):\n    return np.c_[seg2d.mean(1), seg2d.std(1), seg2d.min(1), seg2d.max(1)]\n\ndef make_sequence(series, end_idx, n_steps, step_length, norm=None):\n    L = n_steps * step_length\n    w = series[end_idx - L:end_idx].reshape(n_steps, step_length)\n    if norm is not None:\n        w = (w - norm['mean']) / (norm['std'] + 1e-8)\n    feats = [extract_stats(w), extract_stats(w[:, -step_length//10:]), extract_stats(w[:, -max(1, step_length//100):])]\n    return np.concatenate(feats, axis=1)\n\ndef window_generator(series, y, n_steps, step_length, batch_size, min_end, max_end):\n    n_features = make_sequence(series, min_end + n_steps*step_length, n_steps, step_length).shape[1]\n    while True:\n        ends = np.random.randint(min_end + n_steps*step_length, max_end, size=batch_size)\n        Xb = np.zeros((batch_size, n_steps, n_features), dtype=np.float32)\n        yb = np.zeros((batch_size,), dtype=np.float32)\n        for i, e in enumerate(ends):\n            Xb[i] = make_sequence(series, e, n_steps, step_length)\n            yb[i] = y[e - 1]\n        yield Xb, yb\n",
+    "usage_example": "train_gen = window_generator(raw_series, target_array, n_steps=200, step_length=500, batch_size=64, min_end=0, max_end=train_cutoff)",
+    "integration_notes": "Use after basic raw-signal cleanup and train/validation time split. The generator replaces explicit dataset construction; it feeds the model during the training loop (fit with generator/iterable). Feature extraction and normalization happen inside the generator to keep memory usage low; inference uses the same make_sequence transformation on evaluation windows.",
+    "strategy_description": "Train sequence/regression models on extremely long time series by sampling many random fixed-length windows on-the-fly instead of materializing all training examples. Each sampled window is transformed into a shorter sequence of per-subwindow features (or downsampled steps), enabling RNN/GRU training with manageable compute and memory. Randomizing window end positions acts as a powerful resampling scheme that increases data diversity, reduces overfitting to contiguous regions, and makes training feasible when full-series sliding windows are too large.",
+    "pseudocode": "1. Choose a window_length (L) that matches the prediction horizon/context needed.\n2. Choose n_steps and step_length such that n_steps * step_length = L.\n3. Define feature_extractor(chunk_2d): returns per-step features (e.g., mean/std/min/max/quantiles) for each of n_steps segments.\n4. Define make_sequence(raw_series, end_idx):\n   a. window = raw_series[end_idx - L : end_idx]\n   b. segments = reshape(window, (n_steps, step_length))\n   c. (optional) normalize segments with fixed/streaming stats\n   d. seq_features = concat(feature_extractor(segments), feature_extractor(last 10% of each segment), feature_extractor(last 1% of each segment))\n   e. return seq_features with shape (n_steps, n_features)\n5. Define infinite generator(data, target, min_end, max_end, batch_size):\n   loop forever:\n     a. sample end indices uniformly at random in [min_end + L, max_end]\n     b. allocate batch_X (batch_size, n_steps, n_features) and batch_y (batch_size,)\n     c. for each sampled end_idx:\n          batch_X[i] = make_sequence(data, end_idx)\n          batch_y[i] = target(end_idx)  // typically target aligned to end_idx (e.g., y[end_idx-1] or future offset)\n     d. yield (batch_X, batch_y)\n6. Split train/validation by time (use disjoint index ranges) to avoid leakage.\n7. Train an RNN/GRU (or temporal CNN/Transformer) using the generator with steps_per_epoch and validation_steps.\n8. For inference, apply make_sequence to each evaluation window and predict.",
+    "key_parameters": {
+      "window_length": "Number of raw time points per training example. Set to the context length the model should use; common values: 1e4–5e5 depending on sampling rate and stationarity.",
+      "n_steps": "Number of model time steps after aggregation. Typical 50–500; higher captures more temporal structure but increases compute.",
+      "step_length": "Raw points per step (window_length / n_steps). Larger = more compression/smoothing; smaller = higher temporal resolution.",
+      "feature_set": "Which statistics per step (mean/std/min/max/quantiles, energy, FFT bands, etc.). Start with 4–20 features; expand if underfitting.",
+      "subwindow_slices": "Extra features from the tail of each step (e.g., last 10%/1%) to capture local end-of-step dynamics. Use 0–2 slices initially.",
+      "batch_size": "Generator batch size; limited by (batch_size * n_steps * n_features). Typical 16–256.",
+      "min_end_index / max_end_index": "Sampling bounds for train/valid splits. Use non-overlapping time ranges for honest validation.",
+      "sampling_distribution": "Uniform random end indices by default; consider stratified/importance sampling if targets are rare or non-stationary.",
+      "normalization": "Fixed constants, global mean/std, or streaming robust stats. Prefer train-only statistics to prevent leakage.",
+      "steps_per_epoch": "How many random windows per epoch. Set so total sampled windows per epoch is large (e.g., 1e3–1e5) to cover variability.",
+      "target_alignment": "Defines y for a window end (y[end-1], y[end+h], etc.). Must match the prediction task and avoid future leakage."
+    },
+    "when_to_use": "When you have very long 1D/2D time series where enumerating all sliding windows is infeasible; when labels can be aligned to many possible window endpoints; when training deep sequence models needs many diverse examples; and when you can assume local stationarity so random windows are representative.",
+    "when_not_to_use": "Avoid when the task requires strict chronological training (online forecasting) where random sampling breaks the learning objective; when the dataset is small enough to precompute all windows/features; when labels exist only for a few sparse events (unless you use event-aware sampling); or when leakage risk is high due to overlapping train/validation time ranges.",
+    "example_impact": "Not reported in the source notebook (no before/after metric values provided)."
+  },
+  "source": {
+    "notebook_id": "2618984",
+    "notebook_title": "RNN starter for huge time series",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/mayer79_rnn-starter-for-huge-time-series/rnn-starter-for-huge-time-series.py",
+    "competition": "LANL Earthquake Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Non_Stationarity"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:18:10.642315",
+  "version": "3.0"
+}

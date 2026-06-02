@@ -1,0 +1,108 @@
+{
+  "id": "809de1cf2d3d5fe2",
+  "meta_tags": [
+    "type_aware_imputation",
+    "missingness",
+    "distribution_preserving"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Missing_Values",
+    "solution_family": "Imputation",
+    "path": "Tabular/Classification/Missing_Values/Imputation"
+  },
+  "preview_card": {
+    "method_name": "Type-aware imputation (mode/median + distribution-preserving numeric imputation)",
+    "problem_type": "Supervised learning with mixed feature types and non-trivial missingness in important predictors",
+    "applicability": "Effective when missingness is moderate and you need fast baselines: use mode for low-cardinality categoricals, median for skewed numerics, and optionally sample-based imputation for numerics to better preserve variance (especially for tree/linear models on small datasets)",
+    "risk_warning": "Random/sampled imputation adds noise and can hurt reproducibility unless seeded; can be biased if missingness is not at random; consider adding missing-indicator flags when missingness itself is predictive",
+    "expected_improvement": "0.5-3% accuracy/AUC improvement vs. dropping rows/columns or naive mean imputation",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 300,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.0,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost",
+        "random_forest",
+        "logistic_regression",
+        "svm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Impute categoricals with mode, numerics with median or sampled values approximating the observed distribution; optionally add missingness indicators."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "calibration"
+      ],
+      "trade_off_description": "Sample-based imputation can worsen probability calibration for linear models unless regularized.",
+      "expected_improvement": "Typically yields modest but reliable gains by recovering usable samples and stabilizing feature behavior"
+    },
+    "code_stages": [
+      "data_cleaning",
+      "data_preprocessing",
+      "feature_engineering"
+    ],
+    "quick_tags": [
+      "fast",
+      "baseline_booster",
+      "robust"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\nclass DistributionalImputer:\n    def __init__(self, cat_strategy='mode', num_method='uniform_mean_std', seed=42,\n                 add_indicators=True, indicator_thresh=0.02, clip='observed'):\n        self.cat_strategy = cat_strategy\n        self.num_method = num_method\n        self.seed = seed\n        self.add_indicators = add_indicators\n        self.indicator_thresh = indicator_thresh\n        self.clip = clip\n        self.stats_ = {}\n\n    def fit(self, X: pd.DataFrame):\n        X = X.copy()\n        rng = np.random.default_rng(self.seed)\n        for c in X.columns:\n            miss_rate = X[c].isna().mean()\n            self.stats_[c] = {'miss_rate': miss_rate}\n            if pd.api.types.is_numeric_dtype(X[c]):\n                vals = X[c].dropna().to_numpy()\n                self.stats_[c].update({\n                    'center': float(np.mean(vals)),\n                    'spread': float(np.std(vals, ddof=1) if len(vals) > 1 else 0.0),\n                    'min': float(np.min(vals)) if len(vals) else None,\n                    'max': float(np.max(vals)) if len(vals) else None,\n                    'is_int': pd.api.types.is_integer_dtype(X[c])\n                })\n            else:\n                mode = X[c].mode(dropna=True)\n                self.stats_[c]['mode'] = None if mode.empty else mode.iloc[0]\n        return self\n\n    def transform(self, X: pd.DataFrame) -> pd.DataFrame:\n        X = X.copy()\n        rng = np.random.default_rng(self.seed)\n        for c, s in self.stats_.items():\n            m = X[c].isna()\n            if self.add_indicators and s['miss_rate'] >= self.indicator_thresh:\n                X[f\"{c}__was_missing\"] = m.astype('int8')\n            if not m.any():\n                continue\n            if 'center' in s:  # numeric\n                center, spread = s['center'], max(s['spread'], 1e-6)\n                n = int(m.sum())\n                low, high = center - spread, center + spread\n                imp = rng.integers(int(np.floor(low)), int(np.ceil(high)) + 1, size=n)\n                if self.clip == 'observed' and s['min'] is not None:\n                    imp = np.clip(imp, s['min'], s['max'])\n                X.loc[m, c] = imp.astype(int) if s['is_int'] else imp\n            else:  # categorical\n                fill = s['mode'] if (self.cat_strategy == 'mode' and s['mode'] is not None) else '__MISSING__'\n                X.loc[m, c] = fill\n        return X\n",
+    "usage_example": "X_train = DistributionalImputer(seed=0).fit(X_train).transform(X_train)",
+    "integration_notes": "Apply after basic type casting and train/validation split, but before categorical encoding, scaling, binning, and model fitting. Fit imputation parameters on the training split only; reuse the fitted imputer to transform validation/test to avoid leakage. Consider adding missing-indicator features before model training when missingness may carry signal.",
+    "strategy_description": "Handle missing values in a feature-type-aware way: impute categorical features with the most plausible category (e.g., mode or an explicit 'missing' token) and impute numeric features while preserving distributional realism rather than collapsing variance (e.g., sampling from a fitted distribution or a mean±std range). This reduces bias introduced by naive mean/median imputation, keeps modeled uncertainty in numeric variables, and improves downstream models that rely on realistic feature distributions. The approach is especially useful when missingness is moderate and numeric features are later discretized/binned or used in nonlinear models sensitive to distribution shape.",
+    "pseudocode": "1. Split columns by type:\n   a. numeric_cols = numeric features\n   b. categorical_cols = categorical/object features\n2. For each categorical col in categorical_cols:\n   a. If missing_rate is small and a dominant category exists: fill missing with mode\n   b. Else: fill missing with sentinel token like '__MISSING__'\n   c. Encode categories (ordinal map, one-hot, or target encoding as appropriate)\n3. For each numeric col in numeric_cols:\n   a. Compute center = mean(col) (or median if heavy-tailed)\n   b. Compute spread = std(col) (or robust spread like IQR/1.349)\n   c. Let m = number of missing values\n   d. Generate imputed_values by sampling a realistic distribution:\n      - Option A (simple): uniform integers between (center - spread) and (center + spread)\n      - Option B (better): sample from truncated normal N(center, spread) clipped to valid range\n      - Option C (best): group-conditional sampling based on correlated features\n   e. Replace missing entries with imputed_values\n   f. If feature is inherently integer: cast/round; optionally clip to valid bounds\n4. (Optional) Add missing-indicator flags for any column with non-trivial missingness\n5. Fit the downstream model using the transformed training data; apply the same fitted imputation parameters to validation/test (no leakage).",
+    "key_parameters": {
+      "categorical_fill_strategy": "How to fill missing categoricals: {'mode', 'missing_token'}. Use 'mode' when missingness is small and the mode is meaningful; use 'missing_token' when missingness may be informative.",
+      "numeric_sampling_method": "How to sample numeric imputations: {'uniform_mean_std', 'truncated_normal', 'bootstrap_observed'}. Prefer 'truncated_normal' or 'bootstrap_observed' to preserve shape; 'uniform_mean_std' is a simple baseline.",
+      "center_statistic": "Center for numeric sampling: {'mean', 'median'}. Use median for skewed/heavy-tailed features.",
+      "spread_statistic": "Spread for numeric sampling: {'std', 'robust_iqr'}. Robust spread helps when outliers inflate std.",
+      "clip_range": "Valid numeric bounds after sampling (e.g., [min_observed, max_observed] or domain bounds). Recommended to clip to plausible limits.",
+      "random_seed": "Controls reproducibility of stochastic imputation. Set a fixed integer for repeatable pipelines.",
+      "missing_indicator_threshold": "Add a boolean missingness flag when missing_rate >= this threshold (commonly 0.01–0.05).",
+      "groupwise_imputation_keys": "Optional list of grouping features for conditional imputation (e.g., stratify by a few strong correlates). Use only if groups have sufficient sample size."
+    },
+    "when_to_use": "Use for tabular classification/regression when (a) numeric features have missingness that is not trivially small, (b) preserving variance/distribution is important (e.g., models with binning, trees, or when downstream calibration matters), and (c) you want a simple, leakage-resistant alternative to complex imputers. Works well when numeric values are bounded and roughly unimodal, or when you can reasonably approximate a sampling distribution from observed values.",
+    "when_not_to_use": "Avoid when missingness is extremely high for a feature (imputation becomes mostly noise), when values must obey strict structural constraints not captured by simple clipping (e.g., accounting identities), or when missingness is MNAR and should be explicitly modeled (consider missing indicators + model choice or specialized methods). Also avoid uncontrolled stochastic imputation without fixed seeds in regulated/reproducible settings.",
+    "example_impact": "Not reported in the source notebook (no before/after metric for imputation; only training-set accuracies across models were shown)."
+  },
+  "source": {
+    "notebook_id": "350870",
+    "notebook_title": "Titanic Solution: A Beginner's Guide",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/chapagain_titanic-solution-a-beginner-s-guide/titanic-solution-a-beginner-s-guide.ipynb",
+    "competition": "Titanic - Machine Learning from Disaster",
+    "medal": "gold",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Missing_Values",
+    "Small_Dataset"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:59:21.947225",
+  "version": "3.0"
+}

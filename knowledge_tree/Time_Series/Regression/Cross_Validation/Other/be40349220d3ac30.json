@@ -1,0 +1,112 @@
+{
+  "id": "be40349220d3ac30",
+  "meta_tags": [
+    "grouping",
+    "sequence_reshape",
+    "leakage"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Regression",
+    "challenge": "Cross_Validation",
+    "solution_family": "Other",
+    "path": "Time_Series/Regression/Cross_Validation/Other"
+  },
+  "preview_card": {
+    "method_name": "Group-to-sequence structuring with leakage-safe validation",
+    "problem_type": "Entity-based sequences where rows are events/steps and the model must learn within-entity temporal patterns",
+    "applicability": "Applies when observations belong to independent groups (users, machines, sessions) and each group forms a sequence; useful when models expect inputs shaped as (n_sequences, timesteps, features)",
+    "risk_warning": "Using plain KFold over sequences is fine only if groups are already isolated at the sequence level; if sequences can share leakage (e.g., same entity across multiple sequences), you must split by entity with GroupKFold; padding/truncation choices can bias performance",
+    "expected_improvement": "Prevents misleading validation (can avoid large leaderboard drops); can yield 1-3% better generalization by using proper splits",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": 1,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "tensorflow",
+        "pytorch",
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Convert event-level tables into sequence tensors and validate by splitting along the independence boundary (group/entity) to avoid leakage."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "mae",
+        "rmse",
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "variance_across_folds"
+      ],
+      "trade_off_description": "Leakage-safe splits can increase fold variance and sometimes lower CV score while improving real-world/leaderboard performance.",
+      "expected_improvement": "Often improves leaderboard robustness; reduces over-optimistic CV and can improve true generalization by 1-3%"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "validation"
+    ],
+    "quick_tags": [
+      "leakage_prevention",
+      "sequence_modeling",
+      "robust_cv"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "tensorflow"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.model_selection import GroupKFold\nfrom sklearn.preprocessing import RobustScaler\n\ndef to_sequences(df, group_col, time_col, feature_cols, target_col=None, L=None):\n    df = df.sort_values([group_col, time_col])\n    groups = df[group_col].unique()\n    X_list, y_list = [], []\n    for g in groups:\n        gdf = df[df[group_col] == g]\n        Xg = gdf[feature_cols].to_numpy()\n        if L is not None:\n            Xg = Xg[:L] if len(Xg) >= L else np.pad(Xg, ((0, L-len(Xg)), (0, 0)))\n        X_list.append(Xg)\n        if target_col is not None:\n            yg = gdf[target_col].to_numpy()\n            yg = yg[:L] if (L is not None and len(yg) >= L) else (np.pad(yg, (0, L-len(yg))) if L is not None else yg)\n            y_list.append(yg)\n    X = np.stack(X_list)\n    y = np.stack(y_list) if target_col is not None else None\n    return X, y, groups\n\ndef group_cv_train(X, y, groups, build_model_fn, n_splits=5):\n    gkf = GroupKFold(n_splits=n_splits)\n    models = []\n    for tr, va in gkf.split(X, y, groups):\n        scaler = RobustScaler()\n        Xtr2 = X[tr].reshape(-1, X.shape[-1])\n        scaler.fit(Xtr2)\n        Xtr = scaler.transform(Xtr2).reshape(X[tr].shape)\n        Xva = scaler.transform(X[va].reshape(-1, X.shape[-1])).reshape(X[va].shape)\n        model = build_model_fn(input_shape=X.shape[1:])\n        model.fit(Xtr, y[tr], validation_data=(Xva, y[va]), verbose=0)\n        models.append((model, scaler))\n    return models",
+    "usage_example": "models = group_cv_train(X_seq, y_seq, group_ids, build_model_fn, n_splits=5)",
+    "integration_notes": "Use after basic cleaning and feature engineering but before model training. The reshape-to-sequences step defines your training unit (group) and should precede scaling; scaling must be fit within each training fold to avoid leakage. Validation must split by group to keep all events from a group confined to a single fold; predictions are typically ensembled across folds for stability.",
+    "strategy_description": "Convert event-level rows that belong to the same entity/session into fixed-length sequences so sequence models (e.g., RNN/LSTM/Transformer) can learn temporal dynamics. Build targets aligned to each sequence (either per-timestep or per-sequence) and perform cross-validation at the group level so that no events from the same group appear in both train and validation, preventing leakage and overly-optimistic scores. This works well when the underlying signal depends on within-group order and short-term history rather than independent rows.",
+    "pseudocode": "1. Input: dataframe df with columns: group_id, time_index, feature_cols, target_col (optional for test)\n2. Sort df by [group_id, time_index]\n3. (Optional) Create within-group time features/lag features using groupby(group_id) with shift/rolling; fill missing with neutral values\n4. Ensure each group forms a fixed-length sequence:\n   a. If groups are naturally fixed-length: keep as-is\n   b. Else: pad/truncate to length L; optionally create attention/validity mask\n5. Build tensors:\n   a. X_seq = stack per group into shape (n_groups, L, n_features)\n   b. If target is per-timestep: y_seq = stack targets into shape (n_groups, L)\n      If target is per-sequence: y_seq = aggregate targets per group into shape (n_groups,)\n6. Scale/normalize features using ONLY training folds:\n   For each CV split:\n     a. Fit scaler on X_seq[train_groups] (reshape to 2D: (n_groups*L, n_features) excluding padded timesteps if masked)\n     b. Transform train and valid sequences with the fitted scaler\n7. Cross-validation with leakage prevention:\n   a. Split by group_id (GroupKFold or similar), not by row\n   b. For each fold:\n       - Train sequence model on (X_train_seq, y_train_seq)\n       - Validate on (X_valid_seq, y_valid_seq)\n       - Save best checkpoint by validation metric\n8. Inference:\n   a. Transform test sequences using scaler(s) fit per fold\n   b. Predict per fold and average/ensemble across folds\n9. Post-process predictions to match required output shape (per-timestep vs per-sequence).",
+    "key_parameters": {
+      "sequence_length_L": "Fixed timesteps per group after reshaping. If variable-length groups exist, choose via domain knowledge (common lengths) or a percentile (e.g., 95th) and pad/truncate; typical 50–500 depending on sampling rate.",
+      "group_key": "Identifier defining independent sequences (session/user/device/run). Must ensure no group appears in multiple folds.",
+      "time_order_key": "Column used to sort events within each group; must reflect causal order to avoid future leakage in lag/rolling features.",
+      "target_granularity": "Per-timestep (shape n_groups×L) vs per-sequence (shape n_groups). Choose based on what the model must predict.",
+      "padding_strategy": "pre/post padding, pad value (commonly 0), and whether to use a mask. Use masking if padding is substantial or values conflict with real zeros.",
+      "scaler_type": "RobustScaler/StandardScaler/MinMaxScaler. RobustScaler recommended when features have outliers; always fit on train folds only.",
+      "cv_strategy": "Prefer GroupKFold (k=5 or 10). Avoid plain KFold on rows because it leaks within-group information.",
+      "model_architecture": "RNN/LSTM/GRU/Transformer depth/width, return_sequences=True for per-timestep targets; regularization (dropout, weight decay).",
+      "batch_size": "Often large for fixed-length sequences if memory allows; tune based on accelerator and sequence length.",
+      "early_stopping_patience": "How long to wait for validation improvement; common 10–100 epochs depending on noise and LR schedule.",
+      "lr_schedule": "ReduceLROnPlateau, cosine decay, warmup+decay; tune initial LR (e.g., 1e-4 to 3e-3 for Adam) and decay factors."
+    },
+    "when_to_use": "Use when data are naturally grouped into independent sequences (sessions, trajectories, machine cycles, patient stays) and the prediction depends on temporal context. Especially effective when each group has consistent sampling/order and when row-wise models underperform because they cannot model history. Works well with moderate-to-large numbers of groups and stable sequence lengths, and when leakage risk is high if you split by row.",
+    "when_not_to_use": "Avoid when events are i.i.d. (no meaningful within-group temporal dependence), when group sizes are extremely variable and mostly very long (making padding/truncation harmful without masking/transformers), or when you cannot guarantee correct time ordering. Also avoid plain KFold/row splits for grouped sequences because it will leak; if group count is tiny, CV variance may be too high and you may need different validation schemes (e.g., leave-one-group-out or time-based splits).",
+    "example_impact": "Not reported in the source notebook (no baseline/metric deltas provided)."
+  },
+  "source": {
+    "notebook_id": "20852722",
+    "notebook_title": "finetune of Tensorflow Bidirectional LSTM",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/tenffe_finetune-of-tensorflow-bidirectional-lstm/finetune-of-tensorflow-bidirectional-lstm.ipynb",
+    "competition": "Google Brain - Ventilator Pressure Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:08:21.050498",
+  "version": "3.0"
+}

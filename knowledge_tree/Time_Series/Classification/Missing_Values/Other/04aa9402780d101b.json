@@ -1,0 +1,108 @@
+{
+  "id": "04aa9402780d101b",
+  "meta_tags": [
+    "variable_length",
+    "presence_masking",
+    "io_bottlenecks"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Missing_Values",
+    "solution_family": "Other",
+    "path": "Time_Series/Classification/Missing_Values/Other"
+  },
+  "preview_card": {
+    "method_name": "Sequence-level metadata profiling",
+    "problem_type": "Classification on variable-length sequences with structured sub-components and sporadic missing segments",
+    "applicability": "Works well when raw examples are stored in many separate files and each example has internal structure (e.g., multiple channels/body parts/sensors) with variable length and partial observability; especially useful when feature extraction/modeling choices depend on what is frequently present vs absent.",
+    "risk_warning": "If computed on the full dataset it can be I/O bound and slow; if computed on a small subsample it can miss rare but important failure modes.",
+    "expected_improvement": "1-5% accuracy improvement (via better feature/model design and fewer invalid assumptions)",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 200,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm",
+        "catboost",
+        "logistic_regression",
+        "mlp",
+        "transformer"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a fast pass over data (often subsampled) to compute per-example statistics such as sequence length, start/end positions, per-channel presence/NaN rates, and coordinate ranges; use these findings to choose normalization, padding, masking, and which channels to rely on."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "Adds an upfront profiling step that can increase exploratory runtime",
+      "expected_improvement": "Reduced invalid/unstable feature generation leading to fewer training/inference failures and modest metric gains"
+    },
+    "code_stages": [
+      "data_loading",
+      "eda",
+      "data_preprocessing",
+      "feature_engineering"
+    ],
+    "quick_tags": [
+      "robustness",
+      "diagnostics",
+      "io_aware"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef extract_sequence_metadata(seq_ids, load_sequence, group_col=None, value_cols=None,\n                              expected_points_per_group=None, sample_n=None, random_state=0):\n    rng = np.random.default_rng(random_state)\n    seq_ids = np.array(seq_ids)\n    if sample_n is not None and sample_n < len(seq_ids):\n        seq_ids = rng.choice(seq_ids, size=sample_n, replace=False)\n\n    rows = []\n    for sid in seq_ids:\n        df = load_sequence(sid)  # must include: time_index, numeric value columns, optional group_col\n        vals = df[value_cols].to_numpy(dtype=float)\n        miss = np.isnan(vals)\n        row = {\n            \"sequence_id\": sid,\n            \"start_t\": df[\"time_index\"].min(),\n            \"end_t\": df[\"time_index\"].max(),\n            \"n_steps\": df[\"time_index\"].nunique(),\n            \"missing_pct\": float(miss.mean()),\n        }\n        for j, c in enumerate(value_cols):\n            row[f\"{c}_min\"] = float(np.nanmin(vals[:, j]))\n            row[f\"{c}_max\"] = float(np.nanmax(vals[:, j]))\n        if group_col is not None:\n            for g, gdf in df.groupby(group_col):\n                gvals = gdf[value_cols].to_numpy(dtype=float)\n                row[f\"missing_pct__{g}\"] = float(np.isnan(gvals).mean())\n                if expected_points_per_group and g in expected_points_per_group:\n                    denom = row[\"n_steps\"] * expected_points_per_group[g] * len(value_cols)\n                    row[f\"presence_pct__{g}\"] = float(np.isfinite(gvals).sum() / max(denom, 1))\n        rows.append(row)\n    return pd.DataFrame(rows)\n",
+    "usage_example": "meta_df = extract_sequence_metadata(seq_ids, load_sequence, group_col='group', value_cols=['v1','v2','v3'], expected_points_per_group={'A':10,'B':5}, sample_n=500)",
+    "integration_notes": "Fits immediately after data loading and before feature engineering/modeling. Use it during EDA to validate structural assumptions, then reuse the extracted metadata to drive preprocessing decisions (padding/truncation, masking/imputation) and optionally to create auxiliary features or stratified splits.",
+    "strategy_description": "Extract lightweight per-sequence metadata (e.g., length, ranges, missingness rates, and structural consistency checks) from variable-length structured time-series before modeling. This works by making data issues explicit—such as partial sensor dropout, inconsistent ordering, and length outliers—so you can choose appropriate preprocessing (masking, aggregation, padding) and avoid silent training/inference mismatches. The output is a compact “sequence summary table” that can drive EDA, filtering, stratification, and simple baseline features.",
+    "pseudocode": "1. Define a sequence loader that reads one sequence and returns an array or table with fields: time_index, group/type identifiers (if any), and numeric coordinates/features.\n2. Define expected structure:\n   a. expected_groups = list of groups/types (optional)\n   b. expected_points_per_group = dict/group->count (optional)\n   c. expected_feature_dims (e.g., number of numeric channels)\n3. Sample sequences for fast iteration (or run full pass offline):\n   a. seq_ids_sample = sample(seq_ids, frac=p)\n4. For each sequence_id in seq_ids_sample:\n   a. seq = load_sequence(sequence_id)\n   b. Compute time metadata:\n      - start_t = min(time_index)\n      - end_t = max(time_index)\n      - n_steps = number of unique time_index\n   c. Compute missingness metadata:\n      - missing_mask = is_nan(seq.numeric_values)\n      - overall_missing_pct = mean(missing_mask)\n      - if grouped: per_group_missing_pct[group] = mean(missing_mask where seq.group==group)\n      - if grouped: group_presence_pct[group] = (#observed_points)/(n_steps * expected_points_per_group[group])\n   d. Compute numeric ranges (robust or min/max):\n      - per_channel_min/max (optionally using quantiles)\n   e. Structural validation (optional but recommended):\n      - verify ordering consistency within each time step\n      - verify counts per group per time step match expectations\n      - record flags: has_inconsistent_order, has_unexpected_counts\n   f. Store all metrics and flags in a row of a metadata table.\n5. Post-process metadata table:\n   a. Visualize distributions of n_steps and missingness (hist/box; consider log scale for counts)\n   b. Identify outliers via quantiles/IQR (e.g., very long sequences or very high missingness)\n   c. Compare label/class distributions across outlier vs non-outlier subsets (if labels exist)\n6. Use results to inform preprocessing/modeling:\n   a. Decide padding/truncation length or variable-length model\n   b. Choose masking/imputation strategy based on missingness patterns\n   c. Optionally add metadata as auxiliary features or use for stratified splits\n   d. Optionally filter/weight problematic sequences (based on flags/outliers)",
+    "key_parameters": {
+      "sample_frac_or_n": "How many sequences to scan during interactive EDA; use 0.1%–5% for quick iteration, 100% for offline/full audit.",
+      "expected_groups": "List of structural subcomponents per time step (e.g., sensors/body parts); set when sequences have repeated grouped blocks. If unknown, infer from data and validate.",
+      "expected_points_per_group": "Expected count per group per time step; used to compute presence rates and to detect structural anomalies. Leave null if not applicable.",
+      "missingness_definition": "Whether missing means NaN, sentinel values, zeros, or invalid flags; set explicitly to avoid miscounting.",
+      "range_statistic": "Use min/max for quick checks; use quantiles (e.g., 1%/99%) for robustness against spikes/outliers.",
+      "outlier_thresholds": "Quantile/IQR thresholds for sequence length and missingness; typical: length > 95th–99th percentile, missingness > 90th–99th percentile depending on domain.",
+      "structural_checks_enabled": "Enable/disable ordering/count validation; enable when training/inference pipelines assume a fixed per-step layout."
+    },
+    "when_to_use": "Use when inputs are variable-length sequences (time series, event streams, trajectories) and/or have structured subcomponents per timestep, especially when some components can be intermittently absent. Most effective early in a project to choose padding/masking/aggregation, detect corrupted sequences, and verify assumptions about consistent ordering and counts.",
+    "when_not_to_use": "Avoid as a primary focus when data are fixed-length and fully dense with no structural assumptions, or when sequence loading is extremely expensive and you cannot sample or cache. Also less helpful if your model consumes raw sequences with built-in masking and you have strong guarantees of structure and completeness from the data source.",
+    "example_impact": "Not reported in the source notebook; the notebook uses this technique for EDA and dataset understanding rather than demonstrating a quantified metric improvement."
+  },
+  "source": {
+    "notebook_id": "35447417",
+    "notebook_title": "🤟 GISLR 🤟 - 📚Learn – 🔭EDA – 🤖Baseline",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/dschettler8845_gislr-learn-eda-baseline/gislr-learn-eda-baseline.ipynb",
+    "competition": "Google - Isolated Sign Language Recognition",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Missing_Values",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:59:04.074311",
+  "version": "3.0"
+}

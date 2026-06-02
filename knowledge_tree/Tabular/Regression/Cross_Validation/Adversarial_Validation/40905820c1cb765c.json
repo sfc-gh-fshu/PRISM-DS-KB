@@ -1,0 +1,111 @@
+{
+  "id": "40905820c1cb765c",
+  "meta_tags": [
+    "sanity_checks",
+    "dataset_shift",
+    "pipeline_debugging"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Cross_Validation",
+    "solution_family": "Adversarial_Validation",
+    "path": "Tabular/Regression/Cross_Validation/Adversarial_Validation"
+  },
+  "preview_card": {
+    "method_name": "Train–test feature distribution auditing (sanity checks / light adversarial validation)",
+    "problem_type": "Model performance degradation due to hidden train–test shift or feature engineering bugs that create mismatched distributions",
+    "applicability": "Useful whenever extensive feature engineering is performed, multiple joins/external data are used, or train/test are suspected non-iid; works as a lightweight guardrail even when shift is not expected",
+    "risk_warning": "Simple mean/std checks can miss conditional shift; full adversarial validation can overstate shift that doesn’t affect the target; avoid removing features solely due to shift without validation evidence",
+    "expected_improvement": "Indirect but high leverage: prevents large performance drops; typically saves multiple iterations rather than guaranteeing metric gains",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": 10,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Compare train vs test feature distributions (means/stds/missingness; optionally fit a classifier to separate train/test) to detect bugs and harmful shift early."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse"
+      ],
+      "secondary_metrics": [
+        "rmsle"
+      ],
+      "trade_off_metrics": [
+        "development_time"
+      ],
+      "trade_off_description": "Adds small overhead to the workflow; may lead to unnecessary feature removal if misinterpreted.",
+      "expected_improvement": "Often prevents >5-20% relative metric regressions caused by leakage/bugs; smaller direct gains otherwise"
+    },
+    "code_stages": [
+      "validation",
+      "feature_engineering",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "debugging",
+      "robustness",
+      "low_overhead"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scipy",
+      "scikit-learn",
+      "matplotlib",
+      "seaborn",
+      "lightgbm or xgboost (optional, for adversarial validation)"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.model_selection import StratifiedKFold\nfrom sklearn.metrics import roc_auc_score\nfrom sklearn.linear_model import LogisticRegression\n\ndef distribution_report(X_a: pd.DataFrame, X_b: pd.DataFrame):\n    cols = X_a.columns\n    rep = pd.DataFrame({'feature': cols})\n    a_mean, b_mean = X_a.mean(numeric_only=True), X_b.mean(numeric_only=True)\n    a_std, b_std = X_a.std(numeric_only=True), X_b.std(numeric_only=True)\n    rep['mean_diff_std'] = (a_mean - b_mean).abs() / (a_std.add(b_std)).replace(0, np.nan)\n    rep['nan_diff'] = (X_a.isna().mean() - X_b.isna().mean()).abs()\n    return rep.sort_values(['mean_diff_std','nan_diff'], ascending=False)\n\ndef adversarial_auc(X_a: pd.DataFrame, X_b: pd.DataFrame, n_splits=5, seed=0):\n    X = pd.concat([X_a, X_b], axis=0).fillna(-999)\n    y = np.r_[np.zeros(len(X_a)), np.ones(len(X_b))]\n    cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)\n    aucs = []\n    for tr, va in cv.split(X, y):\n        clf = LogisticRegression(max_iter=1000)\n        clf.fit(X.iloc[tr], y[tr])\n        p = clf.predict_proba(X.iloc[va])[:, 1]\n        aucs.append(roc_auc_score(y[va], p))\n    return float(np.mean(aucs))\n",
+    "usage_example": "shift_auc = adversarial_auc(X_train_features, X_test_features, n_splits=5)",
+    "integration_notes": "Run after feature engineering + preprocessing transforms are defined, and before final model training/submission. If using cross-validation, compute these reports within the same fold logic to ensure the pipeline is fit only on the training fold (to avoid masking leakage or introducing artificial consistency). Combine with prediction-distribution checks after fitting a baseline model to catch end-to-end issues.",
+    "strategy_description": "This strategy performs distribution sanity checks across training/validation/test (or across CV folds) to detect feature pipeline bugs, leakage, and dataset shift before trusting model metrics. It works because many implementation errors (e.g., inconsistent preprocessing, merge mistakes, target leakage, wrong time alignment) manifest as abnormal differences in feature statistics, missingness rates, or model prediction distributions between splits. When shift is suspected, an adversarial validation model can quantify how separable splits are and pinpoint problematic features.",
+    "pseudocode": "1. Split data into train/validation (and keep test separate if available)\n2. Fit the full preprocessing/feature pipeline ONLY on training data (or within each CV fold)\n3. Transform train, validation, and test into feature matrices: X_tr, X_va, X_te\n4. Compute per-feature summary stats on each split:\n   a. mean, std (numeric)\n   b. missing rate\n   c. basic quantiles (optional)\n   d. category frequency distributions (categorical)\n5. Compute divergence metrics per feature:\n   a. standardized_mean_diff = |mean_tr - mean_other| / (std_tr + std_other)\n   b. missing_diff = |nan_tr - nan_other|\n   c. PSI/KS statistic for numeric features (optional but recommended)\n   d. Jensen–Shannon divergence for categorical distributions (optional)\n6. Rank features by largest divergence; flag features above thresholds\n7. Sanity-check model outputs:\n   a. Train model on training split\n   b. Compare prediction distributions between validation and test (hist/KS/PSI)\n8. (Adversarial validation) Create a binary label s indicating split membership (e.g., train=0, test=1)\n   a. Combine features: X_adv = concat(X_tr, X_te); y_adv = [0...0, 1...1]\n   b. Train a classifier with cross-validation; compute AUC\n   c. If AUC >> 0.5, there is detectable shift; inspect feature importances/SHAP to find drivers\n9. Fix pipeline issues (joins, encoders, scaling fit scope, leakage) and repeat until divergences are acceptable and adversarial AUC is near 0.5",
+    "key_parameters": {
+      "standardized_mean_diff_threshold": "Threshold to flag mean shift; common starting points: 0.05 (strict), 0.1 (moderate), 0.2 (large).",
+      "missing_rate_diff_threshold": "Threshold to flag missingness shift; typical: 0.01–0.05 depending on dataset size.",
+      "psi_threshold": "Population Stability Index threshold for numeric features; ~0.1 minor, ~0.2 moderate, ~0.3 major shift.",
+      "ks_pvalue_threshold": "If using KS-test, p-value cutoff (e.g., 0.01) to flag distribution differences; interpret with caution for very large n.",
+      "adversarial_model": "Classifier for adversarial validation (e.g., LightGBM/XGBoost/LogReg); tree models often best for mixed tabular data.",
+      "adversarial_cv_folds": "Number of folds for stable AUC estimate; typically 5–10.",
+      "adversarial_auc_alert": "AUC above which to treat shift as significant; often >0.6 (moderate), >0.7 (strong), >0.8 (severe).",
+      "binning_strategy": "How to bin numeric features for PSI (e.g., quantile bins 10–20); more bins capture finer shift but are noisier."
+    },
+    "when_to_use": "Use this whenever you build non-trivial feature pipelines for tabular ML (joins/aggregations/encoding/time-window features), especially with separate test sets, external data merges, or multiple preprocessing steps. Particularly effective when local validation is unexpectedly good/bad, when deploying across time/domains, or when you need confidence that train/validation/test are processed identically.",
+    "when_not_to_use": "Avoid relying on these checks alone when the task is designed to have intentional distribution shift (domain adaptation) and the goal is to generalize across it—shift detection is still useful, but “fixing” it may not be possible. Also, for very high-dimensional sparse text/embedding features, simple mean/std checks may be misleading; use specialized drift metrics instead.",
+    "example_impact": "In the source notebook, train/test feature distribution checks showed very small top mean differences (reported as <1% of combined standard deviation), and validation vs test prediction distributions appeared nearly identical; this reduced submission-risk from feature bugs (no direct metric lift reported)."
+  },
+  "source": {
+    "notebook_id": "316095",
+    "notebook_title": "From EDA to the Top (LB 0.367)",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/gaborfodor_from-eda-to-the-top-lb-0-367/from-eda-to-the-top-lb-0-367.ipynb",
+    "competition": "New York City Taxi Trip Duration",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation",
+    "Overfitting",
+    "Missing_Values"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:17:01.278682",
+  "version": "3.0"
+}

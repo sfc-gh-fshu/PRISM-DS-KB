@@ -1,0 +1,120 @@
+{
+  "id": "54bf0288b064286f",
+  "meta_tags": [
+    "sparse_matrices",
+    "oom_prevention",
+    "streaming_io"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Tabular/Regression/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Memory-aware high-dimensional pipeline (sparse + streaming + pruning)",
+    "problem_type": "Large, high-dimensional matrices that cannot fit in RAM and contain many zeros or near-constant features",
+    "applicability": "Works well for bag-of-words/text-like tabular matrices, count-derived features, recommender/user-item matrices, and scientific data with extreme sparsity",
+    "risk_warning": "Some algorithms/tools densify sparse inputs (blowing up memory); certain preprocessing (e.g., standard scaling) must be sparse-safe; float16 can hurt numerical stability depending on model",
+    "expected_improvement": "Enables training/inference that would otherwise OOM; often yields 10-60% speed/memory gains with no metric loss, and sometimes small gains from removing all-zero/constant columns",
+    "conditions": {
+      "max_samples": 20000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": 10000,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.8,
+      "compatible_models": [
+        "sklearn_linear_models",
+        "lightgbm",
+        "xgboost",
+        "neural_networks"
+      ],
+      "incompatible_models": [
+        "dense_only_estimators"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Use sparse matrices when zeros dominate, load train/test separately, drop constant/all-zero columns, and explicitly free memory between stages."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "rmse",
+        "mae",
+        "pearson",
+        "spearman"
+      ],
+      "secondary_metrics": [
+        "train_time",
+        "inference_time"
+      ],
+      "trade_off_metrics": [
+        "numerical_precision"
+      ],
+      "trade_off_description": "Aggressive compression (e.g., float16) may reduce metric slightly; sparse pipelines restrict model choices",
+      "expected_improvement": "0-3% metric improvement from better feasibility/experimentation; large improvements in runtime/memory (often 2-10x less RAM)"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "feature_selection",
+      "training_loop",
+      "inference"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "scalable",
+      "sparse"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scipy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport scipy.sparse as sp\nfrom sklearn.decomposition import TruncatedSVD\n\ndef prune_sparse_features(X_csr, min_df=1e-4, drop_all_zero=True):\n    n_rows, n_cols = X_csr.shape\n    X_csc = X_csr.tocsc(copy=False)\n    nnz = np.diff(X_csc.indptr)\n    keep = np.ones(n_cols, dtype=bool)\n    if drop_all_zero:\n        keep &= (nnz > 0)\n    keep &= (nnz / max(n_rows, 1) >= min_df)\n    return X_csr[:, keep], keep\n\ndef fit_svd_sparse(X_csr, n_components=128, random_state=0):\n    svd = TruncatedSVD(n_components=n_components, random_state=random_state)\n    Z = svd.fit_transform(X_csr)\n    return svd, Z\n\n# X_train_csr: CSR sparse matrix already loaded/streamed\n# X_train_csr, keep_mask = prune_sparse_features(X_train_csr)\n# svd, Z_train = fit_svd_sparse(X_train_csr)\n",
+    "usage_example": "X_train_sparse, keep_mask = prune_sparse_features(X_train_sparse, min_df=1e-4)",
+    "integration_notes": "Apply immediately after data loading (or during streaming) to prevent downstream memory blow-ups. Feature pruning should precede any scaling/normalization that would densify data and before dimensionality reduction. Dimensionality reduction (e.g., truncated SVD) comes after pruning and before model training if the model cannot handle the original feature width. Use the same keep_mask and fitted transforms during inference, applied chunk-wise.",
+    "strategy_description": "This strategy treats RAM/VRAM limits as a primary design constraint when working with very wide, sparse, high-dimensional tabular matrices. It keeps data in sparse form (e.g., CSR/CSC), loads data incrementally (row chunks or memory-mapped access), and prunes degenerate features early (all-zero, near-constant, extremely sparse) so downstream steps like dimensionality reduction and model training remain feasible. It works because many real-world high-dimensional datasets have extreme sparsity and redundant features, so representing only non-zeros and reducing feature space can cut memory and compute by orders of magnitude with minimal signal loss.",
+    "pseudocode": "1. Inspect constraints:\n   a. Estimate dense memory = n_rows * n_cols * bytes_per_value\n   b. If dense_memory exceeds budget -> enforce sparse/incremental pipeline\n\n2. Incremental loading (avoid train+test in memory simultaneously):\n   a. For split in [train, valid/test]:\n      - Read from disk in chunks (row-wise) or via memory-mapped format\n      - Convert chunk to sparse (CSR for row ops; CSC for column ops)\n      - Optionally cast dtype to float32/float16 if safe\n\n3. Early pruning of degenerate features (streaming-friendly):\n   a. Initialize per-feature stats: nnz_count[j]=0, sum[j]=0, sumsq[j]=0\n   b. For each chunk X_chunk:\n      - Update nnz_count using sparse column nnz\n      - Update sum/sumsq on non-zero entries\n   c. Compute masks:\n      - drop_all_zero = (nnz_count == 0)\n      - drop_too_sparse = (nnz_count / n_rows < min_df)\n      - drop_near_constant = (variance < var_threshold)  (approx from sum/sumsq)\n      - keep_mask = NOT(any_drop)\n\n4. Materialize filtered matrices:\n   a. Re-read data in chunks and apply keep_mask to columns\n   b. Optionally persist filtered sparse matrices to disk (npz/parquet/hdf)\n\n5. Dimensionality reduction under memory constraint:\n   a. If needed, apply randomized/online methods compatible with sparse input\n      - e.g., truncated SVD on sparse\n      - choose n_components small enough for RAM\n\n6. Model training under memory constraint:\n   a. Prefer models that accept sparse input or support partial_fit / mini-batches\n   b. For each epoch/batch:\n      - load chunk -> preprocess -> predict/update -> discard chunk\n   c. Explicitly delete large objects and trigger garbage collection\n\n7. Inference:\n   a. Stream test data in chunks, apply same keep_mask and transforms\n   b. Predict chunk-wise and write outputs incrementally\n\n8. Monitoring:\n   a. Log peak memory, nnz ratio, #features kept, and runtime per stage",
+    "key_parameters": {
+      "sparse_format": "CSR for efficient row slicing/batching; CSC for efficient column statistics/pruning. Use CSR as default; convert to CSC only for feature-wise operations.",
+      "dtype": "float32 default; float16 only if model/ops are stable (risk of underflow/precision loss). Keep indices as int32 when possible.",
+      "chunk_size_rows": "Rows per incremental load; tune to keep peak RAM below budget. Typical 1k–50k depending on width/sparsity.",
+      "min_df": "Minimum non-zero fraction (or count) to keep a feature. Start with 1e-5–1e-3 for extremely wide sparse matrices; increase if too many features remain.",
+      "var_threshold": "Drop near-constant features; e.g., 0, 1e-8, or percentile-based threshold. Use with care when zeros dominate.",
+      "max_features": "Optional cap after pruning (e.g., keep top-K by nnz_count or variance) to enforce compute limits.",
+      "n_components": "Dimensionality reduction target size (e.g., 32–2048). Choose based on downstream model and memory: n_rows*n_components must fit comfortably.",
+      "gc_frequency": "How often to delete intermediates and run GC (e.g., per major stage or every N chunks).",
+      "persist_intermediate": "Whether to save filtered/transformed sparse matrices to disk to avoid recomputation; useful when multiple training runs are needed."
+    },
+    "when_to_use": "Use when the feature matrix is too large to fit densely in memory (very wide tabular data, bag-of-words, count-based features, genomics, click logs), when sparsity is high (most entries are zero), and when you need to run modeling/EDA on limited hardware. Especially effective when many features are degenerate (all-zero, near-constant, or extremely rare), and when algorithms support sparse inputs or incremental learning.",
+    "when_not_to_use": "Avoid when data is truly dense (low sparsity) or when the chosen model/tooling cannot handle sparse inputs and you cannot afford densification. Also avoid aggressive pruning when rare features are known to carry crucial signal (e.g., anomaly detection with rare indicators) unless validated carefully. If the dataset is small enough to fit comfortably in memory, the added complexity may not be worth it.",
+    "example_impact": "Not reported numerically in the source notebook (EDA-focused; no metric deltas provided)."
+  },
+  "source": {
+    "notebook_id": "29732059",
+    "notebook_title": "MSCI EDA which makes sense ⭐️⭐️⭐️⭐️⭐️",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/ambrosm_msci-eda-which-makes-sense/msci-eda-which-makes-sense.ipynb",
+    "competition": "Open Problems - Multimodal Single-Cell Integration",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "High_Dimensionality",
+    "Feature_Selection"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:07:00.863284",
+  "version": "3.0"
+}

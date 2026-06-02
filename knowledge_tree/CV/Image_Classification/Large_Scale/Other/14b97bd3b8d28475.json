@@ -1,0 +1,105 @@
+{
+  "id": "14b97bd3b8d28475",
+  "meta_tags": [
+    "tfdata",
+    "prefetch",
+    "interleave"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Image_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Self-describing shards + optimized tf.data pipeline",
+    "problem_type": "Hard-to-compute dataset sizing/steps-per-epoch and suboptimal input throughput from deterministic reads and lack of pipelining",
+    "applicability": "Effective when training uses many TFRecord shards and you want (a) easy counting of samples without scanning files and (b) maximum throughput by interleaving reads and overlapping preprocessing with training",
+    "risk_warning": "Non-deterministic order can hurt strict reproducibility unless seeds/options are controlled; incorrect shard counts in filenames lead to wrong epoch sizing; aggressive parallelism can increase CPU/RAM pressure",
+    "expected_improvement": "10-40% input pipeline speedup; fewer training instabilities due to consistent steps-per-epoch calculation",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.05,
+      "compatible_models": [
+        "tensorflow_cnn",
+        "tensorflow_transformer",
+        "keras"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best for TFRecord-based training where you control shard creation and want fast counting plus high-throughput reading."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "accuracy"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "reproducibility"
+      ],
+      "trade_off_description": "Slightly reduced determinism unless configured.",
+      "expected_improvement": "Mostly speed/reliability improvement; metric gains are indirect via more efficient experimentation"
+    },
+    "code_stages": [
+      "data_loading",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "fast",
+      "scalable",
+      "tpu-friendly"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "tensorflow",
+      "numpy",
+      "re",
+      "glob (or tf.io.gfile)"
+    ],
+    "code_snippet": "import re, numpy as np, tensorflow as tf\n\nAUTO = tf.data.AUTOTUNE\n\ndef count_from_filenames(filenames, pattern=r\"-([0-9]+)\\.tfrec$\"):\n    rx = re.compile(pattern)\n    return int(np.sum([int(rx.search(f).group(1)) for f in filenames]))\n\ndef make_dataset(filenames, parse_fn, batch_size, training=True, shuffle_buffer=2048):\n    opts = tf.data.Options()\n    opts.experimental_deterministic = False  # speed via nondeterminism\n\n    ds = tf.data.TFRecordDataset(filenames, num_parallel_reads=AUTO).with_options(opts)\n    ds = ds.map(parse_fn, num_parallel_calls=AUTO)\n    if training:\n        ds = ds.shuffle(shuffle_buffer).repeat()\n    ds = ds.batch(batch_size, drop_remainder=False)\n    return ds.prefetch(AUTO)\n",
+    "usage_example": "train_ds = make_dataset(train_files, parse_fn=parse_example, batch_size=bs, training=True)",
+    "integration_notes": "Applies at two points: (1) data serialization step—write TFRecords in shards and embed per-shard counts in filenames; (2) data_loading/training_loop—glob shard filenames, compute cardinality from names to set steps_per_epoch, then build tf.data pipeline with parallel reads, nondeterministic ordering, and prefetch before model.fit()/custom training loops.",
+    "strategy_description": "Shard TFRecords into multiple files whose filenames encode the number of examples in each shard (e.g., \"data-<count>.tfrec\"). At input time, compute dataset size by parsing these counts instead of scanning files, and build a high-throughput tf.data pipeline that reads many shards in parallel with nondeterministic interleaving and prefetching. This improves training throughput by maximizing parallel I/O and CPU decode while keeping the accelerator fed, and makes dataset cardinality cheap and reproducible.",
+    "pseudocode": "1. Choose shard_size based on storage + I/O characteristics (e.g., 100s–1000s samples per shard)\n2. For split in {train, valid, test}:\n   a. Get list of sample_ids for split\n   b. For shard_index from 0..ceil(N/shard_size)-1:\n      i. shard_samples = samples[shard_index*shard_size : (shard_index+1)*shard_size]\n      ii. shard_count = len(shard_samples)\n      iii. shard_path = f\"{split}_{shard_index:02d}-{shard_count}.tfrec\"\n      iv. Write TFRecord shard_path with shard_count serialized examples\n\n3. At training time:\n   a. filenames = glob(\"train_*.tfrec\")\n   b. num_examples = sum(parse_count_from_filename(fn) for fn in filenames)\n\n4. Build tf.data pipeline:\n   a. options = tf.data.Options(); options.experimental_deterministic = False (for speed)\n   b. ds = TFRecordDataset(filenames, num_parallel_reads=AUTOTUNE)\n   c. ds = ds.with_options(options)\n   d. ds = ds.map(parse_and_decode_fn, num_parallel_calls=AUTOTUNE)\n   e. If training: ds = ds.shuffle(buffer).repeat()\n   f. ds = ds.batch(batch_size, drop_remainder=use_tpu_or_static_shapes)\n   g. ds = ds.prefetch(AUTOTUNE)\n5. Train using steps_per_epoch = num_examples // batch_size (or ceil if not dropping remainder)",
+    "key_parameters": {
+      "shard_size": "Examples per TFRecord file. Typical: 200–5000. Larger reduces file-open overhead; smaller increases parallelism and shuffle granularity.",
+      "filename_count_pattern": "Regex/pattern used to extract per-shard counts (e.g., r\"-([0-9]+)\\.tfrec$\"). Keep stable across splits for reliable counting.",
+      "num_parallel_reads": "Parallel shard reads in TFRecordDataset. Use tf.data.AUTOTUNE or a fixed value (e.g., 4–32) depending on storage bandwidth.",
+      "experimental_deterministic": "If False, allows nondeterministic interleave/ordering for speed. Use True when exact reproducibility/order is required.",
+      "map_num_parallel_calls": "Parallel parsing/decoding. Use AUTOTUNE; consider capping if CPU contention occurs.",
+      "shuffle_buffer": "Shuffle window size. Typical: 1k–50k depending on RAM and desired randomness.",
+      "prefetch_buffer": "Usually AUTOTUNE. For tight memory, set a small integer (e.g., 1–4).",
+      "batch_size": "Tune for accelerator memory and throughput; ensure static shapes if required (TPU often needs drop_remainder=True)."
+    },
+    "when_to_use": "Use when training reads large image (or other heavy) datasets from TFRecords and input becomes a bottleneck, especially with many files on network/distributed storage. Most effective when you can shard data into many similarly sized TFRecords and can tolerate nondeterministic sample order (common in SGD training). Also useful when you need fast dataset cardinality without scanning all records.",
+    "when_not_to_use": "Avoid when exact deterministic ordering is required (e.g., some evaluation pipelines, debugging, or strict reproducibility constraints) or when the dataset is tiny and I/O is not a bottleneck. Also less helpful if you already read from a single highly-optimized container (e.g., cached in RAM) or if shard counts in filenames can drift from true counts (would break steps_per_epoch logic).",
+    "example_impact": "Not reported quantitatively in the source notebook (no throughput/AUC comparison provided)."
+  },
+  "source": {
+    "notebook_id": "9921481",
+    "notebook_title": "How To Create TFRecords",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/cdeotte_how-to-create-tfrecords/how-to-create-tfrecords.ipynb",
+    "competition": "SIIM-ISIC Melanoma Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:05:50.724407",
+  "version": "3.0"
+}

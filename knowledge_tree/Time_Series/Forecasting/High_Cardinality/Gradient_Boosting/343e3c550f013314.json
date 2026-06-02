@@ -1,0 +1,98 @@
+{
+  "id": "343e3c550f013314",
+  "meta_tags": [
+    "calendar-features",
+    "categorical-features",
+    "gbdt"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "High_Cardinality",
+    "solution_family": "Gradient_Boosting",
+    "path": "Time_Series/Forecasting/High_Cardinality/Gradient_Boosting"
+  },
+  "preview_card": {
+    "method_name": "Calendar + categorical context with categorical-aware GBDT",
+    "problem_type": "Forecasting where seasonality/holidays interact with many categorical segments (entities, regions, product groups)",
+    "applicability": "Works when outcomes differ systematically across categories and time (e.g., per-entity seasonality), and when you have multiple categorical descriptors; particularly strong with LightGBM/CatBoost-style handling of categoricals",
+    "risk_warning": "If categoricals are one-hot encoded naively, memory can explode; category handling differs by library (LightGBM needs categorical dtype and careful preprocessing); may overfit without time-aware validation and proper regularization",
+    "expected_improvement": "2-10% error reduction versus numeric-only or time-only baselines",
+    "conditions": {
+      "max_samples": 20000000,
+      "min_samples": 50000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Build standard calendar features (dow/dom/month/quarter/year, etc.) and feed alongside categorical descriptors (entity IDs and metadata) into a GBDT model that can treat categoricals efficiently."
+    },
+    "metric_impact": {
+      "primary_metrics": [],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "",
+      "expected_improvement": ""
+    },
+    "code_stages": [],
+    "quick_tags": []
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "lightgbm",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nimport lightgbm as lgb\n\n# df: columns include ['date', 'target', 'is_test'] + series keys + categorical context\n\ndf = df.sort_values(['series_id', 'date'])\ndf['date'] = pd.to_datetime(df['date'])\n\n# Calendar features\nfor name, func in {\n    'dow': lambda d: d.dt.dayofweek,\n    'dom': lambda d: d.dt.day,\n    'month': lambda d: d.dt.month,\n    'quarter': lambda d: d.dt.quarter,\n    'year': lambda d: d.dt.year,\n}.items():\n    df[name] = func(df['date'])\n\n# EWMA lag features\nLAGS, ALPHAS = [1, 7, 28], [0.5, 0.8]\ng = df.groupby('series_id', sort=False)['target']\nfor L in LAGS:\n    shifted = g.shift(L)\n    for a in ALPHAS:\n        df[f'lag{L}_ewm{a}'] = np.log1p(shifted.groupby(df['series_id']).transform(\n            lambda s: s.ewm(alpha=a, min_periods=1).mean()))\n\ncat_cols = ['series_id'] + context_cat_cols\nfor c in cat_cols:\n    df[c] = df[c].astype('category')\n\ntrain_df = df[~df['is_test']]\nval_mask = train_df['date'] >= train_df['date'].quantile(0.8)\nX_train, y_train = train_df.loc[~val_mask].drop(columns=['target','is_test','date']), train_df.loc[~val_mask,'target']\nX_val, y_val = train_df.loc[val_mask].drop(columns=['target','is_test','date']), train_df.loc[val_mask,'target']\n\nmodel = lgb.LGBMRegressor(objective='regression', learning_rate=0.05, num_leaves=128,\n                          feature_fraction=0.9, bagging_fraction=0.8, bagging_freq=5,\n                          min_data_in_leaf=50)\nmodel.fit(X_train, y_train, eval_set=[(X_val, y_val)], eval_metric='l1')",
+    "usage_example": "model.fit(X_train, y_train, eval_set=[(X_val, y_val)], eval_metric='l1')",
+    "integration_notes": "Fits after: (1) assembling a single tabular frame from the target series plus any joinable context tables, and (2) time-aware feature engineering (calendar + lags/rollings). Comes before: model evaluation, calibration/post-processing (e.g., non-negativity), and submission/export. Ensure the feature pipeline can be reproduced identically for train/validation/test and that lag features are computed strictly from past values within each series.",
+    "strategy_description": "Create a unified modeling table by joining the core time series target with calendar context (date-derived fields) and other categorical descriptors, then add autoregressive signal via lagged/exponentially-weighted lag features computed within each series. Train a gradient-boosted decision tree model that natively handles categorical features (e.g., LightGBM) so you can keep high-cardinality categories without heavy encoding. This works well because boosted trees capture non-linear interactions between calendar effects, categorical context, and recent history while remaining robust on sparse, high-dimensional categorical spaces.",
+    "pseudocode": "1. Load main time series table with keys: (series_id..., date) and target y; load any auxiliary context tables keyed by date and/or series_id.\n2. Concatenate train and test (or keep together via a flag) to ensure identical feature generation; mark rows as train/test.\n3. Join/merge auxiliary tables into the main table using their keys.\n4. (Optional) Set a multi-index by (series_id..., date) and sort by date within each series.\n5. Create calendar features from date:\n   - day_of_week, day_of_month, day_of_year, week_of_year\n   - month, quarter, year\n   - is_month_start/end, is_quarter_start/end (optional)\n6. Create lag-based features per series:\n   For each lag L in LAGS:\n     For each smoothing alpha in ALPHAS:\n       a) shifted = y shifted by L within each series\n       b) ewm = exponentially-weighted mean of shifted within each series using alpha\n       c) transform (optional): log1p(ewm) or keep raw\n       d) store as feature\n7. Clean/standardize feature names (remove special characters) to avoid model/IO issues.\n8. Identify categorical context columns (including IDs and joined descriptors) and cast them to categorical dtype.\n9. Split train rows into a time-respecting train/validation split (no shuffling; last portion as validation).\n10. Train a categorical-capable GBDT regressor with early stopping/validation monitoring.\n11. Predict on validation and test; apply post-processing constraints if needed (e.g., clip negatives to zero).\n12. Output predictions in required format (id + prediction).",
+    "key_parameters": {
+      "LAGS": "Which lookback horizons to include (e.g., [1, 7, 28/30]); choose based on daily/weekly seasonality and business cycles.",
+      "ALPHAS": "EWMA smoothing strengths in (0,1]; higher = more weight on recent values (e.g., [0.5, 0.8, 0.95]).",
+      "use_log1p_on_lags": "Whether to stabilize variance of lag features via log1p; often helpful for skewed positive targets (True/False).",
+      "categorical_columns": "List of high-cardinality IDs and context descriptors to cast as categorical; keep as native categoricals for LightGBM/CatBoost.",
+      "train_val_split_strategy": "Time-based holdout ratio (e.g., 0.8/0.2) or last N days; must prevent leakage from future to past.",
+      "learning_rate": "Step size for boosting; typical 0.01–0.2 (smaller needs more trees).",
+      "num_leaves": "Tree complexity; typical 31–512 (larger can overfit; pair with min_data_in_leaf).",
+      "max_depth": "Maximum tree depth; use -1 (no limit) or 5–16; very large depth can overfit on noisy series.",
+      "feature_fraction": "Column subsampling per tree; typical 0.6–1.0 to reduce overfitting.",
+      "bagging_fraction": "Row subsampling; typical 0.6–1.0 with bagging_freq > 0.",
+      "bagging_freq": "How often to apply bagging; typical 1–10.",
+      "min_data_in_leaf": "Minimum samples per leaf; typical 20–500, crucial for high-cardinality categoricals.",
+      "objective/metric": "Regression objective (e.g., 'regression'/'l1'); choose metric aligned with evaluation (MAE/RMSE/MAPE)."
+    },
+    "when_to_use": "Use for multi-series forecasting where you have rich categorical context (store/item/user/product/location) with high cardinality and strong calendar effects, and you want a strong tabular baseline without building a deep sequence model. Works best when you can engineer lag/rolling features, have enough history per series to support lags, and interactions between categories and seasonality matter.",
+    "when_not_to_use": "Avoid when the target depends on very long temporal dependencies not captured by a manageable set of lags/rollings, when data is extremely sparse per series (lags mostly missing), or when strict probabilistic forecasts/uncertainty are required (this is point forecasting unless extended). Also be cautious if future-known exogenous variables are unavailable at prediction time—do not include features that leak future information.",
+    "example_impact": "Not reported in the source notebook (no baseline comparison or metric value was provided)."
+  },
+  "source": {
+    "notebook_id": "50274828",
+    "notebook_title": "Store Sales",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/hardikgarg03_store-sales/store-sales.ipynb",
+    "competition": "Store Sales - Time Series Forecasting",
+    "medal": "silver",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "High_Cardinality",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:03:40.112134",
+  "version": "3.0"
+}

@@ -1,0 +1,107 @@
+{
+  "id": "9afa35eb75abb3d6",
+  "meta_tags": [
+    "soft_voting",
+    "seed_averaging",
+    "model_diversity"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Classification",
+    "challenge": "Ensemble",
+    "solution_family": "Voting",
+    "path": "Multimodal/Classification/Ensemble/Voting"
+  },
+  "preview_card": {
+    "method_name": "Two-level soft voting (seed ensemble + cross-model blend)",
+    "problem_type": "High-variance generalization in imbalanced classification where single models are unstable",
+    "applicability": "Works well when you can train multiple strong learners (e.g., gradient boosting variants) and expect complementary errors; especially effective with noisy features/labels, small positive class, or sensitive metrics (partial AUC, recall-at-low-FPR, etc.)",
+    "risk_warning": "Over-ensembling can overfit if weights are tuned on the same CV used to train base learners; keep blending simple (uniform weights) unless you have nested CV or a separate validation set",
+    "expected_improvement": "Commonly 0.5-3% AUC lift vs best single model; larger gains when models are meaningfully diverse",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 5000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "lightgbm",
+        "catboost",
+        "xgboost",
+        "sklearn"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Average probabilities from multiple seeds per algorithm, then blend across algorithms to reduce variance and leverage complementary inductive biases."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "inference_time"
+      ],
+      "trade_off_description": "Inference becomes slower linearly with number of models; manage by limiting seeds/models.",
+      "expected_improvement": "0.5-3% AUC; often improves tail-performance metrics (e.g., low-FPR operating regions)"
+    },
+    "code_stages": [
+      "training_loop",
+      "inference",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "high_impact",
+      "robust",
+      "simple_blend"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scikit-learn",
+      "lightgbm",
+      "catboost"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.model_selection import StratifiedKFold\n\ndef fit_seeded_ensemble(model_builders, seeds, X, y, X_test=None, n_splits=5, family_weights=None):\n    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=42)\n    family_weights = family_weights or {name: 1.0 for name in model_builders}\n    oof = np.zeros(len(y), dtype=float)\n    test_pred = None if X_test is None else np.zeros(len(X_test), dtype=float)\n\n    for tr_idx, va_idx in skf.split(X, y):\n        fold_pred = np.zeros(len(va_idx), dtype=float)\n        for fam_name, build in model_builders.items():\n            seed_preds = []\n            for s in seeds:\n                m = build(random_state=s)\n                m.fit(X[tr_idx], y[tr_idx])\n                seed_preds.append(m.predict_proba(X[va_idx])[:, 1])\n            fam_pred = np.mean(seed_preds, axis=0)\n            fold_pred += family_weights[fam_name] * fam_pred\n        fold_pred /= sum(family_weights.values())\n        oof[va_idx] = fold_pred\n\n    if X_test is not None:\n        for fam_name, build in model_builders.items():\n            seed_test = []\n            for s in seeds:\n                m = build(random_state=s)\n                m.fit(X, y)\n                seed_test.append(m.predict_proba(X_test)[:, 1])\n            test_pred += family_weights[fam_name] * np.mean(seed_test, axis=0)\n        test_pred /= sum(family_weights.values())\n\n    return oof, test_pred",
+    "usage_example": "oof_pred, test_pred = fit_seeded_ensemble(model_builders, seeds=[0,1,2], X=X_train, y=y_train, X_test=X_test)",
+    "integration_notes": "Use after feature preprocessing/encoding and before final submission/serving. Train ensemble members inside the training loop (ideally with CV to generate OOF predictions for model selection/weight tuning), then run inference by averaging member probabilities (optionally with calibrated probabilities) in the ensemble stage.",
+    "strategy_description": "Train multiple diverse models by varying both the learning algorithm (e.g., different gradient-boosted tree libraries) and the random seed, then combine their predicted probabilities using soft voting (averaging). This reduces variance and makes predictions more robust because different algorithms/seeds make partially uncorrelated errors. The final ensemble typically generalizes better than any single member, especially on noisy, imbalanced, or small-to-medium tabular classification problems.",
+    "pseudocode": "1. Choose a set of model families (e.g., GBDT implementations) that offer complementary inductive biases.\n2. Choose a list of random seeds (e.g., [0,1,2,3,4]).\n3. Split data using an appropriate CV scheme (StratifiedKFold; GroupKFold if leakage risk via groups).\n4. For each fold:\n   a. For each model_family in model_families:\n      i. For each seed in seeds:\n         - Initialize model_family with fixed hyperparameters and random_state=seed\n         - Fit on (X_train_fold, y_train_fold)\n         - Predict probabilities on X_valid_fold -> p_valid\n      ii. Soft-vote within family: p_valid_family = mean(p_valid over seeds)\n   b. Soft-vote across families: p_valid_ensemble = weighted_mean(p_valid_family over families)\n   c. Store OOF predictions and compute CV metric.\n5. Refit final ensemble members on full training data:\n   - For each family and each seed: fit on (X_train, y_train)\n6. Inference:\n   a. For each fitted member: predict_proba(X_test)\n   b. Average over seeds within each family\n   c. Weighted-average across families to get final probabilities\n7. (Optional) Calibrate probabilities (Platt/Isotonic) using OOF predictions if calibration matters.",
+    "key_parameters": {
+      "model_families": "Set of algorithms to ensemble (e.g., different GBDT libraries, linear model, NN). Prefer 2-4 families with meaningfully different behavior; too many similar models yields diminishing returns.",
+      "seeds_per_family": "Number of random seeds per algorithm (typical: 3-10). More seeds reduces variance but increases runtime linearly.",
+      "voting": "Use 'soft' voting (average predicted probabilities) for probabilistic outputs; 'hard' voting is usually worse for imbalanced problems.",
+      "family_weights": "Weights for each algorithm family in final average (default equal weights). Tune via CV or simple grid (e.g., step 0.1) if one family consistently dominates.",
+      "cv_scheme": "StratifiedKFold for classification; StratifiedGroupKFold/GroupKFold when samples are correlated by group (to prevent leakage).",
+      "n_splits": "Number of CV folds (common: 5 or 10). Higher improves stability but costs time.",
+      "early_stopping": "If supported, use early stopping on a validation fold to prevent overfitting; ensure consistent handling across seeds/families.",
+      "probability_calibration": "None by default; consider if downstream thresholding/cost-sensitive decisions require well-calibrated probabilities."
+    },
+    "when_to_use": "When you have tabular (or general feature-vector) classification with moderate noise/variance, potential class imbalance, and models show non-trivial fold-to-fold instability. Especially useful when different algorithms achieve similar CV scores but make different errors, or when leaderboard/CV shake suggests sensitivity to initialization and sampling.",
+    "when_not_to_use": "Avoid when training budget is extremely limited, when a single model already shows very stable CV with low variance, or when base models are highly correlated (e.g., same algorithm + near-identical hyperparameters + same seed), which yields minimal gains. Also avoid if you cannot produce probability outputs reliably (or if probability estimates are badly miscalibrated and you cannot calibrate).",
+    "example_impact": "Not explicitly quantified in the notebook text; the approach reports per-fold partial-AUC scores for the ensembled models and uses an equal-weight average of two algorithm families, but no before/after single-model baseline delta is provided."
+  },
+  "source": {
+    "notebook_id": "61493548",
+    "notebook_title": "Tabular Ensemble: LGBM + Catboost",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/snnclsr_tabular-ensemble-lgbm-catboost/tabular-ensemble-lgbm-catboost.ipynb",
+    "competition": "ISIC 2024 - Skin Cancer Detection with 3D-TBP",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:55:33.186722",
+  "version": "3.0"
+}

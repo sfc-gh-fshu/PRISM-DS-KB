@@ -1,0 +1,105 @@
+{
+  "id": "fd0cf7cfe279f0c4",
+  "meta_tags": [
+    "dynamic_padding",
+    "bucketing",
+    "efficient_inference"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Regression",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "NLP/Regression/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Length-aware batching with dynamic padding",
+    "problem_type": "Slow inference/training due to excessive padding when sequence lengths vary widely",
+    "applicability": "Works well for transformer models on variable-length text; particularly beneficial when max sequence length is large and many samples are much shorter",
+    "risk_warning": "If you reorder samples, you must restore original order before writing predictions; in distributed settings, ensure consistent sharding/order handling",
+    "expected_improvement": "10-40% wall-clock speedup for inference (sometimes more) with identical metrics",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.7,
+      "compatible_models": [
+        "transformers",
+        "pytorch"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Sort (or bucket) examples by tokenized length and use dynamic padding to 'longest in batch' to reduce wasted compute from padding."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "latency"
+      ],
+      "secondary_metrics": [
+        "throughput"
+      ],
+      "trade_off_metrics": [
+        "engineering_complexity"
+      ],
+      "trade_off_description": "Adds ordering/bucketing logic and requires careful bookkeeping",
+      "expected_improvement": "Material speedups with no expected change in predictive metrics"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "fast",
+      "memory_efficient",
+      "scalable"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "transformers"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\nfrom torch.utils.data import Dataset, DataLoader\nfrom transformers import DataCollatorWithPadding\n\nclass TextDataset(Dataset):\n    def __init__(self, texts, tokenizer):\n        self.texts, self.tok = texts, tokenizer\n    def __len__(self): return len(self.texts)\n    def __getitem__(self, i):\n        return self.tok(self.texts[i], add_special_tokens=True, padding=False, truncation=False)\n\ndef predict_length_sorted(texts, tokenizer, model, batch_size, device):\n    lengths = np.array([len(tokenizer(t)[\"input_ids\"]) for t in texts])\n    order = np.argsort(lengths)\n    inv = np.empty_like(order); inv[order] = np.arange(len(order))\n\n    ds = TextDataset([texts[i] for i in order], tokenizer)\n    collate = DataCollatorWithPadding(tokenizer=tokenizer, padding=\"longest\")\n    dl = DataLoader(ds, batch_size=batch_size, shuffle=False, collate_fn=collate)\n\n    model.eval().to(device)\n    preds = []\n    with torch.no_grad():\n        for batch in dl:\n            batch = {k: v.to(device) for k, v in batch.items()}\n            preds.append(model(**batch).logits.detach().cpu())\n    preds_sorted = torch.cat(preds, dim=0).numpy()\n    return preds_sorted[inv]\n",
+    "usage_example": "preds = predict_length_sorted(texts, tokenizer, model, batch_size=16, device='cuda')",
+    "integration_notes": "Fits in the inference stage after text normalization/tokenization setup and before model forward passes. If you need outputs aligned to original inputs, store and apply an inverse permutation to restore order after batched prediction.",
+    "strategy_description": "Optimize NLP inference throughput by minimizing wasted computation on padding tokens. Compute each example’s tokenized length, sort (or bucket) examples by length, and use a dynamic padding collator that pads only to the longest sequence in each batch. This reduces average sequence length per batch, improving GPU utilization, lowering memory use, and increasing tokens/sec without changing model outputs.",
+    "pseudocode": "1. Load inference texts into a list/df: texts\n2. For each text:\n   a. Tokenize without padding/truncation to get token_ids\n   b. Store seq_len = len(token_ids)\n3. Create an index array idx = argsort(seq_len)  # ascending\n4. Reorder texts (and ids) by idx\n5. Build a Dataset that returns tokenized fields per example (no padding)\n6. Create a DataLoader with:\n   - shuffle = False\n   - collate_fn = dynamic_padding_collator(pad_to='longest_in_batch')\n   - batch_size = chosen for GPU memory\n7. Run model in eval/no_grad over the DataLoader to produce preds_sorted\n8. Unsort predictions back to original order:\n   preds[idx] = preds_sorted (or use inverse permutation)\n9. Continue with post-processing / ensembling as needed",
+    "key_parameters": {
+      "batch_size": "Number of sequences per batch; tune to maximize GPU utilization without OOM. Typical ranges: 4–64 depending on model size and max lengths.",
+      "padding_strategy": "Dynamic padding mode; use 'longest' (pad to longest sequence in the current batch) for throughput. Avoid 'max_length' unless required for deployment constraints.",
+      "length_measure": "How you compute length for sorting; usually number of input_ids after adding special tokens. Keep consistent with model inputs.",
+      "bucketing_vs_full_sort": "Full sort maximizes padding reduction but can add preprocessing time; bucketing (group into length bins) is a good tradeoff for very large datasets.",
+      "num_workers": "DataLoader workers for CPU-side tokenization/collation; typical 2–8 depending on CPU. Too high can cause overhead/fragmentation.",
+      "pin_memory": "Enable when using CUDA to speed host→device transfer; typically True.",
+      "max_length_truncation": "Optional cap to control worst-case latency/memory; choose based on model/context needs (e.g., 256/512/1024).",
+      "drop_last": "Usually False for inference to keep all examples."
+    },
+    "when_to_use": "Use for transformer-based NLP inference when input lengths vary substantially (short + long texts) and you are batching on GPU/TPU. Especially helpful for large encoder models where padding dominates compute, or when you’re close to memory limits and need higher batch sizes.",
+    "when_not_to_use": "Avoid (or expect little benefit) when all sequences are already near-uniform length, when you must preserve original order strictly in a streaming setting without reordering, or when preprocessing cost (computing lengths/tokenizing twice) outweighs gains for very small inference sets. Also be cautious if you use stateful models or order-dependent caching that assumes original ordering.",
+    "example_impact": "Not quantified in the source notebook; the author notes it is used to \"speed up inference\" by sorting by tokenized length and padding to the longest in each batch."
+  },
+  "source": {
+    "notebook_id": "30223228",
+    "notebook_title": "FB3 Deberta Family Inference [9/28 UPDATED]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/kojimar_fb3-deberta-family-inference-9-28-updated/fb3-deberta-family-inference-9-28-updated.ipynb",
+    "competition": "Feedback Prize - English Language Learning",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:14:10.770871",
+  "version": "3.0"
+}

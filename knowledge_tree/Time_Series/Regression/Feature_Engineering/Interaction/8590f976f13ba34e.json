@@ -1,0 +1,115 @@
+{
+  "id": "8590f976f13ba34e",
+  "meta_tags": [
+    "lag_features",
+    "rolling_stats",
+    "memory_optimization"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Regression",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Interaction",
+    "path": "Time_Series/Regression/Feature_Engineering/Interaction"
+  },
+  "preview_card": {
+    "method_name": "High-throughput interaction and lag/diff feature blocks",
+    "problem_type": "Models underperform because raw signals miss key nonlinear interactions and short-horizon dynamics; feature computation becomes the bottleneck at scale",
+    "applicability": "Use when you have many numeric signals per timestep/entity and expect useful relationships via ratios, spreads/differences, rolling stats, and cross-feature interactions; especially when inference must be fast",
+    "risk_warning": "Feature explosion can increase multicollinearity and overfitting; rolling/lag features require leakage-safe CV; heavy feature sets can exceed memory unless types are optimized",
+    "expected_improvement": "Often 2-10% metric gain vs minimal features; bigger gains when raw features are weak proxies for dynamics",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 20000,
+      "max_features": null,
+      "min_features": 5,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost",
+        "catboost",
+        "sklearn"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Create reusable feature blocks: pairwise ratios/differences, aggregated moments across related columns, and entity-grouped lag/diff/rolling stats; use accelerated compute (numba/polars/vectorization) and dtype downcasting to keep it feasible."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "mae",
+        "rmse",
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time",
+        "feature_count"
+      ],
+      "trade_off_description": "Compute cost and overfitting risk rise; requires strong validation discipline and possibly feature pruning.",
+      "expected_improvement": "2-10% improvement on primary metric when dynamics/interactions are real signal"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "scalable_features",
+      "efficient_compute",
+      "interaction_features"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "numba",
+      "polars"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef make_features(df, entity_col, time_col, num_cols, lags=(1,3,5), windows=(3,5), eps=1e-9):\n    df = df.sort_values([entity_col, time_col]).copy()\n\n    # Simple pairwise normalized diffs (limit pairs in practice)\n    if len(num_cols) >= 2:\n        a, b = num_cols[0], num_cols[1]\n        df[f\"ndiff_{a}_{b}\"] = (df[a] - df[b]) / (df[a].abs() + df[b].abs() + eps)\n\n    # Temporal deltas\n    g = df.groupby(entity_col, sort=False)\n    for c in num_cols:\n        for L in lags:\n            s = g[c].shift(L)\n            df[f\"{c}_lag_{L}\"] = s\n            df[f\"{c}_diff_{L}\"] = df[c] - s\n            df[f\"{c}_ret_{L}\"] = df[c] / (s + eps) - 1\n\n    # Rolling stats on diffs (pandas fallback; use Polars for speed at scale)\n    for c in num_cols[: min(3, len(num_cols))]:\n        for W in windows:\n            df[f\"roll_mean_{c}_{W}\"] = g[c].diff().rolling(W).mean().reset_index(level=0, drop=True)\n            df[f\"roll_std_{c}_{W}\"] = g[c].diff().rolling(W).std().reset_index(level=0, drop=True)\n\n    df = df.replace([np.inf, -np.inf], 0.0)\n    return df\n",
+    "usage_example": "X_feat = make_features(X_train, entity_col='entity_id', time_col='time', num_cols=feature_cols)",
+    "integration_notes": "Fits in feature_engineering after basic cleaning/sorting and before model training. For data_preprocessing, ensure consistent sorting, leakage-safe computation of any global aggregates (compute inside CV folds), and apply dtype downcasting if needed. For inference, maintain a rolling per-entity cache sized to the maximum lag/window; append new rows, recompute features for the newest rows only, then pass engineered features to the trained model(s).",
+    "strategy_description": "Engineer interaction features (ratios, spreads, normalized differences) and temporal-delta features (lags, diffs, returns, rolling stats) to expose non-linear structure and short-horizon dynamics in time-indexed tabular data. Compute these features with vectorized operations and/or compiled backends (Numba/Polars) to keep latency and memory bounded, enabling larger models/ensembles under resource constraints. The approach works because many real-world signals arise from relationships between variables and their recent changes rather than absolute levels. Efficient computation makes it feasible to generate a rich feature set both during training and in streaming/batch inference.",
+    "pseudocode": "1. Inputs: df with entity_id, time_order, raw numeric columns; optional categorical columns\n2. Precompute any global per-entity aggregates on training data only (e.g., medians/stds) -> global_maps\n3. Define base interactions:\n   a. For selected numeric pairs: normalized_diff = (x1 - x2) / (|x1| + |x2| + eps)\n   b. For selected numeric groups: rowwise stats (mean/std/skew/kurt) across group columns\n   c. For selected numeric triplets (optional): compute rank-based or max-mid-min imbalance metric\n4. Define temporal-delta features per entity:\n   a. For each column c and lag L: lag_c = group_shift(c, L)\n   b. diff_c_L = c - group_shift(c, L)\n   c. ret_c_L = (c / (group_shift(c, L) + eps)) - 1\n   d. Rolling stats on diffs/returns: rolling_mean(diff_c_L, W), rolling_std(...), computed within entity\n5. Implement heavy parts efficiently:\n   a. Use vectorized column expressions for pairwise interactions and rowwise aggregations\n   b. Use compiled loops (Numba) for combinatorial triplet features\n   c. Use a columnar engine (Polars) for grouped rolling operations via lazy execution\n6. Sanitize features:\n   a. Replace inf/-inf with 0; optionally clip extremes; keep NaN as-is or impute consistently\n   b. Optionally downcast dtypes to reduce memory\n7. Training pipeline:\n   a. Build features for train folds only; compute global_maps within each fold to avoid leakage\n   b. Fit model(s) on engineered features\n8. Inference pipeline (batch or streaming):\n   a. Maintain a per-entity rolling cache of the last K rows needed for max lag/window\n   b. Append new rows, truncate cache to K, recompute features only for newest rows\n   c. Predict with model(s)\n",
+    "key_parameters": {
+      "pair_interactions": "Which numeric column pairs to combine (ratios/normalized diffs). Start with domain-relevant pairs or top-correlated pairs; keep O(p^2) under control.",
+      "triplet_interactions_enabled": "Whether to add combinatorial triplet features. Use when feature count is small enough; otherwise limit to curated triplets.",
+      "triplet_combo_limit": "Max number of triplets to compute (e.g., 20–200). Prevents blow-up from O(p^3).",
+      "lags": "List of lags for shift/diff/return features (e.g., [1, 3, 5, 10]). Larger lags capture slower dynamics but increase cache needs.",
+      "rolling_windows": "Window sizes for rolling stats (e.g., [3, 5, 10]). Should be >= corresponding lag in many designs, but not required.",
+      "entity_key": "Column(s) defining independent sequences (e.g., user_id, instrument_id). All time features must be computed within these groups.",
+      "time_order_key": "Column(s) used to sort within entity (timestamp, sequence index). Must be strictly ordered for correct lags/rolls.",
+      "eps": "Small constant to stabilize divisions (1e-9 to 1e-6).",
+      "backend_choice": "pandas/numpy for simple features; Polars for grouped rolling; Numba for custom combinatorial metrics. Choose based on runtime constraints.",
+      "cache_length": "Rows to keep per entity during inference: max(max(lags), max(rolling_windows)) + safety margin (e.g., +1 to +5).",
+      "dtype_downcast": "Whether to downcast floats/ints after feature creation to reduce memory (often float32 is sufficient).",
+      "nan_policy": "Keep NaNs (tree models often handle) vs. impute (0/median/forward-fill within entity). Must match training/inference behavior."
+    },
+    "when_to_use": "Use for regression/classification on time-indexed tabular data where (1) entities have repeated observations, (2) short-term changes and cross-variable relationships are predictive, and (3) you are constrained by memory/latency (large dataset, many features, or streaming inference). Especially effective with non-linear models (GBDTs, NN) that can exploit rich interaction/temporal signals once they are made explicit.",
+    "when_not_to_use": "Avoid when observations are i.i.d. without meaningful ordering, when entity/time keys are unreliable (out-of-order timestamps), or when the dataset is too small such that large feature expansions cause severe overfitting. Also avoid heavy combinatorial interactions if you cannot enforce strict leakage control (fold-aware global stats) or if inference cannot maintain the required history cache.",
+    "example_impact": "Not quantitatively reported in the source notebook (no before/after metric for this specific feature strategy was provided)."
+  },
+  "source": {
+    "notebook_id": "44456464",
+    "notebook_title": "🪷 Ensemble Learning on Limit Order Book Data",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/verracodeguacas_ensemble-learning-on-limit-order-book-data/ensemble-learning-on-limit-order-book-data.ipynb",
+    "competition": "Optiver - Trading at the Close",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Large_Scale",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:04:00.479273",
+  "version": "3.0"
+}

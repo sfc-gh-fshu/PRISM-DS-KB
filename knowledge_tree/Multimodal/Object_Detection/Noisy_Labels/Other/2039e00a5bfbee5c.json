@@ -1,0 +1,99 @@
+{
+  "id": "2039e00a5bfbee5c",
+  "meta_tags": [
+    "data_association",
+    "matching",
+    "robust_to_fp_fn"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Object_Detection",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Other",
+    "path": "Multimodal/Object_Detection/Noisy_Labels/Other"
+  },
+  "preview_card": {
+    "method_name": "Projection-based bipartite matching with mismatch handling",
+    "problem_type": "Assigning detected objects to tracked entities when full geometric calibration is unavailable and detections may include false positives/negatives",
+    "applicability": "When both modalities can be reduced to a comparable ordered signal (e.g., lateral position, rank along an axis) and the dominant ambiguity is permutation/identity rather than detection quality",
+    "risk_warning": "Pure 1D projection can fail under occlusion/crossing trajectories; mismatch handling via deletion can hide systematic detection errors—monitor failure cases and consider adding secondary cues",
+    "expected_improvement": "3-15% improvement in assignment accuracy versus naive nearest-neighbor per-box matching, especially when identities are permuted",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 100,
+      "max_features": 10,
+      "min_features": 1,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Reduce each modality to a comparable 1D coordinate, sort both lists, and find the assignment minimizing a global distance; if counts differ, explicitly model extra/missing items (e.g., drop candidates or use robust matching)."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Aggressive mismatch handling can reduce precision if true positives are discarded",
+      "expected_improvement": "Improves identity consistency and reduces permutation errors"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing",
+      "validation"
+    ],
+    "quick_tags": [
+      "fast",
+      "simple",
+      "strong_baseline"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy"
+    ],
+    "code_snippet": "import numpy as np\n\ndef match_by_sorted_projection(det_xy, det_score, ent_xy, conf_th=0.3,\n                               angles=np.linspace(-0.5, 0.5, 21),\n                               subset_budget=2000, rng=0):\n    rng = np.random.default_rng(rng)\n    keep = det_score >= conf_th\n    det_xy = det_xy[keep]\n    if len(det_xy) == 0 or len(ent_xy) == 0:\n        return []\n\n    def rot(P, a):\n        c, s = np.cos(a), np.sin(a)\n        R = np.array([[c, -s], [s, c]])\n        return P @ R.T\n\n    def norm(v):\n        v = np.asarray(v)\n        return (v - v.min()) / (v.max() - v.min() + 1e-9)\n\n    best = (np.inf, None, None)\n    det_s = det_xy[:, 0]  # projection for detections (customize as needed)\n\n    for a in angles:\n        ent_s = rot(ent_xy[:, :2], a)[:, 0]\n        A = np.sort(det_s)\n        B = np.sort(ent_s)\n        long_is_A = len(A) >= len(B)\n        L, S = (A, B) if long_is_A else (B, A)\n        k = len(L) - len(S)\n        drop = tuple()\n        if k > 0:\n            idx = np.arange(len(L))\n            best_d = np.inf\n            for _ in range(min(subset_budget, 1 + len(L))):\n                drop_try = tuple(rng.choice(idx, size=k, replace=False))\n                Ls = np.delete(L, drop_try)\n                d = np.linalg.norm(norm(Ls) - norm(S))\n                if d < best_d:\n                    best_d, drop = d, drop_try\n            cost = best_d\n        else:\n            cost = np.linalg.norm(norm(L) - norm(S))\n        if cost < best[0]:\n            best = (cost, a, (long_is_A, drop))\n\n    cost, a_star, (long_is_A, drop) = best\n    ent_s = rot(ent_xy[:, :2], a_star)[:, 0]\n    det_order = np.argsort(det_s)\n    ent_order = np.argsort(ent_s)\n\n    if len(det_order) >= len(ent_order):\n        if drop: det_order = np.delete(det_order, drop)\n        pairs = list(zip(det_order, ent_order))\n    else:\n        if drop: ent_order = np.delete(ent_order, drop)\n        pairs = list(zip(det_order, ent_order))\n    return pairs\n",
+    "usage_example": "pairs = match_by_sorted_projection(det_xy, det_score, ent_xy)",
+    "integration_notes": "Inference: run your detector/tracker to obtain per-timestep detections and entity states. Post-processing: apply the sortable 1D projection alignment with transform search and explicit count-mismatch handling to produce one-to-one associations. Validation: evaluate associations with your task metric and enforce uniqueness/constraint checks (e.g., one entity per detection per timestep).",
+    "strategy_description": "This strategy associates detections from one modality (e.g., image boxes) with entities from another modality (e.g., tracked objects) by reducing both to a comparable 1D ordering signal (a sortable projection). It then solves association as a global matching-by-order problem, optionally searching over simple geometric transforms (e.g., axis flip/rotation) to best align the two 1D sequences. When the two modalities contain different counts, it explicitly handles mismatch by selecting a subset (dropping extras) that minimizes a global alignment distance, producing a robust mapping under noisy detections and imperfect synchronization.",
+    "pseudocode": "1. For each time step t:\n   a. Select modality-A detections D_t with score >= conf_threshold.\n   b. Select modality-B entities E_t (optionally choose nearest timestamp if asynchronous).\n2. Convert each detection d in D_t into a 1D scalar s_d using a sortable projection (e.g., horizontal center, depth proxy, or learned projection).\n3. Convert each entity e in E_t into 2D/3D coordinates p_e, then create a candidate 1D scalar s_e(theta) by applying a simple transform T(theta) (e.g., rotation, axis swap, sign flip) and taking one axis.\n4. For each candidate transform theta in search_grid:\n   a. Compute sorted sequences A = sort([s_d]) and B = sort([s_e(theta)]).\n   b. If |B| > |A|: optionally downselect B or expand search to handle this case (prefer keeping entities fixed and dropping detections).\n   c. If |A| != |B|:\n        - Let longer sequence be L, shorter be S.\n        - Find subset of L of size |S| that minimizes distance(norm(L_subset), norm(S)).\n        - Store indices of elements dropped from L.\n   d. Compute alignment cost = L2(norm(A_aligned) - norm(B_aligned)) (or another monotone distance).\n   e. Keep the transform theta* and drop-set producing minimal cost.\n5. Produce global 1D matching:\n   a. After choosing theta*, sort detections and entities by their 1D scalars.\n   b. Pair them by rank (i-th with i-th) after removing dropped elements from the longer side.\n6. Output associations for time step t (detection_id -> entity_id). Optionally mark unassigned items (dropped detections or unmatched entities).\n7. (Optional validation) Evaluate with a downstream metric requiring unique assignments; enforce constraints by de-duplicating pairs per time step.",
+    "key_parameters": {
+      "conf_threshold": "Minimum detection confidence to include in matching; typical range 0.1–0.7 depending on detector calibration.",
+      "projection_fn": "How to reduce detections/entities to a comparable 1D scalar (e.g., box center x, projected world x); choose a dimension that preserves left-to-right ordering in the view.",
+      "transform_search_grid": "Set of candidate transforms (rotation angles, axis swap, sign flip) to align modalities; small discrete grids (e.g., 21–101 candidates) often work well.",
+      "distance_metric": "Alignment cost between normalized 1D sequences (L2 is common); alternatives: L1, Huber, rank correlation loss.",
+      "normalization": "How to normalize 1D sequences before comparing (min-max to [0,1], z-score); min-max is robust to scale mismatch but sensitive to outliers.",
+      "mismatch_policy": "How to handle |A| != |B| (drop extras from detections, drop extras from entities, or allow 'unassigned'); dropping low-confidence detections first is a common heuristic.",
+      "subset_search_budget": "Maximum number of subset combinations/samples when dropping extras; use random sampling or greedy approximation when combinatorics explode (e.g., 200–5000 trials).",
+      "time_sync_policy": "How to align timestamps when modalities are offset (nearest-neighbor, linear interpolation, constant offset); nearest-neighbor is simplest.",
+      "max_items_per_step": "Cap on items per time step for stability and downstream constraints (application-dependent)."
+    },
+    "when_to_use": "Use when you need per-frame (or per-timestep) association between two modalities but lack reliable appearance features, and the scene largely preserves a consistent 1D ordering (e.g., entities spread laterally across the view). Works well under noisy labels/detections, moderate occlusion, and when a simple geometric transform can reconcile coordinate frames. Especially effective when uniqueness constraints require a global one-to-one assignment rather than greedy nearest-neighbor matching.",
+    "when_not_to_use": "Avoid when the 1D ordering assumption fails (e.g., heavy depth crossings causing frequent left-right order swaps), or when entities cluster tightly so projections are ambiguous. Not ideal when counts differ dramatically most of the time, when timing misalignment is large/variable, or when association requires identity/appearance cues (e.g., multiple entities sharing similar positions). Also avoid exhaustive subset search when item counts are high unless you use an efficient approximation.",
+    "example_impact": "Validation score reported: ~0.33 (weighted accuracy metric)."
+  },
+  "source": {
+    "notebook_id": "19645309",
+    "notebook_title": "NFL Baseline - Simple Helmet Mapping",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/its7171_nfl-baseline-simple-helmet-mapping/nfl-baseline-simple-helmet-mapping.ipynb",
+    "competition": "NFL Health & Safety - Helmet Assignment",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:01:43.954946",
+  "version": "3.0"
+}

@@ -1,0 +1,105 @@
+{
+  "id": "ce51d5c3362a2b7e",
+  "meta_tags": [
+    "regex",
+    "canonicalization",
+    "format_robustness"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Other",
+    "path": "NLP/Question_Answering/Feature_Engineering/Other"
+  },
+  "preview_card": {
+    "method_name": "Answer parsing + normalization layer",
+    "problem_type": "LLM outputs contain variable formatting; evaluation expects a strict canonical form (e.g., integer range, modulo constraints, boxed/marked final answer)",
+    "applicability": "Use when the scorer demands a specific output schema and models frequently include extra text, alternative formats, or multiple candidate answers",
+    "risk_warning": "Over-aggressive regex can extract the wrong number (e.g., intermediate steps); must prefer explicit final-answer markers and handle multiple matches carefully",
+    "expected_improvement": "1-5% absolute accuracy improvement (often larger when formatting is a frequent failure mode)",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 1,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.0,
+      "compatible_models": [
+        "any_llm_api",
+        "vllm",
+        "transformers"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Implement deterministic extraction from explicit delimiters (preferred), fall back to conservative numeric parsing, then apply required normalization (e.g., modulo/clipping) before ensembling."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "If poorly designed, can increase false extractions from intermediate reasoning",
+      "expected_improvement": "Reduces avoidable format-based misses"
+    },
+    "code_stages": [
+      "post_processing",
+      "inference"
+    ],
+    "quick_tags": [
+      "parsing",
+      "normalization",
+      "evaluation_alignment"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "re",
+      "collections",
+      "subprocess",
+      "tempfile",
+      "time"
+    ],
+    "code_snippet": "import re\nfrom collections import Counter\nimport subprocess, tempfile\n\ndef normalize_int(x, modulo=None, min_v=None, max_v=None):\n    v = int(x)\n    if modulo is not None:\n        v = v % modulo\n    if min_v is not None: v = max(min_v, v)\n    if max_v is not None: v = min(max_v, v)\n    return v\n\ndef extract_box_like(text, pattern=r\"boxed\\{(.*?)\\}\"):\n    out = []\n    for m in re.findall(pattern, text, flags=re.DOTALL):\n        nums = re.findall(r\"-?\\d+\", m)\n        if nums: out.append(nums[-1])\n    return out\n\ndef extract_py_blocks(text):\n    return re.findall(r\"```python\\s*(.*?)\\s*```\", text, flags=re.DOTALL)\n\ndef run_python(code, timeout=5):\n    with tempfile.TemporaryDirectory() as d:\n        path = f\"{d}/tmp.py\"\n        open(path, \"w\", encoding=\"utf-8\").write(code)\n        r = subprocess.run([\"python3\", path], capture_output=True, text=True, timeout=timeout)\n        return r.returncode == 0, r.stdout\n\ndef robust_select(model_texts, modulo=1000, fallback=0, code_weight=2):\n    cands = []\n    for t in model_texts:\n        for n in extract_box_like(t):\n            cands.append(normalize_int(n, modulo=modulo))\n        for code in extract_py_blocks(t):\n            ok, out = run_python(code)\n            if ok:\n                for n in re.findall(r\"-?\\d+\", out):\n                    cands += [normalize_int(n, modulo=modulo)] * code_weight\n    if not cands: return fallback\n    return Counter(cands).most_common(1)[0][0]\n",
+    "usage_example": "final_answer = robust_select([gen1_text, gen2_text, gen3_text], modulo=K, fallback=DEFAULT)",
+    "integration_notes": "Integrate in inference-time post-processing after generation and before producing the final submission/response. If using multi-sample decoding (multiple prompts/temperatures), run extraction on each sample then aggregate. If using tool/code execution, run it only after initial parsing fails or as an additional high-confidence signal, and keep it sandboxed with strict timeouts.",
+    "strategy_description": "Implement a robust, fault-tolerant answer extractor that converts unconstrained model text into a valid constrained prediction (e.g., an integer in a fixed range, or modulo-k). It works by (1) searching for high-confidence markers (like \\boxed{...} or other delimiters), (2) normalizing extracted tokens into a canonical numeric form (handling extra text, multiple numbers, negatives/decimals), (3) optionally executing model-produced code blocks and parsing their outputs, and (4) aggregating multiple candidate answers with a voting/weighting scheme. This reduces \"format\" failures (wrong wrapper, stray text, multiple answers) from turning correct reasoning into invalid or wrong submissions.",
+    "pseudocode": "1. Define constraint function normalize_to_domain(x):\n   - Convert to integer if possible\n   - If task uses modulo K: return ((int(x) % K) + K) % K\n   - Else clamp or validate to allowed set/range\n\n2. Define text extractors:\n   a. extract_delimited_answers(text, delimiters):\n      - Find all occurrences of patterns like \"boxed{...}\" or \"FINAL: ...\"\n      - For each match, pull the innermost content\n      - From content, extract numeric candidates (integers preferred; fallback to last numeric token)\n      - Normalize each candidate with normalize_to_domain\n      - Return list of normalized candidates\n\n   b. extract_code_blocks(text):\n      - Return list of code strings inside fenced blocks (e.g., ```python ... ```)\n\n   c. run_code_safely(code, timeout):\n      - Execute in a sandboxed subprocess\n      - Capture stdout/stderr\n      - If success: parse numeric tokens from stdout, normalize, return candidates\n      - Else: return empty list\n\n3. Define candidate aggregation:\n   - collect_candidates = []\n   - For each generation (or each prompt variant):\n       i. candidates_from_text = extract_delimited_answers(model_text)\n      ii. candidates_from_code = []\n          - for code in extract_code_blocks(model_text):\n              candidates_from_code += run_code_safely(prepend_imports(code))\n     iii. Add candidates_from_text to collect_candidates\n      iv. Add candidates_from_code to collect_candidates with higher weight (e.g., duplicate them)\n\n4. Select final answer:\n   - Filter to valid domain\n   - If empty: return fallback_default (domain-valid)\n   - Else return majority vote (mode); break ties by recency, by preference for delimited answers, or by smallest edit distance to constraint\n\n5. (Optional) Multi-round repair:\n   - If no candidates found, re-prompt model to output in required format and repeat up to max_rounds.\n\n6. Output final as a single domain-valid prediction.",
+    "key_parameters": {
+      "delimiters_or_regexes": "Patterns that mark the final answer (e.g., \\\\boxed{...}, 'Final:', JSON key). Use 1-3 strong patterns; include tolerant variants for common model mistakes.",
+      "numeric_extraction_rule": "How to choose among multiple numbers in a match (e.g., prefer pure integer; else take last numeric token). Keep deterministic to avoid jitter.",
+      "domain_constraint": "Modulo K, allowed range, allowed set, or schema validation. Example: modulo_k in {10, 1000}; or range [0, 999].",
+      "fallback_default": "Valid default when parsing fails (e.g., middle-of-range). Should be domain-valid and stable.",
+      "max_candidates_per_sample": "Cap to avoid overcounting noisy outputs (e.g., 20-100).",
+      "code_block_language_filter": "Which fenced blocks to execute (e.g., python only).",
+      "code_timeout_seconds": "Execution time limit for code evaluation (e.g., 2-10s).",
+      "code_weight_multiplier": "Extra weight for code-derived answers in voting (e.g., 2-3x) since they are often more reliable.",
+      "max_rounds_reprompt": "How many repair attempts when no valid answer is found (e.g., 0-2).",
+      "tie_breaker_policy": "Mode with deterministic tie-breaking (e.g., highest frequency, then first-seen, then smallest absolute value)."
+    },
+    "when_to_use": "Use when outputs must satisfy strict formatting or constraints (single integer, modulo arithmetic, multiple-choice letter, JSON schema) and the generator is prone to drifting format. Especially helpful for long-chain reasoning tasks where the model may compute correctly but mis-present the final. Also useful when you run multiple samples/prompts and want a robust aggregator that tolerates occasional malformed generations.",
+    "when_not_to_use": "Avoid executing model-produced code in high-security or untrusted environments without sandboxing, or when execution overhead/latency budgets are extremely tight. If the task requires full free-form text (summarization, open QA) rather than a constrained answer, heavy normalization/voting may harm fidelity. Also avoid overly aggressive numeric scraping when answers are non-numeric or when numbers appear frequently in reasoning (risk of extracting the wrong token).",
+    "example_impact": "Not explicitly quantified in the source notebook; the technique is used to prevent invalid-format outputs from becoming wrong constrained predictions by extracting \\boxed{...} answers, applying modulo normalization, and majority-voting across multiple generations."
+  },
+  "source": {
+    "notebook_id": "69553940",
+    "notebook_title": "Qwen-QwQ-32B-Preview-DeepReasoning",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/boristown_qwen-qwq-32b-preview-deepreasoning/qwen-qwq-32b-preview-deepreasoning.ipynb",
+    "competition": "AI Mathematical Olympiad - Progress Prize 2",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:17:00.463625",
+  "version": "3.0"
+}

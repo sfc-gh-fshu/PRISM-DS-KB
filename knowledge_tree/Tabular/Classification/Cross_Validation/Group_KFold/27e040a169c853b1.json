@@ -1,0 +1,105 @@
+{
+  "id": "27e040a169c853b1",
+  "meta_tags": [
+    "group_leakage",
+    "multilabel_stratification",
+    "fold_design"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Cross_Validation",
+    "solution_family": "Group_KFold",
+    "path": "Tabular/Classification/Cross_Validation/Group_KFold"
+  },
+  "preview_card": {
+    "method_name": "Group-aware stratified cross-validation",
+    "problem_type": "Multi-label classification where samples are correlated within groups (risk of leakage) and labels are sparse/imbalanced",
+    "applicability": "Use when multiple rows share an entity (e.g., user/product/patient/session) and labels should be approximately balanced across folds; especially important when groups have very different sizes",
+    "risk_warning": "Hard to perfectly stratify when groups are few or labels are extremely sparse; may increase fold variance; requires careful fold assignment logic to avoid accidental leakage",
+    "expected_improvement": "Often 5-30% reduction in CV–LB gap; occasionally 0.2-2.0% relative metric lift due to better generalization",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm",
+        "catboost",
+        "pytorch_tabular",
+        "mlp",
+        "logistic_regression"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when you have a group identifier that induces correlation/leakage and you still need stratification due to rare labels."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "logloss",
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "cv_stability"
+      ],
+      "trade_off_description": "May slightly worsen mean CV vs naive CV but improves leaderboard/generalization reliability.",
+      "expected_improvement": "More reliable CV; typical 5-30% reduction in over-optimistic CV estimates"
+    },
+    "code_stages": [
+      "validation"
+    ],
+    "quick_tags": [
+      "leakage_safe",
+      "robust_cv",
+      "high_impact"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.model_selection import StratifiedKFold\n\ntry:\n    from iterstrat.ml_stratifiers import MultilabelStratifiedKFold\nexcept ImportError:\n    MultilabelStratifiedKFold = None\n\ndef make_group_stratified_folds(df, y, group_id, n_splits=5, group_threshold=20, seed=0, multilabel=False):\n    df = df.copy()\n    counts = df[group_id].value_counts()\n    rare_groups = counts[counts <= group_threshold].index\n    freq_groups = counts[counts > group_threshold].index\n\n    fold = pd.Series(index=df.index, dtype=\"float\")\n\n    # group-level stratification for rare groups\n    gdf = df[df[group_id].isin(rare_groups)]\n    if len(gdf):\n        g_labels = y.loc[gdf.index].groupby(df.loc[gdf.index, group_id]).mean()\n        splitter = (MultilabelStratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)\n                    if multilabel else StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed))\n        for f, (_, va) in enumerate(splitter.split(g_labels, g_labels if multilabel else g_labels.iloc[:, 0])):\n            groups_va = g_labels.index[va]\n            fold.loc[gdf.index[gdf[group_id].isin(groups_va)]] = f\n\n    # row-level stratification within frequent groups\n    rdf = df[df[group_id].isin(freq_groups)]\n    if len(rdf):\n        splitter = (MultilabelStratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)\n                    if multilabel else StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed))\n        yy = y.loc[rdf.index]\n        for f, (_, va) in enumerate(splitter.split(rdf, yy if multilabel else yy.iloc[:, 0])):\n            fold.loc[rdf.index[va]] = f\n\n    df[\"fold\"] = fold.astype(int)\n    return df",
+    "usage_example": "df_with_folds = make_group_stratified_folds(df, y, group_id='group_id', n_splits=5, group_threshold=20, seed=42, multilabel=True)",
+    "integration_notes": "Apply after basic dataset filtering/cleaning and before any fold-dependent preprocessing. Fit scalers/encoders/feature selectors only on the training split within each fold to avoid leakage; the fold assignment itself should be computed once from raw labels + group ids.",
+    "strategy_description": "Create cross-validation splits that prevent leakage by ensuring that all samples from the same group (e.g., user, patient, product, molecule) are assigned to a single fold, while still keeping label distributions similar across folds. This works by performing stratification at the group level (using aggregated group labels) for small groups, and at the sample level within large groups, then mapping these fold assignments back to rows. The result is a validation scheme that better reflects real-world generalization under grouped data while preserving stratification benefits for imbalanced/multi-label targets.",
+    "pseudocode": "Input: dataframe df with features X, labels Y (single or multi-label), group_id per row\nOutput: df with fold assignments for multiple seeds\n\n1. Compute group_counts = count rows per group_id\n2. Split groups into:\n   a. rare_groups: groups with count <= group_threshold\n   b. frequent_groups: groups with count > group_threshold\n\n3. For each seed in seeds:\n   a. Initialize fold_map_group = empty map, fold_map_row = empty map\n\n   b. (Stratify at GROUP level for rare_groups)\n      i. Build group_label_matrix by aggregating labels per group (e.g., mean for multi-label, proportion for binary; for single-label use majority class or class histogram)\n     ii. Run stratified K-fold on rare_groups using group_label_matrix\n    iii. For each fold, assign fold_map_group[group] = fold_id for groups in that fold\n\n   c. (Stratify at ROW level within frequent_groups)\n      i. Subset rows where group_id in frequent_groups\n     ii. Run stratified K-fold on these rows using row labels\n    iii. For each fold, assign fold_map_row[row_index] = fold_id for validation indices\n\n   d. Assign folds to df:\n      i. df[fold_col] = df[group_id].map(fold_map_group)\n     ii. For rows where df[fold_col] is missing, fill using fold_map_row[row_index]\n    iii. Cast df[fold_col] to integer\n\n4. Return df",
+    "key_parameters": {
+      "n_splits": "Number of folds. Typical: 5 or 10; increase (e.g., 7–10) if dataset is large and you want lower variance estimates.",
+      "group_threshold": "Defines 'rare' vs 'frequent' groups. Choose to balance (i) having enough groups per fold for group-level stratification and (ii) not letting large groups dominate. Typical: 10–50 depending on dataset size; tune by inspecting group size distribution.",
+      "seeds": "List/number of random seeds to create multiple fold partitions (for ensembling or robustness). Typical: 1–10.",
+      "label_aggregation": "How to turn per-row labels into per-group labels for stratification. Multi-label: per-target mean prevalence per group. Single-label: majority class or class-probability vector.",
+      "stratifier": "StratifiedKFold for single-label; multilabel-capable stratifier (e.g., iterative stratification) for multi-label targets.",
+      "shuffle": "Whether to shuffle before splitting. Usually True with a fixed random_state for reproducibility."
+    },
+    "when_to_use": "Use when samples are not i.i.d. because multiple rows share an entity (group) and leakage would occur if that entity appears in both train and validation. Especially valuable for imbalanced classification and multi-label problems where plain GroupKFold can create highly skewed folds.",
+    "when_not_to_use": "Avoid when there is no meaningful grouping risk (true i.i.d. rows), or when groups are extremely few relative to n_splits (you cannot reliably stratify). Also avoid if the evaluation setting allows the same group to appear in train and test (then strict grouping may underestimate performance).",
+    "example_impact": "Observed cross-validation mean log loss around 0.0159 with this grouped + stratified folding approach (single model section reports ~0.0156–0.0159 CV log loss)."
+  },
+  "source": {
+    "notebook_id": "12948696",
+    "notebook_title": "3 MODEL Training and Inference",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/vikazrajpurohit_3-model-training-and-inference/3-model-training-and-inference.ipynb",
+    "competition": "Mechanisms of Action (MoA) Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:57:22.014531",
+  "version": "3.0"
+}

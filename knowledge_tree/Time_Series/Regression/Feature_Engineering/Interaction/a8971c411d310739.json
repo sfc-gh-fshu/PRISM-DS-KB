@@ -1,0 +1,106 @@
+{
+  "id": "a8971c411d310739",
+  "meta_tags": [
+    "numba",
+    "vectorization",
+    "rolling_features"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Regression",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Interaction",
+    "path": "Time_Series/Regression/Feature_Engineering/Interaction"
+  },
+  "preview_card": {
+    "method_name": "JIT-accelerated engineered interactions",
+    "problem_type": "High-cost feature engineering (e.g., interaction/ratio/statistics over multiple columns and windows) that becomes the bottleneck on CPU",
+    "applicability": "Works well when you need many derived numerical features (pairwise/triplet interactions, rolling stats) and Python/pandas becomes too slow; especially effective when operations can be expressed as array loops",
+    "risk_warning": "Numba/JIT adds compilation overhead and can complicate debugging; ensure deterministic handling of NaN/inf and validate parity with a reference implementation.",
+    "expected_improvement": "2-20x faster feature generation; often enables 20-200% more features within the same time budget",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.6,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Move expensive per-row/per-window computations from pandas into compiled array code (NumPy + Numba), keeping memory contiguous and loops explicit."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Over-engineering interactions can overfit; consider time-aware validation and feature pruning if variance increases.",
+      "expected_improvement": "Typically indirect: enables trying richer feature sets and more models; when it unlocks additional useful features, 0.2-2% metric gains are common in tabular/time-series leaderboards"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "inference",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "fast",
+      "cpu_only",
+      "scalable"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "numba"
+    ],
+    "code_snippet": "import numpy as np\nfrom numba import njit, prange\nfrom itertools import combinations\n\n@njit(parallel=True, fastmath=True)\ndef triplet_interactions(A, comb_idx):\n    n = A.shape[0]\n    m = len(comb_idx)\n    out = np.empty((n, m), dtype=A.dtype)\n    for i in prange(m):\n        a, b, c = comb_idx[i]\n        for r in range(n):\n            x, y, z = A[r, a], A[r, b], A[r, c]\n            mx = max(x, y, z)\n            mn = min(x, y, z)\n            mid = x + y + z - mx - mn\n            denom = mid - mn\n            out[r, i] = np.nan if denom == 0 else (mx - mid) / denom\n    return out\n\ndef make_interaction_features(df, base_cols):\n    A = df[base_cols].to_numpy(dtype=np.float32, copy=False)\n    comb_idx = [(base_cols.index(a), base_cols.index(b), base_cols.index(c))\n                for a, b, c in combinations(base_cols, 3)]\n    Z = triplet_interactions(A, comb_idx)\n    return Z  # caller concatenates and handles NaN/inf\n",
+    "usage_example": "Z_new = make_interaction_features(X_df, feature_cols)",
+    "integration_notes": "Use in data_preprocessing/feature_engineering to generate numeric interaction blocks before model fitting; reuse the same compiled kernels and feature ordering at inference. For streaming or sequential inference, maintain a per-entity cache of recent rows so rolling/lag and interaction features can be computed for only the newly arrived rows.",
+    "strategy_description": "Compute expensive interaction features (e.g., pairwise/triplet ratios, imbalance metrics, rolling statistics) in a CPU-efficient way by (1) vectorizing simple algebra with array operations and (2) JIT-compiling the remaining Python loops with a compiler such as Numba. This reduces Python overhead, enables parallel execution across feature combinations, and makes complex feature sets feasible during both training and low-latency inference. The core idea is to convert DataFrame blocks to contiguous numeric arrays, pre-index feature combinations once, and run compiled kernels that write directly into preallocated output arrays.",
+    "pseudocode": "1. Identify expensive interaction features:\n   - Pairwise interactions across numeric columns (ratios/differences)\n   - Higher-order interactions (e.g., triplets) requiring per-row reductions (min/mid/max)\n   - Rolling/window features per entity/time series\n2. Split features into two groups:\n   a) Pure elementwise algebra => vectorize with array ops (no Python loops)\n   b) Loop-heavy features (triplets, rolling) => JIT compile\n3. Precompute combination indices once:\n   - comb_idx = list of (i,j) or (i,j,k) indices over selected feature columns\n4. Convert required columns to a dense numeric matrix:\n   - A = df[feature_cols].to_numpy(dtype=float32/float64, copy=False)\n5. JIT-compiled kernel for interaction features:\n   - Preallocate out = empty([n_rows, n_new_features])\n   - Parallelize over combinations (outer loop) and compute per-row statistics\n   - Handle divide-by-zero and invalid values consistently\n6. JIT-compiled rolling kernel (if needed):\n   - For each feature (and optionally each entity segment), compute rolling mean/std for multiple windows\n   - Prefer cumulative-sum based O(n) implementations\n7. Assemble feature matrix:\n   - Concatenate vectorized features + JIT outputs (and optional baseline features)\n   - Replace inf/-inf; optionally impute NaNs\n8. Training/inference integration:\n   - Cache last K rows per entity if inference is streaming\n   - Compute features only for the new rows; reuse cached history for rolling/lag features\n   - Ensure identical feature ordering and dtypes between train and inference",
+    "key_parameters": {
+      "jit_parallel": "Enable parallel execution in the JIT kernel (true/false). Use true when n_rows * n_combinations is large and CPU has multiple cores; otherwise overhead may dominate.",
+      "fastmath": "Allow faster floating-point math (true/false). Often true for speed; set false if strict IEEE behavior is required.",
+      "dtype": "Numeric dtype for arrays (float32 or float64). float32 is faster/lower memory; float64 is safer for extreme ratios/divisions.",
+      "interaction_order": "Which interactions to compute (pairwise, triplet, etc.). Triplets grow as O(p^3); limit to a curated subset of columns.",
+      "num_features_in_block": "How many columns to convert and pass into kernels at once. Larger blocks reduce overhead but increase memory peak.",
+      "window_sizes": "List of rolling windows (e.g., [1,2,3,5,10,20]). More windows increase compute roughly linearly.",
+      "entity_key_optional": "If time series are segmented by entity (e.g., user_id, asset_id), compute rolling within each segment to avoid leakage.",
+      "nan_policy": "How to handle invalid divisions (return NaN, 0, or clipped). Recommended: produce NaN then impute consistently.",
+      "clip_range_optional": "Optional clipping bounds for extreme interaction ratios to stabilize models (e.g., percentile-based)."
+    },
+    "when_to_use": "When feature engineering includes many interaction/imbalance/rolling features that are slow in pure Pandas/Python loops; when CPU-only training/inference must meet latency constraints; when data is numeric tabular or time-series-by-entity with repeated computation over many rows; when you can express computations as array operations or simple loops suitable for JIT compilation.",
+    "when_not_to_use": "Avoid when feature set is small (JIT compile overhead outweighs gains); when computations rely heavily on Python objects/strings or irregular data structures; when you cannot guarantee stable numeric dtypes (mixed/object columns); or when deployment forbids JIT compilation (some restricted environments) and you cannot precompile.",
+    "example_impact": "Not reported in the source notebook (no before/after latency or metric deltas provided)."
+  },
+  "source": {
+    "notebook_id": "46379632",
+    "notebook_title": "🦚 XGBoost & LightGBM Order Book Fusion (CPU)",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/verracodeguacas_xgboost-lightgbm-order-book-fusion-cpu/xgboost-lightgbm-order-book-fusion-cpu.ipynb",
+    "competition": "Optiver - Trading at the Close",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:11:15.606497",
+  "version": "3.0"
+}

@@ -1,0 +1,110 @@
+{
+  "id": "0ed8d8932a21093d",
+  "meta_tags": [
+    "pipeline-optimization",
+    "gpu-tpu-preprocessing",
+    "tfdata"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Time_Series/Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Accelerator-side preprocessing layers + lean tf.data pipeline",
+    "problem_type": "Training throughput is limited by CPU-based preprocessing/augmentation rather than model compute (data pipeline bottleneck)",
+    "applicability": "Works well when preprocessing is heavy (e.g., spectrograms, tokenization variants, geometric transforms) and can be implemented with differentiable/graph-friendly ops; especially beneficial on TPU/GPU with high compute-to-I/O ratios",
+    "risk_warning": "Not all ops are supported or numerically identical on accelerator; debugging is harder; may increase GPU/TPU memory use; ensure determinism settings are compatible with distribution strategy",
+    "expected_improvement": "1.2-4x faster training iterations; sometimes indirect metric gains via more iterations/experiments per budget",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.4,
+      "compatible_models": [
+        "cnn",
+        "transformer",
+        "efficientnet"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Implement feature extraction and augmentation as model/preprocessing layers executed on the accelerator, while keeping tf.data focused on decoding, light augmentation, batching, caching, and prefetching."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "average_precision"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "memory"
+      ],
+      "trade_off_description": "May require larger accelerator memory footprint and careful profiling to avoid OOM.",
+      "expected_improvement": "Primarily improves wall-clock efficiency; enables more robust validation/HP search, often yielding 1-3% metric lift indirectly"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "scalable",
+      "throughput",
+      "hardware_aware"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "tensorflow",
+      "tensorflow-io",
+      "accelerator-compatible preprocessing ops (e.g., built-in TF signal ops or custom TF layers)",
+      "optional: tensorflow-addons (for some augmentations/ops)"
+    ],
+    "code_snippet": "import tensorflow as tf\n\nclass FeaturePipeline(tf.keras.layers.Layer):\n    def __init__(self, extractor, normalizer, augmenter=None):\n        super().__init__()\n        self.extractor = extractor\n        self.normalizer = normalizer\n        self.augmenter = augmenter\n\n    def call(self, raw_x, training=False):\n        x = self.extractor(raw_x)          # heavy feature extraction on device\n        x = self.normalizer(x)             # deterministic normalization\n        if self.augmenter is not None:\n            x = self.augmenter(x, training=training)  # feature-space aug\n        return x\n\ndef make_model(extractor, normalizer, augmenter, backbone, num_classes):\n    inp = tf.keras.Input(shape=(None,), name='raw_input')\n    x = FeaturePipeline(extractor, normalizer, augmenter)(inp)\n    x = backbone(x)\n    x = tf.keras.layers.GlobalAveragePooling2D()(x)\n    out = tf.keras.layers.Dense(num_classes, activation='softmax')(x)\n    return tf.keras.Model(inp, out)\n\n# Dataset should output raw_input tensors + labels; keep tf.data lightweight.",
+    "usage_example": "model = make_model(extractor_layer, norm_layer, aug_layer, backbone_model, num_classes)",
+    "integration_notes": "Fits across data_loading → data_preprocessing → training_loop. Keep decoding/crop-pad/shuffle/batch/prefetch in the input pipeline; move feature extraction + feature-space augmentation into the model graph so it runs on GPU/TPU during the forward pass (training=True enables augmentation). Ensure inference uses the same extractor/normalizer layers with augmentation disabled.",
+    "strategy_description": "Move heavy feature extraction and augmentation out of the CPU-driven input pipeline and into the accelerator (GPU/TPU) computation graph by implementing them as differentiable model layers (or compiled functions) that run during the forward pass. This reduces data-loader bottlenecks (file I/O + Python/CPU transforms), improves device utilization, and often yields large throughput gains because preprocessing is fused/parallelized on the accelerator. The input pipeline then only decodes minimal raw signals (e.g., waveform/frames) and batches them, while the model graph performs spectrogram/feature computation, normalization, and feature-space augmentations.",
+    "pseudocode": "1. Profile training to confirm input pipeline bottleneck (low GPU/TPU utilization, high host CPU time).\n2. Identify expensive per-sample transforms in data_loading/data_preprocessing:\n   - feature extraction (e.g., spectrogram, STFT, tokenization, image decode/resize)\n   - feature-space augmentation (e.g., time/frequency masking, normalization)\n3. Refactor pipeline:\n   a. In tf.data (or equivalent), keep only:\n      - file read + decode to a minimal raw tensor (e.g., waveform)\n      - lightweight cropping/padding to fixed length\n      - batching, shuffling, prefetching\n   b. Implement expensive transforms as accelerator-executable ops:\n      - use built-in GPU/TPU ops or custom layers\n      - wrap in compiled graph (e.g., tf.function / XLA where safe)\n4. Build model with an explicit \"preprocess\" subgraph:\n   - Input: raw tensor (waveform/frames)\n   - Layers: feature_extractor_layer -> normalize_layer -> feature_aug_layer\n   - Backbone: encoder/CNN/transformer -> pooling -> classifier head\n5. Ensure training/inference parity:\n   - enable feature augment layers only when training=True\n   - keep deterministic preprocessing (feature extraction + normalization) always on\n6. Train normally using the simplified dataset; optionally keep label-mixing aug (mixup/cutmix) in the pipeline if it’s batch-level and cheap.\n7. Re-profile and tune: batch size, prefetch, parallel calls, caching, and augmentation probabilities until device utilization is high.",
+    "key_parameters": {
+      "feature_extractor_type": "Which expensive transform to move (e.g., STFT/mel-spectrogram, resize/normalize, tokenization). Prefer native accelerator ops; avoid Python-only transforms.",
+      "frame_length_or_window": "Controls time-frequency resolution for STFT-like features. Typical ranges depend on sampling rate; choose to balance detail vs compute.",
+      "hop_length_or_stride": "Controls temporal downsampling and output width. Larger hop/stride reduces compute but may lose temporal detail.",
+      "num_bins_or_channels": "Number of frequency bins / channels (e.g., mel bins). Common values: 64–256 for audio; larger increases compute/memory.",
+      "normalization_method": "Z-score / min-max / per-example vs global stats. Per-example is simple and avoids dataset-stat computation; global can stabilize if consistent.",
+      "feature_augmentation_prob": "Probability of applying feature-space aug (masking/noise). Typical: 0.2–0.8; tune to avoid under/over-regularization.",
+      "masking_strength": "Time/frequency mask counts and widths. Start small (1–2 masks) and moderate width; increase if overfitting.",
+      "device_graph_compilation": "Whether to compile preprocessing (e.g., tf.function, XLA). Enable if ops are XLA-compatible; disable if it breaks certain ops.",
+      "batch_size": "Larger batches amortize preprocessing overhead and improve throughput, limited by accelerator memory.",
+      "prefetch_buffer": "Usually AUTOTUNE; increases overlap of host decode with device compute.",
+      "cache_policy": "Cache decoded raw tensors (not extracted features) if I/O bound and dataset fits memory/disk; avoid caching after random augmentation."
+    },
+    "when_to_use": "Effective when (1) preprocessing/augmentation is computationally heavy per sample, (2) training runs on GPU/TPU and shows low device utilization, (3) transforms can be expressed with accelerator-supported tensor ops, and (4) the dataset is stored as compressed media (audio/image/video) where decode + CPU transforms dominate wall time. Especially helpful in large-scale classification or detection pipelines with spectrograms, NLP tokenization alternatives, or image augment stacks.",
+    "when_not_to_use": "Avoid when preprocessing requires Python-only libraries or non-tensor ops that cannot run on the accelerator, when the model is already compute-bound (GPU/TPU near 100% busy), when preprocessing is trivial compared to the network, or when feature extraction must be perfectly reproducible and you prefer offline/serialized features for strict auditability. Also avoid if moving preprocessing into the model makes export/serving constraints harder and you cannot mirror the same graph at inference.",
+    "example_impact": "Reported ~4× speedup on a P100 GPU by extracting spectrogram features on GPU/TPU instead of in the CPU input pipeline."
+  },
+  "source": {
+    "notebook_id": "36187143",
+    "notebook_title": "BirdCLEF23: Pretraining is All you Need [Train]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/awsaf49_birdclef23-pretraining-is-all-you-need-train/birdclef23-pretraining-is-all-you-need-train.ipynb",
+    "competition": "BirdCLEF 2021 - Birdcall Identification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Hyperparameter_Tuning"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:13:38.825858",
+  "version": "3.0"
+}

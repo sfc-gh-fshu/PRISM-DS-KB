@@ -1,0 +1,95 @@
+{
+  "id": "57a0cebd796d1fd1",
+  "meta_tags": [
+    "tiling",
+    "overlap",
+    "seam_reduction"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Segmentation/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Overlapping patch inference with accumulation/normalization",
+    "problem_type": "Segmentation on images/volumes too large to fit into GPU memory at once",
+    "applicability": "Works well when full-resolution inference is required but memory limits force patch-wise prediction; especially helpful when boundary artifacts are an issue and the model is sensitive to context truncation",
+    "risk_warning": "Incorrect handling of overlaps can create seams; compute cost increases with overlap; must track per-pixel counts and avoid division-by-zero on uncovered regions",
+    "expected_improvement": "1-5% IoU/Dice improvement (often larger visually at patch boundaries)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "unet",
+        "deeplabv3",
+        "fcn",
+        "segformer",
+        "hrnet",
+        "3d_cnn"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a fixed patch size, slide with stride < patch size, accumulate logits/probabilities into a canvas, and divide by a count map to average overlaps."
+    },
+    "metric_impact": {
+      "primary_metrics": [],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "",
+      "expected_improvement": ""
+    },
+    "code_stages": [],
+    "quick_tags": []
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\n\n@torch.no_grad()\ndef tiled_predict(image, model, tile_size=256, stride=64, pad_value=0, eps=1e-7):\n    H, W = image.shape[:2]\n    Hp = int(np.ceil(H / tile_size) * tile_size)\n    Wp = int(np.ceil(W / tile_size) * tile_size)\n    padded = np.full((Hp, Wp) + image.shape[2:], pad_value, dtype=image.dtype)\n    padded[:H, :W] = image\n\n    pred_sum = np.zeros((Hp, Wp), dtype=np.float32)\n    pred_cnt = np.zeros((Hp, Wp), dtype=np.float32)\n\n    for y in range(0, Hp - tile_size + 1, stride):\n        for x in range(0, Wp - tile_size + 1, stride):\n            tile = padded[y:y+tile_size, x:x+tile_size]\n            inp = torch.from_numpy(tile).float().unsqueeze(0)  # add batch\n            out = model(inp)                                   # (1,1,ts,ts) or (1,ts,ts)\n            prob = torch.sigmoid(out).squeeze().cpu().numpy()\n            pred_sum[y:y+tile_size, x:x+tile_size] += prob\n            pred_cnt[y:y+tile_size, x:x+tile_size] += 1.0\n\n    full = pred_sum / (pred_cnt + eps)\n    return full[:H, :W]\n",
+    "usage_example": "pred_map = tiled_predict(large_image, model, tile_size=512, stride=128)",
+    "integration_notes": "Apply after model training during inference/validation scoring when producing full-resolution segmentation outputs. If using normalization/standardization, apply it consistently per tile (or pre-normalize the full image if feasible). Optional postprocessing (denoising, morphological ops, CRF) typically comes after stitching; thresholding to a mask is the final step for binary segmentation.",
+    "strategy_description": "Sliding-window tiled inference splits a large image into smaller, fixed-size patches that fit in GPU/CPU memory, runs the segmentation model on each patch, and stitches the predictions back into a full-resolution map. Using overlapping tiles and averaging predictions in the overlap regions reduces seam artifacts and improves consistency near patch borders, where models often have less context. This enables scalable inference on arbitrarily large images while preserving output quality.",
+    "pseudocode": "1. Inputs: large_image (H×W×C or H×W), model, tile_size, stride, optional TTA\n2. Compute padded_image so that H_pad and W_pad allow full tiling (pad to multiples of tile_size or at least cover edges)\n3. Initialize pred_sum = zeros(H_pad, W_pad), pred_count = zeros(H_pad, W_pad)\n4. Generate top-left coordinates:\n   a. x_list = range(0, W_pad - tile_size + 1, stride)\n   b. y_list = range(0, H_pad - tile_size + 1, stride)\n5. For each (y, x) in grid:\n   a. tile = padded_image[y:y+tile_size, x:x+tile_size]\n   b. If tile is empty/invalid (optional fast-skip), continue\n   c. tile_pred = model_infer(tile)\n      - optionally apply test-time augmentation (e.g., rotations/flips) and average predictions\n      - tile_pred should be a probability/logit map of shape tile_size×tile_size\n   d. pred_sum[y:y+tile_size, x:x+tile_size] += tile_pred\n   e. pred_count[y:y+tile_size, x:x+tile_size] += 1\n6. full_pred = pred_sum / (pred_count + epsilon)\n7. Crop full_pred back to original size (H×W)\n8. Optional postprocessing: denoise/smooth, then threshold to binary mask (for binary segmentation)\n9. Return full_pred (and/or final mask)",
+    "key_parameters": {
+      "tile_size": "Patch spatial size used for inference. Choose as large as memory allows (e.g., 128–1024). Larger provides more context but costs more memory/time.",
+      "stride": "Step between tiles. Typically tile_size/2 to tile_size/8. Smaller stride => more overlap, fewer seams, higher compute.",
+      "overlap_averaging": "Stitching method. Simple mean via pred_sum/pred_count is standard; can also use weighted blending (e.g., cosine/Hann window) to further reduce seams.",
+      "padding_mode": "How to pad edges (zero/reflect/replicate). Reflect/replicate often reduces edge artifacts vs zeros.",
+      "empty_tile_skip": "Optional rule to skip tiles with no valid pixels (e.g., all zeros or outside ROI). Speeds inference when large blank regions exist.",
+      "batch_size_tiles": "Number of tiles per forward pass. Tune for throughput vs memory.",
+      "tta_transforms": "Optional augmentations at inference (flips/rotations). Improves robustness at extra compute cost.",
+      "probability_threshold": "For binary masks, threshold on averaged probability map (commonly 0.3–0.7; tune on validation).",
+      "epsilon": "Small constant to avoid division by zero in areas with pred_count==0 (e.g., 1e-7)."
+    },
+    "when_to_use": "Use when images/volumes are too large to process in one forward pass, or when full-resolution outputs are required (segmentation, density estimation, heatmaps). Particularly effective when border artifacts are noticeable, when the model’s receptive field is limited relative to tile size, or when large blank/irrelevant regions can be skipped for speed.",
+    "when_not_to_use": "Avoid when the entire input comfortably fits in memory and the model already produces seamless outputs (tiling adds overhead). Also be cautious if the target requires very global context (e.g., long-range dependencies) that cannot be captured within a tile; in that case, increase tile_size, add multi-scale/global-context modules, or use hierarchical/low-res-global + high-res-local approaches.",
+    "example_impact": "Not quantified in the notebook for tiling itself; overlap-averaging is used as the core method to enable full-image inference without seams."
+  },
+  "source": {
+    "notebook_id": "38675558",
+    "notebook_title": "3D ResNet baseline [inference]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/yoyobar_3d-resnet-baseline-inference/3d-resnet-baseline-inference.ipynb",
+    "competition": "Vesuvius Challenge - Ink Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:55:11.864427",
+  "version": "3.0"
+}

@@ -1,0 +1,106 @@
+{
+  "id": "f209aa447ec2c7a3",
+  "meta_tags": [
+    "domain_adaptation",
+    "group_filtering",
+    "robust_training"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Other",
+    "path": "NLP/Text_Classification/Noisy_Labels/Other"
+  },
+  "preview_card": {
+    "method_name": "Segment-level exclusion for label noise / domain mismatch",
+    "problem_type": "Text classification where some identifiable subsets (topics/prompts/sources) have unreliable labels or a strong train-test distribution shift",
+    "applicability": "Works when data contains a categorical grouping (prompt/topic/source/batch) and some groups consistently degrade validation or are clearly out-of-domain relative to target inference data",
+    "risk_warning": "Can overfit to a specific leaderboard split if exclusions are chosen using test/leaderboard feedback; may reduce coverage and hurt robustness if exclusions remove legitimate variability",
+    "expected_improvement": "0.5-3% AUC improvement",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "lightgbm",
+        "catboost",
+        "logistic_regression",
+        "linear_svm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when groups are known (or discoverable) and you can validate the effect of excluding/mitigating them using robust CV."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "calibration"
+      ],
+      "trade_off_description": "May worsen probability calibration and reduce performance on excluded domains.",
+      "expected_improvement": "More stable CV and improved ranking metrics (AUC) on target-domain validation"
+    },
+    "code_stages": [
+      "data_cleaning",
+      "validation"
+    ],
+    "quick_tags": [
+      "robustness",
+      "domain_shift",
+      "low_cost"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.model_selection import StratifiedKFold\nfrom sklearn.metrics import roc_auc_score\n\ndef filter_or_weight_segments(df, text_col, y_col, segment_col, model, vectorizer,\n                              action=\"exclude\", down_weight=0.3,\n                              min_segment_size=50, delta=0.02, n_splits=5, seed=42):\n    X = vectorizer.fit_transform(df[text_col])\n    y = df[y_col].to_numpy()\n    seg = df[segment_col].to_numpy()\n\n    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)\n    oof = np.zeros(len(df))\n    for tr, va in skf.split(X, y):\n        m = model\n        m.fit(X[tr], y[tr])\n        oof[va] = m.predict_proba(X[va])[:, 1]\n\n    global_auc = roc_auc_score(y, oof)\n    seg_stats = (pd.DataFrame({\"seg\": seg, \"y\": y, \"p\": oof})\n                   .groupby(\"seg\")\n                   .apply(lambda g: pd.Series({\n                       \"n\": len(g),\n                       \"auc\": roc_auc_score(g[\"y\"], g[\"p\"]) if g[\"y\"].nunique() > 1 else np.nan\n                   })))\n\n    bad = seg_stats[(seg_stats[\"n\"] >= min_segment_size) & (seg_stats[\"auc\"] < global_auc - delta)].index\n\n    if action == \"exclude\":\n        return df[~df[segment_col].isin(bad)].copy(), None\n    weights = np.ones(len(df), dtype=float)\n    weights[df[segment_col].isin(bad).to_numpy()] *= float(down_weight)\n    return df.copy(), weights\n",
+    "usage_example": "df_clean, sample_weight = filter_or_weight_segments(df, \"text\", \"label\", \"segment_id\", model, vectorizer, action=\"down_weight\")",
+    "integration_notes": "Apply after initial data dedup/basic cleaning and before final model training. Use a preliminary CV run to identify harmful segments; then re-train the full pipeline on the filtered/weighted dataset and re-evaluate with the same CV scheme.",
+    "strategy_description": "This strategy improves generalization by removing or down-weighting subsets of the training data that are distributionally mismatched to the evaluation/test data or that contain systematic noise (e.g., certain sources, prompts, topics, annotators, or collection pipelines). By reducing the influence of out-of-domain or noisy segments, the model learns decision boundaries that better match the target distribution and avoids overfitting to artifacts specific to problematic subsets. The approach is typically guided by cross-validation diagnostics (per-segment performance) and/or train–test similarity estimates.",
+    "pseudocode": "1. Define a segmentation key for training examples (e.g., source_id/topic_id/prompt_id/annotator_id) or derive clusters of examples.\n2. Quantify mismatch/noise per segment:\n   a. For each segment s:\n      - Estimate size n_s\n      - Compute segment CV metric (e.g., AUC/F1) and/or loss\n      - Optionally compute train–test similarity score for the segment (e.g., embedding distance, classifier-based domain score)\n3. Flag segments that are likely harmful:\n   a. Low CV metric vs global average, high variance across folds, extreme domain mismatch, or known systematic noise\n4. Choose an action for flagged segments:\n   a. Exclusion: remove all examples in flagged segments\n   b. Down-weighting: assign smaller sample_weight to flagged segments\n   c. Cap: keep at most k examples per flagged segment\n5. Re-train model using cleaned/weighted training set.\n6. Validate again (overall + per-segment) to confirm improvement and reduced variance.",
+    "key_parameters": {
+      "segment_key": "How data is grouped for diagnostics (e.g., data source, topic, prompt, annotator). Use any metadata that plausibly defines distribution shifts; if none exists, cluster using embeddings.",
+      "action": "One of {'exclude','down_weight','cap'}. Start with down_weight if unsure; use exclude when segment is clearly corrupted or fully out-of-domain.",
+      "down_weight_factor": "Multiplier for flagged segments' sample weights (typical: 0.1–0.7). Smaller means less influence; tune with CV.",
+      "min_segment_size": "Minimum examples required to trust segment diagnostics (typical: 30–200 depending on dataset size). Smaller segments often yield noisy estimates.",
+      "flagging_threshold": "Rule for flagging segments (e.g., segment_metric < global_metric - delta; delta ~ 0.01–0.05 for AUC, or top q% worst segments).",
+      "domain_mismatch_method": "How to score mismatch: embedding distance (cosine/OT), train-vs-test domain classifier probability, or token/statistics divergence. Choose based on available tooling.",
+      "max_examples_per_segment": "If using capping, limit per segment to reduce overrepresentation (e.g., median segment size or a fixed cap like 1k–10k).",
+      "cv_scheme": "StratifiedKFold / GroupKFold depending on leakage risk; ensure segment analysis is computed without using validation labels improperly."
+    },
+    "when_to_use": "Use when training data is aggregated from multiple sources/topics with suspected distribution shift, when some segments are known to be low quality or systematically mislabeled, when CV performance is unstable across folds, or when error analysis indicates the model exploits segment-specific artifacts. Particularly effective in text classification with prompt/topic/source heterogeneity and large training corpora.",
+    "when_not_to_use": "Avoid when training distribution is already tightly matched to deployment, when you cannot reliably identify harmful segments (no metadata + weak clustering), when dataset is small and removing data would increase variance, or when the flagged segments are actually important minority subpopulations you must support (fairness/coverage concerns).",
+    "example_impact": "Not reported in the source notebook (no before/after metric provided)."
+  },
+  "source": {
+    "notebook_id": "49405160",
+    "notebook_title": "LLM DAIGT excluded prompts",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/batprem_llm-daigt-excluded-prompts/llm-daigt-excluded-prompts.ipynb",
+    "competition": "LLM - Detect AI Generated Text",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:01:27.646097",
+  "version": "3.0"
+}

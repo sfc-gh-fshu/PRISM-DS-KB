@@ -1,0 +1,112 @@
+{
+  "id": "001569fd26c2225f",
+  "meta_tags": [
+    "knn_features",
+    "multi_scale_aggregation",
+    "matrix_pivot"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Aggregation",
+    "path": "Tabular/Regression/Feature_Engineering/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "kNN-aggregated neighbor statistics as new features",
+    "problem_type": "Tabular regression where target depends on latent similarity between entities or contexts (cluster structure not captured by raw features)",
+    "applicability": "Works well when you can construct a 2D matrix (e.g., entity × time, user × item, location × day) and similarity in rows/columns is meaningful; especially helpful when observations are noisy and you want denoised, context-aware signals.",
+    "risk_warning": "Can leak information if neighbors are computed using validation/test rows improperly (must fit neighbor structure using training-only or use careful concatenation rules); expensive in memory/time for large matrices; sensitive to scaling and missing-value handling.",
+    "expected_improvement": "1-5% relative improvement on error metrics (often larger when strong clustering exists)",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 5000,
+      "max_features": 5000,
+      "min_features": 5,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.5,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost",
+        "catboost",
+        "ridge",
+        "neural_network"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Create neighbor sets in either the entity space or context space; aggregate key features (mean/min/max/std) over top-k neighbors for multiple k to provide multi-scale smoothing/context."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "mae"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "Increases feature count and compute; can degrade if similarity metric is poorly chosen or unstable.",
+      "expected_improvement": "0.5-3% RMSE improvement; sometimes 3-8% when similarity structure is strong"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "data_preprocessing",
+      "validation"
+    ],
+    "quick_tags": [
+      "scalable",
+      "feature_smoothing",
+      "context_aware"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.neighbors import NearestNeighbors\nfrom sklearn.preprocessing import MinMaxScaler\n\ndef knn_augment(df, entity_col, context_col, sim_col, augment_cols,\n                k_list=(5, 20), aggs=(np.mean,), metric='cosine', exclude_self=True):\n    M = df.pivot(index=context_col, columns=entity_col, values=sim_col)\n    M = M.apply(lambda c: c.fillna(c.mean()), axis=0)\n    Mv = MinMaxScaler().fit_transform(M.values)\n    nn = NearestNeighbors(n_neighbors=max(k_list) + int(exclude_self), metric=metric)\n    nn.fit(Mv)\n    _, idx = nn.kneighbors(Mv)\n    if exclude_self:\n        idx = idx[:, 1:]\n\n    out = df[[entity_col, context_col]].copy()\n    for f in augment_cols:\n        Mf = df.pivot(index=context_col, columns=entity_col, values=f)\n        Mf = Mf.apply(lambda c: c.fillna(c.mean()), axis=0).values\n        for k in k_list:\n            neigh = Mf[idx[:, :k], :]\n            for agg in aggs:\n                A = agg(neigh, axis=1)  # shape: (n_context, n_entity)\n                tmp = pd.DataFrame(A, index=M.index, columns=M.columns).stack().reset_index()\n                tmp.columns = [context_col, entity_col, f'{f}_knn{k}_{metric}_{agg.__name__}']\n                out = out.merge(tmp, on=[entity_col, context_col], how='left')\n    return out",
+    "usage_example": "X_aug = knn_augment(df, 'entity_id', 'context_id', sim_col='sim_signal', augment_cols=['feat1','feat2'])",
+    "integration_notes": "Apply after basic cleaning/imputation and after computing stable per-row features, but before model training. If you use cross-validation, prefer computing neighbors and neighbor-aggregates in a fold-aware way (fit kNN on train fold profiles; generate features for valid fold without using future/held-out information). The resulting features are numeric and can be fed into any tabular regressor/classifier; consider additional scaling only if your model is scale-sensitive.",
+    "strategy_description": "Build a similarity graph over entities (or contexts) using an entity-by-context feature matrix, then augment each (entity, context) row with aggregated statistics of the same feature computed over its k-nearest neighbors. This injects “peer” information (similar entities or similar contexts), reducing noise and improving generalization when the target correlates with latent regimes shared across similar rows. It works especially well when you can represent each entity/context as a stable vector (e.g., a profile over the other axis) and when raw features are sparse or noisy.",
+    "pseudocode": "1. Choose two axes that define each sample: entity_id and context_id (e.g., user×time, product×store).\n2. Select one or more base signals for similarity (similarity_features) and one or more features to be aggregated (augment_features).\n3. Build an entity-by-context matrix M_sim for each similarity feature:\n   a. M_sim = pivot_table(df, index=context_id, columns=entity_id, values=sim_feature)\n   b. Impute missing values (e.g., column mean) and scale (e.g., min-max or z-score).\n4. Fit kNN models on these matrices (two directions optional):\n   a. Context-neighbors: neighbors among rows of M_sim (contexts) using a distance metric.\n   b. Entity-neighbors: neighbors among columns of M_sim (entities) using a distance metric.\n5. For each feature f in augment_features:\n   a. Build M_f = pivot_table(df, index=context_id, columns=entity_id, values=f)\n   b. Impute missing values.\n   c. For each k in K_list and each aggregation agg in AGG_list:\n      i. Context-based: for each context c, take its top-k neighbor contexts N_c; compute agg of M_f[N_c, :] to produce an aggregated matrix A_f_ctx.\n      ii. Entity-based: for each entity e, take its top-k neighbor entities N_e; compute agg of M_f[:, N_e] to produce an aggregated matrix A_f_ent.\n      iii. Unpivot A matrices back to long format and join to original df as new features.\n6. (Optional) Derive ratio/rank features comparing original value to neighbor aggregates, e.g., f / mean_neighbor_f.\n7. (Leakage control) If similarity/aggregation might leak across validation boundaries:\n   a. Recompute neighbor indices and aggregates within each CV fold using only the training portion for fitting and aggregation, then apply to validation.\n8. Train your model using the augmented feature set.",
+    "key_parameters": {
+      "N_NEIGHBORS_MAX": "Maximum neighbors stored per item to support multiple k values without refitting; typical 50–200 depending on data size.",
+      "K_list": "Neighborhood sizes to aggregate over; common: [3, 5, 10, 20, 50]. Smaller k captures local similarity; larger k smooths more.",
+      "direction": "Which axis to define neighbors on: 'context' (row-wise), 'entity' (column-wise), or both. Use both when entity and context each have meaningful profiles.",
+      "distance_metric": "How similarity is computed (e.g., 'minkowski' with p=1/2, 'cosine', 'canberra', 'mahalanobis'). Start with cosine/L2; try canberra for heavy-tailed features; mahalanobis when correlated dimensions matter.",
+      "p (Minkowski)": "Norm degree for minkowski distance; p=1 (L1) and p=2 (L2) are standard.",
+      "metric_params": "Extra parameters such as covariance matrix for mahalanobis; ensure it’s well-conditioned (regularize if needed).",
+      "exclude_self": "Whether to exclude the item itself from its neighbor set; usually True to avoid trivial leakage.",
+      "imputation": "How to fill missing pivot entries (column mean, global mean, 0, or iterative). Mean imputation is a strong baseline.",
+      "scaling": "Scaling before kNN (min-max, standardization). Needed so distances aren’t dominated by large-scale features.",
+      "AGG_list": "Aggregations applied over neighbors (mean/min/max/std/median). Mean is most stable; min/max can capture regime extremes; std adds dispersion signal.",
+      "rank_normalization (optional)": "Whether to replace selected features by within-context ranks to remove global drift; helpful for non-stationary contexts.",
+      "fold_aware_computation": "Whether to recompute neighbors per fold to avoid look-ahead; recommended when contexts have temporal order or when the pivot includes validation information."
+    },
+    "when_to_use": "Use when data naturally forms a two-way table (entity×context) with repeated observations per entity and per context, and when similar entities/contexts are expected to share target behavior. Works well with medium/large datasets (enough entities/contexts to define neighborhoods), noisy continuous targets, and when simple per-entity or per-context aggregations are insufficient.",
+    "when_not_to_use": "Avoid when there is no meaningful entity/context structure (single table without repeat IDs), when profiles are extremely sparse with unreliable imputation, or when computing neighbors would cause severe leakage (e.g., strict future forecasting) and you cannot do fold-aware neighbor building. Also less useful when strong models already capture interactions and there is minimal cross-entity/context signal.",
+    "example_impact": "Not explicitly quantified in the provided notebook text (no before/after metric reported), but the approach is central to a high-ranking solution and used as a major feature block."
+  },
+  "source": {
+    "notebook_id": "20850833",
+    "notebook_title": "public 2nd place solution",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/nyanpn_1st-place-public-2nd-place-solution/1st-place-public-2nd-place-solution.ipynb",
+    "competition": "Optiver Realized Volatility Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:59:22.840163",
+  "version": "3.0"
+}

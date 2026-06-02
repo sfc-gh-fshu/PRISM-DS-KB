@@ -1,0 +1,103 @@
+{
+  "id": "644d8cb9c9015423",
+  "meta_tags": [
+    "tfdata",
+    "tfrecords",
+    "input_pipeline"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Image_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Optimized TFRecord input pipeline with AUTOTUNE",
+    "problem_type": "Input pipeline bottlenecks that starve accelerators during training/inference on large image datasets",
+    "applicability": "Works best when data is stored as TFRecords (or can be converted), especially with many shards/files. Particularly effective on TPUs where input throughput frequently limits utilization.",
+    "risk_warning": "Turning off determinism can complicate reproducibility/debugging. Caching large validation sets can exceed memory. Incorrect static shapes or decode logic can cause TPU compilation errors.",
+    "expected_improvement": "1.3-3x throughput improvement; reduces step time variance and improves accelerator utilization",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.5,
+      "compatible_models": [
+        "tf.keras.applications",
+        "custom_cnn",
+        "vision_transformer"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use parallel interleaved reads, map with parallel calls, shuffle+repeat for training, cache for validation, and prefetch to overlap CPU input work with accelerator compute."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "Aggressive caching/prefetching can increase RAM usage; nondeterminism can make exact reruns differ slightly.",
+      "expected_improvement": "Usually indirect: faster training enables 0.5-3% accuracy gains via more tuning/epochs; direct gains are primarily wall-clock"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "fast",
+      "scalable",
+      "memory_aware"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "tensorflow",
+      "numpy"
+    ],
+    "code_snippet": "import tensorflow as tf\n\nAUTO = tf.data.AUTOTUNE\n\ndef make_dataset(file_patterns, parse_fn, batch_size, training=False, ordered=False, cache=False):\n    files = tf.io.gfile.glob(file_patterns)\n    opts = tf.data.Options()\n    if not ordered:\n        opts.deterministic = False\n\n    ds = tf.data.TFRecordDataset(files, num_parallel_reads=AUTO).with_options(opts)\n    ds = ds.map(parse_fn, num_parallel_calls=AUTO)\n\n    if training:\n        ds = ds.repeat().shuffle(2048)\n\n    ds = ds.batch(batch_size, drop_remainder=training)\n    if cache:\n        ds = ds.cache()\n    return ds.prefetch(AUTO)\n",
+    "usage_example": "train_ds = make_dataset(train_glob, parse_train_fn, batch_size=global_bs, training=True, ordered=False)",
+    "integration_notes": "Use during data_loading and data_preprocessing to produce batched tensors for model.fit/model.predict. Place parsing/decoding and lightweight preprocessing inside tf.data.map; apply shuffle/repeat/batch before prefetch; use cache primarily for validation/inference datasets that are reused and not too large; enforce determinism only where downstream steps require stable ordering.",
+    "strategy_description": "Build a high-throughput tf.data input pipeline for TFRecord-based image (or similar) workloads by overlapping I/O, CPU parsing/decoding, and accelerator execution. The strategy increases training and inference throughput by reading multiple shards in parallel, allowing non-deterministic interleaving (when order is irrelevant), caching reusable datasets, and prefetching batches to keep the device busy. It is especially effective on TPUs/GPUs where the model can outpace input loading unless the pipeline is aggressively parallelized and overlapped.",
+    "pseudocode": "1. Define a parse function:\n   a. Parse serialized TFExample -> raw bytes + (optional) label/id\n   b. Decode bytes into tensor (e.g., JPEG->float image)\n   c. Enforce static shapes if required by accelerator\n   d. Return (features, label) for training/validation or (features, id) for test\n2. Define load_dataset(file_patterns, labeled, ordered):\n   a. Resolve file list from file_patterns\n   b. Create tf.data.Options(); if ordered==False set deterministic=False\n   c. ds = TFRecordDataset(files, num_parallel_reads=AUTOTUNE)\n   d. ds = ds.with_options(options)\n   e. ds = ds.map(parse_fn, num_parallel_calls=AUTOTUNE)\n   f. return ds\n3. Build training pipeline:\n   a. ds = load_dataset(train_files, labeled=True, ordered=False)\n   b. ds = ds.repeat()\n   c. ds = ds.shuffle(buffer_size)\n   d. ds = ds.batch(global_batch_size, drop_remainder=True if needed)\n   e. ds = ds.prefetch(AUTOTUNE)\n4. Build validation pipeline:\n   a. ds = load_dataset(val_files, labeled=True, ordered=True or False)\n   b. ds = ds.batch(global_batch_size)\n   c. ds = ds.cache()  (memory or local file depending on size)\n   d. ds = ds.prefetch(AUTOTUNE)\n5. Build test/inference pipeline:\n   a. ds = load_dataset(test_files, labeled=False, ordered=True if you must align predictions with ids)\n   b. ds = ds.batch(global_batch_size)\n   c. ds = ds.prefetch(AUTOTUNE)\n6. For inference requiring stable ordering:\n   a. Ensure ordered=True\n   b. Split ds into feature stream and id stream using map()\n   c. Run model.predict(feature_stream)\n   d. Join predictions with ids in the same order",
+    "key_parameters": {
+      "num_parallel_reads": "Number of TFRecord shards read concurrently. Use tf.data.AUTOTUNE in most cases; otherwise set to 4–32 depending on storage and CPU cores.",
+      "experimental_deterministic (deterministic)": "If False, allows non-deterministic ordering for higher throughput. Set False for training; set True when you must preserve example order (e.g., joining with ids).",
+      "num_parallel_calls": "Parallelism for map(parse_fn). Prefer tf.data.AUTOTUNE; otherwise 4–64 depending on CPU availability and parse cost.",
+      "shuffle_buffer_size": "Size of shuffle buffer. Typical 1k–20k; larger improves randomness but uses more RAM.",
+      "cache": "Whether/where to cache a dataset (memory or file). Enable for validation or small datasets reused across epochs; avoid caching huge training sets unless caching to fast local disk is feasible.",
+      "prefetch_buffer": "Prefetch depth; tf.data.AUTOTUNE is recommended to overlap input with compute.",
+      "batch_size (global)": "Global batch size across replicas. On distributed accelerators, use per_replica_batch * num_replicas; consider drop_remainder=True on TPUs for static shapes.",
+      "repeat": "Repeat indefinitely for training pipelines driven by steps_per_epoch; omit or carefully bound repeats for evaluation/inference."
+    },
+    "when_to_use": "When training/inference is input-bound (accelerator utilization is low), when data is sharded across many TFRecord files, and when parsing/decoding (e.g., images) is CPU-heavy. Especially beneficial for large-scale CV or sequence workloads on TPUs/GPUs where parallel reads + parallel map + prefetch can substantially increase throughput.",
+    "when_not_to_use": "Avoid disabling determinism when exact example order is required (e.g., certain evaluation protocols, debugging, or when pairing outputs with side-channel metadata without ordered input). Caching should be avoided for very large datasets that do not fit memory (unless caching to an appropriate local file) and for pipelines with heavy online augmentation where caching would freeze randomness.",
+    "example_impact": "Not reported in the source notebook (no throughput/metric before-vs-after numbers provided)."
+  },
+  "source": {
+    "notebook_id": "8286572",
+    "notebook_title": "A Simple TF 2.1 notebook",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/philculliton_a-simple-tf-2-1-notebook/a-simple-tf-2-1-notebook.ipynb",
+    "competition": "Flower Classification with TPUs",
+    "medal": "silver",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:12:31.797257",
+  "version": "3.0"
+}

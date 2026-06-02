@@ -1,0 +1,109 @@
+{
+  "id": "d118b121ab1eba23",
+  "meta_tags": [
+    "self_consistency",
+    "majority_vote",
+    "answer_normalization"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Ensemble",
+    "solution_family": "Voting",
+    "path": "NLP/Question_Answering/Ensemble/Voting"
+  },
+  "preview_card": {
+    "method_name": "Self-consistent decoding + majority vote",
+    "problem_type": "Stochastic LLM inference where a single generation is noisy or unreliable",
+    "applicability": "Works well when you can sample multiple independent solutions (non-zero temperature) and the task has a well-defined, easily verifiable/parseable final output format (numbers, labels, short strings)",
+    "risk_warning": "Compute cost scales linearly with number of samples; if answer parsing is brittle or the model often omits the required format, you may discard many generations and lose gains; majority vote can reinforce systematic biases if all samples fail similarly",
+    "expected_improvement": "1-5% absolute accuracy improvement (often larger on hard QA subsets)",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 100,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 3.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Most valuable when output can be normalized (e.g., integer casting, modulo, canonical labels) and multiple generations are feasible within latency constraints."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May reduce throughput and increase latency; if normalization is aggressive it can hide uncertainty and create confident wrong answers.",
+      "expected_improvement": "Typically improves exact-match/accuracy; for classification-style outputs can improve macro-F1 by reducing random errors"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "robust",
+      "simple",
+      "compute_heavy"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "python>=3.10",
+      "re",
+      "collections (Counter)",
+      "random",
+      "numpy (optional)",
+      "a text-generation backend (e.g., transformers, vllm, or an API client)"
+    ],
+    "code_snippet": "import re\nfrom collections import Counter\nimport random\n\ndef parse_final_answer(text: str):\n    m = re.findall(r\"\\\\boxed\\{(.*?)\\}\", text)\n    return m[-1].strip() if m else None\n\ndef self_consistent_answer(generate_fn, prompt: str, n: int = 16,\n                           fallback=None) -> str:\n    candidates = []\n    for _ in range(n):\n        out = generate_fn(prompt)  # stochastic decoding inside generate_fn\n        ans = parse_final_answer(out)\n        if ans is not None:\n            candidates.append(ans)\n    if not candidates:\n        return fallback\n    counts = Counter(candidates)\n    # tie-break with tiny jitter for determinism-free stable sorting\n    scored = [(c + random.random() * 1e-6, a) for a, c in counts.items()]\n    scored.sort(reverse=True)\n    return scored[0][1]\n",
+    "usage_example": "final_answer = self_consistent_answer(generate_fn, prompt, n=32, fallback=\"\")",
+    "integration_notes": "Inference-time ensemble: place after prompt construction and text generation, before final post-processing/submission. Requires a post-processing step that canonicalizes model outputs into comparable tokens/values, then an ensemble step (voting) to select the final prediction; optionally add budget-aware controls and retry logic.",
+    "strategy_description": "Generate multiple independent model completions for the same question (using stochastic decoding), extract a structured/parseable final answer from each completion, then aggregate the candidates via majority voting (optionally with tie-break rules). This improves reliability because random sampling explores diverse reasoning paths; correct answers tend to be stable across samples while errors vary, so voting increases the probability of selecting the correct final answer when the single-sample accuracy is moderate.",
+    "pseudocode": "1. Define answer_parser(text) -> parsed_answer_or_null that extracts a final answer in a strict format (e.g., inside \\boxed{} or JSON field).\n2. For each input query q:\n   a. Build N prompt variants (optional) or reuse the same prompt N times.\n   b. For i in 1..N:\n      - Generate completion_i with stochastic decoding (temperature>0, top_p<1).\n      - parsed_i = answer_parser(completion_i)\n      - If parsed_i is valid, append to candidates.\n   c. If candidates is empty:\n      - Return fallback_answer (or trigger a retry with relaxed decoding/longer max_tokens).\n   d. Aggregate:\n      - Count frequency of each candidate value.\n      - Apply tie-breakers (e.g., prefer numerically valid, prefer shorter, or deterministic jitter).\n      - Return argmax_vote candidate.\n3. (Optional) Budget control:\n   - Reduce N or max_tokens as time/compute budget decreases.\n   - Early stop if a candidate reaches a vote threshold (e.g., >50% of samples).",
+    "key_parameters": {
+      "num_samples": "Number of independent generations per query. Typical 8–64; increase when single-sample accuracy is low, decrease for latency/cost constraints.",
+      "temperature": "Sampling randomness. Typical 0.7–1.2 for diversity; too low reduces benefits of self-consistency, too high can degrade parseability.",
+      "top_p": "Nucleus sampling cutoff controlling diversity. Typical 0.8–0.95; lower is safer but less diverse.",
+      "max_tokens": "Generation length budget. Ensure enough for reasoning + final answer; consider dynamic reduction under strict latency.",
+      "stop_sequences": "Strings that truncate generation (e.g., end-of-thought markers). Use to prevent rambling and improve parse rate.",
+      "prompt_variants": "Whether to vary system/user instructions across samples. 0–a few variants can increase diversity; too many can destabilize format adherence.",
+      "answer_format_contract": "Strict output schema to parse (e.g., \\boxed{...}, JSON). Tighter contracts increase parse success and reduce noisy votes.",
+      "validity_filter": "Rules for accepting candidates (e.g., must parse to integer/float; must satisfy constraints like modulo). Strong filters improve vote quality but risk empty sets.",
+      "tie_breaker": "Deterministic rule when counts tie (e.g., prefer smallest absolute value, rerun extra samples, or add tiny random jitter).",
+      "fallback_policy": "What to do if no valid candidates: return default, rerun with different decoding, or relax parsing/format constraints."
+    },
+    "when_to_use": "Use for generative QA where outputs can be reliably parsed into a discrete final answer (numbers, options, short strings), especially when the model’s reasoning is variable and single-pass accuracy is not high. Works well when you can afford multiple samples per query and when a strict answer format can be enforced to filter low-quality generations.",
+    "when_not_to_use": "Avoid when outputs are long-form and hard to canonicalize (summarization, open-ended generation) or when parsing is unreliable/noisy, since voting can amplify formatting artifacts. Also avoid under extreme latency/cost constraints where multiple generations are infeasible, or when decoding is already deterministic/greedy and diversity is near zero.",
+    "example_impact": "Not reported in the source notebook (no before/after metric provided)."
+  },
+  "source": {
+    "notebook_id": "72077300",
+    "notebook_title": "Deepseek-r1-distill-qwen-7b",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/itahiro_deepseek-r1-distill-qwen-7b/deepseek-r1-distill-qwen-7b.ipynb",
+    "competition": "AI Mathematical Olympiad - Progress Prize 2",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:05:02.850972",
+  "version": "3.0"
+}

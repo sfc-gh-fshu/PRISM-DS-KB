@@ -1,0 +1,102 @@
+{
+  "id": "7e27545b9429690d",
+  "meta_tags": [
+    "tensor_layout",
+    "transform_inversion",
+    "export_alignment"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Other",
+    "path": "CV/Segmentation/Feature_Engineering/Other"
+  },
+  "preview_card": {
+    "method_name": "Deterministic axis/shape standardization with explicit post-inference re-mapping",
+    "problem_type": "Segmentation pipelines where differing library conventions (HWC/CHW, depth-last/depth-first) cause misaligned masks or submission formatting errors",
+    "applicability": "Any segmentation workflow that loads data from disk into tensors, applies transforms, and must export masks in the exact original orientation and indexing",
+    "risk_warning": "Silent axis mistakes can destroy scores while looking visually plausible on a few samples; inconsistent preprocessing between training and inference can degrade performance",
+    "expected_improvement": "Prevents catastrophic metric loss (often >20-50% relative) due to misalignment; also reduces debugging time",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.05,
+      "compatible_models": [
+        "any_segmentation_model"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Standardize tensor layout early (channel-first, consistent axis order), track transforms, and explicitly permute/invert back to original space before encoding/export."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "dice",
+        "iou"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Minimal runtime overhead; main cost is added pipeline discipline.",
+      "expected_improvement": "Avoids major metric collapse from orientation/shape bugs; small overhead"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "reliability",
+      "bug_prevention",
+      "pipeline_hygiene"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "monai (optional but convenient for tracked/invertible transforms)"
+    ],
+    "code_snippet": "def preprocess(volume, axis_perm, target_shape=None, pad_to=None):\n    trace = {}\n    trace['orig_shape'] = volume.shape\n    trace['axis_perm'] = axis_perm\n    # 1) permute\n    vol = volume.transpose(axis_perm)\n    trace['inv_axis_perm'] = tuple(axis_perm.index(i) for i in range(len(axis_perm)))\n    # 2) add channel\n    vol = vol[None, ...]\n    # 3) optional resize\n    if target_shape is not None:\n        trace['pre_resize_shape'] = vol.shape\n        vol = resize_image(vol, target_shape)  # implement with linear interp\n        trace['target_shape'] = target_shape\n    # 4) optional pad\n    if pad_to is not None:\n        vol, pad_width = pad_to_shape(vol, pad_to)  # record pad widths\n        trace['pad_width'] = pad_width\n    return vol, trace\n\ndef postprocess(pred, trace, threshold=0.5):\n    mask = (sigmoid(pred) > threshold).astype('uint8')\n    if 'pad_width' in trace:\n        mask = unpad(mask, trace['pad_width'])\n    if 'target_shape' in trace:\n        mask = resize_mask(mask, trace['pre_resize_shape'])  # nearest interp\n    mask = mask[0]  # drop channel\n    mask = mask.transpose(trace['inv_axis_perm'])\n    assert mask.shape == trace['orig_shape']\n    return mask",
+    "usage_example": "mask = postprocess(model(preprocess(volume, axis_perm)[0]), preprocess(volume, axis_perm)[1])",
+    "integration_notes": "Fits across data_loading → data_preprocessing (apply axis/spatial transforms and record trace) → inference (model expects fixed axis order) → post_processing (invert transforms, then threshold/encode/save). If using a transform library with invertible ops, ensure the same trace/metadata is carried through the dataloader and available at post-processing time.",
+    "strategy_description": "Apply spatial/axis transforms during preprocessing (e.g., channel-first, reordering depth/height/width) while recording enough metadata to later reverse them so model outputs map back to the original image coordinate system. This prevents misaligned masks caused by differing conventions between data storage (H×W×D, D×H×W, etc.), network expectations (C×D×H×W), and inference-time operations (cropping, padding, resizing, tiling). Using explicit, reversible transforms (or tracked permutation/resize parameters) ensures post-processed predictions can be inverted to match the original orientation and size before saving/evaluation.",
+    "pseudocode": "1. Define a preprocessing pipeline that:\n   a. Loads image/volume and ensures a known base layout (e.g., HWD or DHW)\n   b. Adds/ensures channel dimension (C)\n   c. Reorders axes to the network-required layout (e.g., C,D,H,W)\n   d. Applies intensity normalization\n   e. Applies any spatial ops needed for inference (pad/crop/resize) while RECORDING their parameters\n2. Store per-sample \"transform_trace\" containing:\n   - original_shape\n   - axis_permutation applied (and its inverse)\n   - resize scale factors or target shape\n   - pad widths / crop slices\n   - any spacing/origin/direction info if using physical coordinates\n3. Run inference (optionally tiled/sliding-window). Output is in the model layout.\n4. Post-process logits/probabilities (activation + threshold/argmax).\n5. Invert spatial preprocessing in reverse order using transform_trace:\n   a. Undo padding/cropping\n   b. Undo resizing back to original_shape\n   c. Apply inverse axis permutation back to the original layout\n   d. Remove/merge channel dimension as required by the evaluation/serialization format\n6. Validate alignment by checking final mask shape equals original_shape and by spot-checking overlays on a few samples.\n7. Serialize predictions in the required format.",
+    "key_parameters": {
+      "axis_order_model": "Target axis order expected by the model (e.g., 'C,D,H,W' for 3D CNNs). Must match training; common choices: C,D,H,W or C,H,W,D. No universal best—be consistent end-to-end.",
+      "axis_permutation": "Permutation applied to reach axis_order_model (and its inverse). Determined from how the loader returns arrays; verify with shape assertions at each stage.",
+      "spatial_size": "Patch/ROI size for inference (especially for sliding-window). Choose based on GPU memory and receptive field; typical 3D values are tens to hundreds of voxels per dimension.",
+      "resize_mode": "Interpolation used for resizing: images -> linear/cubic; masks -> nearest. If resizing is used in preprocessing, you must invert it in post-processing.",
+      "pad_mode": "Padding strategy (constant/reflect/edge). Constant is easiest to invert; record pad widths per axis.",
+      "crop_strategy": "If center/random crops are used at inference, ensure crop coordinates are recorded so outputs can be placed back; for deterministic inference prefer center-crop with recorded slices.",
+      "threshold_or_argmax": "For multilabel use per-class thresholds (often 0.3–0.7); for multiclass use argmax. Apply after inversion if your inversion expects probabilities (usually either is fine if using nearest-like ops for masks).",
+      "sliding_window_overlap": "Overlap fraction for tiled inference (0.0–0.75). Higher overlap reduces seam artifacts but increases compute; does not change axis logic but interacts with spatial size."
+    },
+    "when_to_use": "Use when doing segmentation on 2D/3D medical or scientific images where: (1) data come in varying axis conventions (e.g., D×H×W vs H×W×D), (2) preprocessing changes spatial geometry (transpose, resize, pad, crop), or (3) inference uses patching/sliding-window. Especially important when predictions must be written back in the exact original pixel/voxel coordinates for scoring or downstream measurement.",
+    "when_not_to_use": "Avoid (or keep minimal) when inputs are already in a fixed, validated layout and you do no spatial transforms beyond intensity-only operations. Also avoid non-invertible spatial operations at inference (random crops without recording coordinates, lossy resampling without a clear inverse) if exact coordinate fidelity is required.",
+    "example_impact": "Not reported in the source notebook (no before/after metric; technique used to ensure correct mask alignment)."
+  },
+  "source": {
+    "notebook_id": "27133081",
+    "notebook_title": "3D Solution with MONAI [Infer]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/yiheng_3d-solution-with-monai-infer/3d-solution-with-monai-infer.ipynb",
+    "competition": "UW-Madison GI Tract Image Segmentation",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "High_Dimensionality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:15:13.211401",
+  "version": "3.0"
+}

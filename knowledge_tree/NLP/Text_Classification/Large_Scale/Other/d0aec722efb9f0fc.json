@@ -1,0 +1,104 @@
+{
+  "id": "d0aec722efb9f0fc",
+  "meta_tags": [
+    "tf.data",
+    "batched_tokenization",
+    "prefetch_cache"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "NLP/Text_Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Fast batched tokenization + tf.data pipeline (shuffle/batch/prefetch/cache) to remove input bottlenecks",
+    "problem_type": "Training bottlenecks where tokenization and data feeding limit GPU/TPU utilization",
+    "applicability": "Works well when datasets are medium/large or when running on accelerators (GPU/TPU) and the model is fast enough that Python-side preprocessing becomes the bottleneck",
+    "risk_warning": "Caching can exceed memory; aggressive shuffling can increase RAM; padding to a high max_len wastes compute; requires careful determinism if reproducibility is critical",
+    "expected_improvement": "20-200% speedup in training wall-clock time (same metric, faster iteration)",
+    "conditions": {
+      "max_samples": 100000000,
+      "min_samples": 5000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.6,
+      "compatible_models": [
+        "transformers",
+        "tensorflow_keras",
+        "pytorch_dataloaders"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Batch tokenization (encode_batch), avoid per-row Python loops, and build streaming datasets with prefetching/caching. This improves accelerator utilization and reduces end-to-end iteration time."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Primary benefit is iteration speed, enabling more runs and better hyperparameter selection.",
+      "expected_improvement": "Typically no direct metric change; indirect gains via faster experimentation can yield 1-5% better final metric through more tuning/iterations"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "training_loop",
+      "inference"
+    ],
+    "quick_tags": [
+      "scalable",
+      "throughput",
+      "accelerator_friendly"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "tensorflow",
+      "transformers",
+      "tokenizers",
+      "numpy"
+    ],
+    "code_snippet": "import numpy as np\nimport tensorflow as tf\nfrom tokenizers import BertWordPieceTokenizer\n\nAUTO = tf.data.AUTOTUNE\n\ndef fast_encode(texts, fast_tokenizer, max_len=128, chunk_size=512):\n    fast_tokenizer.enable_truncation(max_length=max_len)\n    fast_tokenizer.enable_padding(length=max_len)\n    ids = []\n    for i in range(0, len(texts), chunk_size):\n        batch = texts[i:i+chunk_size]\n        encs = fast_tokenizer.encode_batch(batch)\n        ids.extend([e.ids for e in encs])\n    return np.asarray(ids, dtype=np.int32)\n\ndef make_datasets(X_ids, y, Xv_ids, yv, Xt_ids, batch_size, shuffle_buf=4096):\n    train_ds = (tf.data.Dataset.from_tensor_slices((X_ids, y))\n                .shuffle(shuffle_buf)\n                .repeat()\n                .batch(batch_size)\n                .prefetch(AUTO))\n    valid_ds = (tf.data.Dataset.from_tensor_slices((Xv_ids, yv))\n                .batch(batch_size)\n                .cache()\n                .prefetch(AUTO))\n    test_ds = (tf.data.Dataset.from_tensor_slices(Xt_ids)\n               .batch(batch_size)\n               .prefetch(AUTO))\n    return train_ds, valid_ds, test_ds\n",
+    "usage_example": "train_ds, valid_ds, test_ds = make_datasets(X_train_ids, y_train, X_valid_ids, y_valid, X_test_ids, batch_size=GLOBAL_BATCH_SIZE)",
+    "integration_notes": "Fits in data_preprocessing (offline/batched tokenization), training_loop (tf.data repeat/shuffle/batch/prefetch with correct steps_per_epoch under distribution), and inference (batched tf.data for predictions). Apply after basic text cleaning and before model.fit; ensure model inputs expect fixed-length token ID tensors.",
+    "strategy_description": "Optimize transformer training throughput by (1) switching tokenization to a fast, batched tokenizer and (2) building a tf.data input pipeline that overlaps CPU preprocessing with accelerator training. This works because tokenization and host-to-device feeding often become the bottleneck for transformer fine-tuning; batching, fixed-length padding/truncation, caching, shuffling, and prefetching keep the accelerator saturated. The strategy also scales cleanly under multi-GPU/TPU by adjusting global batch size and using distribution-friendly dataset patterns.",
+    "pseudocode": "1. Detect accelerator environment and select distribution strategy (single GPU / multi-GPU / TPU).\n2. Choose a pretrained transformer tokenizer and prefer a fast implementation (Rust-backed) if available.\n3. Define encoding function:\n   a. Set truncation to MAX_LEN\n   b. Set padding to MAX_LEN (fixed shapes)\n   c. Encode texts in batches (CHUNK_SIZE) using encode_batch\n   d. Return int32 token_id matrix [N, MAX_LEN]\n4. Encode train/valid/test texts once offline (or cache results) to avoid per-epoch tokenization cost.\n5. Build tf.data pipelines:\n   a. train_ds = from_tensor_slices((X_ids, y))\n   b. train_ds = shuffle(SHUFFLE_BUFFER) -> repeat() -> batch(GLOBAL_BATCH) -> prefetch(AUTOTUNE)\n   c. valid_ds = from_tensor_slices((Xv_ids, yv)) -> batch(GLOBAL_BATCH) -> cache() -> prefetch(AUTOTUNE)\n   d. test_ds  = from_tensor_slices(Xt_ids) -> batch(GLOBAL_BATCH) -> prefetch(AUTOTUNE)\n6. Compute steps_per_epoch = floor(num_train / GLOBAL_BATCH) when using repeat().\n7. Train transformer model under distribution strategy scope; ensure input signature matches fixed shapes.\n8. Run inference using the batched test_ds for efficient throughput.",
+    "key_parameters": {
+      "MAX_LEN": "Fixed sequence length for truncation/padding; common values 128–512. Smaller improves throughput; too small may hurt accuracy if texts are long.",
+      "CHUNK_SIZE": "Batch size for tokenizer.encode_batch on CPU; typical 128–2048 depending on RAM. Larger reduces Python overhead but increases peak memory.",
+      "GLOBAL_BATCH_SIZE": "Per-step batch size across all replicas; commonly (per_replica_batch * num_replicas). Increase until you hit memory limits; larger improves device utilization but may require LR tuning.",
+      "SHUFFLE_BUFFER": "Shuffle buffer size for training dataset; typical 1k–50k. Larger improves randomness but uses more RAM.",
+      "CACHE_VALID": "Whether to cache validation dataset in memory/disk; usually true when validation fits in memory to avoid repeated input overhead.",
+      "PREFETCH": "Use tf.data.AUTOTUNE in most cases to overlap input pipeline with training.",
+      "REPEAT_TRAIN": "Use repeat() for infinite dataset when supplying steps_per_epoch; improves pipeline stability on accelerators.",
+      "DTYPE_TOKEN_IDS": "Use int32 token IDs for TF models; ensure consistent dtype to avoid retracing/casts."
+    },
+    "when_to_use": "Use when fine-tuning transformers and you observe low accelerator utilization (GPU/TPU underfed), slow epochs dominated by CPU, or high Python overhead from per-example tokenization. Especially effective for large datasets, multi-replica training, or longer sequences where tokenization cost is non-trivial.",
+    "when_not_to_use": "Avoid if your dataset is tiny and fits easily with simple tokenization (optimization won’t matter), if you must do heavy on-the-fly text augmentation that cannot be cached, or if variable-length batching is essential (fixed padding may waste compute for extremely short texts unless you implement bucketing). Also less relevant if your framework already performs fully optimized, fused tokenization on-device.",
+    "example_impact": "Not quantified in the notebook; the notebook implements batched fast tokenization plus tf.data prefetch/cache to improve throughput but does not report before/after speed metrics."
+  },
+  "source": {
+    "notebook_id": "8798031",
+    "notebook_title": "Deep Learning For NLP: Zero To Transformers & BERT",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/tanulsingh077_deep-learning-for-nlp-zero-to-transformers-bert/deep-learning-for-nlp-zero-to-transformers-bert.ipynb",
+    "competition": "Jigsaw Multilingual Toxic Comment Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:01:51.670999",
+  "version": "3.0"
+}

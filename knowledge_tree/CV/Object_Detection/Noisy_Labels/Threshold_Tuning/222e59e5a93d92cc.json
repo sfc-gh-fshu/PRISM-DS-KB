@@ -1,0 +1,114 @@
+{
+  "id": "222e59e5a93d92cc",
+  "meta_tags": [
+    "morphology",
+    "connected_components",
+    "contours",
+    "thresholding"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Object_Detection",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Threshold_Tuning",
+    "path": "CV/Object_Detection/Noisy_Labels/Threshold_Tuning"
+  },
+  "preview_card": {
+    "method_name": "Instance extraction from segmentation via morphological filtering and component-to-geometry fitting",
+    "problem_type": "Turning noisy, blob-like segmentation outputs into discrete object detections with usable shapes/scores",
+    "applicability": "Works when model outputs a foreground probability map (binary or class-specific) and objects are reasonably separable in 2D projection; common in BEV, aerial imagery, microscopy, document layout detection",
+    "risk_warning": "Thresholds/kernel sizes are sensitive; morphology can erase small objects; merged components remain a failure mode; geometry fitting may bias aspect ratios/orientations",
+    "expected_improvement": "Often 1-6 mAP points vs. raw thresholding, with cleaner precision/recall balance",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "unet",
+        "fpn",
+        "deeplab",
+        "segformer"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use when you have a dense map and need instance-level outputs; apply thresholding, morphological ops to remove speckle, then connected components/contours to produce boxes/polygons and derive scores from local probabilities."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map",
+        "f1"
+      ],
+      "secondary_metrics": [
+        "precision"
+      ],
+      "trade_off_metrics": [
+        "recall"
+      ],
+      "trade_off_description": "Aggressive filtering can reduce recall, especially for small/rare objects",
+      "expected_improvement": "2-10% improvement in precision at similar recall, or +1-6 mAP points"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing",
+      "validation"
+    ],
+    "quick_tags": [
+      "cheap_postprocess",
+      "noise_reduction",
+      "instance_extraction"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "opencv-python",
+      "scipy"
+    ],
+    "code_snippet": "import numpy as np\nimport cv2\nfrom scipy import ndimage\n\ndef probmap_to_instances(prob_fg, prob_cls=None, thr=0.5, k=3, min_area=20):\n    mask = (prob_fg > thr).astype(np.uint8)\n    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))\n    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)\n\n    labels, n = ndimage.label(mask)\n    instances = []\n    for i in range(1, n + 1):\n        ys, xs = np.where(labels == i)\n        if xs.size < min_area:\n            continue\n        pts = np.stack([xs, ys], axis=1).astype(np.float32)\n        rect = cv2.minAreaRect(pts)\n        box = cv2.boxPoints(rect)  # (4,2)\n        cx, cy = np.clip(np.round(np.mean(box, axis=0)).astype(int), 0, prob_fg.shape[1]-1)\n        score = float(prob_fg[cy, cx])\n        cls = int(np.argmax(prob_cls[:, cy, cx])) if prob_cls is not None else 1\n        instances.append({\"box\": box, \"score\": score, \"class_id\": cls})\n    return instances\n",
+    "usage_example": "instances = probmap_to_instances(prob_fg_map, prob_cls_maps, thr=0.45, k=5, min_area=50)",
+    "integration_notes": "Fits after model inference (logits/probability map generation) and before evaluation/submission/export. Typically followed by optional coordinate unprojection (grid→sensor/world), size/score filtering, and NMS/merging if fitted shapes overlap.",
+    "strategy_description": "Convert a dense per-pixel (or per-voxel) probability map into discrete object instances by binarizing, cleaning with morphological operations, extracting connected components/contours, and fitting simple geometric shapes (e.g., rotated rectangles) to each component. This works because morphology suppresses small noisy regions and separates near-by blobs, while connected components/contours provide instance boundaries from which stable parametric shapes can be estimated. The resulting instances can be scored using summary statistics from the probability map (e.g., center, mean, max) and optionally mapped into another coordinate system.",
+    "pseudocode": "1. Inputs: prob_map (H×W float in [0,1] or logits), optional class_prob_maps (C×H×W), threshold t\n2. Convert to foreground probability:\n   a. If binary: fg_prob = prob_map\n   b. If multi-class: fg_prob = 1 - P(background) or max over non-background classes\n3. Binarize:\n   mask = fg_prob > t\n4. Morphological cleanup (choose based on error mode):\n   a. If many tiny false positives: mask = MORPH_OPEN(mask, kernel)\n   b. If fragmented objects / holes: mask = MORPH_CLOSE(mask, kernel)\n   c. Optionally remove small components by area filtering\n5. Instance extraction:\n   a. Option A (connected components): labels = connected_components(mask)\n      For each label k: component_pixels = {(x,y): labels[x,y]==k}\n   b. Option B (contours): contours = find_contours(mask)\n      For each contour: polygon/points = contour points\n6. Shape fitting per instance:\n   a. Fit rotated rectangle / ellipse / convex hull / bounding box to component points\n   b. Store shape parameters (center, size, angle) and polygon corners if needed\n7. Scoring and class assignment:\n   a. Score instance using fg_prob over the component (max/mean/center)\n   b. If class_prob_maps available: assign class = argmax over classes using (center pixel, mean over component, or top-k percentile)\n   c. Filter instances by score threshold and/or min/max size constraints\n8. Optional coordinate transform:\n   a. If mask is in a projected/grid space, map fitted shape points/centers back to original/world space using known transform\n9. Output: list of instances [{geometry, score, class_id/class_name}]\n10. Validation: visualize overlay (mask, components, fitted shapes) and tune t + morphology settings for desired precision/recall",
+    "key_parameters": {
+      "threshold": "Foreground probability cutoff for binarization. Typical sweep: 0.3–0.7 (or tune to optimize F1/mAP). Lower increases recall but merges/introduces noise; higher increases precision but fragments/misses objects.",
+      "morph_op": "Type of morphological operation: 'open' (erode→dilate) removes small blobs; 'close' (dilate→erode) fills gaps/holes; combinations (open then close) often work well.",
+      "kernel_shape": "Structuring element shape for morphology (ellipse/disk, square/rect). Ellipse/disk is common for isotropic noise; rectangle can preserve axis-aligned structure.",
+      "kernel_size": "Controls aggressiveness of morphology. Typical: 3–9 pixels depending on resolution and object size; too large deletes small objects or merges neighbors.",
+      "min_component_area": "Remove components smaller than this (in pixels) to suppress noise. Set relative to expected smallest object footprint (e.g., 5–200 px).",
+      "connectivity": "Connected-components connectivity (4 or 8 in 2D). 8-connectivity merges diagonals; 4-connectivity is stricter and can reduce accidental merges.",
+      "contour_mode": "External-only vs full hierarchy. External-only reduces nested contours and speeds up instance extraction for blob-like objects.",
+      "shape_model": "Geometric primitive to fit: rotated rectangle (fast, good for rigid/boxy objects), ellipse (smooth blobs), convex hull + min-area box (more robust), axis-aligned bbox (simplest but loses rotation).",
+      "instance_score_fn": "How to compute confidence: center pixel (fast but brittle), max (optimistic), mean/median (stable), percentile (robust to outliers).",
+      "class_assignment_fn": "How to assign class in multi-class maps: center argmax (fast), mean over component (stable), majority vote over pixels (best when maps are reliable).",
+      "score_threshold": "Filter low-confidence instances post-hoc (e.g., 0.01–0.5 depending on calibration and class imbalance).",
+      "merge_policy": "Optional merging of overlapping fitted shapes/components (e.g., IoU-based NMS on fitted boxes) when segmentation tends to split objects."
+    },
+    "when_to_use": "When your model outputs dense probability/segmentation maps but evaluation/deployment needs discrete instances (boxes/polygons). Especially effective when objects form contiguous blobs in the map, labels are noisy, and you need a lightweight, interpretable post-processing step with tunable precision–recall via thresholds and morphology.",
+    "when_not_to_use": "Avoid when instances heavily overlap in the projection (e.g., crowded scenes) or when objects are frequently touching so that thresholding produces large merged regions that cannot be reliably split by simple morphology. Also less suitable when precise geometry (full 3D pose/size) is required and cannot be inferred from 2D blobs, or when probability maps are poorly calibrated and extremely noisy (consider CRFs, watershed/instance embeddings, or learned instance heads).",
+    "example_impact": "Not reported quantitatively in the source notebook (no before/after metric values were provided); used to convert segmentation outputs into box instances for downstream evaluation."
+  },
+  "source": {
+    "notebook_id": "5797847",
+    "notebook_title": "Reference Model",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/gzuidhof_reference-model/reference-model.ipynb",
+    "competition": "Lyft 3D Object Detection for Autonomous Vehicles",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels",
+    "Imbalanced_Data"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:02:47.882008",
+  "version": "3.0"
+}

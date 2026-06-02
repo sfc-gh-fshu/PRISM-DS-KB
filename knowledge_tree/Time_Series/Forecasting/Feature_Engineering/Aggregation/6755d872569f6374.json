@@ -1,0 +1,110 @@
+{
+  "id": "6755d872569f6374",
+  "meta_tags": [
+    "lag_features",
+    "multi_table_joins",
+    "online_state_update"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Forecasting",
+    "challenge": "Feature_Engineering",
+    "solution_family": "Aggregation",
+    "path": "Time_Series/Forecasting/Feature_Engineering/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Time-aware multi-table feature assembly with lagged targets",
+    "problem_type": "Forecasting with multiple related tables (static entity metadata + time-stamped exogenous signals) where temporal alignment and leakage prevention dominate performance",
+    "applicability": "Works well when you have (a) an entity/time index, (b) external covariates at different granularities (global vs local), and (c) past target values available during inference (online/rolling test or backtesting). Particularly strong for energy, demand, traffic, and financial panel forecasting",
+    "risk_warning": "High leakage risk if joins or lags are not strictly shifted forward; can explode feature count and memory; online test settings require careful state updates and deduplication",
+    "expected_improvement": "3-15% MAE/RMSE reduction versus using only raw timestamps and contemporaneous covariates",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 5000,
+      "max_features": 5000,
+      "min_features": 10,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when you can build features by shifting historical targets/covariates and joining exogenous tables at the correct forecast horizon, optionally adding aggregated (global/local) versions of the same signal."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "mae",
+        "rmse"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "inference_time"
+      ],
+      "trade_off_description": "Feature generation and inference can be 1.5-3x slower due to multiple joins and lag computations",
+      "expected_improvement": "Often 3-15% relative error reduction when lag features and correctly aligned exogenous joins are added"
+    },
+    "code_stages": [
+      "data_loading",
+      "feature_engineering",
+      "data_preprocessing",
+      "inference"
+    ],
+    "quick_tags": [
+      "leakage_safe",
+      "panel_time_series",
+      "join_heavy"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\n\ndef build_features(items_df, y_hist, exog_df, entity_keys, ts_col, lags=(24,168)):\n    df = items_df.copy()\n    ts = pd.to_datetime(df[ts_col])\n    df[\"hour\"] = ts.dt.hour\n    df[\"dow\"] = ts.dt.dayofweek\n    df[\"sin_hour\"] = np.sin(2*np.pi*df[\"hour\"]/24)\n    df[\"cos_hour\"] = np.cos(2*np.pi*df[\"hour\"]/24)\n\n    # time-safe exogenous join: last-known value before ts\n    exog = exog_df.sort_values(ts_col)\n    df = pd.merge_asof(\n        df.sort_values(ts_col), exog, on=ts_col,\n        by=entity_keys if entity_keys else None,\n        direction=\"backward\", allow_exact_matches=True\n    )\n\n    # lag features from historical target\n    y = y_hist.sort_values(ts_col)\n    for lag in lags:\n        y_l = y.copy()\n        y_l[ts_col] = y_l[ts_col] + pd.to_timedelta(lag, unit=\"h\")\n        y_l = y_l.rename(columns={\"y\": f\"y_lag_{lag}\"})\n        df = df.merge(y_l[entity_keys + [ts_col, f\"y_lag_{lag}\"]], on=entity_keys + [ts_col], how=\"left\")\n\n    return df\n",
+    "usage_example": "X_feat = build_features(X_items, y_history, exog_signals, entity_keys=[\"entity_id\"], ts_col=\"timestamp\")",
+    "integration_notes": "Fit this as a unified feature-engineering layer after raw data loading and schema normalization, and before model training/inference. In production or iterative evaluation, pair it with an update mechanism that appends newly available target/exogenous rows to cached tables, deduplicates by stable keys, and regenerates features for each incoming prediction batch using the same alignment rules to prevent leakage.",
+    "strategy_description": "Build a single, time-aware feature pipeline that enriches each prediction timestamp by joining multiple exogenous sources (e.g., weather, prices, client metadata) and by generating lag/rolling features from the target or related aggregates. The core idea is to ensure every feature is computed only from information that would have been available at the prediction time, preventing label leakage while still capturing seasonality, autoregression, and cross-entity correlations. This typically improves forecasting accuracy by combining strong time signals (calendar/seasonality), persistence (lags), and context (exogenous drivers) in a consistent train/inference workflow.",
+    "pseudocode": "1. Define a canonical key schema for all tables:\n   - entity_keys (e.g., group identifiers)\n   - timestamp column (ts)\n   - optional: date bucket (date = floor(ts))\n2. Create a storage/registry object that loads all raw sources and enforces schemas/dtypes.\n3. (Train) Build a target table y_hist with columns: [entity_keys, ts, y].\n4. Implement a feature generator function build_features(items_df, y_hist, exogenous_tables, mode):\n   a. Add calendar features from ts:\n      - hour/day/week/month/year, cyclical sin/cos encodings\n      - optional: holiday flags from a locale calendar\n   b. Join slow-moving entity metadata (e.g., customer/device attributes):\n      - join on [entity_keys, date] (optionally with known publishing delay offset)\n   c. For each exogenous source:\n      - align timestamps to the prediction ts using a time-safe rule:\n        i) if the source is a forecast: select records with issuance_time <= ts and valid_for == ts (or nearest valid window)\n        ii) if the source is historical: select last-known record strictly before ts\n      - aggregate across locations/sensors if needed (e.g., mean per entity/region)\n      - join to items_df by [entity_keys or region_keys, ts]\n   d. Create target-derived features without leakage:\n      - for each lag in LAGS: feature = y_hist shifted forward by lag so that at ts you only access y at ts-lag\n      - optionally compute group aggregates (e.g., sum/mean across related entities) first, then lag those aggregates\n      - compute rolling statistics using only past values: rolling mean/std over windows W with closed='left'\n      - optionally compute ratios/differences between different lags to encode trend\n   e. Post-process:\n      - cast floats to float32, set categorical dtypes\n      - drop raw timestamp if the model doesn’t need it\n      - ensure identical feature columns/order between train and inference\n5. (Train) Use build_features(train_items, y_hist, exogenous_tables, mode='train') and fit model.\n6. (Inference / streaming) Maintain an updatable y_hist and exogenous caches:\n   a. Append newly revealed targets/exogenous rows to the caches with deduplication on keys\n   b. Preprocess incoming test items to canonical schema\n   c. Build features with mode='inference'\n   d. Predict; optionally use separate models per regime/segment and combine predictions.\n7. Validate leakage safety:\n   - For each join, assert source_time <= ts (or equivalent availability constraint)\n   - For each lag/rolling feature, ensure it references strictly earlier timestamps than ts.",
+    "key_parameters": {
+      "entity_keys": "List of columns defining an independent time series (e.g., customer_id, product_id). Required for correct lagging and grouped aggregates.",
+      "timestamp_col": "Name of the time index column; must be timezone-consistent and monotonic within each entity.",
+      "calendar_features": "Which calendar fields to extract (hour/dayofweek/month) and whether to use cyclical encoding (sin/cos). Typically enable for hourly/daily series.",
+      "holiday_calendar": "Region/locale calendar used to create holiday flags; use when human activity drives demand. If unknown, omit or learn from data.",
+      "metadata_publish_lag": "How far metadata is delayed/forward-filled (e.g., join on date shifted by +k days). Range: 0–7 days typical; depends on refresh cadence.",
+      "forecast_valid_window": "For forecast-type exogenous data, the allowed lead-time window or selection policy (e.g., choose hours_ahead in [min,max]). Tune based on forecast horizon realism.",
+      "historical_lookback_rule": "How to align historical exogenous signals (e.g., last observation carried forward, or exact timestamp match). Use LOCF when sampling is irregular.",
+      "lags": "List of target lags (in steps) to include. Common: [24, 48, 72, 168] for hourly; choose multiples of seasonal periods.",
+      "rolling_windows": "Window sizes for rolling stats (in steps). Common: 24, 168; ensure windows are entirely in the past (closed='left').",
+      "group_aggregate_defs": "Definitions for related-entity aggregations (sum/mean over a parent group). Helps when individual series are sparse/noisy.",
+      "missing_value_policy": "Imputation strategy for joined features (e.g., fill with group mean/0, or leave as NaN for tree models).",
+      "dtype_policy": "Downcast floats (float32) and categorical handling to reduce memory and ensure consistent inference schema.",
+      "dedup_keys_per_source": "Keys used to deduplicate incremental updates (e.g., [ts, entity_keys, station_id]). Prevents drift from repeated rows."
+    },
+    "when_to_use": "Use when you have (1) time-indexed targets, (2) multiple auxiliary data sources with their own timestamps (forecasts, historical signals, metadata), and (3) meaningful seasonality and autoregressive behavior. Especially effective with medium-to-large datasets where lags/rolling stats and exogenous drivers add complementary signal, and in online/streaming inference where caches can be updated incrementally.",
+    "when_not_to_use": "Avoid when timestamps are unreliable or heavily missing such that alignment is ambiguous; when exogenous data availability at prediction time is unknown (high leakage risk); when the series are extremely short so lags/rolling windows are mostly NaN; or when the task is not genuinely temporal (randomized/ IID rows) where time-aware joins add noise.",
+    "example_impact": "Not reported in the source notebook (no before/after metric for this specific pipeline was provided)."
+  },
+  "source": {
+    "notebook_id": "49512196",
+    "notebook_title": "[V3 Tuned]Enefit PEBOP: EDA (Plotly) and Modelling",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/kononenko_v3-tuned-enefit-pebop-eda-plotly-and-modelling/v3-tuned-enefit-pebop-eda-plotly-and-modelling.ipynb",
+    "competition": "Enefit - Predict Energy Behavior of Prosumers",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Feature_Engineering",
+    "Trend_Seasonality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:55:26.414334",
+  "version": "3.0"
+}

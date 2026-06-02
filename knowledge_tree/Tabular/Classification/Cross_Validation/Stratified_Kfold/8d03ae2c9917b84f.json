@@ -1,0 +1,113 @@
+{
+  "id": "8d03ae2c9917b84f",
+  "meta_tags": [
+    "standard_scaler",
+    "kfold_bagging",
+    "checkpointing"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Cross_Validation",
+    "solution_family": "Stratified_KFold",
+    "path": "Tabular/Classification/Cross_Validation/Stratified_KFold"
+  },
+  "preview_card": {
+    "method_name": "Standardization + stratified CV bagging for MLPs",
+    "problem_type": "Noisy/unstable neural network training on tabular features with class imbalance and probability-based metrics",
+    "applicability": "Works well for MLPs on tabular data (many continuous features), especially when training is somewhat unstable or data is moderately sized; stratification helps preserve class proportions in folds",
+    "risk_warning": "Training K models is compute-expensive; if data has group structure (multiple rows per entity), stratification alone can leak—use GroupKFold when applicable; checkpointing on val loss can overfit the fold if not careful with patience/early stopping",
+    "expected_improvement": "1-5% relative improvement in logloss with reduced variance across runs",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 5000,
+      "max_features": 5000,
+      "min_features": 20,
+      "requires_gpu": false,
+      "estimated_time_factor": 5.0,
+      "compatible_models": [
+        "mlp"
+      ],
+      "incompatible_models": [
+        "naive_bayes"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Standardize inputs, train an MLP on stratified folds, save best weights by validation loss per fold, and average predicted probabilities across folds."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "logloss"
+      ],
+      "secondary_metrics": [
+        "auc"
+      ],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "Increases training cost roughly by the number of folds; may not help if the base model is already very stable.",
+      "expected_improvement": "Often improves logloss by 0.5-3% and makes predictions more stable"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "training_loop",
+      "validation",
+      "ensemble",
+      "inference"
+    ],
+    "quick_tags": [
+      "stability",
+      "probability_ensemble",
+      "neural_net_tabular"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "scikit-learn",
+      "tensorflow (keras)"
+    ],
+    "code_snippet": "from sklearn.model_selection import StratifiedKFold\nfrom sklearn.preprocessing import StandardScaler\nimport numpy as np\n\ndef fit_cv_nn(build_model, X, y, n_splits=5, seed=42, epochs=200, batch_size=256):\n    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)\n    n_classes = int(np.max(y)) + 1\n    oof = np.zeros((len(y), n_classes))\n    fold_artifacts = []  # (scaler, model)\n\n    for tr_idx, va_idx in skf.split(X, y):\n        scaler = StandardScaler().fit(X[tr_idx])\n        Xtr, Xva = scaler.transform(X[tr_idx]), scaler.transform(X[va_idx])\n        ytr = np.eye(n_classes)[y[tr_idx]]\n\n        model = build_model(input_dim=X.shape[1], n_classes=n_classes)\n        ckpt_path = \"best_fold.weights.h5\"\n        callbacks = [\n            __import__(\"keras\").callbacks.ModelCheckpoint(\n                ckpt_path, monitor=\"val_loss\", mode=\"min\", save_best_only=True, save_weights_only=True\n            )\n        ]\n        model.fit(Xtr, ytr, validation_data=(Xva, np.eye(n_classes)[y[va_idx]]),\n                  epochs=epochs, batch_size=batch_size, verbose=0, callbacks=callbacks)\n        model.load_weights(ckpt_path)\n        oof[va_idx] = model.predict(Xva, batch_size=batch_size, verbose=0)\n        fold_artifacts.append((scaler, model))\n\n    return oof, fold_artifacts\n\ndef predict_cv_nn(fold_artifacts, X_new):\n    preds = [m.predict(s.transform(X_new), verbose=0) for s, m in fold_artifacts]\n    return np.mean(preds, axis=0)\n",
+    "usage_example": "oof_probs, fold_models = fit_cv_nn(build_model, X_train, y_train); test_probs = predict_cv_nn(fold_models, X_test)",
+    "integration_notes": "Apply after basic cleaning (type casting, missing-value handling) and before model training. Scaling must be fit within each fold using only the training portion to prevent leakage; store each fold's scaler alongside its checkpointed model for consistent inference, then ensemble fold probabilities at prediction time.",
+    "strategy_description": "Standardize numeric features, then train a neural network with stratified K-fold cross-validation, saving the best checkpoint per fold based on validation loss. Averaging the fold probabilities (an ensemble) reduces variance and stabilizes predicted probability estimates, which is especially important for log-loss-style objectives. Best-checkpoint selection further limits overfitting by using the epoch that generalizes best on each fold.",
+    "pseudocode": "1. Split features/target: X, y\n2. Identify numeric feature columns (or assume all are numeric for fully-tabular numeric input)\n3. Create StratifiedKFold splitter to preserve class ratios in each fold\n4. Initialize oof_pred_probs as zeros [n_samples, n_classes] and list fold_models\n5. For each (train_idx, val_idx) in StratifiedKFold:\n   a. Fit scaler on X[train_idx] only\n   b. Transform X_train_scaled = scaler.transform(X[train_idx])\n      Transform X_val_scaled   = scaler.transform(X[val_idx])\n   c. Build a fresh neural net model (same architecture each fold)\n   d. Train with callbacks:\n      - ModelCheckpoint(save_best_only=True, monitor=val_loss)\n      - (Optional) ReduceLROnPlateau / EarlyStopping\n   e. Load best checkpoint weights for this fold\n   f. Predict validation probabilities: p_val = model.predict_proba(X_val_scaled)\n   g. Store out-of-fold predictions: oof_pred_probs[val_idx] = p_val\n   h. Save (scaler, model) for inference\n6. Evaluate CV metric using oof_pred_probs (e.g., multiclass log loss)\n7. Inference on new data:\n   a. For each fold model:\n      - Scale X_test using that fold's scaler\n      - Predict probabilities\n   b. Average probabilities across folds (optionally weighted)\n8. Return averaged probabilities and OOF predictions for diagnostics/calibration",
+    "key_parameters": {
+      "n_splits": "Number of stratified folds; typical 5 or 10. Higher reduces bias in validation but increases training cost.",
+      "shuffle": "Whether to shuffle before splitting; usually true for i.i.d. tabular data.",
+      "random_state": "Seed for reproducibility when shuffle=true.",
+      "scaler_type": "StandardScaler is common for neural nets; RobustScaler can help with heavy-tailed outliers.",
+      "checkpoint_monitor": "Metric to select best epoch; typically 'val_loss' for probabilistic objectives.",
+      "checkpoint_mode": "Use 'min' when monitoring loss; 'max' when monitoring accuracy/AUC.",
+      "max_epochs": "Upper bound on training epochs (e.g., 50–500+). Use callbacks to stop earlier or pick best checkpoint.",
+      "batch_size": "Controls optimization noise and speed; common 64–1024 depending on data size.",
+      "network_width_depth": "Hidden units/layers; start small (e.g., 2–4 layers, 128–1024 units) and tune.",
+      "dropout_rate": "Regularization strength; typical 0.1–0.6 depending on overfitting.",
+      "early_stopping_patience": "If used, typical 5–30 epochs without improvement before stopping.",
+      "ensemble_aggregation": "Usually unweighted mean of probabilities; consider weighting by fold score if folds vary."
+    },
+    "when_to_use": "Multiclass (or binary) tabular classification where you care about well-behaved probabilities (e.g., log loss) and the neural net is sensitive to feature scaling. Particularly effective when classes are imbalanced (stratification helps) and when a single train/validation split yields unstable validation curves or probability estimates.",
+    "when_not_to_use": "Avoid if you cannot afford K-fold training cost (K× more training). Also less useful when the model is scale-invariant (e.g., many tree-based methods) or when data are not i.i.d. and require grouped/time-based splitting (in those cases use GroupKFold/TimeSeriesSplit instead of StratifiedKFold).",
+    "example_impact": "Not reported numerically in the source notebook (no before/after metric comparison provided)."
+  },
+  "source": {
+    "notebook_id": "1979628",
+    "notebook_title": "Simple Neural Net for Time Series Classification",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/meaninglesslives_simple-neural-net-for-time-series-classification/simple-neural-net-for-time-series-classification.ipynb",
+    "competition": "PLAsTiCC Astronomical Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Cross_Validation",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:10:42.152724",
+  "version": "3.0"
+}

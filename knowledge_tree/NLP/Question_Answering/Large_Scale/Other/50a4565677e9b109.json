@@ -1,0 +1,109 @@
+{
+  "id": "50a4565677e9b109",
+  "meta_tags": [
+    "sharding",
+    "offloading",
+    "kv_cache"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "NLP/Question_Answering/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Sharded/layer-streamed LLM inference (load-run-offload) with caching",
+    "problem_type": "Model is too large for available GPU memory, but you still need to run inference within constrained hardware",
+    "applicability": "Works when you have access to model weights (e.g., safetensors shards) and can tolerate higher latency; especially helpful for long-context scoring where quantization alone is insufficient",
+    "risk_warning": "Complex engineering; significantly increases latency; I/O bottlenecks can dominate; careful synchronization needed for multi-GPU; can be fragile across model architectures",
+    "expected_improvement": "Enables using a stronger model otherwise impossible on the hardware (often a step-function gain vs smaller baselines)",
+    "conditions": {
+      "max_samples": 200000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 5.0,
+      "compatible_models": [
+        "transformers_causal_lm"
+      ],
+      "incompatible_models": [
+        "models_without_layer_modularity"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "When GPU RAM is limiting, stream model layers (or shards) onto GPU just-in-time, run forward, then offload; reuse KV cache to avoid recomputing shared prefixes across candidate continuations."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy",
+        "map@k"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency",
+        "cost"
+      ],
+      "trade_off_description": "Inference time can increase by 3-10x; throughput drops substantially.",
+      "expected_improvement": "Often 5-20 points absolute vs smaller models if the larger model is substantially stronger for the task"
+    },
+    "code_stages": [
+      "model_definition",
+      "inference"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "large_models",
+      "throughput_tradeoff"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "transformers",
+      "accelerate",
+      "safetensors",
+      "optimum"
+    ],
+    "code_snippet": "import torch\nfrom concurrent.futures import ThreadPoolExecutor\n\nclass WeightStreamer:\n    def __init__(self, shard_paths):\n        self.shard_paths = shard_paths\n    def load_cpu(self, shard_name):\n        # load shard weights into CPU RAM (e.g., safetensors)\n        return load_shard_state_dict(self.shard_paths[shard_name])\n\n@torch.inference_mode()\ndef stream_forward(model_skel, shard_names, streamer, batch, device, dtype):\n    future = None\n    with ThreadPoolExecutor(max_workers=1) as ex:\n        future = ex.submit(streamer.load_cpu, shard_names[0])\n        for i, name in enumerate(shard_names):\n            state = future.result()\n            if i + 1 < len(shard_names):\n                future = ex.submit(streamer.load_cpu, shard_names[i + 1])\n            materialize_shard_to_gpu(model_skel, name, state, device=device, dtype=dtype)\n            batch = run_shard(model_skel, name, batch)  # handles KV-cache reuse inside\n            offload_shard_to_meta(model_skel, name)\n            torch.cuda.empty_cache()\n    return batch\n",
+    "usage_example": "outputs = stream_forward(model_skeleton, shard_order, weight_streamer, inputs, device='cuda:0', dtype=torch.float16)",
+    "integration_notes": "Fits in the inference stage after tokenization/input construction and before post-processing/decoding. If doing retrieval-augmented or multi-candidate scoring, build inputs so that shared prefix tokens are separated from candidate suffix tokens to maximize KV-cache reuse. For multi-GPU, integrate as data-parallel inference where each device runs the same streaming loop on a subset of prompts, optionally coordinating shard loads to reduce redundant I/O.",
+    "strategy_description": "This strategy enables inference with oversized decoder-only LLMs that do not fit fully in GPU memory by streaming weights layer-by-layer from CPU/disk to GPU during the forward pass. It works by keeping only one (or a few) transformer layers resident on the GPU at a time, freeing each layer immediately after use, while reusing the prefix KV-cache to avoid recomputing attention for multiple candidate continuations (or multiple decoding branches) that share the same prompt. The result is drastically lower peak VRAM usage with acceptable latency, making large models usable on constrained accelerators (single or multi-GPU).",
+    "pseudocode": "1. Prepare model config/tokenizer; create a meta-initialized model (no parameter allocation) to avoid initial VRAM spikes\n2. Identify the ordered list of module shards to stream (embeddings, each transformer block, final norm, lm_head)\n3. Implement a thread-safe WeightStreamer:\n   a. Given a shard_name, load its tensor file from disk into CPU RAM (optionally prefetch next shard)\n   b. Expose get(shard_name) to return the CPU state_dict for that shard\n4. Build a LayerWiseRunner(model_skeleton, weight_streamer, device, dtype):\n   a. Move only non-parameter buffers (e.g., rotary caches) to GPU once\n   b. For each shard in order:\n      i. Fetch shard weights (prefetch next shard asynchronously)\n      ii. Materialize shard weights onto GPU (set module tensors to device)\n      iii. Run forward for current shard over the batch\n      iv. If using shared-prefix scoring: compute prefix KV-cache once per prompt and reuse/expand it for multiple suffixes\n      v. Immediately offload the shard back to meta/CPU and empty cache to keep VRAM low\n5. KV-cache reuse pattern (shared prompt):\n   a. For each prompt: run the prefix tokens through each block with use_cache=True to get (K,V)\n   b. For each candidate continuation: run suffix tokens with past_key_values=(K,V) and correct position_ids/attention_mask\n6. Multi-GPU option:\n   a. Split inputs across devices\n   b. Use a shared WeightStreamer coordination barrier so each device loads the same shard file once (or at least in sync)\n7. Aggregate outputs into final scores/predictions; (optional) tune batching to balance VRAM and throughput",
+    "key_parameters": {
+      "dtype": "Inference precision for streamed weights/activations (fp16/bf16). fp16 is fastest on many GPUs; bf16 can be more stable if supported.",
+      "max_seq_len": "Maximum token length used to size attention masks/position ids and manage memory. Lower reduces compute/VRAM but may truncate context.",
+      "batch_size_prompts": "Number of independent prompts processed together. Increasing improves throughput but increases activation memory; keep small under tight VRAM.",
+      "num_candidates_per_prompt": "Number of shared-prefix suffixes scored per prompt. Higher amplifies the benefit of KV-cache reuse but increases compute for suffix passes.",
+      "prefetch_depth": "How many upcoming shards to load asynchronously (typically 1). More may reduce stalls but increases CPU RAM usage and I/O contention.",
+      "shard_granularity": "Streaming unit size (per-layer vs. multi-layer chunks). Per-layer minimizes VRAM; chunking reduces I/O overhead at the cost of VRAM.",
+      "offload_policy": "How aggressively to free memory after each shard (e.g., move module to meta + cuda empty_cache). More aggressive lowers peak VRAM but adds overhead.",
+      "attention_backend": "Optional optimized attention (e.g., flash attention / BetterTransformer). Can reduce latency and memory for long sequences; ensure compatibility with cache usage.",
+      "multi_gpu_split": "How to divide work across GPUs (data-parallel prompts). Improves wall-clock but requires coordination and enough CPU I/O bandwidth."
+    },
+    "when_to_use": "Use when the target LLM is too large to fit in GPU VRAM at once, but you can tolerate higher latency from weight streaming. Especially effective for tasks that score multiple candidate continuations per prompt (multiple-choice, reranking, best-of-N) or any setting where many suffixes share the same prefix, enabling substantial KV-cache reuse. Works well when checkpoint weights are stored in shardable formats (e.g., per-layer safetensors) and CPU RAM / disk throughput is adequate.",
+    "when_not_to_use": "Avoid when you need high-throughput token-by-token generation (long autoregressive decoding) where repeatedly streaming layers per token becomes prohibitively slow; prefer quantization, tensor-parallelism, or paged attention instead. Also avoid when storage I/O is slow/unreliable (network mounts), CPU RAM is insufficient to stage shards, or when the model format cannot be easily sharded/mapped to per-layer state_dicts. Not ideal if the workload has no shared prefix (KV-cache reuse offers little benefit).",
+    "example_impact": "Not quantified numerically in the source notebook; the demonstrated impact is qualitative: enabling inference of an oversized ~70B-parameter LLM on limited VRAM by streaming layers and reusing KV-cache for multiple candidate suffixes."
+  },
+  "source": {
+    "notebook_id": "43215690",
+    "notebook_title": "Platypus2-70B with Wikipedia RAG",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/simjeg_platypus2-70b-with-wikipedia-rag/platypus2-70b-with-wikipedia-rag.ipynb",
+    "competition": "Kaggle - LLM Science Exam",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:16:09.410859",
+  "version": "3.0"
+}

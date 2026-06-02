@@ -1,0 +1,99 @@
+{
+  "id": "9d10eb68ce610003",
+  "meta_tags": [
+    "masking",
+    "padding",
+    "sequence_loss"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Ranking",
+    "challenge": "Long_Text",
+    "solution_family": "Other",
+    "path": "NLP/Ranking/Long_Text/Other"
+  },
+  "preview_card": {
+    "method_name": "Masked, shifted perplexity computation for batched sequence scoring",
+    "problem_type": "Reliable scoring of variable-length text sequences in batched LM inference without padding artifacts",
+    "applicability": "Use whenever you compute loss/perplexity on padded batches (especially with left padding) and need fair comparisons across examples/candidates of different lengths",
+    "risk_warning": "If padding tokens are not masked to -100 (or equivalent ignore index), scores become biased. Also ensure correct shift (predict token t+1 from token t) and consistent special-token handling.",
+    "expected_improvement": "Prevents large silent regressions; can recover 1-10% relative performance when padding/shift bugs exist",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 1,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "transformers_causallm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Critical whenever using token-level losses for ranking or evaluation across variable-length sequences."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "logloss",
+        "perplexity"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Negligible trade-off; slight extra bookkeeping.",
+      "expected_improvement": "Stabilizes scoring; avoids length/padding bias that can dominate rankings"
+    },
+    "code_stages": [
+      "data_preprocessing",
+      "validation",
+      "inference"
+    ],
+    "quick_tags": [
+      "correctness",
+      "low_overhead",
+      "reproducible"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "transformers",
+      "numpy"
+    ],
+    "code_snippet": "import torch\nimport torch.nn.functional as F\n\n@torch.no_grad()\ndef sequence_nll(model, tokenizer, texts, max_length=2048, score_mask=None):\n    enc = tokenizer(texts, return_tensors='pt', padding=True, truncation=True,\n                    max_length=max_length, add_special_tokens=False)\n    input_ids = enc['input_ids'].to(model.device)\n    attn = enc['attention_mask'].to(model.device)\n\n    logits = model(input_ids=input_ids, attention_mask=attn).logits  # [B,T,V]\n    labels = input_ids.clone()\n    labels[attn == 0] = -100\n    if score_mask is not None:  # score_mask: [B,T] bool, True=score\n        labels[~score_mask.to(model.device)] = -100\n\n    shift_logits = logits[:, :-1, :].contiguous()\n    shift_labels = labels[:, 1:].contiguous()\n\n    loss_tok = F.cross_entropy(\n        shift_logits.transpose(1, 2), shift_labels,\n        ignore_index=-100, reduction='none'\n    )  # [B,T-1]\n\n    valid = (shift_labels != -100)\n    nll = (loss_tok * valid).sum(dim=1) / valid.sum(dim=1).clamp_min(1)\n    return nll  # lower is better",
+    "usage_example": "best_idx = sequence_nll(model, tokenizer, candidate_texts).argmin().item()",
+    "integration_notes": "Use after text construction/tokenization and during validation/inference for reranking or selecting among candidates. Ensure masking is applied before loss computation; apply shifting between logits and labels for causal next-token alignment; aggregate per sequence with length normalization for comparability.",
+    "strategy_description": "Compute token-level cross-entropy (and optionally perplexity) for scoring candidate sequences by correctly shifting logits vs. labels for next-token prediction and masking out padding (and any non-scored context) with an ignore index. This works because causal LMs output logits for predicting the next token at each position, so aligning (shift) and masking ensures the loss reflects only valid, intended tokens. Proper masking prevents padded tokens (or prompt-only regions) from corrupting the score, making sequence ranking stable and comparable across different lengths.",
+    "pseudocode": "1. Define a scoring function score_text(model, tokenizer, text_batch):\n2.   Tokenize with padding/truncation to get input_ids [B, T] and attention_mask [B, T]\n3.   Run model forward pass to get logits [B, T, V]\n4.   Create labels = input_ids clone\n5.   Set labels where attention_mask == 0 to ignore_index (e.g., -100)\n6.   (Optional) If only a suffix should be scored (e.g., response), also set labels for prefix tokens to ignore_index\n7.   Shift for causal loss alignment:\n8.     shift_logits = logits[:, :-1, :]    # predicts token t+1\n9.     shift_labels = labels[:, 1:]        # actual token t+1\n10.  Compute per-token cross-entropy with ignore_index and no reduction\n11.  Aggregate per sequence:\n12.    token_loss_sum = sum(token_losses over time)\n13.    token_count = count(shift_labels != ignore_index)\n14.    seq_nll = token_loss_sum / max(token_count, 1)   # length-normalized NLL\n15.    seq_ppl = exp(seq_nll) (optional)\n16.  Return seq_nll (or seq_ppl) per item\n17. For ranking candidates: compute score for each candidate, select lowest seq_nll (or lowest seq_ppl).",
+    "key_parameters": {
+      "ignore_index": "Label value ignored by CrossEntropyLoss (default: -100). Must match loss function configuration.",
+      "reduction": "Use 'none' for per-token loss then aggregate manually; avoid 'mean' over all tokens unless you control masking/length normalization.",
+      "length_normalization": "Whether to divide by number of non-ignored tokens (recommended: true for fair comparison across lengths).",
+      "score_region": "Which tokens contribute to loss (e.g., 'all', 'suffix_only'); if scoring a completion given a prompt, mask prompt tokens.",
+      "padding_side": "Left vs right padding; either works if attention_mask is correct, but ensure masking aligns with your tokenizer setup.",
+      "max_length / truncation": "Controls context window; too small may cut off scored region and bias scores."
+    },
+    "when_to_use": "When ranking or selecting among candidate continuations/prompts/responses using a causal language model score (NLL/perplexity), especially with variable-length inputs that require padding. Useful for reranking, best-of-N selection, retrieval-style scoring with LMs, or any evaluation where you want a comparable token-level likelihood across samples.",
+    "when_not_to_use": "Avoid if you need a true generative evaluation that depends on decoding behavior rather than likelihood, or if truncation frequently removes critical scored tokens (scores become inconsistent). Also avoid comparing raw summed NLL across very different lengths without normalization (will bias toward shorter sequences), and avoid scoring regions that include padding or unmasked context tokens (will produce misleading losses).",
+    "example_impact": "Not reported in the source notebook (no before/after metric comparison provided)."
+  },
+  "source": {
+    "notebook_id": "51818236",
+    "notebook_title": "LLMlan3",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/levantaokkz_llm-prompt-recovey-phi2-model/llm-prompt-recovey-phi2-model.ipynb",
+    "competition": "LLM Prompt Recovery",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:16:01.392949",
+  "version": "3.0"
+}

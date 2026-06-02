@@ -1,0 +1,104 @@
+{
+  "id": "7091318f4e7b1274",
+  "meta_tags": [
+    "tta",
+    "probability_averaging",
+    "variance_reduction"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Ensemble",
+    "solution_family": "Ensemble_Tricks",
+    "path": "CV/Segmentation/Ensemble/Ensemble_Tricks"
+  },
+  "preview_card": {
+    "method_name": "Model ensemble + flip TTA averaging",
+    "problem_type": "Reducing variance and improving robustness of segmentation predictions",
+    "applicability": "Works well when multiple independently trained models (different folds/seeds/architectures) are available and the target is invariant to flips/rotations; especially helpful with limited data and high prediction variance",
+    "risk_warning": "Increases inference time linearly with (#models × #TTAs); some tasks are not flip-invariant (e.g., text direction, asymmetric anatomy) so TTA can hurt; ensure consistent resizing/upsampling alignment across TTAs",
+    "expected_improvement": "Commonly 0.5-3% IoU/Dice improvement; larger gains when single-model variance is high",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 4.0,
+      "compatible_models": [
+        "unet",
+        "deeplab",
+        "fpn",
+        "any_torch_segmentation_model"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Average sigmoid/softmax probabilities across models and simple spatial augmentations (e.g., horizontal/vertical flips). Undo the augmentation on predictions before averaging, then threshold or argmax."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "dice",
+        "iou"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Inference latency and cost increase proportional to number of ensemble members and TTAs.",
+      "expected_improvement": "0.5-3% improvement in IoU/Dice; often improves calibration/stability on hard examples"
+    },
+    "code_stages": [
+      "inference",
+      "ensemble",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "robust",
+      "easy_win",
+      "compute_heavy"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "numpy"
+    ],
+    "code_snippet": "import torch\n\ndef predict_ensemble_tta(models, x, tta_modes=(None, 'h', 'v', 'hv'),\n                         is_binary=True, threshold=0.5):\n    prob_sum, denom = None, 0\n    with torch.no_grad():\n        for m in models:\n            m.eval()\n            for mode in tta_modes:\n                x_aug = x\n                if mode in ('h','hv'): x_aug = torch.flip(x_aug, dims=[-1])\n                if mode in ('v','hv'): x_aug = torch.flip(x_aug, dims=[-2])\n                logits = m(x_aug)\n                if mode in ('h','hv'): logits = torch.flip(logits, dims=[-1])\n                if mode in ('v','hv'): logits = torch.flip(logits, dims=[-2])\n                probs = torch.sigmoid(logits) if is_binary else torch.softmax(logits, dim=1)\n                prob_sum = probs if prob_sum is None else (prob_sum + probs)\n                denom += 1\n    probs_avg = prob_sum / denom\n    if is_binary:\n        return (probs_avg > threshold).to(torch.uint8)\n    return torch.argmax(probs_avg, dim=1).to(torch.int64)\n",
+    "usage_example": "mask = predict_ensemble_tta(models, x_batch, tta_modes=(None,'h','v','hv'), is_binary=True, threshold=0.5)",
+    "integration_notes": "Fits in the inference stage after training is complete and model weights are loaded. Apply before post-processing (thresholding, connected components, tiling merge, morphological ops) because averaging should be done on probabilities/logits, not on hard masks. In a tiled pipeline, compute probs per tile, un-augment, average across models/TTAs, then stitch tiles (optionally averaging overlaps) and only then threshold to a final mask.",
+    "strategy_description": "At inference time, run multiple trained models (and optionally multiple augmented views of each input, e.g., flips), convert each model output to probabilities, then average probabilities before thresholding/argmax. This reduces variance and sensitivity to orientation/appearance changes by approximating an expectation over model uncertainty (ensemble) and small input perturbations (TTA). The final prediction is typically more stable and better calibrated than any single forward pass.",
+    "pseudocode": "1. Load K trained segmentation models; set to eval mode.\n2. Define a small set of test-time augmentations (TTAs), e.g., [identity, horizontal_flip, vertical_flip, hv_flip].\n3. For each input sample (or tile) in the test dataloader:\n   a. Initialize prob_sum = 0; denom = 0\n   b. For each model m in models:\n      i. For each augmentation a in TTAs:\n         - x_aug = apply_aug(x, a)\n         - logits = m(x_aug)\n         - logits = invert_aug_on_output(logits, a)  # unflip/unrotate back\n         - probs = sigmoid(logits) (binary) or softmax(logits) (multi-class)\n         - prob_sum += probs; denom += 1\n   c. probs_avg = prob_sum / denom\n   d. (Optional) Resize probs_avg back to original resolution if using downsampled inference.\n   e. Convert probs_avg to discrete mask:\n      - binary: mask = probs_avg > threshold\n      - multi-class: mask = argmax(probs_avg, axis=class_dim)\n4. (Optional post-processing) Merge tile predictions back into full image, handle overlaps (average/weight), then apply final threshold.\n5. Export predictions in the required format.",
+    "key_parameters": {
+      "tta_transforms": "Set of lightweight, label-preserving transforms (commonly flips). Start with [none, H, V, HV]; add rotations only if model/labels are rotation-invariant.",
+      "ensemble_size_K": "Number of independently trained models/checkpoints. Typical: 2–10; diminishing returns after ~5 depending on diversity.",
+      "probability_merge": "How to combine outputs: mean (default), weighted mean (if some models are better), or geometric mean (sometimes sharper).",
+      "threshold": "Binary segmentation probability cutoff. Tune on validation (common range 0.3–0.7). For multi-class, usually argmax without threshold.",
+      "weights_per_model_or_tta": "Optional weights for each model/TTA. Use uniform unless you have reliable validation metrics for weighting.",
+      "use_fp16": "Whether to run inference in half precision for speed/memory. Ensure numerical stability for probability averaging.",
+      "resize_or_upsample_method": "If inference uses reduced resolution, choose interpolation (bilinear for probabilities) and ensure consistent alignment."
+    },
+    "when_to_use": "Use when you have multiple trained checkpoints/models and want a reliable boost in segmentation quality without retraining. Especially effective under domain shift, noisy labels, small-to-medium datasets (higher model variance), or when objects appear in varied orientations and flips are label-preserving. Also useful when evaluation metric rewards calibration and boundary stability (e.g., Dice/IoU).",
+    "when_not_to_use": "Avoid if inference latency/memory is extremely constrained (edge/real-time) or if augmentations are not label-preserving (e.g., left/right anatomical asymmetry where flips change meaning). Gains may be small if models are highly correlated (same seed, same training schedule) or if the single model is already very stable and data is abundant.",
+    "example_impact": "Not reported in the source notebook (no before/after metric numbers provided)."
+  },
+  "source": {
+    "notebook_id": "12980793",
+    "notebook_title": "HuBMAP Pytorch/fast.ai starter sub",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/iafoss_hubmap-pytorch-fast-ai-starter-sub/hubmap-pytorch-fast-ai-starter-sub.ipynb",
+    "competition": "HuBMAP - Hacking the Kidney",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:10:38.749437",
+  "version": "3.0"
+}

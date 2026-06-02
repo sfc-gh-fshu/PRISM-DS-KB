@@ -1,0 +1,112 @@
+{
+  "id": "cd77a22591494a12",
+  "meta_tags": [
+    "tfrecord",
+    "tf.data",
+    "prefetch"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Segmentation/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "IO-efficient serialized dataset + tf.data pipeline",
+    "problem_type": "Training bottlenecked by disk IO and costly paired reads (image and mask) in segmentation",
+    "applicability": "Works when each sample has multiple aligned modalities/targets (image+mask, multi-channel inputs, auxiliary labels) and training benefits from streaming, caching, prefetching, and parallel decode/augment",
+    "risk_warning": "Caching large datasets can exceed RAM; careful with deterministic vs nondeterministic ordering for reproducibility; ensure masks use nearest-neighbor resizing/warps to avoid label corruption.",
+    "expected_improvement": "10-50% faster training wall-clock (often enabling more experiments or bigger models within the same budget)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.7,
+      "compatible_models": [
+        "tensorflow_keras_models"
+      ],
+      "incompatible_models": [
+        "non_tensorflow_training_loops_without_adaptation"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Serialize aligned inputs/targets together; decode once; apply paired augmentations; use map(num_parallel_calls), batch, prefetch(AUTOTUNE); consider cache locally when feasible."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "dice",
+        "iou"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "iteration_speed"
+      ],
+      "trade_off_description": "Primary benefit is speed/stability rather than direct metric gain.",
+      "expected_improvement": "Indirect: enables more training/experimentation and reduces undertraining due to IO limits"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "scalable",
+      "tpu_friendly",
+      "throughput"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "tensorflow",
+      "tensorflow-addons (optional, for geometric transforms)",
+      "numpy (optional, for bookkeeping/utilities)"
+    ],
+    "code_snippet": "import tensorflow as tf\n\nAUTO = tf.data.AUTOTUNE\n\ndef _parse_record(serialized, training, out_size):\n    spec = {\n        \"image\": tf.io.FixedLenFeature([], tf.string),\n        \"mask\":  tf.io.FixedLenFeature([], tf.string),\n        \"height\": tf.io.FixedLenFeature([], tf.int64),\n        \"width\":  tf.io.FixedLenFeature([], tf.int64),\n    }\n    ex = tf.io.parse_single_example(serialized, spec)\n    h, w = ex[\"height\"], ex[\"width\"]\n\n    img = tf.io.decode_raw(ex[\"image\"], tf.uint16)\n    img = tf.reshape(img, [h, w, 3])\n    img = tf.cast(img, tf.float32)\n    img = img / (tf.reduce_max(img) + 1e-6)\n\n    msk = tf.io.decode_raw(ex[\"mask\"], tf.uint8)\n    msk = tf.reshape(msk, [h, w, 3])\n    msk = tf.cast(msk, tf.float32) / 255.0\n\n    img = tf.image.resize_with_pad(img, out_size[0], out_size[1], method=\"nearest\")\n    msk = tf.image.resize_with_pad(msk, out_size[0], out_size[1], method=\"nearest\")\n\n    if training:\n        img = tf.image.random_flip_left_right(img)\n        msk = tf.image.random_flip_left_right(msk)\n\n    img.set_shape([out_size[0], out_size[1], 3])\n    msk.set_shape([out_size[0], out_size[1], 3])\n    return img, msk\n\ndef make_dataset(file_list, training=True, batch_size=32, out_size=(256, 256), cache=False):\n    ds = tf.data.TFRecordDataset(file_list, num_parallel_reads=AUTO)\n    if cache:\n        ds = ds.cache()\n    if training:\n        ds = ds.repeat().shuffle(2048)\n        opt = tf.data.Options(); opt.experimental_deterministic = False\n        ds = ds.with_options(opt)\n    ds = ds.map(lambda x: _parse_record(x, training, out_size), num_parallel_calls=AUTO)\n    ds = ds.batch(batch_size, drop_remainder=False).prefetch(AUTO)\n    return ds\n",
+    "usage_example": "train_ds = make_dataset(train_files, training=True, batch_size=global_batch, out_size=(H, W), cache=False)",
+    "integration_notes": "Fits in the data_loading and data_preprocessing stages: after you have created sharded single-record files (or an equivalent paired-record format), and before model training. In the training_loop stage, ensure steps_per_epoch aligns with record counts and global_batch_size, and use a non-repeating, non-shuffled, non-augmented pipeline for validation/testing.",
+    "strategy_description": "Build a high-throughput segmentation input pipeline by packaging each training example as a single serialized record containing both image and mask, then decoding and augmenting them together inside a tf.data pipeline. This reduces I/O overhead (one read per paired sample), enables parallel decoding/augmentation, and overlaps CPU input work with accelerator training via batching and prefetching. The approach is especially effective when training on accelerators (GPU/TPU) where input stalls frequently become the main bottleneck.",
+    "pseudocode": "1. Store data as single-record examples:\n   - For each sample: serialize {image_bytes, mask_bytes, height, width, optional_id}\n   - Shard into multiple record files for parallel reads\n\n2. Define decoders:\n   - decode_image(bytes, h, w) -> float32 tensor, normalize, resize/pad, set static shape\n   - decode_mask(bytes, h, w) -> float32 tensor, scale to [0,1], resize/pad (nearest), set static shape\n\n3. Define parse_and_preprocess(record):\n   a. example = parse_single_example(record, schema)\n   b. img = decode_image(example.image, example.height, example.width)\n   c. msk = decode_mask(example.mask, example.height, example.width)\n   d. if training_mode:\n        - apply paired geometric augments to (img, msk)\n        - apply photometric augments to img only\n        - optionally apply paired cutout/dropout\n   e. return (img, msk) (or include id if needed)\n\n4. Build tf.data pipeline:\n   a. ds = TFRecordDataset(file_list, num_parallel_reads=AUTOTUNE)\n   b. if cache: ds = ds.cache()\n   c. if repeat: ds = ds.repeat()\n   d. if shuffle:\n        ds = ds.shuffle(buffer_size, seed)\n        set non-deterministic options for speed\n   e. ds = ds.map(parse_and_preprocess, num_parallel_calls=AUTOTUNE)\n   f. ds = ds.batch(global_batch_size, drop_remainder)\n   g. ds = ds.prefetch(AUTOTUNE)\n\n5. Training loop integration:\n   - Compute steps_per_epoch from record counts and global_batch_size\n   - Feed ds to model.fit / custom training loop\n   - For validation: disable repeat/shuffle/augment; keep map->batch->prefetch",
+    "key_parameters": {
+      "record_schema": "Fields stored per example (image bytes, mask bytes, height, width, optional id/metadata). Keep image+mask together to avoid double reads.",
+      "num_parallel_reads": "Parallel file readers for TFRecordDataset. Use tf.data.AUTOTUNE in most cases; increase only if storage bandwidth allows.",
+      "cache": "Whether to cache decoded records (memory) or a cached file. Use true for small/medium datasets or repeated epochs; disable if memory pressure or if decoding is cheap vs dataset size.",
+      "repeat": "Repeat dataset indefinitely for training to avoid iterator exhaustion; typically true for training and false for validation/testing.",
+      "shuffle_buffer": "Shuffle buffer size controlling randomness vs memory. Common range: 512–8192; larger improves randomness but costs RAM.",
+      "deterministic": "Set deterministic=False when shuffling/parallel mapping to increase throughput; keep deterministic=True for debugging or strict reproducibility.",
+      "num_parallel_calls": "Parallelism for map(decode/augment). Use AUTOTUNE; cap if CPU becomes saturated and hurts overall system stability.",
+      "global_batch_size": "Per-step batch size across all replicas. Often = per_replica_batch * num_replicas. Tune to maximize accelerator utilization without OOM.",
+      "drop_remainder": "True recommended for TPU or when static batch shapes are required for XLA; false if you want to use all samples.",
+      "resize_method_image": "Interpolation for images (bilinear/area/nearest). For medical-like scans, nearest can preserve discrete intensities; bilinear often fine.",
+      "resize_method_mask": "Use nearest-neighbor to avoid creating fractional labels in masks.",
+      "normalization": "Per-image scaling (e.g., divide by max or standardize). Choose consistent normalization matching model pretraining or domain needs.",
+      "paired_geometric_aug_p": "Probability of applying geometric transforms to both image and mask. Typical 0.3–0.9 depending on overfitting risk.",
+      "photometric_aug_p": "Probability for color/intensity jitter on image only. Typical 0.0–0.8 depending on modality.",
+      "prefetch_buffer": "Prefetch depth; AUTOTUNE is generally best to overlap CPU and accelerator."
+    },
+    "when_to_use": "Use when training segmentation (or any paired-input task) where image and label/mask must stay aligned, and throughput matters (large datasets, heavy decoding/augmentation, training on GPU/TPU). Particularly helpful if training shows low accelerator utilization or frequent input pipeline stalls, or when reading many small files becomes a bottleneck.",
+    "when_not_to_use": "Avoid (or simplify) when the dataset is tiny and fits entirely in memory as tensors, when augmentation is minimal and I/O is not limiting, or when you cannot conveniently package paired data into a single record format. Also avoid nondeterministic pipeline options if exact reproducibility is required for auditing/regulatory reasons.",
+    "example_impact": "Not quantified in the source notebook (no before/after throughput or metric comparison was reported)."
+  },
+  "source": {
+    "notebook_id": "27165485",
+    "notebook_title": "UWMGI: TransUNet 2.5D [Train] [TF]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/awsaf49_uwmgi-transunet-2-5d-train-tf/uwmgi-transunet-2-5d-train-tf.ipynb",
+    "competition": "UW-Madison GI Tract Image Segmentation",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:16:27.632500",
+  "version": "3.0"
+}

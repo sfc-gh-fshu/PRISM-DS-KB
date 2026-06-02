@@ -1,0 +1,105 @@
+{
+  "id": "2e6ab4334bd194da",
+  "meta_tags": [
+    "soft_voting",
+    "calibration",
+    "thresholding"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Named_Entity_Recognition",
+    "challenge": "Ensemble",
+    "solution_family": "Voting",
+    "path": "NLP/Named_Entity_Recognition/Ensemble/Voting"
+  },
+  "preview_card": {
+    "method_name": "Weighted soft-voting ensemble with post-hoc threshold calibration for token classification",
+    "problem_type": "Single NER/token-classification model is unstable; errors concentrate in minority entity classes and decision boundary vs 'non-entity' class is miscalibrated",
+    "applicability": "Works well when you have multiple diverse token classifiers (different checkpoints/folds/architectures) producing per-token logits/probabilities on the same tokenization scheme. Especially useful when the 'background' class dominates and calibration matters.",
+    "risk_warning": "Requires consistent label mapping and aligned tokenization across models. If probabilities are miscalibrated (common after quantization), threshold must be validated on a holdout set to avoid precision collapse.",
+    "expected_improvement": "0.2-2.0% absolute F1 improvement vs best single model; larger gains when models are diverse",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 200,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "transformers",
+        "pytorch",
+        "onnxruntime"
+      ],
+      "incompatible_models": [
+        "models_with_incompatible_tokenizers_or_label_spaces"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Average per-token probabilities across models (optionally weighted by validation quality), then apply a calibrated threshold that decides when to override 'O' with best non-O class."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Lowering the 'O' threshold boosts recall but can increase false positives; tune for the target metric.",
+      "expected_improvement": "Often increases minority-class recall by 3-10% relative, translating to 0.2-2.0% absolute F1"
+    },
+    "code_stages": [
+      "ensemble",
+      "post_processing",
+      "inference"
+    ],
+    "quick_tags": [
+      "robust",
+      "scalable",
+      "high_impact"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch (or any framework to run models)",
+      "scipy (optional, for softmax)",
+      "onnxruntime (optional, for accelerated inference)"
+    ],
+    "code_snippet": "import numpy as np\n\ndef softmax(x, axis=-1):\n    x = x - np.max(x, axis=axis, keepdims=True)\n    e = np.exp(x)\n    return e / np.sum(e, axis=axis, keepdims=True)\n\ndef ensemble_and_threshold(list_of_logits, weights, o_index, tau):\n    w = np.array(weights, dtype=np.float32)\n    w = w / w.sum()\n    probs = [softmax(L, axis=-1) for L in list_of_logits]  # each: (T, C)\n    probs_ens = np.tensordot(w, np.stack(probs, axis=0), axes=(0, 0))  # (T, C)\n\n    p_o = probs_ens[:, o_index]\n    probs_no_o = probs_ens.copy(); probs_no_o[:, o_index] = -1.0\n    best_entity = np.argmax(probs_no_o, axis=-1)\n\n    pred = np.where(p_o >= tau, o_index, best_entity)\n    return pred, probs_ens\n",
+    "usage_example": "pred_ids, probs = ensemble_and_threshold(list_of_logits, weights=[1,1,2], o_index=o_class_id, tau=0.95)",
+    "integration_notes": "Fits at inference time after tokenization and model forward passes, before any span decoding or rule-based post-processing. If you do additional decoding constraints (BIO fixes) or regex/rule augmentations, apply them after thresholded token predictions to keep the ensemble’s calibration effect intact.",
+    "strategy_description": "Combine multiple token-level sequence labeling models by averaging their per-token class probabilities with configurable weights, producing a smoother and typically more accurate consensus than any single model. Then calibrate the final label decision with an explicit confidence threshold that compares the non-entity (\"O\") probability against the best entity probability, reducing missed entities (recall) or false positives (precision) depending on threshold. This works because ensembles reduce variance and model-specific errors, while the O-vs-entity gate explicitly tunes the dominant failure mode in NER: over-predicting or under-predicting entities.",
+    "pseudocode": "1. Train or load M token-classification models with the same label set\n2. For each model m in 1..M:\n   a. Run inference on the same tokenized inputs to obtain logits_m[t, c] per token t and class c\n   b. Convert logits to probabilities: probs_m[t, c] = softmax(logits_m[t, :])\n3. Weighted probability ensemble:\n   a. Normalize weights: w_m = w_m / sum_m(w_m)\n   b. For each token t:\n      probs_ens[t, c] = sum_m w_m * probs_m[t, c]\n4. O-vs-entity thresholding (calibrated decoding):\n   a. Let p_O = probs_ens[t, O_class]\n   b. Let best_entity_class = argmax over c != O_class of probs_ens[t, c]\n   c. If p_O >= tau: predict O_class\n      Else: predict best_entity_class\n5. (Optional) Apply standard sequence constraints (e.g., BIO validity fixes) and span aggregation\n6. Output token-level labels or aggregated entity spans",
+    "key_parameters": {
+      "model_weights": "Relative contribution of each model in probability averaging. Use uniform (all 1s) as a strong baseline; tune weights via validation (e.g., proportional to CV score or inverse log-loss).",
+      "tau_o_confidence_threshold": "Decision threshold for predicting non-entity vs entity. Typical range 0.80–0.995; higher increases precision (more O), lower increases recall (more entities). Tune on validation to optimize the target metric.",
+      "probability_space": "Ensemble in probability space (post-softmax) rather than logits when models have different calibration. If models are similarly trained and calibrated, logit averaging can also work.",
+      "label_index_o": "Index/name of the non-entity class used by the threshold gate; must match the label mapping across models.",
+      "temperature_scaling_optional": "Optional calibration before ensembling/thresholding (T in 0.7–2.0) if probabilities are over/under-confident."
+    },
+    "when_to_use": "Use for token classification / NER when you have multiple reasonably diverse models (different seeds, architectures, training data variants, or checkpoints) and want a predictable accuracy lift with minimal feature engineering. Especially effective when the main errors are borderline entity tokens where models disagree, and when you need an explicit precision–recall control knob (the O-vs-entity threshold).",
+    "when_not_to_use": "Avoid when models do not share the exact same tokenization-to-token alignment or label set (unless you implement robust alignment and label harmonization). Not ideal if you only have one model (no ensemble benefit), or if inference latency/memory budgets cannot accommodate multiple forward passes (unless you distill or use a smaller ensemble).",
+    "example_impact": "Reported inference speedup from ~30% up to ~200% (via ONNX + reduced precision); small quality degradation can be mitigated by tuning the O-vs-entity threshold."
+  },
+  "source": {
+    "notebook_id": "54191948",
+    "notebook_title": "📈[0.968 to onnx] 30%-200% speedup PII Inference",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/lavrikovav_0-968-to-onnx-30-200-speedup-pii-inference/0-968-to-onnx-30-200-speedup-pii-inference.ipynb",
+    "competition": "The Learning Agency Lab - PII Data Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Imbalanced_Data"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:05:49.906786",
+  "version": "3.0"
+}

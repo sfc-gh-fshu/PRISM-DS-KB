@@ -1,0 +1,109 @@
+{
+  "id": "fd934145e6eff4dc",
+  "meta_tags": [
+    "end_to_end_benchmark",
+    "compute_budgeting",
+    "latency_estimation"
+  ],
+  "taxonomy": {
+    "modality": "Multimodal",
+    "task_type": "Ranking",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Multimodal/Ranking/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Throughput-constrained pipeline tuning",
+    "problem_type": "Inference pipelines with strict runtime/compute limits where quality improves with more compute (steps, sampling, ensembling, retries)",
+    "applicability": "Works for competitions/production settings with hard latency limits or fixed submission windows. Especially relevant when a pipeline has multiple expensive stages (generation → conversion → scoring) and total cost must be controlled.",
+    "risk_warning": "Optimizing for speed can silently degrade quality; benchmarking must include one-time initialization costs, caching/warmup behavior, and worst-case latency (not just averages).",
+    "expected_improvement": "Not a direct metric lift alone, but enables larger candidate counts / better settings within the same budget; often the difference between feasible and non-feasible submissions",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 100,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Useful whenever you must hit a throughput target and can adjust quality knobs (steps, precision, retries, batch size) while measuring end-to-end latency."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "More aggressive speedups (lower precision/steps) may reduce output quality",
+      "expected_improvement": "Indirect: can unlock higher-performing settings within the same time limit (e.g., more candidates or more compute per sample)"
+    },
+    "code_stages": [
+      "validation",
+      "inference"
+    ],
+    "quick_tags": [
+      "benchmarking",
+      "runtime_budget",
+      "systems"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "time",
+      "numpy",
+      "torch",
+      "tqdm (optional)",
+      "a generation library (e.g., transformers/diffusers or equivalent)",
+      "an evaluation/scoring component (proxy or official-like)",
+      "a postprocessing/validation library appropriate to the output format"
+    ],
+    "code_snippet": "def budget_aware_infer(inputs, generator, postprocess, scorer, cfg, time_budget_s):\n    # cfg: steps, best_of_n, simplify_level, etc.\n    generator.warmup()  # no-op if not needed\n\n    outputs = []\n    for x in inputs:\n        t0 = now()\n        best_y, best_s = None, float('-inf')\n\n        for k in range(cfg['best_of_n']):\n            if now() - t0 > time_budget_s * 0.95:\n                break\n            y = generator.sample(x, steps=cfg['steps'], seed=k)\n            y = postprocess(y, level=cfg['simplify_level'])\n            if not is_valid(y):\n                continue\n            s = scorer.score(y, x)\n            if s > best_s:\n                best_y, best_s = y, s\n\n        outputs.append(best_y if best_y is not None else minimal_valid_output())\n    return outputs",
+    "usage_example": "preds = budget_aware_infer(X_eval, generator, postprocess, scorer, cfg={'steps': 20, 'best_of_n': 4, 'simplify_level': 2}, time_budget_s=12.0)",
+    "integration_notes": "Fits in validation and inference stages: (1) during validation, run an end-to-end throughput benchmark and a small grid search over budget knobs using a proxy/official-like scorer; (2) during inference, apply the chosen configuration with warmup, latency tracking, constraint validation, and a fallback path to guarantee valid outputs under budget.",
+    "strategy_description": "Design inference as an explicit budget optimization problem: trade output quality against runtime by tuning key knobs (e.g., sampling steps, number of candidates, post-processing complexity) and selecting the best candidate with a fast proxy or official-like scorer. This works because many generative/ranking systems have diminishing returns per extra compute; reallocating compute (fewer steps but more candidates, lighter post-processing, caching) can yield higher expected best-of-N quality under a fixed time/compute cap. Validate end-to-end throughput early (including model load, preprocessing, postprocessing, and scoring) to ensure the full pipeline meets submission or production latency constraints.",
+    "pseudocode": "1. Define constraints:\n   a. time_budget_per_item (seconds) and/or total_time_budget\n   b. max_memory_budget, device_map, batch_size\n   c. output_constraints (format limits, size limits, validity checks)\n2. Identify quality/runtime knobs:\n   - base_generator_quality_knobs (e.g., inference_steps, guidance_strength, resolution)\n   - candidate_count N (best-of-N sampling)\n   - postprocess_complexity (e.g., simplification level, compression)\n   - scorer_cost (proxy scorer vs official-like scorer)\n3. Build an end-to-end pipeline function:\n   pipeline(input):\n     - generate N candidates (possibly with different seeds/temperatures)\n     - postprocess each candidate (enforce constraints)\n     - score candidates (proxy or official-like)\n     - select argmax score\n     - return best_output\n4. Throughput benchmark (must be end-to-end):\n   a. Warm up models (one dummy run) to amortize lazy initialization\n   b. For a representative sample of inputs:\n      - time generation, postprocess, scoring separately and total\n      - record failures (invalid outputs, constraint violations)\n   c. Estimate total runtime for full workload\n5. Budget search / calibration loop:\n   a. Choose a small grid over key knobs (steps, N, postprocess level)\n   b. For each setting:\n      - run pipeline on a small validation set\n      - compute mean score and mean/percentile latency\n      - compute expected score under budget (e.g., score with penalty if latency exceeds budget)\n   c. Pick the highest-scoring configuration that satisfies latency and memory budgets with safety margin\n6. Final validation:\n   a. Run full end-to-end dry run with final settings\n   b. Add guardrails: timeouts, fallback to simpler settings, deterministic seeding if needed\n   c. Log telemetry (latency breakdown, success rate, size utilization) for debugging",
+    "key_parameters": {
+      "time_budget_per_item": "Hard or soft latency target for one input; set from platform constraints; keep 10–30% safety margin.",
+      "num_candidates (best_of_n)": "How many stochastic samples to generate and then select the best; typical 1–8 depending on generator speed and diminishing returns.",
+      "generator_steps_or_iterations": "Controls generator compute per sample (e.g., diffusion steps / decoding iterations); tune for diminishing returns; common approach: fewer steps + higher best_of_n.",
+      "guidance_strength_or_temperature": "Controls adherence vs diversity; moderate values often best when combined with best-of-N; tune to avoid mode collapse or irrelevant outputs.",
+      "output_resolution_or_detail_level": "Higher detail often increases runtime and postprocess cost; choose the smallest that still supports task fidelity.",
+      "postprocess_simplification_level": "Compression/simplification intensity to meet output constraints; higher simplification reduces size/time but can hurt fidelity.",
+      "scorer_type": "Proxy scorer (fast) vs official-like scorer (slow); use proxy for search and occasional official-like checks to prevent mismatch.",
+      "device_placement_and_precision": "Mixed precision / quantization / multi-device mapping; improves throughput but may affect quality; validate numerically and visually.",
+      "warmup_runs": "Number of initial runs excluded from benchmarks to avoid one-time initialization costs; usually 1–3.",
+      "timeout_and_fallback_policy": "If latency exceeds threshold or output invalid, reduce steps/N or return a minimal valid output to avoid hard failures."
+    },
+    "when_to_use": "Use when inference is the bottleneck (large models, slow generation, expensive scoring) and you must satisfy strict per-item or total runtime limits. Especially effective for stochastic generators where sampling multiple candidates and selecting by a scorer improves expected quality, and for pipelines with format/size constraints that require postprocessing. Also valuable when deployment/submission environments differ from development, making end-to-end throughput validation critical.",
+    "when_not_to_use": "Avoid when inference is already far below the latency budget (no need to trade quality), when outputs are deterministic and best-of-N provides no benefit, or when you cannot score candidates reliably (no proxy/metric and no human-in-the-loop). Also risky if the scoring proxy poorly correlates with the true objective, causing over-optimization to a mismatched metric.",
+    "example_impact": "Notebook reports end-to-end time of ~10–20 seconds per generated candidate (generate → convert → score). It notes that reducing generator iterations allows ~5 candidates per prompt at lower steps versus ~3 candidates at higher steps under similar time constraints (a budget reallocation to improve best-of-N quality)."
+  },
+  "source": {
+    "notebook_id": "78222120",
+    "notebook_title": "Stable Diffusion -> SVG -> Scoring Metric",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/richolson_stable-diffusion-svg-scoring-metric/stable-diffusion-svg-scoring-metric.ipynb",
+    "competition": "Drawing with LLMs",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:08:03.875024",
+  "version": "3.0"
+}

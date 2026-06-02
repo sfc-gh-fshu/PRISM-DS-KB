@@ -1,0 +1,100 @@
+{
+  "id": "8ff06498fea58207",
+  "meta_tags": [
+    "streaming_inference",
+    "stateful_rnn",
+    "chunking"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Neural_Network",
+    "path": "Time_Series/Classification/Large_Scale/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Chunked inference with stateful RNN processing",
+    "problem_type": "Inference on sequences too long to fit in GPU/CPU memory in a single forward pass",
+    "applicability": "Best when using stateful models (RNN/GRU/LSTM) or models that can be made stateful; also useful for deployment/streaming scenarios where data arrives incrementally",
+    "risk_warning": "State drift can accumulate across very long streams; you must detach hidden states between chunks to avoid autograd graph growth; chunk boundaries can cause artifacts if the model relies on bidirectional context (bidir models may be less causal/streamable)",
+    "expected_improvement": "Enables inference on 10x-100x longer sequences without OOM; often 2-10x wall-time improvement vs. naive sliding windows due to fewer overlaps",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": 1,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.7,
+      "compatible_models": [
+        "pytorch_rnn",
+        "tensorflow_rnn"
+      ],
+      "incompatible_models": [
+        "pure_bidirectional_transformer_without_chunking_strategy"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Process long sequences in fixed-size chunks, passing hidden state forward and detaching between chunks to control memory."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1",
+        "average_precision"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "If chunk size is too small, boundary effects can reduce accuracy.",
+      "expected_improvement": "Mostly prevents performance degradation from forced truncation; metric gains come from covering full context"
+    },
+    "code_stages": [
+      "inference"
+    ],
+    "quick_tags": [
+      "scalable",
+      "oom_safe",
+      "deployment_friendly"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch"
+    ],
+    "code_snippet": "import torch\n\n@torch.no_grad()\ndef streaming_rnn_infer(model, X, chunk_size=4096, device=\"cuda\"):\n    \"\"\"X: [T, F] tensor (cpu or gpu). Returns logits [T, C] on cpu.\"\"\"\n    model.eval()\n    X = X.to(device)\n    T = X.shape[0]\n    hidden = None\n    out_chunks = []\n\n    for start in range(0, T, chunk_size):\n        end = min(start + chunk_size, T)\n        y, hidden = model(X[start:end].unsqueeze(0), hidden)  # [1, L, C]\n        if isinstance(hidden, (list, tuple)):\n            hidden = [h.detach() for h in hidden]\n        elif hidden is not None:\n            hidden = hidden.detach()\n        out_chunks.append(y.squeeze(0).detach().cpu())\n\n    return torch.cat(out_chunks, dim=0)\n",
+    "usage_example": "logits = streaming_rnn_infer(trained_model, X_test_sequence, chunk_size=20000)",
+    "integration_notes": "Fits in the inference stage after feature construction and before task-specific decoding/post-processing. Ensure the model forward() accepts an optional hidden state and returns both predictions and the next hidden state. If you apply chunk overlap or warmup, integrate it here before downstream decoding so post-processing sees a consistent per-timestep output.",
+    "strategy_description": "Chunked (streaming) inference runs a recurrent model on long time series by splitting the sequence into manageable windows and carrying the recurrent hidden state from one window to the next. This keeps memory/latency bounded while still allowing the model to use context from earlier timesteps, approximating full-sequence inference without loading the entire sequence into GPU memory. Detaching the hidden state between chunks prevents the framework from storing large computation graphs during inference and avoids memory growth.",
+    "pseudocode": "1. Load a trained recurrent sequence model (RNN/GRU/LSTM) and set it to eval mode.\n2. For each entity/sequence in the test set:\n   a. Obtain the feature tensor X of shape [T, F].\n   b. Initialize hidden_state = None.\n   c. Initialize outputs = zeros([T, C]) to store per-timestep predictions.\n   d. For start in range(0, T, chunk_size):\n      i. end = min(start + chunk_size, T)\n      ii. x_chunk = X[start:end]\n      iii. y_chunk, hidden_state = model(x_chunk, hidden_state)\n      iv. hidden_state = detach(hidden_state)   # break graph / free memory\n      v. outputs[start:end] = y_chunk (detach to CPU/array if needed)\n   e. Post-process outputs as required (e.g., per-timestep labels, peaks, segments), without assuming access to the whole raw sequence on GPU.\n3. Aggregate predictions across sequences into the required submission/output format.",
+    "key_parameters": {
+      "chunk_size": "Number of timesteps per inference window. Choose the largest value that fits GPU/CPU memory comfortably (common: 1k–200k timesteps depending on feature width and model size). Larger chunks reduce boundary effects but increase memory.",
+      "hidden_state_carryover": "Whether to pass the final hidden state of each chunk into the next (usually True). Set False to make chunks independent (loses long-range context).",
+      "detach_hidden_state": "Detach hidden state between chunks to avoid graph retention and memory growth (True for inference; also useful for truncated BPTT in training).",
+      "overlap": "Optional overlap between chunks (0–50% of chunk_size) to reduce boundary artifacts; requires merging logic (e.g., average logits in overlap).",
+      "warmup_context": "Optional number of initial timesteps per chunk used only to prime state (discard predictions) when not carrying state or when using overlap.",
+      "precision": "Inference dtype (fp32 vs fp16/bf16). Mixed/half precision can speed up and reduce memory if the model supports it.",
+      "batching_strategy": "Process one long sequence at a time (simplest) or batch multiple shorter sequences with padding/packing; batching improves throughput but complicates state handling."
+    },
+    "when_to_use": "Use when sequences are very long (or unbounded streaming) such that full-sequence inference is memory-prohibitive, and when a recurrent/latent-state model benefits from long-range context. Especially effective for per-timestep classification/regression, event detection, or segmentation where predictions depend on earlier context, and when you need stable memory usage in production or competition inference.",
+    "when_not_to_use": "Avoid if the model is non-recurrent and requires global attention over the full sequence (e.g., vanilla Transformer without streaming attention) unless you also implement a compatible streaming mechanism. Also avoid if your task requires exact global normalization or features computed over the entire sequence at once (unless you can compute them incrementally), or if sequences are already short enough that chunking adds unnecessary complexity.",
+    "example_impact": "Not reported in the source notebook (no quantitative before/after metric for chunked hidden-state inference was provided)."
+  },
+  "source": {
+    "notebook_id": "44118155",
+    "notebook_title": "Sleep - Critical point - Infer",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/werus23_sleep-critical-point-infer/sleep-critical-point-infer.ipynb",
+    "competition": "Child Mind Institute - Detect Sleep States",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:00:59.688745",
+  "version": "3.0"
+}

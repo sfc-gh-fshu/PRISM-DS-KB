@@ -1,0 +1,95 @@
+{
+  "id": "5af21219dcacee5a",
+  "meta_tags": [
+    "span_extraction",
+    "offset_mapping",
+    "robust_label_projection"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Neural_Network",
+    "path": "NLP/Question_Answering/Noisy_Labels/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Offset-based span supervision for extractive text tasks",
+    "problem_type": "Learning to extract an exact text span from a longer input when supervision is provided as raw substring text (often with whitespace/punctuation inconsistencies)",
+    "applicability": "Works well for extractive QA, rationale extraction, and any span-extraction setup where labels are provided as text snippets and the model predicts start/end token indices; especially useful with subword tokenizers that provide offset mappings",
+    "risk_warning": "Alignment can fail when the labeled substring is not an exact match (annotation noise, normalization differences); must implement robust fallback rules and handle cases like end < start or empty matches",
+    "expected_improvement": "1-5% absolute improvement on span-overlap metrics (e.g., Jaccard/F1) versus naive token index labeling",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "transformers"
+      ],
+      "incompatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use tokenizer offsets to project character-level span labels onto token indices for start/end supervision, and reconstruct predicted spans via offsets."
+    },
+    "metric_impact": {
+      "primary_metrics": [],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "",
+      "expected_improvement": ""
+    },
+    "code_stages": [],
+    "quick_tags": []
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "transformers",
+      "tokenizers",
+      "numpy"
+    ],
+    "code_snippet": "def build_span_features(full_text, span_text, condition, tokenizer, max_len):\n    full_text = normalize_ws(full_text)\n    span_text = normalize_ws(span_text)\n    cs, ce = find_span(full_text, span_text)  # returns char start/end inclusive\n    char_mask = [0]*len(full_text)\n    for i in range(cs, ce+1):\n        char_mask[i] = 1\n\n    enc = tokenizer(full_text, return_offsets_mapping=True, add_special_tokens=False)\n    ids = enc[\"input_ids\"]\n    offsets = enc[\"offset_mapping\"]\n\n    tok_hits = [i for i,(a,b) in enumerate(offsets) if sum(char_mask[a:b])>0]\n    t0, t1 = tok_hits[0], tok_hits[-1]\n\n    prefix_ids = build_condition_prefix(condition, tokenizer)  # may be []\n    input_ids = prefix_ids + ids\n    offsets = [(0,0)]*len(prefix_ids) + offsets\n    t0 += len(prefix_ids); t1 += len(prefix_ids)\n\n    input_ids = input_ids[:max_len]\n    offsets = offsets[:max_len]\n    attn = [1]*len(input_ids)\n    pad = max_len - len(input_ids)\n    if pad > 0:\n        input_ids += [tokenizer.pad_token_id]*pad\n        offsets += [(0,0)]*pad\n        attn += [0]*pad\n\n    return {\"input_ids\": input_ids, \"attention_mask\": attn,\n            \"start\": min(t0, max_len-1), \"end\": min(t1, max_len-1),\n            \"offsets\": offsets, \"text\": full_text}\n",
+    "usage_example": "features = build_span_features(text, gold_span_text, condition, tokenizer, max_len=128)",
+    "integration_notes": "Fits in the preprocessing stage to create token-level labels and offset mappings, then in model training as a QA-style start/end classifier head on top of a Transformer encoder. During post-processing/inference, offsets are required to decode predicted token indices back into a character substring before computing span-level metrics or producing final outputs.",
+    "strategy_description": "Formulate extractive span selection as token-level start/end prediction (like question answering), and use tokenizer-provided character offset mapping to convert between character spans in the raw text and token indices. During training, build token start/end labels by aligning the known character-level span to tokens whose offsets overlap the span; during inference, decode predicted token indices back into an extracted text substring via offsets. This works well for noisy, user-generated text because subword tokenization preserves alignment to the original string, and the model learns robust token boundary probabilities instead of brittle character-level generation.",
+    "pseudocode": "1. Inputs per example: full_text, target_span_text (or char_start/char_end), optional_condition (e.g., sentiment/question), tokenizer, max_len\n2. Normalize whitespace in full_text and target_span_text consistently\n3. Find character-level target span in full_text (if only target_span_text is given):\n   a. Locate matching occurrence(s) of target_span_text inside full_text\n   b. Set char_start, char_end inclusive\n4. Build char_targets array of length len(full_text): char_targets[i]=1 if i in [char_start,char_end] else 0\n5. Tokenize full_text with a fast tokenizer that returns offsets: tokens = tokenizer.encode(full_text)\n   - input_ids = tokens.ids\n   - offsets = tokens.offsets  # list of (char_start,char_end) per token\n6. Convert character targets -> token targets:\n   a. target_token_indices = [j for j,(a,b) in enumerate(offsets) if sum(char_targets[a:b])>0]\n   b. start_token = target_token_indices[0]; end_token = target_token_indices[-1]\n7. If using a conditioning prefix (optional_condition):\n   a. Prepend special tokens/condition tokens to input_ids\n   b. Shift start_token/end_token by prefix_length\n   c. Extend offsets with dummy (0,0) for prefix tokens\n8. Pad/truncate to max_len:\n   - pad input_ids, attention_mask, token_type_ids (if needed), offsets\n   - if truncated, ensure start_token/end_token remain within range or skip/adjust example\n9. Model forward pass:\n   - encoder_outputs = Transformer(input_ids, attention_mask, ...)\n   - token_reprs = concat(last_hidden, second_last_hidden) (optional)\n   - logits = Linear(token_reprs) -> (start_logits, end_logits)\n10. Training loss:\n   - loss = CE(start_logits, start_token) + CE(end_logits, end_token)\n11. Inference decoding:\n   a. pred_start = argmax(start_probs); pred_end = argmax(end_probs)\n   b. If pred_end < pred_start, set pred_end = pred_start\n   c. Extract substring by concatenating full_text[offsets[i].start:offsets[i].end] for i in [pred_start..pred_end]\n   d. Insert spaces if there are gaps between consecutive offsets\n12. Evaluate with span-level metric (e.g., Jaccard/F1) between extracted text and reference span",
+    "key_parameters": {
+      "max_len": "Maximum token length after adding any prefix. Common values 96–256 depending on text length distribution; too small increases truncation/alignment failures.",
+      "tokenizer_type": "Use a fast tokenizer that returns offset_mapping (e.g., Hugging Face fast tokenizers). Must preserve mapping between tokens and original characters.",
+      "prefix_tokens / conditioning": "Optional tokens inserted before the text (e.g., question/sentiment). If used, must shift target indices and pad offsets with dummy pairs.",
+      "span_matching_method": "How to obtain (char_start,char_end) when only target text is provided (exact match, normalized match, first occurrence, best occurrence). More robust matching helps with noisy labels.",
+      "label_definition": "Overlap rule for mapping char span to token span (any-overlap vs. majority-overlap). Any-overlap is simple and robust for subwords.",
+      "model_head": "Start/end head design (single linear layer vs. MLP; using last 1–4 layers; concatenating last two layers often helps).",
+      "dropout": "Regularization for token representations before the head; typical 0.1–0.3.",
+      "loss": "Sum of cross-entropy over start and end positions; optionally add label smoothing (0.0–0.1) for noisy spans.",
+      "decoding_constraints": "Rules like end>=start, max span length, or selecting best (start,end) via joint score; constraints reduce invalid spans."
+    },
+    "when_to_use": "Use for extractive text span tasks where the answer is a contiguous substring of the input (e.g., rationales, highlight extraction, QA-style spans) and you have character-level spans or target strings that can be aligned. Especially effective with subword tokenization and moderate noise in labels, where predicting token boundaries is more stable than character-by-character generation.",
+    "when_not_to_use": "Avoid when the desired output is not a contiguous span (multiple disjoint spans, abstractive paraphrase), when the answer may not appear in the input, or when texts regularly exceed max_len causing frequent truncation of the target span. Also problematic if labels cannot be reliably aligned (e.g., heavy normalization differences, OCR noise) unless additional alignment heuristics are added.",
+    "example_impact": "Not reported in the source notebook (no before/after metric deltas provided)."
+  },
+  "source": {
+    "notebook_id": "8963730",
+    "notebook_title": "Super-duper fast pytorch tpu kernel... 🔥🔥🔥🔥🔥",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/abhishek_super-duper-fast-pytorch-tpu-kernel/super-duper-fast-pytorch-tpu-kernel.ipynb",
+    "competition": "Tweet Sentiment Extraction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:55:39.274202",
+  "version": "3.0"
+}

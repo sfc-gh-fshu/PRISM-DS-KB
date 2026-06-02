@@ -1,0 +1,109 @@
+{
+  "id": "c7a5db4a5c4067c7",
+  "meta_tags": [
+    "chunking",
+    "groupby_optimization",
+    "parquet_intermediates"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Ranking",
+    "challenge": "Large_Scale",
+    "solution_family": "Aggregation",
+    "path": "Tabular/Ranking/Large_Scale/Aggregation"
+  },
+  "preview_card": {
+    "method_name": "Chunked aggregation with hardware acceleration",
+    "problem_type": "Computing large pairwise/co-occurrence or groupby aggregates under tight memory and runtime limits",
+    "applicability": "When you need heavy aggregations (pair counts, weighted co-occurrence, rolling windows, top-N per key) over tens/hundreds of millions of rows. Works with GPU dataframes (cuDF) or CPU parallelization; also benefits from writing intermediate results to efficient columnar formats (parquet).",
+    "risk_warning": "Engineering complexity and environment dependency (GPU availability/compatibility). Requires careful control of chunk sizes to avoid OOM and attention to deterministic merging/reduction across chunks.",
+    "expected_improvement": "5-30x wall-clock speedup for aggregation-heavy pipelines; enables iterations that would otherwise be infeasible.",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 1000000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.3,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use chunking + fast dataframe backends to compute large-scale aggregates, merge partial results in stages, and persist intermediates in columnar storage."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map",
+        "ndcg"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Compute optimizations may slightly reduce flexibility (e.g., fewer ad-hoc joins) and increase implementation effort.",
+      "expected_improvement": "Indirect but high: faster iteration typically yields better models/features; also enables richer aggregate features"
+    },
+    "code_stages": [
+      "data_loading",
+      "feature_engineering",
+      "inference"
+    ],
+    "quick_tags": [
+      "scalable",
+      "memory_aware",
+      "fast_iteration"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "pyarrow",
+      "tqdm",
+      "gc",
+      "optional: cudf (RAPIDS)",
+      "optional: dask/dataframe or polars for parallel CPU"
+    ],
+    "code_snippet": "def build_topk_cooccurrence(data_paths, group_col, item_col, time_col=None,\n                            chunk_size=2_000_000, time_window=None, top_k=50,\n                            engine=\"gpu\"):\n    agg_parts = []\n    for path in data_paths:\n        for chunk in read_in_chunks(path, chunk_size):\n            chunk = optimize_dtypes(chunk)\n            pairs = make_pairs_within_group(chunk, group_col, item_col, time_col, time_window)\n            part = accelerated_groupby_sum(pairs, keys=[\"item_i\", \"item_j\"], value_col=\"w\", engine=engine)\n            agg_parts.append(part)\n            del chunk, pairs, part\n    global_agg = concat_tables(agg_parts)\n    global_agg = accelerated_groupby_sum(global_agg, keys=[\"item_i\", \"item_j\"], value_col=\"w\", engine=engine)\n    topk = topk_per_key(global_agg, key=\"item_i\", score_col=\"w\", k=top_k)\n    return topk",
+    "usage_example": "topk_table = build_topk_cooccurrence(data_paths, group_col='group_id', item_col='item_id', top_k=100, engine='gpu')",
+    "integration_notes": "Fits in feature_engineering as an offline/batch step to precompute co-occurrence or aggregation tables. The resulting top-K lookup is then used during inference/candidate generation before any downstream reranker/model scoring. Chunked reading and accelerated groupby are also applicable in data_loading (typed reads, sharded IO) and in validation/inference (grouped prediction assembly).",
+    "strategy_description": "Compute large co-occurrence and aggregation features under tight memory/time budgets by processing data in chunks and using accelerated groupby/aggregation backends (GPU or parallel CPU). The approach limits peak memory by only materializing intermediate joins/counts per chunk and then merging partial aggregates into a final global statistic. It works because many recommender/tabular ranking features are additive (counts, sums, top-K), so partial results can be safely combined without needing the full dataset in memory at once.",
+    "pseudocode": "1. Choose an accelerated dataframe engine (GPU dataframe or parallel CPU) and set chunking plan based on available memory.\n2. Create an on-disk or in-memory iterator over data shards (files or row-range partitions).\n3. Initialize an empty global_aggregate store (e.g., table keyed by (entity_a, entity_b) with count/sum).\n4. For each chunk in data_iterator:\n   a. Load chunk with minimal dtypes (downcast ints, use categorical codes, drop unused columns).\n   b. Apply optional filtering (e.g., keep only last N events per group, time window, or specific event types).\n   c. Build within-group pairs needed for co-occurrence:\n      - self-join on group_id to form (item_i, item_j) pairs\n      - optionally enforce constraints (i != j, time_diff <= window)\n   d. Compute chunk_aggregate using accelerated groupby on key(s):\n      - metrics: count, sum(weight), or top-K scoring\n   e. Merge chunk_aggregate into global_aggregate by key (add counts/sums; keep partial top-K candidates).\n   f. Free chunk intermediates and optionally spill global_aggregate to disk if it grows too large.\n5. After all chunks:\n   a. Reduce/compact global_aggregate (final groupby-sum if stored as concatenated partials).\n   b. For each key (e.g., item_i), extract top-K associated items by score.\n   c. Persist the final lookup (parquet/table) for fast inference.\n6. In inference:\n   a. Load precomputed top-K tables.\n   b. For each query group, retrieve candidates from lookup for recent/history items.\n   c. Aggregate candidates, re-score, deduplicate, and truncate to K.\n7. In validation/scoring:\n   a. Use chunked or vectorized groupby to create predictions per group without materializing massive intermediate objects.",
+    "key_parameters": {
+      "chunk_count_or_chunk_size": "Controls peak memory and throughput. Start with chunk_size that fits in ~30-60% of device/host RAM; increase until near OOM for best speed.",
+      "backend": "Aggregation engine: 'gpu_dataframe' (fastest if available) vs 'parallel_cpu' (fallback). Choose based on hardware and dependency constraints.",
+      "pair_generation_rule": "How pairs are formed within a group (full cartesian within group, sliding time window, or last-N). Full cartesian is expensive; prefer windowed/last-N for long sequences.",
+      "time_window": "If using temporal constraints, maximum allowed time difference for pairing. Smaller windows reduce pairs and speed up.",
+      "weighting_function": "Optional scoring applied per event/pair (e.g., recency or type weights). Use simple monotonic weights to keep compute cheap.",
+      "top_k": "Number of neighbors stored per key. Typical 20-200 depending on downstream candidate needs; larger improves recall but increases memory.",
+      "spill_to_disk": "Whether to periodically write partial aggregates to disk and do a final reduction. Enable when global_aggregate does not fit in memory.",
+      "dtype_downcasting": "Use smallest safe integer/float types to reduce memory (e.g., 32-bit timestamps/ids, 8/16-bit codes)."
+    },
+    "when_to_use": "Use when building co-occurrence, frequency, or group-level aggregation features on very large tabular/event datasets where naive full-data self-joins and groupbys exceed memory or time limits. Especially effective when features are additive/reducible (counts/sums) and when an accelerated groupby backend (GPU or parallel CPU) is available. Common in ranking/retrieval pipelines that need top-K neighbors or popularity-by-context tables.",
+    "when_not_to_use": "Avoid when the aggregation is not reducible/mergeable (e.g., requires global sort order or complex non-associative computations) or when chunk boundaries would break correctness without expensive state carryover. Also not ideal for small datasets where single-pass in-memory groupby is simpler and already fast, or when hardware/driver constraints make GPU acceleration unreliable.",
+    "example_impact": "Notebook notes report a ~2x faster co-visitation matrix computation versus a prior version, and ~3x faster versus an earlier baseline; each matrix computed in ~3 minutes on a constrained GPU setting (chunked), with potential ~1 minute when processed in a single piece on larger GPU memory."
+  },
+  "source": {
+    "notebook_id": "32203455",
+    "notebook_title": "Compute Validation Score - [CV 565]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/cdeotte_compute-validation-score-cv-565/compute-validation-score-cv-565.ipynb",
+    "competition": "OTTO – Multi-Objective Recommender System",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "High_Cardinality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:58:15.296997",
+  "version": "3.0"
+}

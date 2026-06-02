@@ -1,0 +1,103 @@
+{
+  "id": "2a6dbce0a7692f12",
+  "meta_tags": [
+    "fault_tolerance",
+    "oom_handling",
+    "pipeline_reliability"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Segmentation/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Fault-aware multiprocessing orchestration",
+    "problem_type": "Large parallel inference/training pipelines where individual workers may crash (OOM, corrupted input, numerical errors) and failures must be surfaced deterministically",
+    "applicability": "Works well when launching many independent workers across devices; especially important in competition submissions/production batch jobs where partial outputs or missing keys can invalidate the whole run",
+    "risk_warning": "Inter-process communication can become a bottleneck if you pass large tensors; must ensure workers always report status; improper joins can deadlock",
+    "expected_improvement": "Primarily robustness: large reduction in invalid submissions/time wasted debugging; can indirectly improve score by ensuring full task coverage",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.05,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when the cost of a single silent failure is high (invalid output files, missing predictions, incomplete batches) and you need deterministic failure handling."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Slight overhead from monitoring/IPC.",
+      "expected_improvement": "Indirect: prevents 100% score loss from invalid submissions; improves completion/coverage rate by 5-20% in unstable pipelines"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing",
+      "data_loading"
+    ],
+    "quick_tags": [
+      "robust",
+      "scalable",
+      "debuggable"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "python>=3.8",
+      "multiprocessing",
+      "traceback"
+    ],
+    "code_snippet": "import multiprocessing as mp\nimport traceback\n\ndef _worker(job, result_dict, error_q):\n    try:\n        out = run_pipeline(job)  # data_loading -> inference -> post_processing\n        result_dict[job[\"id\"]] = out\n    except Exception:\n        error_q.put({\n            \"job_id\": job.get(\"id\"),\n            \"traceback\": traceback.format_exc(),\n        })\n\ndef run_isolated(jobs, max_workers=4, start_method=\"spawn\", poll_s=0.5):\n    ctx = mp.get_context(start_method)\n    with ctx.Manager() as mgr:\n        results = mgr.dict()\n        error_q = mgr.Queue()\n        procs = []\n        it = iter(jobs)\n\n        def start_one(job):\n            p = ctx.Process(target=_worker, args=(job, results, error_q))\n            p.start(); procs.append(p)\n\n        for _ in range(min(max_workers, len(jobs))):\n            start_one(next(it))\n\n        while procs:\n            if not error_q.empty():\n                err = error_q.get()\n                for p in procs: p.terminate()\n                raise RuntimeError(err[\"traceback\"])\n            alive = []\n            for p in procs:\n                p.join(timeout=0)\n                if p.is_alive(): alive.append(p)\n                else:\n                    try: start_one(next(it))\n                    except StopIteration: pass\n            procs = alive\n            ctx.time.sleep(poll_s) if hasattr(ctx, 'time') else __import__('time').sleep(poll_s)\n        if not error_q.empty():\n            raise RuntimeError(error_q.get()[\"traceback\"])\n        return dict(results)\n",
+    "usage_example": "outputs = run_isolated(job_list, max_workers=num_workers, start_method=\"spawn\")",
+    "integration_notes": "Use this as an orchestration layer around any stage that you parallelize (data_loading, inference, post_processing). Initialize GPU context/model inside each worker process, and have the parent process only schedule jobs, monitor liveness, and aggregate results. Place it after job creation/sharding and before final aggregation/export.",
+    "strategy_description": "Run each unit of work (e.g., per-sample inference, per-shard loading, or post-processing) in its own OS process so crashes and CUDA/driver faults cannot silently corrupt the main pipeline. Use an explicit, shared error channel (e.g., a Manager-backed Queue) that every worker reports to on exceptions; the orchestrator polls this queue and fails fast, propagating the original error message/trace. This increases reliability and debuggability of parallel pipelines by ensuring failures are surfaced immediately and are not lost in asynchronous execution.",
+    "pseudocode": "1. Define worker(job_spec, shared_results, shared_metrics, error_queue):\n   a. try:\n      i. Initialize process-local resources (GPU device, model, RNG seed, file handles)\n      ii. Run data_loading -> inference -> post_processing for job_spec\n      iii. Write outputs to shared_results (or to disk and write paths)\n      iv. Optionally write resource usage/metrics to shared_metrics\n   b. except Exception as e:\n      i. Serialize exception (message + traceback + job_id)\n      ii. error_queue.put(serialized_exception)\n      iii. Return / exit\n\n2. In orchestrator:\n   a. Create multiprocessing context with safe start method (often 'spawn' for GPU)\n   b. Create Manager() objects:\n      - shared_results = manager.dict()\n      - shared_metrics = manager.dict()\n      - error_queue = manager.Queue()\n   c. Start N worker processes according to available CPU/GPU quotas\n   d. While any worker still running:\n      i. If error_queue not empty:\n         - err = error_queue.get()\n         - Terminate/cleanup all workers\n         - Raise RuntimeError(err)\n      ii. Poll worker liveness; join finished workers\n      iii. Optionally start more workers if capacity available\n      iv. Sleep briefly to avoid busy-waiting\n   e. After all workers complete:\n      i. If error_queue not empty: raise error\n      ii. Convert shared_results/shared_metrics to normal dicts and return\n\n3. Downstream:\n   a. Use returned results for aggregation, evaluation, or submission formatting\n   b. Treat any raised error as a hard failure (no partial silent output).",
+    "key_parameters": {
+      "start_method": "Multiprocessing start method; prefer 'spawn' for GPU/CUDA isolation; 'fork' can be unsafe with CUDA. Typical: 'spawn'.",
+      "max_concurrent_processes": "Upper bound on parallel workers; set to <= CPU cores for CPU-bound tasks; for GPU-bound tasks, tie to number of GPUs and per-job VRAM usage.",
+      "error_queue_poll_interval_sec": "How often orchestrator checks for worker errors; 0.1–2.0s. Lower detects faster but adds overhead.",
+      "shared_state_mechanism": "Manager().dict/Queue for small objects; for large outputs prefer writing to disk and sharing paths to reduce IPC overhead.",
+      "fail_fast": "Whether to abort the whole run on first worker error (recommended true for reliability).",
+      "worker_init": "What gets initialized inside each process (device assignment, model load, RNG seed); keep process-local to avoid cross-process contamination.",
+      "timeout_per_job": "Optional per-job timeout; useful to kill hung workers. Range depends on workload; implement via join(timeout) + terminate."
+    },
+    "when_to_use": "When running parallel or distributed pipelines where silent failures are costly: GPU inference across many inputs, heavy post-processing, multi-stage ETL/data loading, or any workload where a worker can crash (OOM, CUDA error, bad input) without immediately stopping the parent. Especially effective when you need deterministic failure propagation and clear error reporting across asynchronous execution.",
+    "when_not_to_use": "Avoid for tiny workloads where multiprocessing overhead dominates, or where outputs are extremely large and frequent IPC would bottleneck (unless you write outputs to disk). Also avoid when the environment forbids process spawning or when thread-based parallelism is sufficient and safe (e.g., pure I/O-bound tasks with robust exception handling).",
+    "example_impact": "Not quantitatively reported in the source notebook; impact is reliability-oriented (prevents silent failures by raising immediately when any worker reports an error)."
+  },
+  "source": {
+    "notebook_id": "80689305",
+    "notebook_title": "[暗黑AGI]CompressARC-pin5",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/boristown_agi-compressarc/agi-compressarc.ipynb",
+    "competition": "ARC Prize 2025",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:00:05.316929",
+  "version": "3.0"
+}

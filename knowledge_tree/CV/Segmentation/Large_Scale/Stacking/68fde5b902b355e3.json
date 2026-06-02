@@ -1,0 +1,113 @@
+{
+  "id": "68fde5b902b355e3",
+  "meta_tags": [
+    "cascaded_models",
+    "gating",
+    "compute_optimization"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Segmentation",
+    "challenge": "Large_Scale",
+    "solution_family": "Stacking",
+    "path": "CV/Segmentation/Large_Scale/Stacking"
+  },
+  "preview_card": {
+    "method_name": "Two-stage detect-then-segment cascade",
+    "problem_type": "Segmentation where a large fraction of images contain no target object, making full-resolution segmentation wasteful and error-prone",
+    "applicability": "Works well when (1) empty/negative images are common, (2) a lightweight classifier can reliably filter them, and (3) segmentation is computationally expensive or prone to false positives on empty images",
+    "risk_warning": "Classifier false negatives permanently remove images from segmentation (recall ceiling). Requires careful thresholding and validation of the gating model; domain shift can break the cascade.",
+    "expected_improvement": "1-5% absolute metric gain from reduced false positives, plus 2-10x cheaper inference depending on negative rate",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.3,
+      "compatible_models": [
+        "unet",
+        "deeplab",
+        "fcn",
+        "resnet",
+        "efficientnet",
+        "convnext"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": 1.5,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when negatives dominate and segmentation is expensive; use a high-recall gate to skip most negatives."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [
+        "iou"
+      ],
+      "trade_off_metrics": [
+        "recall"
+      ],
+      "trade_off_description": "If the gate misses positives, recall drops; mitigate by using a conservative gate threshold and auditing misses.",
+      "expected_improvement": "Reduces false positives substantially; overall score often improves 1-5% absolute"
+    },
+    "code_stages": [
+      "validation",
+      "inference",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "scalable",
+      "compute_saving",
+      "false_positive_control"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "torch (or another deep learning framework)",
+      "scikit-learn (optional for splits/metrics)",
+      "scipy (optional for connected components)",
+      "opencv-python or PIL (optional for image I/O and resizing)"
+    ],
+    "code_snippet": "def cascade_predict(stage1_model, stage2_model, dataloader, thr=0.5,\n                    tta_fns=None, mask_thr=0.5, min_size=0):\n    results = {}\n    tta_fns = tta_fns or [lambda x, inv=False: x]\n\n    for batch in dataloader:\n        x, ids = batch[\"image\"], batch[\"id\"]\n        p = stage1_model.predict_proba(x)  # shape: (B,)\n        for i, sample_id in enumerate(ids):\n            if p[i] < thr:\n                results[sample_id] = []  # empty prediction\n                continue\n\n            probs = []\n            for tfm in tta_fns:\n                x_t = tfm(x[i:i+1], inv=False)\n                m_t = stage2_model.predict_mask(x_t)  # (1,H,W) probs\n                probs.append(tfm(m_t, inv=True))\n            m = sum(probs) / len(probs)\n\n            binary = (m[0] >= mask_thr).astype(\"uint8\")\n            instances = connected_components(binary, min_size=min_size)\n            results[sample_id] = instances\n\n    return results",
+    "usage_example": "predictions = cascade_predict(stage1_model, stage2_model, test_loader, thr=0.6, tta_fns=dihedral_tta, mask_thr=0.5, min_size=50)",
+    "integration_notes": "Train Stage-1 first on the full dataset for presence/absence; then train Stage-2 on positives only (or heavily upweighted positives). During validation and inference, Stage-1 runs before Stage-2 as a routing gate; downstream postprocessing/encoding happens after Stage-2 (only for routed samples). Ensembling can be applied within each stage, but the biggest savings come from gating before expensive per-pixel inference.",
+    "strategy_description": "Train a cheap first-stage model to quickly filter out easy negatives (e.g., images with no target object), then run an expensive second-stage model (e.g., full-resolution segmentation) only on the subset predicted as likely positive. This cascade reduces average inference cost and memory use while preserving quality on hard positives, and it can improve end-to-end performance on highly imbalanced problems by preventing the segmentation model from spending capacity and compute on empty cases.",
+    "pseudocode": "1. Split data into train/valid (or use K-fold CV).\n2. Train Stage-1 (coarse detector):\n   a. Input: sample-level features (e.g., downscaled image or lightweight CNN features)\n   b. Target: binary presence/absence of any object\n   c. Optimize for high recall at low false-negative rate (choose operating threshold accordingly)\n3. Train Stage-2 (expensive segmenter) on positives:\n   a. Filter training set to samples with any positive pixels/instances\n   b. Train segmentation model using full-resolution inputs\n4. Validate cascade:\n   a. Run Stage-1 on validation\n   b. For samples with p(object) >= threshold:\n        run Stage-2 and compute segmentation metric\n      else:\n        output empty prediction\n   c. Compute overall metric and tune Stage-1 threshold to maximize it\n5. Inference (optionally with test-time augmentation / ensembling):\n   a. Run Stage-1 on all test samples\n   b. For samples below threshold: write empty masks/zero outputs\n   c. For samples above threshold: run Stage-2 (optionally with TTA) and postprocess\n6. (If instance-level output needed) Convert Stage-2 probability map to instances:\n   a. Threshold probability map\n   b. Connected components / clustering to split instances\n   c. Remove tiny components below min_size\n   d. Encode/export predictions in required format",
+    "key_parameters": {
+      "stage1_model_capacity": "Controls speed/recall tradeoff for the filter model. Choose a lightweight backbone or small input resolution; increase capacity if recall is insufficient.",
+      "stage1_threshold": "Decision threshold for routing to Stage-2. Tune on validation for very high recall (often 0.90–0.99+) while keeping enough negatives filtered to save compute.",
+      "positive_sampling_rule": "Definition of 'positive' for Stage-2 training (e.g., any positive pixel/any instance). Must match the task; keep consistent across train/valid/inference.",
+      "stage2_input_resolution": "Higher resolution improves boundary detail but increases memory/latency. Choose the maximum feasible resolution; consider tiling if needed.",
+      "tta_transforms": "Set of label-preserving transforms (flips/rotations) used at inference; typical: none, flips, dihedral group. More transforms increase latency linearly.",
+      "mask_threshold": "Probability cutoff to binarize the segmentation map; common range 0.3–0.7. Tune per metric and class imbalance.",
+      "min_component_size": "Removes tiny false positives after connected components. Tune based on expected object size; typical: 10–200 pixels depending on resolution.",
+      "postprocessing_connectivity": "Connectivity choice for component labeling (4/8-connected in 2D). 8-connected often merges diagonals; tune if over/under-splitting occurs."
+    },
+    "when_to_use": "Use when per-sample inference for the main model is expensive (high-res segmentation, large architectures, heavy TTA) and the dataset is highly imbalanced with many easy negatives. Especially effective when a simple presence/absence classifier can achieve very high recall, and when empty predictions are valid outputs for negatives.",
+    "when_not_to_use": "Avoid when negatives are rare (little compute saved), when Stage-1 cannot achieve high recall (costly false negatives), or when the task requires dense predictions for every sample regardless of presence (e.g., always-on regression maps). Also avoid if cascading adds unacceptable system complexity or if latency must be uniform per sample.",
+    "example_impact": "The notebook reports an expected combined score of approximately 0.70 for the cascaded system (detector + segmenter), using the detector to handle empty images and running segmentation only on predicted positives."
+  },
+  "source": {
+    "notebook_id": "1571658",
+    "notebook_title": "Unet34 submission (TTA + new data)",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/iafoss_unet34-submission-tta-0-699-new-public-lb/unet34-submission-tta-0-699-new-public-lb.ipynb",
+    "competition": "Airbus Ship Detection Challenge",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Imbalanced_Data",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:59:21.184168",
+  "version": "3.0"
+}

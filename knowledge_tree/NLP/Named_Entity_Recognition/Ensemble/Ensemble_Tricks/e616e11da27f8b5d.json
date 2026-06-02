@@ -1,0 +1,103 @@
+{
+  "id": "e616e11da27f8b5d",
+  "meta_tags": [
+    "quantization",
+    "probability_averaging",
+    "ram_saving"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Named_Entity_Recognition",
+    "challenge": "Ensemble",
+    "solution_family": "Ensemble_Tricks",
+    "path": "NLP/Named_Entity_Recognition/Ensemble/Ensemble_Tricks"
+  },
+  "preview_card": {
+    "method_name": "Quantized probability caching for ensemble inference",
+    "problem_type": "Ensembling multiple large neural models where storing full float outputs exceeds RAM/GPU limits",
+    "applicability": "Works when you need to ensemble multiple models/folds and outputs are probabilities/logits that can tolerate low-bit quantization during intermediate storage (e.g., token-level distributions, class probabilities)",
+    "risk_warning": "Quantization can slightly degrade performance if too aggressive; ensure consistent de-quantization and calibration; beware of overflow/underflow if storing logits rather than probabilities",
+    "expected_improvement": "Enable 2-5x more ensemble members under same RAM budget; metric gains depend on ensemble diversity (often 0.2-1.5 F1 points)",
+    "conditions": {
+      "max_samples": 200000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.05,
+      "compatible_models": [
+        "pytorch",
+        "transformers"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Convert per-sample probabilities to compact integer formats (e.g., uint8) for storage, then de-quantize only during final aggregation."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Slight loss possible if quantization is too coarse; typically negligible for probability averaging.",
+      "expected_improvement": "0.2-2.0% relative improvement from enabling larger ensembles"
+    },
+    "code_stages": [
+      "inference",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "ensemble",
+      "low_precision"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "transformers",
+      "joblib (optional, for parallel preprocessing)",
+      "psutil (optional, for memory monitoring)"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\n\n@torch.no_grad()\ndef ensemble_infer(models, dataloader, num_classes, scale=255, use_quant=True):\n    stored = []\n    running_sum = None\n    for m in models:\n        m.eval()\n        batch_out = []\n        for batch in dataloader:\n            x, mask = batch[\"input_ids\"].cuda(), batch[\"attention_mask\"].cuda()\n            probs = torch.softmax(m(x, mask), dim=-1)  # [B, T, C]\n            if use_quant:\n                q = torch.clamp((probs * scale).round(), 0, scale).to(torch.uint8)\n                batch_out.append(q.cpu().numpy())\n            else:\n                s = probs.to(torch.float16).cpu().numpy()\n                running_sum = s if running_sum is None else running_sum + s\n        if use_quant:\n            stored.append(np.concatenate(batch_out, axis=0))\n        torch.cuda.empty_cache()\n\n    if use_quant:\n        sum_q = np.sum(np.stack(stored, axis=0).astype(np.float32), axis=0)\n        avg_probs = (sum_q / scale) / len(models)\n    else:\n        avg_probs = running_sum / len(models)\n    return avg_probs",
+    "usage_example": "avg_probs = ensemble_infer(model_list, test_loader, num_classes, scale=255, use_quant=True)",
+    "integration_notes": "Fits in the inference→ensemble stage: after you have trained checkpoints and an inference DataLoader, but before any task-specific decoding/post-processing (e.g., span construction, NMS, thresholding). If alignment metadata (offsets) is required, compute/store it once and reuse across models; only the probability tensors are compressed/streamed.",
+    "strategy_description": "This strategy performs memory-efficient model ensembling at inference time by avoiding storage of full-precision logits/probabilities for every model. Instead, it (1) compresses per-model per-token probabilities to low-precision integers (e.g., uint8) and/or (2) defers aggregation so only an accumulator (or compressed buffers) are kept. It works because ensemble gains mostly depend on relative probability mass, so moderate quantization noise is usually negligible while dramatically reducing RAM/VRAM pressure and preventing OOM/timeouts.",
+    "pseudocode": "1. Define ensemble_models = list of trained checkpoints/architectures.\n2. Build inference dataloader that also returns alignment metadata needed to map token-level outputs back to the final unit (e.g., characters/words/spans).\n3. Choose a compression scheme:\n   a. Quantize probabilities: q = round(p * scale) stored as uint8/int8.\n   b. Or stream-accumulate: keep running_sum in float16/float32 and discard per-model outputs.\n4. For each model in ensemble_models:\n   a. Load model weights; set eval mode.\n   b. For each batch:\n      i. Run forward pass to get probs (or logits -> softmax).\n      ii. If quantizing:\n          - q = clip(round(probs * scale), 0, scale)\n          - store q to CPU (or disk) and release GPU tensors.\n        Else (stream-accumulate):\n          - running_sum[batch_indices] += probs (optionally in float16)\n   c. Free model weights; clear caches.\n5. After all models:\n   a. If quantized storage was used:\n      - For each sample i:\n          avg_probs = (sum_over_models(q_i) / scale) / num_models\n   b. Else:\n      - avg_probs = running_sum / num_models\n6. Convert avg_probs to final predictions (e.g., argmax labels, span grouping, thresholding), using the alignment metadata.\n7. Write prediction file.",
+    "key_parameters": {
+      "quantization_dtype": "Integer type for compressed probabilities. Recommended: uint8 (0..255) for simplicity; int8 if you need signed storage (requires offset).",
+      "quantization_scale": "Scale factor mapping [0,1] probabilities to integers. Common: 255 for uint8. Larger scale improves fidelity but requires larger dtype.",
+      "accumulator_precision": "If streaming accumulation, dtype for running_sum. Recommended: float16 on GPU for speed/VRAM or float32 on CPU for stability; float16 usually sufficient for ensembles of ~2-10 models.",
+      "store_strategy": "Where to store compressed outputs: 'cpu_ram' (fast, but uses RAM) or 'disk_memmap' (lowest RAM, slower). Use memmap for very large test sets or long sequences.",
+      "batch_size": "Inference batch size. Increase until GPU is saturated but avoid OOM; memory savings from this method often allows larger batches.",
+      "softmax_location": "Compute softmax on GPU (typical) then quantize, or quantize logits then softmax later (harder). Recommended: softmax then quantize for simplicity and safety.",
+      "aggregation_unit": "Granularity at which you ultimately average (token-level, character-level, word-level). Choose the minimal unit needed for your post-processing to reduce accumulator size.",
+      "num_workers_prefetch": "DataLoader workers/prefetching. Higher values speed IO but increase RAM; tune to avoid RAM spikes."
+    },
+    "when_to_use": "Use when ensembling multiple neural models produces large intermediate tensors (e.g., long sequences, dense per-position class probabilities) and you risk RAM/VRAM limits or runtime timeouts. Especially effective for NLP token classification/segmentation, dense prediction, or any inference where output tensors are much larger than the input labels. Also useful in constrained environments where repeated model loading is required and you must keep peak memory low.",
+    "when_not_to_use": "Avoid if your ensemble outputs are already small (e.g., single probability per sample) since compression adds complexity with little gain. Avoid aggressive quantization if downstream decisions are extremely sensitive to small probability differences (e.g., calibrated probability estimation, log-loss-critical stacking) unless you validate that quantization error is acceptable. If you need exact reproducibility or exact probability calibration, prefer float32 streaming accumulation.",
+    "example_impact": "No quantitative metric improvement was reported; the notebook reports a runtime impact: one large transformer model inference completes in ~17 minutes and avoids submission failures due to memory/timeout."
+  },
+  "source": {
+    "notebook_id": "25168787",
+    "notebook_title": "【Infer】Fast Ensemble models",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/librauee_infer-fast-ensemble-models/infer-fast-ensemble-models.ipynb",
+    "competition": "Feedback Prize - Evaluating Student Writing",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:06:34.419944",
+  "version": "3.0"
+}

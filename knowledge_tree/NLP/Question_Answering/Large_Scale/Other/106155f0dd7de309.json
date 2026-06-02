@@ -1,0 +1,106 @@
+{
+  "id": "106155f0dd7de309",
+  "meta_tags": [
+    "time_budgeting",
+    "dynamic_decoding",
+    "fallback_policy"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "NLP/Question_Answering/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Adaptive inference under runtime constraints",
+    "problem_type": "Hard inference deadline where long generations and large batch sizes risk timeouts or incomplete submissions",
+    "applicability": "Works well in batch/online evaluation settings with strict wall-clock limits, especially for long-context models where generation length dominates cost",
+    "risk_warning": "Aggressive truncation/downsizing can hurt answer quality; requires careful monitoring of time per query and a conservative safety margin",
+    "expected_improvement": "Primarily improves completion rate (often the difference between scoring and timing out); quality impact is task-dependent",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 0.8,
+      "compatible_models": [
+        "vllm",
+        "transformers"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Maintain a global time budget; as the deadline approaches, reduce max_tokens and/or number of sampled sequences, and optionally return a safe fallback if generation would exceed remaining time."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "May reduce per-sample answer quality as the system switches to shorter/fewer generations",
+      "expected_improvement": "Prevents catastrophic score loss from timeouts; 0% to large gains depending on baseline timeout rate"
+    },
+    "code_stages": [
+      "inference"
+    ],
+    "quick_tags": [
+      "deadline_aware",
+      "production_ready",
+      "compute_governance"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "time",
+      "re",
+      "numpy",
+      "collections",
+      "a text-generation backend (e.g., vLLM / Transformers)"
+    ],
+    "code_snippet": "import time\nfrom collections import Counter\n\nclass TimeBudgetedGenerator:\n    def __init__(self, generator, tiers, deadline_ts, fallback):\n        self.generator = generator  # fn(prompts, max_new_tokens, n, stop)->list[str]\n        self.tiers = tiers          # list of dicts sorted from least->most aggressive\n        self.deadline_ts = deadline_ts\n        self.fallback = fallback\n\n    def _tier(self):\n        now = time.time()\n        for t in reversed(self.tiers):\n            if now >= t[\"activate_ts\"]:\n                return t\n        return self.tiers[0]\n\n    def run(self, prompt, extract_fn, normalize_fn=lambda x: x):\n        if time.time() > self.deadline_ts:\n            return self.fallback\n        t = self._tier()\n        outs = self.generator([prompt] * t[\"num_sequences\"],\n                              max_new_tokens=t[\"max_new_tokens\"],\n                              stop=t.get(\"stop\"))\n        answers = [extract_fn(o) for o in outs]\n        answers = [normalize_fn(a) for a in answers if a is not None]\n        if not answers:\n            return self.fallback\n        vote = Counter(answers).most_common(1)[0][0]\n        return vote\n",
+    "usage_example": "answer = time_budgeted_generator.run(prompt, extract_fn=parse_answer)",
+    "integration_notes": "Use during inference/serving after prompt construction and before post-processing. Combine with output parsing and an aggregation step (voting/best-of). Add monitoring for tokens generated, latency per tier, and parse success rate to tune tier thresholds and caps.",
+    "strategy_description": "Time-budgeted inference allocates a fixed wall-clock budget across inputs and dynamically adjusts decoding cost as the deadline approaches. It reduces generation length (max_new_tokens), batch parallelism (number of concurrent sequences), and optionally performs early exits when sufficient confidence is reached (e.g., an answer pattern is detected). This works because most quality gains come early in decoding and from a limited number of samples; trimming late, expensive tokens and reducing parallelism near the end prevents timeouts while preserving most accuracy.",
+    "pseudocode": "1. Initialize: start_time = now(), hard_deadline = start_time + total_budget\n2. Precompute a schedule of time thresholds (e.g., linearly spaced) for progressively more aggressive settings\n3. For each incoming query:\n   a. If now() > hard_deadline: return fallback_answer\n   b. Determine current tier based on remaining time (e.g., last threshold not passed)\n   c. Set decoding settings from tier:\n      - num_sequences (parallel samples)\n      - max_new_tokens (generation length cap)\n      - optional stop strings / early-stop criteria\n   d. Build prompts/messages for num_sequences variants\n   e. Run batched generation\n   f. For each generated output:\n      - Attempt to extract a final answer using a task-specific pattern (e.g., boxed answer, JSON field)\n   g. If enough answers extracted or confidence high:\n      - Aggregate (majority vote / best-of) and return\n      - Else optionally run another short pass (if time remains)\n   h. Update tier state (optionally consume one threshold so future calls are more aggressive)\n4. Log timing and token counts for monitoring and tuning",
+    "key_parameters": {
+      "total_time_budget_seconds": "Hard wall-clock budget for the whole inference run; set to the platform/production deadline minus safety margin (e.g., 5–15%).",
+      "per_request_deadline_seconds": "Optional per-item deadline to prevent a single hard case from consuming the entire budget; typical: 1–30s depending on throughput needs.",
+      "time_tiers_count": "Number of aggressiveness levels; common 3–10. More tiers = smoother degradation but more tuning.",
+      "tier_thresholds": "Schedule of timestamps or remaining-time cutoffs that trigger reducing compute; e.g., linear or exponential toward the end of the budget.",
+      "max_new_tokens_by_tier": "Token caps per tier; start high, reduce to 30–70% near deadline. If using long-context reasoning models, keep a minimum floor to avoid truncating the answer format.",
+      "num_sequences_by_tier": "Parallel samples per tier; start higher (e.g., 8–64) and reduce (e.g., 2–16) near deadline to cut compute/memory.",
+      "stop_sequences": "Strings/patterns that terminate decoding early (e.g., end-of-thought marker, end-of-JSON). Strong lever for cost control; ensure it does not cut off the final answer.",
+      "early_exit_min_answers": "Return once at least K valid answers extracted (e.g., 1–5). Larger K improves robustness but costs time.",
+      "aggregation_method": "How to pick final output from samples: majority vote on normalized answers, confidence-weighted vote, or best-of via verifier.",
+      "fallback_answer": "Safe default if deadline exceeded or no parseable output; choose something valid for the task schema."
+    },
+    "when_to_use": "When inference has strict latency/throughput constraints (batch deadlines, online serving SLAs) and generation cost is variable across inputs. Especially helpful for LLM-based QA/reasoning where long outputs and many parallel samples can cause unpredictable runtime. Works well when answers can be parsed early and aggregated across a small number of samples.",
+    "when_not_to_use": "Avoid when every item must be solved with maximum accuracy regardless of time, or when truncation/early stopping risks invalid outputs (e.g., tasks requiring full structured generation without reliable stop tokens). Less beneficial for fixed-cost models (non-autoregressive) or when you already run far below the deadline with stable latency.",
+    "example_impact": "Not reported numerically in the source notebook; the notebook implements deadline-aware reductions in max_tokens and number of sequences plus a hard cutoff fallback to prevent timeouts."
+  },
+  "source": {
+    "notebook_id": "75995081",
+    "notebook_title": "AIMO 2: deepseek-r1-distill-qwen-7b-awq",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/yekenot_aimo-2-deepseek-r1-distill-qwen-7b-awq/aimo-2-deepseek-r1-distill-qwen-7b-awq.ipynb",
+    "competition": "AI Mathematical Olympiad - Progress Prize 2",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:06:55.799774",
+  "version": "3.0"
+}

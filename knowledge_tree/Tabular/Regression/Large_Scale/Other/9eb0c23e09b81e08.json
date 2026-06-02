@@ -1,0 +1,103 @@
+{
+  "id": "9eb0c23e09b81e08",
+  "meta_tags": [
+    "lazy-execution",
+    "parquet",
+    "partitioning"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Tabular/Regression/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Lazy columnar ETL + partitioned parquet materialization",
+    "problem_type": "Preprocessing large datasets where eager DataFrame operations exceed memory/time budgets",
+    "applicability": "Works well when data is stored in parquet/columnar formats; beneficial when feature engineering includes joins/aggregations and you want reproducible, restartable artifacts (train/valid shards)",
+    "risk_warning": "Joining and grouping can still be memory-heavy if cardinalities explode; partitioning too granularly can create many small files and slow IO; ensure deterministic schemas and consistent null handling between partitions",
+    "expected_improvement": "Often 2-10x faster preprocessing and fewer OOM failures (indirectly enabling more iteration/modeling)",
+    "conditions": {
+      "max_samples": 10000000,
+      "min_samples": 100000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 0.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "When preprocessing/feature joins are the bottleneck, use lazy execution and persist intermediate artifacts as partitioned parquet for scalable training and reproducibility."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Engineering complexity increases; improper partitioning can hurt IO performance",
+      "expected_improvement": "Indirect: faster iteration often leads to better final models; enables using richer features that would otherwise be infeasible"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing"
+    ],
+    "quick_tags": [
+      "scalable",
+      "memory_efficient",
+      "reproducible"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "polars",
+      "pyarrow"
+    ],
+    "code_snippet": "import polars as pl\n\ndef build_partitioned_lag_dataset(input_path, out_train, out_valid,\n                                  time_col, entity_keys, feature_cols,\n                                  lag=1, valid_fraction=0.1,\n                                  partition_col=None):\n    lf = pl.scan_parquet(input_path)\n    lf = lf.select([time_col, *entity_keys, *feature_cols])\n\n    lag_lf = (lf\n        .with_columns((pl.col(time_col) + lag).alias(time_col))\n        .group_by([time_col, *entity_keys])\n        .agg([pl.col(c).last().alias(f\"{c}_lag_{lag}\") for c in feature_cols])\n    )\n\n    full_lf = lf.join(lag_lf, on=[time_col, *entity_keys], how=\"left\")\n\n    n = full_lf.select(pl.len()).collect().item()\n    cutoff_idx = int(n * (1 - valid_fraction))\n    cutoff_time = full_lf.select(time_col).collect().row(cutoff_idx)[0]\n\n    train_lf = full_lf.filter(pl.col(time_col) <= cutoff_time)\n    valid_lf = full_lf.filter(pl.col(time_col) > cutoff_time)\n\n    part = partition_col or time_col\n    train_lf.collect().write_parquet(out_train, partition_by=part)\n    valid_lf.collect().write_parquet(out_valid, partition_by=part)\n",
+    "usage_example": "build_partitioned_lag_dataset('data.parquet','train_out','valid_out', time_col='t', entity_keys=['id'], feature_cols=['x1','x2'])",
+    "integration_notes": "Place this in data_loading/data_preprocessing to create durable, partitioned feature datasets before model training. Downstream training should read the partitioned outputs with filters on the partition column(s) to exploit predicate pushdown and reduce IO; apply additional modeling transforms (scaling/encoding) after loading relevant partitions or within the training pipeline.",
+    "strategy_description": "Build scalable preprocessing for large tabular/time-series data by using lazy/out-of-core, columnar execution to compute features (e.g., lags) without loading the full dataset into memory. Then materialize the processed result once and persist it as a partitioned columnar dataset (e.g., partitioned Parquet) for fast downstream training and iterative experimentation. This works because lazy query planners optimize scans, projections, filters, joins, and aggregations, while partitioning enables predicate pushdown and selective I/O when training by time/segment.",
+    "pseudocode": "1. Define preprocessing config:\n   - keys identifying an entity (entity_keys)\n   - time index column (time_col)\n   - columns to lag/transform (feature_cols)\n   - lag offsets (lags)\n   - split policy (e.g., last_fraction_for_valid or cutoff_time)\n   - output partition column(s) (partition_cols)\n\n2. Create a lazy scan of the input dataset (do not load fully):\n   lazy_df = lazy_scan(input_path)\n\n3. Optionally select only required columns early (projection) and apply early filters (time range, quality rules):\n   lazy_df = lazy_df.select(required_cols).filter(optional_predicate)\n\n4. Build lag features lazily:\n   a) lag_source = lazy_df.select([time_col] + entity_keys + feature_cols)\n   b) For each lag in lags:\n        - shift time_col by +lag (so past values align with current row)\n        - within each (time_col, entity_keys) resolve duplicates using an aggregation (e.g., last/mean)\n        - rename lagged columns with suffix\n   c) lags_df = union/join of all lag blocks (or sequential joins)\n\n5. Join lag features back to the main lazy frame:\n   lazy_df = lazy_df.join(lags_df, on=[time_col] + entity_keys, how=\"left\")\n\n6. Define train/validation split lazily:\n   - Compute split boundary (cutoff_time or index-based boundary) with a small collect (metadata-only if possible)\n   - train_lazy = lazy_df.filter(time_col <= cutoff)\n   - valid_lazy = lazy_df.filter(time_col > cutoff)\n\n7. Materialize once and write partitioned columnar outputs:\n   train_lazy.collect().write_parquet(train_out, partition_by=partition_cols)\n   valid_lazy.collect().write_parquet(valid_out, partition_by=partition_cols)\n\n8. Downstream training loads only needed partitions (e.g., by time window) using predicate pushdown.",
+    "key_parameters": {
+      "engine": "Lazy/out-of-core dataframe engine (e.g., Polars LazyFrame, Dask, Spark). Choose one that supports predicate pushdown and efficient Parquet IO.",
+      "entity_keys": "Columns that define the entity/group for lagging (e.g., user_id, instrument_id). Must uniquely identify a series within each time step.",
+      "time_col": "Monotonic or ordered time index used to align lags. Must support shifting by discrete offsets (int periods) or timestamp offsets.",
+      "feature_cols": "Numeric/boolean columns to lag or transform. Keep minimal to reduce IO; avoid wide selects.",
+      "lags": "Lag offsets (e.g., [1,2,3]). Start with small set (1–5) and expand only if signal exists; each added lag increases join width and compute cost.",
+      "dedup_aggregation": "How to collapse multiple rows per (time_col, entity_keys) before joining lags (e.g., last, mean, max). Use 'last' when order is meaningful; otherwise use stable aggregation.",
+      "join_type": "Typically 'left' to preserve current rows; consider 'inner' only if you want to drop rows without history.",
+      "split_policy": "Validation scheme: time-based cutoff or last_fraction (e.g., 0.05–0.2). Prefer strict time-based splits for time-series to avoid leakage.",
+      "partition_cols": "Columns to partition output Parquet by (commonly time_col or coarse time bins). Partitioning improves downstream selective reads; too many partitions can hurt filesystem performance.",
+      "output_format": "Parquet with compression (snappy/zstd). Choose zstd for better compression; snappy for faster IO.",
+      "materialization_points": "Number of times you call collect/compute. Keep to 1–2 total (train/valid) to avoid repeated full scans."
+    },
+    "when_to_use": "Use when the dataset is too large for memory or expensive to repeatedly preprocess, especially for time-indexed tabular problems where you need groupwise features (lags/rolling stats) and want reproducible train/validation artifacts. Particularly effective when downstream training repeatedly iterates over time windows or folds and can benefit from reading only relevant partitions.",
+    "when_not_to_use": "Avoid when the dataset is small enough to fit comfortably in memory and preprocessing is trivial (the overhead of partition management may dominate). Also avoid overly fine-grained partitioning (e.g., millions of tiny files) or when your training stack cannot efficiently read partitioned Parquet with predicate pushdown.",
+    "example_impact": "Not reported in the source notebook (no quantitative metric change provided)."
+  },
+  "source": {
+    "notebook_id": "69143403",
+    "notebook_title": "JS24: Preprocessing (Create Lags)",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/motono0223_js24-preprocessing-create-lags/js24-preprocessing-create-lags.ipynb",
+    "competition": "Jane Street Real-Time Market Data Forecasting",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:10:46.268911",
+  "version": "3.0"
+}

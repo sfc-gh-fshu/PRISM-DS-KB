@@ -1,0 +1,122 @@
+{
+  "id": "0acdfad2e57aae31",
+  "meta_tags": [
+    "lora",
+    "4bit",
+    "gradient_accumulation"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Text_Classification",
+    "challenge": "Low_Resource",
+    "solution_family": "Neural_Network",
+    "path": "NLP/Text_Classification/Low_Resource/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "4-bit QLoRA fine-tuning for sequence classification",
+    "problem_type": "Training or adapting large transformer language models for classification when GPU memory is limited",
+    "applicability": "Works well for short-to-long text classification when you want LLM-level representation power but cannot full-finetune (common in single-GPU settings); especially effective when base model is strong and dataset is moderately sized",
+    "risk_warning": "Can be unstable with too-high learning rate or small batch sizes; quantization + LoRA may underfit for tasks requiring large distribution shifts; ensure correct padding/tokenization for decoder-only models",
+    "expected_improvement": "1-5% AUC/accuracy over classical baselines or frozen-encoder approaches (varies widely by dataset/model strength)",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 2.5,
+      "compatible_models": [
+        "transformers_decoder_only_llm",
+        "transformers_encoder",
+        "mistral",
+        "llama"
+      ],
+      "incompatible_models": [
+        "non_neural_linear_models"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use 4-bit quantization (nf4 + double quant) and train only low-rank adapters (e.g., q_proj/v_proj) with gradient accumulation to approximate larger batch sizes."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "accuracy"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "training_time"
+      ],
+      "trade_off_description": "Training/inference is slower than linear/GBDT baselines and requires careful hyperparameter stability tuning.",
+      "expected_improvement": "1-5% relative lift on AUC/accuracy versus smaller models or feature-based baselines"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop",
+      "validation",
+      "inference"
+    ],
+    "quick_tags": [
+      "memory_efficient",
+      "gpu",
+      "llm_finetuning"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "transformers",
+      "peft",
+      "bitsandbytes",
+      "datasets",
+      "torch",
+      "numpy",
+      "scikit-learn"
+    ],
+    "code_snippet": "def train_lora_4bit_text_classifier(texts_train, y_train, texts_val, y_val, model_name):\n    from datasets import Dataset\n    import torch, numpy as np\n    from transformers import AutoTokenizer, AutoModelForSequenceClassification, TrainingArguments, Trainer, DataCollatorWithPadding, BitsAndBytesConfig\n    from peft import LoraConfig, get_peft_model, TaskType\n    from sklearn.metrics import roc_auc_score\n\n    tok = AutoTokenizer.from_pretrained(model_name, use_fast=False)\n    tok.pad_token = tok.eos_token if tok.pad_token is None else tok.pad_token\n\n    bnb = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type=\"nf4\", bnb_4bit_use_double_quant=True,\n                            bnb_4bit_compute_dtype=torch.bfloat16)\n    base = AutoModelForSequenceClassification.from_pretrained(model_name, num_labels=2, quantization_config=bnb, device_map=\"auto\")\n    base.config.pad_token_id = tok.pad_token_id\n\n    lora = LoraConfig(r=32, lora_alpha=32, lora_dropout=0.05, bias=\"none\", task_type=TaskType.SEQ_CLS,\n                      target_modules=[\"q_proj\", \"v_proj\"])\n    model = get_peft_model(base, lora)\n\n    def tokenize(batch):\n        return tok(batch[\"text\"], truncation=True, max_length=512)\n\n    ds_tr = Dataset.from_dict({\"text\": texts_train, \"label\": y_train}).map(tokenize, batched=True)\n    ds_va = Dataset.from_dict({\"text\": texts_val, \"label\": y_val}).map(tokenize, batched=True)\n\n    def metrics(p):\n        logits, labels = p\n        prob1 = 1 / (1 + np.exp(-logits[:, 1]))\n        return {\"roc_auc\": roc_auc_score(labels, prob1)}\n\n    args = TrainingArguments(\"./out\", per_device_train_batch_size=1, per_device_eval_batch_size=1,\n                            gradient_accumulation_steps=16, learning_rate=5e-5, num_train_epochs=1,\n                            evaluation_strategy=\"steps\", eval_steps=50, logging_steps=50, report_to=\"none\")\n\n    tr = Trainer(model=model, args=args, train_dataset=ds_tr, eval_dataset=ds_va,\n                tokenizer=tok, data_collator=DataCollatorWithPadding(tok), compute_metrics=metrics)\n    tr.train()\n    return model, tok",
+    "usage_example": "model, tokenizer = train_lora_4bit_text_classifier(texts_train, y_train, texts_val, y_val, model_name=\"<llm-backbone>\")",
+    "integration_notes": "Use after basic data cleaning and train/validation splitting. Tokenization and dynamic padding occur immediately before the training loop. Save only adapter weights after training; for inference, reload the quantized base model first, then attach the adapters and run batched prediction to produce probabilities.",
+    "strategy_description": "Fine-tune a large pretrained language model for text classification using parameter-efficient adapters (LoRA) while keeping the base weights quantized (e.g., 4-bit) to fit tight GPU memory budgets. This works by training only a small set of low-rank matrices injected into attention/MLP projections, dramatically reducing trainable parameters and optimizer state, while quantization reduces VRAM footprint of the frozen backbone. The approach preserves most of the pretrained model’s language understanding while adapting decision boundaries for a specific classification objective under constrained resources.",
+    "pseudocode": "1. Load raw text dataset and labels; optionally merge additional labeled sources and create train/validation splits (stratified if classification).\n2. Initialize tokenizer for the target LLM; set a valid pad token and padding side if needed.\n3. Define 4-bit quantization config (NF4 or similar) and load the pretrained sequence-classification model with quantization + device map.\n4. Create LoRA config:\n   a. Choose rank r, alpha, dropout\n   b. Select target modules (e.g., attention q_proj/v_proj; optionally k_proj/o_proj, MLP projections)\n   c. Set task type to sequence classification\n5. Wrap the quantized base model with LoRA adapters; verify only adapter params are trainable.\n6. Build tokenized datasets:\n   a. Tokenize text with truncation to max_length\n   b. Use dynamic padding collator (pad to longest in batch)\n7. Configure training arguments for low-memory training:\n   a. Small per-device batch size\n   b. Gradient accumulation to reach effective batch size\n   c. Memory-efficient optimizer (paged AdamW) and cosine/linear schedule\n   d. Periodic evaluation and checkpointing; load best model at end\n8. Train with a trainer loop; compute metrics (accuracy, AUC/F1) on validation.\n9. Save adapter weights (and tokenizer config if needed); optionally delete intermediate checkpoints to save disk.\n10. For inference:\n   a. Reload quantized base model\n   b. Attach saved LoRA adapters\n   c. Run forward pass to get logits; convert to probabilities (softmax/sigmoid depending on head)\n   d. Output probabilities/classes for downstream use.",
+    "key_parameters": {
+      "target_model_name": "Which pretrained LLM backbone to adapt. Choose a model with strong instruction/base performance for your domain and available sequence-classification head or ability to add one.",
+      "quantization_bits": "Typically 4-bit for QLoRA-style training; 8-bit is safer but uses more VRAM. Common: 4-bit NF4.",
+      "bnb_4bit_quant_type": "Quantization scheme; NF4 is a common default for LLMs.",
+      "bnb_4bit_compute_dtype": "Computation dtype for matmuls (bfloat16 or float16). bfloat16 is preferred on supported GPUs for stability.",
+      "lora_r": "LoRA rank (capacity). Typical 8–128; start 16–64 for classification; higher can help but increases VRAM/overfitting risk.",
+      "lora_alpha": "Scaling factor; common 8–64. A rule of thumb is alpha ≈ r or 2r.",
+      "lora_dropout": "Regularization on adapter updates; common 0.0–0.1 for classification.",
+      "target_modules": "Which linear layers receive LoRA. Attention q_proj/v_proj are a strong minimal set; adding k_proj/o_proj and MLP projections increases capacity.",
+      "max_length": "Token truncation length; choose based on text length distribution and VRAM. Common 256–1024.",
+      "per_device_train_batch_size": "Often 1–4 under constraints; rely on gradient accumulation for effective batch size.",
+      "gradient_accumulation_steps": "Controls effective batch size; set so (batch_size * accum_steps) matches desired stability (e.g., 8–64).",
+      "learning_rate": "Adapter LR; commonly 1e-5 to 2e-4. Start around 2e-5–1e-4 for LoRA classification.",
+      "num_train_epochs": "Often 1–3 for adapter tuning; monitor validation to avoid overfitting.",
+      "optimizer": "Use memory-efficient optimizers (e.g., paged AdamW 32-bit) when training with quantization.",
+      "eval_steps/logging_steps": "Trade-off between monitoring and overhead; set based on dataset size and runtime budget.",
+      "metric_choice": "Pick metrics aligned with task and imbalance (AUC/F1/PR-AUC). For probabilistic outputs, prefer AUC/PR-AUC over accuracy."
+    },
+    "when_to_use": "When you need to adapt a large LLM for text classification but cannot afford full fine-tuning due to VRAM/compute limits. Effective when labeled data is limited to moderate (thousands to low millions) and the pretrained model already captures relevant language patterns. Particularly useful when long-context understanding matters and smaller encoder models underperform.",
+    "when_not_to_use": "Avoid if you can easily fine-tune a smaller dedicated classifier (e.g., encoder transformer) with similar quality at far lower cost, or when latency/throughput constraints make LLM inference impractical. Also avoid if the task requires substantial changes to internal representations (e.g., major domain shift with specialized jargon) and LoRA capacity is insufficient, or if your hardware lacks stable bf16/fp16 support for quantized training.",
+    "example_impact": "Not reported in the source notebook (no baseline-vs-improved metric numbers were provided)."
+  },
+  "source": {
+    "notebook_id": "45465752",
+    "notebook_title": "[trainer]LLM detect AI comp Mistral-7B",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/hotchpotch_train-llm-detect-ai-comp-mistral-7b/train-llm-detect-ai-comp-mistral-7b.ipynb",
+    "competition": "LLM - Detect AI Generated Text",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Low_Resource",
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:57:10.946888",
+  "version": "3.0"
+}

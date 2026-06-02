@@ -1,0 +1,117 @@
+{
+  "id": "be426bcc4f3a3beb",
+  "meta_tags": [
+    "transfer_learning",
+    "mixup",
+    "vision_backbone"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Overfitting",
+    "solution_family": "Neural_Network",
+    "path": "CV/Image_Classification/Overfitting/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Pretrained modern backbone + MixUp regularization",
+    "problem_type": "Overfitting and poor generalization in deep learning with limited labeled images",
+    "applicability": "Effective when training image models on small-to-medium datasets, especially with high-capacity backbones (ViT/Swin/ConvNeXt). MixUp helps smooth decision boundaries and reduce sensitivity to label noise and spurious correlations",
+    "risk_warning": "MixUp can hurt if labels are very precise/localized or if the task requires exact pixel-level cues; requires tuning mixup alpha/prob; can slow convergence and may underfit if too strong",
+    "expected_improvement": "Typically 1-6% relative improvement in error metrics (RMSE/MAE) or 0.5-2% accuracy lift, depending on baseline overfitting",
+    "conditions": {
+      "max_samples": 5000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow"
+      ],
+      "incompatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Leverage pretrained backbones and apply MixUp during training to regularize and improve generalization."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse",
+        "mae",
+        "accuracy",
+        "logloss"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "calibration",
+        "training_time"
+      ],
+      "trade_off_description": "May slightly worsen probability calibration; may require longer training or adjusted learning rates.",
+      "expected_improvement": "1-6% relative error reduction when overfitting is present"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "regularization",
+      "pretrained",
+      "strong_baseline"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "timm",
+      "fastai",
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\nfrom sklearn.model_selection import StratifiedKFold\nfrom fastai.vision.all import DataBlock, ImageBlock, CategoryBlock, RegressionBlock\nfrom fastai.vision.all import ColReader, Resize, setup_aug_tfms, Learner, MixUp\nfrom timm import create_model\n\ndef train_kfold_mixup(df, image_col, target_col, task='regression', n_folds=5, mixup_alpha=0.2):\n    y = df[target_col].values\n    bins = np.digitize(y, np.histogram(y, bins=10)[1][1:-1]) if task=='regression' else y\n    skf = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=42)\n    oof = np.zeros(len(df), dtype=float)\n\n    for fold, (tr, va) in enumerate(skf.split(df, bins)):\n        df_fold = df.copy()\n        df_fold['is_valid'] = False\n        df_fold.loc[va, 'is_valid'] = True\n\n        y_block = RegressionBlock if task=='regression' else CategoryBlock\n        dblock = DataBlock(\n            blocks=(ImageBlock, y_block),\n            get_x=ColReader(image_col),\n            get_y=ColReader(target_col),\n            splitter=lambda idxs: (tr.tolist(), va.tolist()),\n            item_tfms=Resize(224),\n            batch_tfms=setup_aug_tfms([]),\n        )\n        dls = dblock.dataloaders(df_fold, bs=32)\n\n        model = create_model('swin_base_patch4_window7_224', pretrained=True, num_classes=dls.c)\n        learn = Learner(dls, model, cbs=[MixUp(mixup_alpha)]).to_fp16()\n        learn.fit_one_cycle(5, 2e-5)\n\n        preds, _ = learn.get_preds(dl=dls.valid)\n        oof[va] = preds.squeeze().float().cpu().numpy()\n\n    return oof\n",
+    "usage_example": "oof_preds = train_kfold_mixup(df, image_col='image_path', target_col='y', task='regression', n_folds=10, mixup_alpha=0.2)",
+    "integration_notes": "Fits after basic dataset curation (image paths + labels) and before final model selection. Use during model training to reduce overfitting (MixUp) and for more reliable evaluation (K-fold CV with OOF). Add TTA and fold ensembling at inference time after training per-fold models.",
+    "strategy_description": "Train a strong pretrained vision backbone (e.g., a Vision Transformer/Swin) under K-fold cross-validation and apply MixUp augmentation during training to reduce overfitting. Pretraining provides robust general-purpose visual features, while MixUp regularizes by training on convex combinations of images and labels, smoothing the decision function and improving generalization on small/medium datasets. Use mixed precision and early stopping/model checkpointing to stabilize and speed up training, then optionally use test-time augmentation (TTA) and fold ensembling for more reliable predictions.",
+    "pseudocode": "1. Set global random seeds and (optionally) deterministic flags for reproducibility\n2. Prepare a dataframe/list of (image_path, target) pairs\n3. If the target is continuous but you want stratified CV:\n   a. Normalize/scalify target if needed\n   b. Bin the target into K bins (e.g., Sturges' rule or quantiles)\n4. Create K folds using StratifiedKFold on the bins (or KFold for pure classification)\n5. For each fold_id in 0..K-1:\n   a. Split indices into train_idx, val_idx using the fold assignment\n   b. Build dataloaders:\n      - item transforms: resize/crop to model input size\n      - batch transforms: light color/geom augmentation\n   c. Create pretrained transformer model; replace head for:\n      - classification: num_classes = C\n      - regression: single output (or treat as 1-class with sigmoid scaling)\n   d. Define loss and metric:\n      - classification: cross-entropy + accuracy/AUC\n      - regression: MSE/MAE/RMSE (optionally on sigmoid-scaled outputs)\n   e. Train with:\n      - MixUp(alpha)\n      - one-cycle or cosine schedule\n      - early stopping on validation metric\n      - save best model per fold\n      - mixed precision (fp16)\n   f. Predict:\n      - validation predictions for OOF scoring\n      - test predictions (optional) with TTA (multiple augmented passes)\n6. Aggregate:\n   a. Compute overall OOF metric from concatenated fold validation predictions\n   b. Ensemble test predictions by averaging over folds (and over TTA passes)\n7. Postprocess predictions to the required target scale/range (clip if needed)\n8. Export models and produce final predictions",
+    "key_parameters": {
+      "backbone_name": "Pretrained vision transformer/CNN architecture (e.g., Swin/ViT/EfficientNet). Choose larger models for more data/compute; smaller for limited GPU.",
+      "input_size": "Image resolution fed to the backbone (e.g., 224–384). Larger can help but increases memory/time and may overfit on small datasets.",
+      "num_folds": "Number of CV folds (commonly 5–10). More folds reduce variance but increase training cost.",
+      "stratify_bins": "How many bins to discretize a continuous target for stratified CV (e.g., 10–30). Use quantiles or Sturges rule; too many bins can create sparse strata.",
+      "mixup_alpha": "MixUp strength (typical 0.1–0.4). Higher = stronger regularization, but can underfit if too large.",
+      "batch_size": "As large as fits GPU (e.g., 16–64). Bigger batch improves throughput; smaller may generalize better.",
+      "optimizer": "AdamW is common for transformers; tune weight decay (e.g., 1e-4–1e-2).",
+      "learning_rate": "Base LR depends on batch size/model; for finetuning often 1e-6 to 5e-4. Use LR finder/one-cycle.",
+      "epochs": "Typically 3–15 with early stopping. Over-train risk is high on small datasets without strong regularization.",
+      "early_stopping_patience": "How many epochs without improvement before stopping (e.g., 2–5).",
+      "tta_passes": "Number of TTA forward passes (e.g., 3–10). More reduces variance but increases inference cost.",
+      "mixed_precision": "Enable fp16/bf16 to speed up training and reduce memory; verify numerical stability for your loss/metric."
+    },
+    "when_to_use": "Use when you have small-to-medium sized image datasets where overfitting is likely, and a strong pretrained backbone is available. Especially effective when the target is noisy, labels are limited, or you need robust generalization via CV + ensembling. Works for both classification and regression (with appropriate head/loss), and is helpful when leaderboard/generalization gap is a concern.",
+    "when_not_to_use": "Avoid if you cannot afford K-fold training cost or if inference latency is critical (fold ensembling + TTA is expensive). MixUp can hurt when labels must remain exact per image (e.g., tasks requiring precise localization cues without compatible augmentations) or when class boundaries are extremely sharp and data is already abundant. Deterministic training can reduce throughput significantly on some platforms.",
+    "example_impact": "Not reported numerically in the provided notebook (no before/after metric deltas documented)."
+  },
+  "source": {
+    "notebook_id": "22375683",
+    "notebook_title": "Clean Petfinder& fastai KF 10 Mixup - The best",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/stefanojp_clean-petfinder-fastai-kf-10-mixup-the-best/clean-petfinder-fastai-kf-10-mixup-the-best.ipynb",
+    "competition": "PetFinder.my - Pawpularity Contest",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Overfitting",
+    "Hyperparameter_Tuning"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:07:31.879276",
+  "version": "3.0"
+}

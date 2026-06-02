@@ -1,0 +1,106 @@
+{
+  "id": "9f4dfed0d94d22d0",
+  "meta_tags": [
+    "tta",
+    "robust_inference",
+    "augmentation"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Object_Detection",
+    "challenge": "Overfitting",
+    "solution_family": "Neural_Network",
+    "path": "CV/Object_Detection/Overfitting/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Inference-time augmentation for detectors",
+    "problem_type": "Object detection where predictions are sensitive to small geometric/photometric changes and single-pass inference misses borderline objects",
+    "applicability": "Works well for CNN-based detectors when objects appear at multiple scales/orientations and the metric rewards robust localization; especially helpful when the model is strong but slightly over/under-confident on hard examples",
+    "risk_warning": "Increases inference cost linearly with number of augmentations; can introduce duplicate boxes requiring careful NMS/WBF; some augmentations (heavy scaling/cropping) can hurt if not inverted correctly",
+    "expected_improvement": "0.5-3% relative improvement on detection mAP-like metrics",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "yolov5",
+        "faster_rcnn",
+        "retinanet",
+        "efficientdet"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Apply a small set of safe augmentations at inference (e.g., flips, mild scale), run the detector on each, invert transforms, then merge predictions."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "mAP"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Latency increases; may worsen precision unless duplicates are merged well",
+      "expected_improvement": "Often improves recall/localization consistency on hard examples"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "simple",
+      "robustness",
+      "latency_tradeoff"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "torch",
+      "opencv-python (optional for transforms/visualization)",
+      "ensemble-boxes (for Weighted Boxes Fusion) or an equivalent fusion implementation"
+    ],
+    "code_snippet": "def tta_detect(detector, image, transforms, conf_thr=0.2,\n               view_nms_fn=None, fuse_fn=None):\n    H, W = image.shape[:2]\n    boxes_all, scores_all, labels_all = [], [], []\n    for t in transforms:\n        img_t, meta = t.forward(image)              # meta stores inverse mapping\n        boxes, scores, labels = detector(img_t)     # boxes in img_t coords (xyxy)\n        keep = scores >= conf_thr\n        boxes, scores, labels = boxes[keep], scores[keep], labels[keep]\n        if view_nms_fn is not None:\n            boxes, scores, labels = view_nms_fn(boxes, scores, labels)\n        boxes = t.inverse_boxes(boxes, meta, (H, W))\n        boxes_all.append(boxes); scores_all.append(scores); labels_all.append(labels)\n    if fuse_fn is None:\n        boxes = concat(boxes_all); scores = concat(scores_all); labels = concat(labels_all)\n        return clip_boxes(boxes, H, W), scores, labels\n    boxes_f, scores_f, labels_f = fuse_fn(boxes_all, scores_all, labels_all)\n    return clip_boxes(boxes_f, H, W), scores_f, labels_f",
+    "usage_example": "boxes, scores, labels = tta_detect(detector, image, transforms=TTA_SET, fuse_fn=wbf_fuse)",
+    "integration_notes": "Integrate at inference time: after image preprocessing but before final post-processing/output formatting. Run the model on each augmented view, map predictions back to original coordinates, then fuse across views (WBF or NMS), and finally apply any required formatting/serialization for downstream evaluation or serving.",
+    "strategy_description": "Test-time augmentation (TTA) for object detection runs inference multiple times on augmented versions of the same image (e.g., flips, scales), then maps all predicted boxes back to the original coordinate system and fuses them. This reduces localization variance and makes predictions more robust to nuisance transformations, often improving mAP without retraining. A box fusion step (e.g., NMS across views or Weighted Boxes Fusion) consolidates duplicated detections into a single, better-localized box with a stronger confidence estimate.",
+    "pseudocode": "1. Define a list of test-time transforms T = {identity, horizontal_flip, vertical_flip, scale_up/down, optional multi-scale}.\n2. For each input image:\n   a. Initialize lists: all_boxes = [], all_scores = [], all_labels = [].\n   b. For each transform t in T:\n      i. x_t = apply_transform(image, t)\n      ii. preds_t = detector_inference(x_t)  # raw boxes, scores, labels in transformed space\n      iii. preds_t = per_view_filter(preds_t, conf_threshold)\n      iv. preds_t = per_view_nms(preds_t, iou_threshold_view)  # optional but common\n      v. boxes_orig = invert_transform_boxes(preds_t.boxes, t, original_image_shape)\n      vi. Append boxes_orig, preds_t.scores, preds_t.labels to all_* lists\n   c. Fuse predictions across transforms:\n      - Option A: Weighted Boxes Fusion (WBF) per class using iou_threshold_fuse, skip_box_threshold\n      - Option B: Global NMS/Soft-NMS over concatenated boxes\n   d. Final post-processing:\n      i. Clip boxes to image boundaries\n      ii. Convert box format as required by downstream (xyxy -> xywh, etc.)\n      iii. Optionally limit max detections\n3. Return final fused detections per image.",
+    "key_parameters": {
+      "tta_transforms": "Set of augmentations at inference (e.g., [identity, hflip], or [identity, hflip, scales]). Start small (1–4 transforms); more transforms increase latency linearly.",
+      "augment_in_model": "If the detection framework supports internal TTA (e.g., multi-scale/flip inside forward pass), enable/disable. Use one approach consistently to avoid duplicated transforms.",
+      "conf_threshold": "Minimum score to keep per-view detections before fusion. Typical 0.05–0.4; lower keeps more candidates for fusion but adds noise/compute.",
+      "iou_threshold_view": "IoU for per-view NMS before fusion (if used). Typical 0.4–0.7; higher keeps more overlapping boxes for later fusion.",
+      "fusion_method": "How to merge TTA predictions: 'wbf' (often best for localization) vs 'nms' vs 'soft_nms'.",
+      "iou_threshold_fuse": "IoU used to decide if boxes belong to the same cluster during fusion (WBF/NMS). Typical 0.4–0.7; higher is stricter merging.",
+      "skip_box_threshold": "For WBF: discard low-confidence boxes before fusion. Typical 0.0–0.4; tune jointly with conf_threshold.",
+      "weights_per_transform": "Optional weights for each TTA view in WBF. Use equal weights by default; increase weight for the identity view if augmentations are aggressive.",
+      "box_format": "Ensure consistent box format across pipeline (xyxy vs xywh) and correct inverse-transform mapping."
+    },
+    "when_to_use": "Use when the detector shows jittery box localization, when test images may appear with different orientations/scales, or when you need a quick accuracy boost without retraining. Particularly helpful with limited training data, domain shift at test time, or when objects are small/packed and localization noise harms AP.",
+    "when_not_to_use": "Avoid when inference latency is tightly constrained (TTA multiplies runtime), when transformations break semantics (e.g., text directionality, asymmetric objects where flips are invalid), or when the detector is already highly stable and fusion adds little beyond extra false positives. Also be careful if the deployment requires deterministic, single-pass inference.",
+    "example_impact": "Notebook reports a public leaderboard score above 0.753 after applying inference-time augmentation and box fusion (exact baseline without TTA not provided)."
+  },
+  "source": {
+    "notebook_id": "10193343",
+    "notebook_title": "YoloV5 fake or real [Single Model] L.B>0.753",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/orkatz2_yolov5-fake-or-real-single-model-l-b-0-753/yolov5-fake-or-real-single-model-l-b-0-753.ipynb",
+    "competition": "Global Wheat Detection",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:10:16.595391",
+  "version": "3.0"
+}

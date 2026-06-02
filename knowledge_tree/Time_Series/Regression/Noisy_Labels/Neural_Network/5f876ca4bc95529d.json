@@ -1,0 +1,100 @@
+{
+  "id": "5f876ca4bc95529d",
+  "meta_tags": [
+    "mixture_models",
+    "confidence_head",
+    "hypothesis_generation"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Regression",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Neural_Network",
+    "path": "Time_Series/Regression/Noisy_Labels/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Multi-hypothesis regression with confidence weighting",
+    "problem_type": "Ambiguous future outcomes where one input can map to multiple plausible targets (multi-modal targets)",
+    "applicability": "Effective for sequence/trajectory forecasting, noisy or ambiguous labels, and any setting where a single point estimate averages modes and hurts score; works when evaluation rewards capturing multiple plausible outputs",
+    "risk_warning": "Mode collapse (all modes become similar) can occur; requires careful loss (mixture/NLL-style), confidence normalization, and sometimes diversity regularization; increases output size and compute",
+    "expected_improvement": "2-10% relative improvement on metrics sensitive to ambiguity (NLL, top-k error, minADE/minFDE-like metrics)",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 5000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.3,
+      "compatible_models": [
+        "pytorch",
+        "tensorflow"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when targets are inherently multi-valued/ambiguous and the metric can leverage multiple guesses or probabilistic outputs"
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "May not help (or can hurt) if the evaluation only considers a single deterministic prediction",
+      "expected_improvement": "Typically improves ambiguity-aware metrics by 2-10% and reduces worst-case errors"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop",
+      "inference"
+    ],
+    "quick_tags": [
+      "uncertainty",
+      "multi_modal",
+      "probabilistic"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "numpy"
+    ],
+    "code_snippet": "import torch\nimport torch.nn as nn\n\nclass MultiHypothesisRegressor(nn.Module):\n    def __init__(self, encoder, hidden_dim, out_dim, num_modes):\n        super().__init__()\n        self.encoder = encoder\n        self.num_modes = num_modes\n        self.out_dim = out_dim\n        self.head = nn.Linear(hidden_dim, num_modes * out_dim + num_modes)\n\n    def forward(self, x):\n        h = self.encoder(x)              # (B, hidden_dim)\n        z = self.head(h)                 # (B, K*out_dim + K)\n        preds, logits = z.split([self.num_modes * self.out_dim, self.num_modes], dim=-1)\n        preds = preds.view(-1, self.num_modes, self.out_dim)\n        conf = torch.softmax(logits, dim=-1)\n        return preds, conf\n\ndef multimodal_nll(y, preds, conf, mask=None, sigma=1.0):\n    # y: (B, out_dim), preds: (B, K, out_dim), conf: (B, K)\n    diff = (y[:, None, :] - preds)\n    if mask is not None:\n        diff = diff * mask[:, None, :]\n    se = (diff ** 2).sum(dim=-1) / (2 * sigma * sigma)   # (B, K)\n    scores = torch.log(conf + 1e-12) - se\n    return -torch.logsumexp(scores, dim=-1).mean()\n",
+    "usage_example": "loss = multimodal_nll(y_batch, pred_modes, confidences, mask=mask_batch)",
+    "integration_notes": "Model-definition: add multi-head output for K hypotheses plus confidence logits with softmax normalization. Training-loop: replace single-trajectory regression loss with mixture-style negative log-likelihood using log-sum-exp for numerical stability and optional masking. Inference: output all hypotheses and confidences for downstream ranking/selection, or select top-confidence mode; apply any inverse transforms used in preprocessing.",
+    "strategy_description": "Train a model to output multiple plausible future hypotheses (modes) for each input along with a normalized confidence distribution over those modes. This explicitly models uncertainty and multi-modality (e.g., several possible futures) by optimizing a mixture-style negative log-likelihood that rewards assigning high probability to at least one accurate mode while learning calibrated confidences. It improves performance when the target is noisy, ambiguous, or inherently multi-valued, where single-point regression tends to average incompatible outcomes.",
+    "pseudocode": "1. Choose number_of_modes K and prediction_horizon T (or output dimension D for generic regression).\n2. Build a neural network:\n   a. Shared feature encoder f(·)\n   b. Two heads from shared features:\n      - trajectory head: outputs K * D values, reshape to (K, D)\n      - confidence head: outputs K logits\n   c. Apply softmax to confidence logits to get probabilities p_k that sum to 1.\n3. Define multi-modal NLL loss (mixture of Gaussians with fixed variance):\n   a. For each sample i and mode k, compute squared_error_{i,k} over all output dims (and time), optionally masking unavailable timesteps.\n   b. mode_score_{i,k} = log(p_{i,k}) - 0.5 * squared_error_{i,k}\n   c. sample_loss_i = -logsumexp_k(mode_score_{i,k})\n   d. loss = mean_i(sample_loss_i)\n4. Training loop:\n   a. For batch (X_batch, y_batch, mask_batch optional):\n      - pred_modes, p = model(X_batch)\n      - loss = multimodal_nll(y_batch, pred_modes, p, mask_batch)\n      - backprop + optimizer step\n5. Inference:\n   a. Get pred_modes and p\n   b. Return either:\n      - full set of K hypotheses + confidences, or\n      - top-1 mode argmax(p), or\n      - expected prediction sum_k p_k * pred_k (only if averaging is meaningful).\n6. (Optional) Post-processing:\n   a. Ensure confidences normalized (softmax)\n   b. Apply coordinate/frame transforms if the task uses local coordinates (generic: apply inverse preprocessing transform).",
+    "key_parameters": {
+      "num_modes (K)": "Number of hypotheses to predict. Typical 3–10. Higher K captures more behaviors but increases compute and risk of redundant modes.",
+      "prediction_horizon / output_dim (T/D)": "Size of each hypothesis output (e.g., T timesteps × coordinates). Set by task definition; longer horizons increase difficulty and may need larger model capacity.",
+      "confidence_activation": "Use softmax over K logits to enforce probabilities sum to 1; required for mixture/NLL formulation.",
+      "loss_temperature_or_variance": "Implicit variance in exp(-0.5 * error). You can scale error by 1/(2*sigma^2). sigma in ~[0.5, 5] (task units) can tune sharpness of mode selection.",
+      "availability_masking": "If some target dimensions/timesteps are missing, multiply residuals by a mask (0/1). Critical for variable-length or partially observed sequences.",
+      "backbone/encoder_capacity": "Stronger encoders help separate modes. Tune depth/width, dropout (0–0.5), and hidden size.",
+      "optimizer_and_lr": "Adam/AdamW commonly works; learning rate often 1e-4 to 3e-3 depending on batch size and normalization.",
+      "mode_collapse_mitigation (optional)": "Encourage diversity via repulsion loss between modes, entropy regularization on p, or stochastic mode dropout; use when modes become identical."
+    },
+    "when_to_use": "Use when the conditional target distribution is multi-modal or ambiguous (e.g., multiple valid futures), when label noise is substantial, or when evaluation rewards placing probability mass on any one correct hypothesis (mixture likelihood / min-over-modes style metrics). Especially effective for sequence forecasting, trajectory prediction, and noisy regression where averaging outcomes is harmful.",
+    "when_not_to_use": "Avoid when the mapping is effectively unimodal with low noise (a single accurate point estimate suffices), when you only need a single deterministic prediction and the metric is pure MSE/MAE without multi-hypothesis benefit, or when data is too scarce to learn multiple distinct modes (risk of mode collapse or unstable confidences).",
+    "example_impact": "Not reported in the source notebook."
+  },
+  "source": {
+    "notebook_id": "11813671",
+    "notebook_title": "Lyft: Complete train and prediction pipeline",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/huanvo_lyft-complete-train-and-prediction-pipeline/lyft-complete-train-and-prediction-pipeline.ipynb",
+    "competition": "Lyft Motion Prediction for Autonomous Vehicles",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:14:42.918971",
+  "version": "3.0"
+}

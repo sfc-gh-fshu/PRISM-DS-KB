@@ -1,0 +1,107 @@
+{
+  "id": "acfbb73b61f9ea1e",
+  "meta_tags": [
+    "quantiles",
+    "prediction_intervals",
+    "composite_loss"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Neural_Network",
+    "path": "Tabular/Regression/Noisy_Labels/Neural_Network"
+  },
+  "preview_card": {
+    "method_name": "Multi-quantile regression with composite objective",
+    "problem_type": "Regression tasks where evaluation rewards both accurate point predictions and well-calibrated uncertainty (prediction intervals)",
+    "applicability": "Applicable when the metric penalizes overconfident errors or explicitly uses predicted uncertainty; also useful under heteroscedastic noise where uncertainty varies with features",
+    "risk_warning": "Quantile crossing can occur unless constrained/parameterized; uncertainty can collapse without careful weighting; composite losses require tuning (lambda) and can be unstable with high learning rates",
+    "expected_improvement": "2-10% improvement on uncertainty-aware metrics; smaller gains (0-3%) on pure point-error metrics",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 1000,
+      "max_features": 5000,
+      "min_features": 5,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.3,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": true,
+      "handles_missing": true,
+      "description": "Use when predicting calibrated intervals matters, or noise level depends on inputs."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "pinball_loss",
+        "nll"
+      ],
+      "secondary_metrics": [
+        "mae"
+      ],
+      "trade_off_metrics": [
+        "rmse"
+      ],
+      "trade_off_description": "May slightly degrade RMSE if the model prioritizes interval width/calibration over mean accuracy.",
+      "expected_improvement": "Often improves interval-based metrics and reduces penalty from overconfident predictions"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop",
+      "validation",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "uncertainty",
+      "calibration",
+      "robust_to_noise"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "tensorflow (keras)",
+      "scikit-learn (for CV and metrics)"
+    ],
+    "code_snippet": "import numpy as np\nimport tensorflow as tf\nfrom tensorflow.keras import layers, Model\n\ndef quantile_pinball_loss(qs):\n    q = tf.constant(qs, dtype=tf.float32)[None, :]\n    def loss(y_true, y_pred):\n        e = y_true - y_pred\n        return tf.reduce_mean(tf.maximum(q * e, (q - 1.0) * e))\n    return loss\n\ndef blended_loss(qs, lam=0.8, sigma_min=1e-3):\n    pinball = quantile_pinball_loss(qs)\n    def loss(y_true, y_pred):\n        q_low, q_mid, q_high = y_pred[:, 0], y_pred[:, 1], y_pred[:, 2]\n        sigma = tf.maximum(q_high - q_low, sigma_min)\n        delta = tf.abs(y_true[:, 0] - q_mid)\n        score = tf.reduce_mean(delta / sigma + tf.math.log(sigma))\n        return lam * pinball(y_true, y_pred) + (1.0 - lam) * score\n    return loss\n\ndef make_quantile_mlp(n_features, qs=(0.2, 0.5, 0.8), lam=0.8, sigma_min=1e-3):\n    x_in = layers.Input((n_features,))\n    x = layers.Dense(128, activation='relu')(x_in)\n    x = layers.Dropout(0.2)(x)\n    base = layers.Dense(len(qs), activation='linear')(x)\n    inc = layers.Dense(len(qs), activation='softplus')(x)\n    y_out = layers.Lambda(lambda t: t[0] + tf.cumsum(t[1], axis=1))([base, inc])\n    model = Model(x_in, y_out)\n    model.compile(optimizer=tf.keras.optimizers.Adam(1e-3),\n                  loss=blended_loss(qs, lam, sigma_min))\n    return model\n",
+    "usage_example": "model = make_quantile_mlp(X_train.shape[1], qs=(0.2,0.5,0.8), lam=0.8, sigma_min=0.1); model.fit(X_train, y_train.reshape(-1,1), epochs=20, batch_size=256)",
+    "integration_notes": "Model definition: replace single-output regressor head with multi-quantile head and monotonicity constraint. Training loop: use blended loss (pinball + uncertainty-aware score) and tune lambda/sigma_min via cross-validation. Validation: evaluate both point error (on median) and interval quality (width/coverage or uncertainty-aware metric). Post-processing: derive point prediction from median quantile and uncertainty from (upper-lower) width, optionally calibrating width using validation coverage before final inference/ensembling.",
+    "strategy_description": "Train a regression model to predict multiple conditional quantiles (e.g., lower/median/upper) instead of only the mean, using the pinball (quantile) loss. Convert the predicted quantiles into a calibrated predictive interval (uncertainty width) and optimize a blended objective that balances point accuracy (median) with an uncertainty-aware scoring term. This yields robust predictions under noisy labels/heteroscedastic targets and provides uncertainty estimates that can improve downstream decision-making and metrics that penalize miscalibrated confidence.",
+    "pseudocode": "1. Choose quantile levels Q = [q_low, q_mid, q_high] (e.g., [0.2, 0.5, 0.8]).\n2. Prepare features:\n   a. Build numeric features; encode categoricals; scale/normalize where appropriate.\n   b. Split data using K-Fold CV to estimate generalization and calibrate uncertainty.\n3. Define model:\n   a. Neural net (MLP for tabular, or multimodal net if needed).\n   b. Output dimension = len(Q), representing predicted quantiles.\n   c. Enforce monotonicity of quantiles (q_low <= q_mid <= q_high) using a cumulative-sum of nonnegative increments.\n4. Define losses:\n   a. Quantile loss (pinball) averaged across quantiles.\n   b. Uncertainty-aware score that uses:\n      - point prediction = predicted q_mid\n      - interval width (sigma) = predicted q_high - predicted q_low\n      - clamp sigma to a minimum to avoid overconfident predictions\n      - combine absolute error scaled by sigma + log(sigma) (or a task-specific proper scoring rule).\n   c. Total loss = lambda * quantile_loss + (1 - lambda) * uncertainty_score.\n5. For each fold:\n   a. Train model on training fold with total loss.\n   b. Predict quantiles on validation fold.\n   c. Compute validation metrics (MAE on median + uncertainty score).\n   d. Optionally tune lambda, quantile levels, and sigma_min using CV.\n6. Post-processing:\n   a. For each prediction, set point_pred = q_mid.\n   b. Set confidence/uncertainty = max(q_high - q_low, sigma_min).\n   c. If required, calibrate interval width via a global scale factor using validation data to match empirical coverage.\n7. Inference:\n   a. Train on full training data (or ensemble fold models).\n   b. Output point_pred and confidence interval derived from quantiles.\n8. Optional ensembling:\n   a. Average predicted quantiles across models/folds.\n   b. Recompute width from ensembled quantiles (not by averaging widths independently).",
+    "key_parameters": {
+      "quantiles (Q)": "Which conditional quantiles to predict. Common choices: [0.1, 0.5, 0.9] or [0.2, 0.5, 0.8]. Wider spread increases interval robustness but may reduce sharpness.",
+      "lambda (loss blend weight)": "Trade-off between pinball loss and uncertainty-aware score. Typical range 0.5–0.9; higher emphasizes quantile fit, lower emphasizes calibrated uncertainty scoring.",
+      "sigma_min (minimum interval width clamp)": "Prevents pathological overconfidence (near-zero width). Set based on target noise scale; tune via CV. Often a small-to-moderate fraction of typical absolute error.",
+      "monotonic quantile constraint": "Whether to enforce q_low<=q_mid<=q_high. Strongly recommended; implement via nonnegative increments (ReLU/softplus) and cumulative sum.",
+      "model capacity": "Hidden units/layers and dropout for tabular MLP. Tune to dataset size: smaller nets for <10k rows; deeper/wider for larger.",
+      "optimizer & learning rate": "Adam/AdamW typically; LR often 1e-4 to 3e-3 for stable quantile training. Use LR schedules if unstable.",
+      "evaluation coverage target (optional)": "Desired empirical coverage for the interval (e.g., ~60% for [0.2,0.8], ~80% for [0.1,0.9]); use to calibrate scale."
+    },
+    "when_to_use": "Regression tasks with noisy labels, heteroscedastic error (uncertainty varies by sample), or when you must output predictive intervals/uncertainty alongside point estimates. Especially effective when the evaluation metric rewards calibrated uncertainty or penalizes overconfident errors, and when a neural network is appropriate (tabular MLP or multimodal net).",
+    "when_not_to_use": "When the task only needs a single point estimate and the metric does not benefit from uncertainty; when data is extremely small (quantile estimates become unstable); or when strong distributional assumptions hold and a simpler parametric uncertainty model (e.g., Gaussian NLL) is clearly appropriate. Avoid if quantile crossing cannot be controlled (no monotonic constraint) and downstream consumers require valid intervals.",
+    "example_impact": "No explicit quantitative before/after metric improvement was reported in the source notebook; it mentions best leaderboard score around -0.6922 for an image model and uses quantile regression as part of the approach, but does not provide a controlled delta attributable solely to the blended quantile-loss strategy."
+  },
+  "source": {
+    "notebook_id": "11085176",
+    "notebook_title": "EfficientNets + Quantile Regression (Inference)",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/khoongweihao_efficientnets-quantile-regression-inference/efficientnets-quantile-regression-inference.ipynb",
+    "competition": "OSIC Pulmonary Fibrosis Progression",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:56:04.846936",
+  "version": "3.0"
+}

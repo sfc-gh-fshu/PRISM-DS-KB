@@ -1,0 +1,111 @@
+{
+  "id": "caca2c38735d2798",
+  "meta_tags": [
+    "collinearity",
+    "missingness",
+    "zero_importance",
+    "leakage_prevention"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Feature_Selection",
+    "solution_family": "Model_Based",
+    "path": "Tabular/Classification/Feature_Selection/Model_Based"
+  },
+  "preview_card": {
+    "method_name": "Cascaded feature pruning for high-dimensional tabular data",
+    "problem_type": "Too many features (including redundant, leaky, or mostly-missing columns) hurt generalization and slow training",
+    "applicability": "Engineered-feature settings (aggregations, joins, automated feature engineering) where feature count explodes and many columns are redundant or unusable; especially effective with tree boosting models",
+    "risk_warning": "Correlation and missingness thresholds are data-dependent; pruning can remove interacting features that only matter jointly. Model-based importance can be unstable; use repeated fits / different seeds and validate impact with CV.",
+    "expected_improvement": "1-5% AUC/accuracy and 2-10× faster training from removing junk/redundant features (larger gains when starting from thousands of features)",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 2000,
+      "max_features": null,
+      "min_features": 200,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when many engineered features exist, some are near-duplicates, many are sparse/missing, and you need a smaller, cleaner feature set without heavy manual inspection."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "auc",
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Aggressive pruning can slightly reduce maximum achievable performance if it removes subtle but real signal.",
+      "expected_improvement": "Often improves CV stability and reduces overfitting; typical AUC gain 0.002-0.02 in high-dimensional setups"
+    },
+    "code_stages": [
+      "data_cleaning",
+      "feature_selection",
+      "validation"
+    ],
+    "quick_tags": [
+      "scalable",
+      "noise_reduction",
+      "runtime_reduction"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "pandas",
+      "numpy",
+      "scikit-learn",
+      "lightgbm"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.model_selection import StratifiedKFold\nimport lightgbm as lgb\n\ndef multistep_select(X_train, y_train, X_test,\n                     uniq_thr=0.98, corr_thr=0.90, miss_thr=0.75,\n                     n_splits=5, early_stop=100):\n    X_train, X_test = X_train.copy(), X_test.copy()\n\n    # 1) Drop ID-like (near-unique) columns\n    nunique = X_train.nunique(dropna=False)\n    id_like = nunique[nunique / len(X_train) > uniq_thr].index\n    X_train.drop(columns=id_like, inplace=True, errors='ignore')\n    X_test.drop(columns=id_like, inplace=True, errors='ignore')\n\n    # 2) Collinearity pruning (numeric only)\n    num_cols = X_train.select_dtypes(include=[np.number]).columns\n    corr = X_train[num_cols].corr().abs()\n    upper = corr.where(np.triu(np.ones(corr.shape), k=1).astype(bool))\n    to_drop = [c for c in upper.columns if (upper[c] > corr_thr).any()]\n    X_train.drop(columns=to_drop, inplace=True, errors='ignore')\n    X_test.drop(columns=to_drop, inplace=True, errors='ignore')\n\n    # 3) High missingness\n    miss = pd.concat([\n        (X_train.isna().mean()).rename('train'),\n        (X_test.isna().mean()).rename('test')\n    ], axis=1).max(axis=1)\n    high_miss = miss[miss > miss_thr].index\n    X_train.drop(columns=high_miss, inplace=True, errors='ignore')\n    X_test.drop(columns=high_miss, inplace=True, errors='ignore')\n\n    # 4) Zero-importance via CV\n    X_train = pd.get_dummies(X_train)\n    X_test = pd.get_dummies(X_test)\n    X_train, X_test = X_train.align(X_test, join='inner', axis=1)\n\n    importances = np.zeros(X_train.shape[1])\n    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=42)\n    for tr, va in skf.split(X_train, y_train):\n        m = lgb.LGBMClassifier(n_estimators=10000, objective='binary')\n        m.fit(X_train.iloc[tr], y_train.iloc[tr],\n              eval_set=[(X_train.iloc[va], y_train.iloc[va])],\n              eval_metric='auc', callbacks=[lgb.early_stopping(early_stop, verbose=False)])\n        importances += m.feature_importances_ / n_splits\n\n    zero_cols = X_train.columns[importances == 0]\n    return X_train.drop(columns=zero_cols), X_test.drop(columns=zero_cols)",
+    "usage_example": "X_train_sel, X_test_sel = multistep_select(X_train, y_train, X_test)",
+    "integration_notes": "Use after basic data cleaning (type fixes, obvious outliers) and before final model training. Perform encoding/alignment before model-based importance unless your model natively handles categorical features. Always recompute selection inside the training pipeline (or within CV folds) if any step could leak information from validation/test (notably target encoding or supervised imputations). Validate the selected feature set with cross-validation to ensure pruning improves or at least preserves generalization.",
+    "strategy_description": "This strategy performs multi-step feature selection for tabular classification by progressively removing feature groups that commonly harm generalization: identifier/leakage features, redundant collinear features, features with excessive missingness, and finally features the model consistently assigns zero importance. It works by first eliminating obvious non-predictive or target-leaking signals, then reducing redundancy and noise, and finally using a strong tree model as a relevance filter to drop features that provide no split gain across validation.",
+    "pseudocode": "Input: X_train (DataFrame), y_train (Series), X_test (DataFrame)\n\n1) Ensure train/test schema compatibility\n   a. If categorical: encode (e.g., one-hot)\n   b. Align columns: X_train, X_test = align_columns(X_train, X_test)\n\n2) Drop identifier/leakage features\n   a. Detect ID-like columns (heuristics):\n      - columns with near-unique values (n_unique / n_rows > uniq_thresh)\n      - columns matching known identifier patterns (optional rules)\n      - columns that duplicate the row index or join keys (optional)\n   b. Drop these columns from X_train and X_test\n\n3) Prune collinearity\n   a. Compute absolute correlation matrix on numeric columns of X_train\n   b. Consider upper triangle only\n   c. For any pair with corr > corr_thresh, mark one feature to drop\n      - simple policy: drop the later column\n      - better policy: drop feature with higher missingness or lower model importance (if available)\n   d. Drop marked columns from X_train and X_test\n\n4) Remove high-missingness features\n   a. Compute missing_fraction_train per feature on X_train\n   b. Compute missing_fraction_test per feature on X_test\n   c. Drop features where max(missing_train, missing_test) > missing_thresh\n\n5) Remove model-zero-importance features (model-based)\n   a. For i in 1..n_repeats:\n      - split X_train,y_train into train/valid (or use CV folds)\n      - fit gradient boosting classifier with early stopping\n      - accumulate feature importances\n   b. Average importances across repeats\n   c. Identify zero_importance_features where importance == 0\n   d. Drop zero_importance_features from X_train and X_test\n\n6) (Optional) Keep only features up to cumulative importance threshold\n   a. Sort features by importance desc\n   b. Compute normalized importance and cumulative sum\n   c. Keep smallest set where cumulative_importance >= cumimp_thresh\n   d. Subset X_train and X_test to kept features\n\n7) Validate downstream model with cross-validation and compare before/after selection\nOutput: X_train_selected, X_test_selected, selection_report (dropped features per stage, importances)",
+    "key_parameters": {
+      "id_uniqueness_threshold": "Fraction of unique values used to flag ID-like columns. Typical 0.95–1.0 (lower if many small groups).",
+      "corr_threshold": "Absolute Pearson correlation above which one of a pair is dropped. Common 0.85–0.95; 0.9 is a typical default.",
+      "missingness_threshold": "Drop features with missing fraction above this (consider max of train/test). Common 0.6–0.9; 0.75 is a strong filter.",
+      "model_type_for_importance": "Tree-based GBDT model (e.g., LightGBM/XGBoost/CatBoost). Prefer models robust to mixed feature types and nonlinearities.",
+      "importance_metric": "Which importance to use (split count vs gain). Gain is often more meaningful; split is more stable. Pick one and stay consistent.",
+      "n_repeats_or_folds": "Number of repeated splits/folds to stabilize importances. Typical 2–10 depending on data size and time budget.",
+      "valid_size_or_cv": "Holdout fraction (e.g., 0.2–0.3) or K-fold CV (e.g., 5). More folds improves stability but costs time.",
+      "early_stopping_rounds": "Rounds without improvement before stopping (for GBDT). Typical 50–200.",
+      "cum_importance_threshold": "Optional cumulative importance retained. Typical 0.9–0.99 (e.g., 0.95).",
+      "min_features_to_keep": "Safety cap to avoid over-pruning on small datasets; e.g., keep at least 50–200 features depending on p and n."
+    },
+    "when_to_use": "Effective for tabular classification with many engineered features, mixed numeric/categorical variables, and risk of redundant or noisy columns. Especially useful when training time is high, interpretability is desired, or you suspect leakage/identifier columns and heavy missingness. Works well with tree-based models and moderate-to-large sample sizes where importance estimates are meaningful.",
+    "when_not_to_use": "Avoid relying on correlation pruning alone when most features are categorical one-hot indicators with sparse structure (Pearson correlation can be misleading). Avoid model-zero-importance filtering when the dataset is very small or highly noisy, since importances can be unstable and may drop genuinely useful features. If your final model is linear or relies on carefully regularized coefficients, consider embedded methods (L1/ElasticNet) or permutation importance instead of split-based importances.",
+    "example_impact": "Reduced feature count from 1465 to 536 with public AUC ≈ 0.783 (and 5-fold CV AUC ≈ 0.7838). An additional cumulative-importance pruning to 342 features yielded public AUC ≈ 0.782 (CV AUC reported ≈ 0.7482)."
+  },
+  "source": {
+    "notebook_id": "1156791",
+    "notebook_title": "Introduction to Feature Selection",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/willkoehrsen_introduction-to-feature-selection/introduction-to-feature-selection.ipynb",
+    "competition": "Home Credit Default Risk",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "High_Dimensionality",
+    "Missing_Values",
+    "Overfitting",
+    "Feature_Selection"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:01:11.152826",
+  "version": "3.0"
+}

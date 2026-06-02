@@ -1,0 +1,107 @@
+{
+  "id": "da62778599b41ac4",
+  "meta_tags": [
+    "oof_predictions",
+    "meta_features",
+    "hierarchical_data"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Ensemble",
+    "solution_family": "Stacking",
+    "path": "Tabular/Regression/Ensemble/Stacking"
+  },
+  "preview_card": {
+    "method_name": "OOF stacked aggregation (record-level → entity-level)",
+    "problem_type": "Predicting an entity-level numeric target when the data is available as multiple lower-level records per entity (e.g., sessions, transactions, events) and naive summation/averaging of record predictions is suboptimal",
+    "applicability": "Works well when (1) the target is defined at an aggregated level (user/account/device) but features are at a more granular level, and (2) entities have varying numbers of records so the optimal aggregation rule is non-linear or feature-dependent",
+    "risk_warning": "High leakage risk if entity-level features are computed using in-fold predictions. Must generate record-level predictions strictly out-of-fold and then aggregate; also watch memory/time due to storing per-record OOF predictions.",
+    "expected_improvement": "1-5% relative RMSE/RMSLE improvement over naive aggregation",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 5000,
+      "max_features": 5000,
+      "min_features": 20,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a first model to predict at the granular record level with OOF predictions; aggregate those OOF predictions into entity-level meta-features; train a second model to predict the entity-level target."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "Adds modeling complexity and can overfit if meta-features are too rich or folds are not group-safe",
+      "expected_improvement": "Often reduces error for entities with many records by learning better aggregation than sum/mean"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "training_loop",
+      "validation",
+      "ensemble",
+      "inference"
+    ],
+    "quick_tags": [
+      "leakage_safe",
+      "stacking",
+      "aggregation"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "lightgbm"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.model_selection import GroupKFold\nimport lightgbm as lgb\n\ndef two_stage_group_stack(lower_df, lower_test_df, entity_col, feature_cols, y_child, agg_funcs=None, n_splits=5):\n    agg_funcs = agg_funcs or {\"pred_sum\": \"sum\", \"pred_mean\": \"mean\", \"pred_median\": \"median\", \"n_records\": \"size\"}\n    gkf = GroupKFold(n_splits=n_splits)\n\n    oof_child = np.zeros(len(lower_df))\n    test_child = np.zeros(len(lower_test_df))\n\n    for tr, va in gkf.split(lower_df, groups=lower_df[entity_col]):\n        m1 = lgb.LGBMRegressor(n_estimators=5000, learning_rate=0.03)\n        m1.fit(lower_df.iloc[tr][feature_cols], np.log1p(y_child.iloc[tr]))\n        oof_child[va] = np.maximum(0, m1.predict(lower_df.iloc[va][feature_cols]))\n        test_child += np.expm1(np.maximum(0, m1.predict(lower_test_df[feature_cols]))) / n_splits\n\n    tmp = lower_df[[entity_col]].copy(); tmp[\"pred_child\"] = np.expm1(oof_child)\n    ent_feat = tmp.groupby(entity_col)[\"pred_child\"].agg(**agg_funcs)\n\n    y_entity = lower_df.assign(y=y_child).groupby(entity_col)[\"y\"].sum()\n\n    oof_ent = np.zeros(len(ent_feat))\n    for tr, va in gkf.split(ent_feat, groups=ent_feat.index):\n        m2 = lgb.LGBMRegressor(n_estimators=5000, learning_rate=0.03)\n        m2.fit(ent_feat.iloc[tr], np.log1p(y_entity.iloc[tr]))\n        oof_ent[va] = np.maximum(0, m2.predict(ent_feat.iloc[va]))\n\n    return oof_ent, ent_feat",
+    "usage_example": "oof_entity_pred, entity_features = two_stage_group_stack(lower_df, lower_test_df, entity_col='entity_id', feature_cols=feature_cols, y_child=y_child)",
+    "integration_notes": "Fits after basic preprocessing/feature engineering and before final submission/inference. Stage-1 training occurs on the granular table; its OOF predictions are then aggregated into entity-level meta-features. Stage-2 training uses entity-level CV grouped by the same entity key. Ensure transformations (e.g., log1p) and aggregations are applied consistently to train and test, and always generate meta-features from OOF predictions for training to avoid leakage.",
+    "strategy_description": "Train a first-stage model on lower-level records (e.g., events/sessions/transactions) to produce out-of-fold (OOF) predictions, then aggregate those OOF predictions per higher-level entity (e.g., user/account/customer) into meta-features (sum/mean/median/count). Train a second-stage model on entity-level features plus these aggregated prediction features to predict the entity-level target. This works because the second model learns the correct aggregation and non-linear interactions between per-record predicted values and entity characteristics, while OOF predictions prevent target leakage.",
+    "pseudocode": "1. Define hierarchy:\n   - lower_df: one row per record (child)\n   - entity_id: key mapping records -> entity (parent)\n   - y_child: target at record level (or derived from entity target if available)\n   - y_entity: target at entity level (sum/mean/etc. of record target)\n\n2. Create leakage-safe CV folds grouped by entity_id (GroupKFold):\n   folds = GroupKFold(n_splits=k).split(lower_df, groups=lower_df[entity_id])\n\n3. Stage-1 (child-level) model to generate OOF predictions:\n   Initialize oof_pred_child (len=lower_df) and pred_child_test (len=lower_test_df)\n   For each fold (train_idx, valid_idx):\n     - Fit model_1 on X_child[train_idx], transform target if needed (e.g., log1p for skew)\n     - Predict on valid_idx -> store into oof_pred_child[valid_idx]\n     - Predict on lower_test_df -> accumulate (average across folds)\n\n4. Build entity-level meta-features from child predictions:\n   - Attach oof_pred_child to lower_df as 'pred_child'\n   - For each entity, compute aggregation features from pred_child, e.g.:\n       pred_sum, pred_mean, pred_median, pred_max, pred_min,\n       pred_logsum = sum(log1p(pred_child_clipped)),\n       n_records, n_missing_pred, frac_zero_pred\n   - Optionally aggregate raw child features to entity-level (mean/sum/last) to form X_entity_base\n   - Concatenate: X_entity = [X_entity_base, aggregated_pred_features]\n\n5. Prepare entity-level target:\n   y_entity = aggregate(lower_df[y_child], by=entity_id, rule matching evaluation target)\n\n6. Stage-2 (entity-level) model with grouped CV:\n   folds2 = GroupKFold(n_splits=k).split(X_entity, groups=entity_ids)\n   For each fold:\n     - Fit model_2 on X_entity_train, log-transform target if skewed\n     - Predict on X_entity_valid -> OOF entity predictions\n     - Predict on X_entity_test -> accumulate\n\n7. Inference:\n   - Repeat step 4 for test using stage-1 test predictions (not OOF):\n     lower_test_df['pred_child'] = pred_child_test\n     X_entity_test = aggregate(lower_test_df, by=entity_id)\n   - Final prediction = inverse_transform(stage-2 prediction) if transformed\n\n8. Evaluate with metric on OOF entity predictions (e.g., RMSE on log1p(y_entity)).",
+    "key_parameters": {
+      "n_splits": "Number of GroupKFold splits at both stages. Typical: 5-10; increase for larger datasets to reduce variance.",
+      "group_key": "Entity identifier used for grouping folds to avoid leakage. Must ensure all child records for an entity are in the same fold.",
+      "stage1_model_type": "Any strong tabular regressor/classifier (e.g., gradient boosting). Prefer models producing well-calibrated predictions; tree boosting is common.",
+      "stage2_model_type": "Usually another gradient boosting model; can be linear if you want explicit aggregation, but non-linear learners often perform better.",
+      "target_transform": "For heavy-tailed regression, use log1p; inverse with expm1. Keep consistent across OOF and test.",
+      "aggregation_functions": "Set of functions to summarize child predictions per entity: sum/mean/median/max/min/std/count/num_zeros/logsum. Start with sum+count+mean; add others if helpful.",
+      "prediction_clipping": "Clip negative predictions to 0 for non-negative targets; also consider upper clipping/winsorization for stability.",
+      "early_stopping_rounds": "For boosting models, 20-200; tune based on dataset size and noise.",
+      "learning_rate_n_estimators": "Typical boosting tradeoff: lr 0.01-0.1 with 500-5000 trees; tune with early stopping.",
+      "feature_aggregation_for_base_entity_features": "How to aggregate original child features to entity-level (mean/sum/last). Keep deterministic and consistent for train/test."
+    },
+    "when_to_use": "Use when the prediction target is defined at a higher level than the available feature rows (hierarchical data), and naive aggregation (e.g., summing per-record predictions) is suboptimal due to bias, nonlinearity, varying record counts, or interactions with entity-level characteristics. Works especially well with many records per entity and skewed, sparse targets where record-level signals are noisy.",
+    "when_not_to_use": "Avoid when there is no meaningful hierarchy (one row per target already), when entities have very few child records (aggregation becomes unstable), or when you cannot reliably prevent leakage via grouped CV. Also less useful if the correct aggregation is exactly known and linear (e.g., strict sum with perfectly unbiased child model), or if stage-1 labels are unavailable/very noisy in a way that misleads meta-features.",
+    "example_impact": "In the source notebook, the session-level OOF RMSE (on log1p target) is computed and the visitor-level OOF RMSE (on log1p aggregated target) is computed; exact numeric values are not provided in the notebook text/output snippet."
+  },
+  "source": {
+    "notebook_id": "1756010",
+    "notebook_title": "Teach_LightGBM_to_Sum_Predictions",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/ogrellier_teach-lightgbm-to-sum-predictions/teach-lightgbm-to-sum-predictions.ipynb",
+    "competition": "Google Analytics Customer Revenue Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T05:59:37.804687",
+  "version": "3.0"
+}

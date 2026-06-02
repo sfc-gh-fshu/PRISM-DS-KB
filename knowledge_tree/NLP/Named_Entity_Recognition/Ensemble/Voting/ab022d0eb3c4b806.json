@@ -1,0 +1,114 @@
+{
+  "id": "ab022d0eb3c4b806",
+  "meta_tags": [
+    "hybrid_systems",
+    "lexicon_matching",
+    "fallback_gating"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Named_Entity_Recognition",
+    "challenge": "Ensemble",
+    "solution_family": "Voting",
+    "path": "NLP/Named_Entity_Recognition/Ensemble/Voting"
+  },
+  "preview_card": {
+    "method_name": "Precision-first dictionary match with model-based fallback",
+    "problem_type": "Entity extraction where some entities appear verbatim but others require contextual recognition",
+    "applicability": "Works well when you can build a reasonably complete lexicon from training annotations or external resources, and the metric rewards exact/near-exact string matches; also useful when the NER model has imperfect calibration and can hallucinate entities",
+    "risk_warning": "Dictionary coverage can be poor for unseen entities; naive substring matching can introduce false positives (e.g., partial matches) if not normalized; fallback logic can reduce recall if matching is too permissive",
+    "expected_improvement": "1-5% absolute F1 improvement versus NER-only baselines, often with higher precision",
+    "conditions": {
+      "max_samples": 2000000,
+      "min_samples": 100,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "bert",
+        "roberta",
+        "deberta",
+        "crf"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use deterministic matching to capture easy, high-precision entities; only invoke model predictions when matching yields none/low confidence."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "recall"
+      ],
+      "trade_off_description": "If fallback is gated too aggressively, recall can drop; tune gating/union strategy based on validation.",
+      "expected_improvement": "3-10% improvement in precision on extracted entities"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "inference",
+      "post_processing",
+      "ensemble"
+    ],
+    "quick_tags": [
+      "high_precision",
+      "robust",
+      "practical"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "python",
+      "re",
+      "json",
+      "numpy",
+      "pandas",
+      "transformers (or equivalent NER inference library)",
+      "torch (if using PyTorch models)"
+    ],
+    "code_snippet": "def hybrid_match_then_ner(documents, lexicon, ner_model, tokenizer,\n                         max_tokens=128, overlap=32, sim_thr=0.8):\n    def norm(s):\n        import re\n        s = re.sub(r\"[^A-Za-z0-9]+\", \" \", str(s).lower())\n        return re.sub(r\" +\", \" \", s).strip()\n\n    def jacc(a, b):\n        A, B = set(a.split()), set(b.split())\n        return len(A & B) / max(1, len(A | B))\n\n    final = []\n    for doc in documents:\n        text = doc.get_text()  # generic accessor\n        t1, t2 = text.lower(), norm(text)\n        rule = {norm(x) for x in lexicon if x.lower() in t1 or norm(x) in t2}\n        if rule:\n            final.append(sorted(rule))\n            continue\n\n        segments = chunk_with_overlap(text, max_tokens, overlap, tokenizer)  # user-defined\n        phrases = decode_ner_phrases(segments, ner_model, tokenizer)          # user-defined\n        phrases = [norm(p) for p in phrases if len(norm(p)) >= 3]\n        kept = []\n        for p in sorted(set(phrases), key=len):\n            if all(jacc(p, q) < sim_thr for q in kept):\n                kept.append(p)\n        final.append(kept)\n    return final",
+    "usage_example": "pred_entities = hybrid_match_then_ner(documents, lexicon, ner_model, tokenizer)",
+    "integration_notes": "Feature engineering: build/expand the lexicon and define normalization. Inference: run rule-based matching first, then NER only for unresolved documents (or for union). Post-processing: normalize, de-duplicate, and optionally canonicalize strings. Ensemble: apply fallback/union policy to produce final entity list per document before writing outputs.",
+    "strategy_description": "Use a high-precision rule-based string matcher to capture entity mentions that are already known (e.g., from a curated lexicon), then fall back to a learned Named Entity Recognition (NER) model to recover additional mentions when the matcher finds nothing. This hybrid design works because exact/near-exact matching is low-noise and fast, while NER generalizes to unseen surface forms and contextual mentions, improving recall. A final de-duplication/merging step (e.g., similarity-based filtering) stabilizes outputs by collapsing overlapping phrases.",
+    "pseudocode": "1. Build a candidate lexicon L of entity names/aliases from available sources (training labels, dictionaries, prior KB).\n2. Define text normalization functions:\n   a. normalize_soft(text): lowercase + light punctuation cleanup\n   b. normalize_hard(text): stricter cleanup (remove non-alphanumerics, collapse spaces)\n3. RULE MATCHING (high precision):\n   For each document d in corpus:\n     a. t_raw = concat_sections(d)\n     b. t_soft = normalize_soft(t_raw)\n     c. t_hard = normalize_hard(t_raw)\n     d. matched = { normalize_hard(e) for e in L if e in t_soft or e in t_hard }\n     e. store rule_pred[d] = matched\n4. NER INPUT PREP (recall-focused):\n   For each document d:\n     a. Split into sentences/segments\n     b. Optionally filter segments to those likely containing targets (keyword gate)\n     c. If segment too long: chunk into overlapping windows of max_tokens with overlap\n     d. Convert each segment into token list for NER inference\n     e. Track mapping from segments back to document id\n5. NER INFERENCE:\n   a. Run pretrained/fine-tuned NER model in batches over all segments\n   b. Collect per-token tags (e.g., BIO)\n6. RESTORE PHRASES FROM TAGS:\n   For each segment:\n     a. Convert BIO tags into entity spans/phrases\n     b. Add phrases to ner_pred[doc_id]\n7. POST-PROCESS / FILTER NER PHRASES:\n   For each document:\n     a. Normalize phrases (normalize_hard)\n     b. Remove very short/noisy phrases\n     c. De-duplicate using similarity rule (e.g., Jaccard/overlap >= threshold => keep only one)\n8. ENSEMBLE (voting / fallback):\n   For each document:\n     if rule_pred[doc] is non-empty:\n        final_pred[doc] = rule_pred[doc]\n     else:\n        final_pred[doc] = filtered ner_pred[doc]\n9. Format predictions as required by the task (list/pipe-separated/etc.).",
+    "key_parameters": {
+      "lexicon_source": "Where candidate entity strings come from (training labels, curated list, external KB). More aliases increases recall but may add false positives.",
+      "normalize_soft_rules": "Lowercasing and mild punctuation normalization. Keep conservative to avoid losing meaningful characters; typical: lowercase + whitespace/punctuation collapse.",
+      "normalize_hard_rules": "Aggressive normalization used for matching and output unification; typical: keep [A-Za-z0-9], replace others with spaces, collapse multiple spaces.",
+      "max_tokens_per_chunk": "Maximum tokens/words per NER segment before splitting; typical 64–256 depending on model/context window and speed constraints.",
+      "chunk_overlap": "Token overlap between chunks to avoid cutting entities at boundaries; typical 10–50 (or ~15–30% of max_tokens_per_chunk).",
+      "segment_filter_keywords": "Optional gate to reduce NER compute (e.g., only run on segments containing domain hints). Use sparingly; overly strict filters reduce recall.",
+      "ner_batch_size": "Inference batch size; choose largest that fits memory for throughput.",
+      "bio_scheme": "Tagging scheme (BIO/IOB2/etc.) used by NER model; must match decoding logic.",
+      "similarity_metric": "How to merge near-duplicate extracted phrases (e.g., Jaccard over word sets, edit distance, token containment).",
+      "similarity_threshold": "Threshold for considering two phrases duplicates; typical 0.7–0.9. Higher => keep more distinct phrases (higher recall, lower precision).",
+      "ensemble_policy": "Fallback vs union vs weighted voting. Fallback (rule-first) maximizes precision; union improves recall but can add noise."
+    },
+    "when_to_use": "When the target entities have many known surface forms (so matching can be strong) but also appear in varied or previously unseen phrasing (so NER is needed for recall). Effective for document-level entity extraction with limited labeled data, where a pretrained/fine-tuned NER model can generalize and rule-based matching provides high-precision anchors. Particularly useful when evaluation rewards exact/near-exact entity string recovery and false positives are costly.",
+    "when_not_to_use": "Avoid when no reliable lexicon/alias set exists (rule stage becomes weak) and no suitable NER model is available or domain shift is extreme (NER becomes noisy). Also less useful when entities are not explicit spans in text (e.g., implied labels), or when tasks require normalized IDs rather than surface strings (you'd need an entity linking step). If documents are very short and lexicon coverage is high, NER may be unnecessary overhead.",
+    "example_impact": "Not reported in the source notebook (no quantitative metric deltas provided)."
+  },
+  "source": {
+    "notebook_id": "15922101",
+    "notebook_title": "Coleridge: Matching + BERT NER",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/tungmphung_coleridge-matching-bert-ner/coleridge-matching-bert-ner.ipynb",
+    "competition": "Coleridge Initiative - Show US the Data",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Ensemble",
+    "Noisy_Labels"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:16:11.939951",
+  "version": "3.0"
+}

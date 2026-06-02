@@ -1,0 +1,94 @@
+{
+  "id": "eb449f79c4f9e145",
+  "meta_tags": [
+    "performance_engineering",
+    "stateful_features",
+    "scalability"
+  ],
+  "taxonomy": {
+    "modality": "Time_Series",
+    "task_type": "Classification",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Time_Series/Classification/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Dictionary/array-backed loop feature engineering",
+    "problem_type": "Large-scale sequential feature generation requiring stateful updates per row/entity, not easily expressible as pure vectorized groupby operations",
+    "applicability": "Works well when features depend on incremental state (running counts/sums/last-seen values) and you must process data in order or in small batches; particularly helpful under memory constraints",
+    "risk_warning": "Python loops can still be slow if you compute many features or use heavy per-row Pandas operations; prefer NumPy arrays for outputs, minimal column access, and preallocated buffers; consider Numba/Cython if feature set grows",
+    "expected_improvement": "Often enables adding strong sequential features under runtime limits; indirect 1-6% AUC gain via richer features",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 1000000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": true,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "When needing online/stateful features, use loops with preallocated NumPy arrays and hash maps (defaultdict) to maintain per-entity state; avoid repeated merges/groupbys inside the loop and keep updates O(1) per row."
+    },
+    "metric_impact": {
+      "primary_metrics": [],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "",
+      "expected_improvement": ""
+    },
+    "code_stages": [],
+    "quick_tags": []
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "collections (defaultdict)",
+      "gc"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom collections import defaultdict\n\ndef featurize_with_state(df, id_col, y_col, state, update=True):\n    n = len(df)\n    s = np.empty(n, dtype=np.float32)\n    c = np.empty(n, dtype=np.int32)\n    for i, key in enumerate(df[id_col].to_numpy()):\n        cnt = state['cnt'][key]\n        sm = state['sum'][key]\n        c[i] = cnt\n        s[i] = (sm / cnt) if cnt > 0 else state['global_prior']\n        if update:\n            y = df[y_col].iat[i]\n            if pd.notna(y):\n                state['sum'][key] += float(y)\n                state['cnt'][key] += 1\n    out = df.copy()\n    out['hist_mean'] = s\n    out['hist_count'] = c\n    return out\n\n# state init\nstate = {'sum': defaultdict(float), 'cnt': defaultdict(int), 'global_prior': 0.5}\n",
+    "usage_example": "X_train_fe = featurize_with_state(X_train_sorted, id_col='entity_id', y_col='target', state=state, update=True)",
+    "integration_notes": "Fits in feature engineering before model training and again in online/streaming inference. Requires a strict chronological split/ordering; build training features in one pass, and during inference compute features without updating until labels arrive, then update state using the revealed labels from the previous batch/window.",
+    "strategy_description": "Maintain per-entity state (e.g., running counts/sums/last-seen values) in lightweight hash maps and compute features by iterating row-by-row in strict time order. This avoids expensive full-table joins/groupbys that are hard to make leakage-safe in streaming/time-series settings, while remaining scalable by using typed arrays for outputs and updating state in-place. It works well when features depend on sequential history (\"so far\") and when inference happens in small batches where vectorization is impractical or would require repeated recomputation.",
+    "pseudocode": "1. Sort training events by (time, entity_id, tie_breakers) to reflect true chronological order\n2. Initialize state dicts with default values (e.g., sum_dict=0, cnt_dict=0, last_time_dict=missing)\n3. Define function FEATURIZE_WITH_UPDATE(batch_df, state):\n   a. Allocate output arrays feat_1..feat_k with fixed dtypes (int32/float32)\n   b. For i in 0..len(batch_df)-1:\n      - key = batch_df.entity_id[i]\n      - Read current state for key (e.g., s=sum_dict[key], c=cnt_dict[key])\n      - Compute features from state (e.g., mean = s / max(c,1)) and store into output arrays\n      - If row has a valid label and is a \"trainable\" event:\n          update state in-place (sum_dict[key]+=y[i], cnt_dict[key]+=1, etc.)\n   c. Return batch_df with appended feature columns\n4. Define function FEATURIZE_NO_UPDATE(batch_df, state):\n   - Same as step 3 but DO NOT update state (for scoring/inference where labels are unknown yet)\n5. Training feature build:\n   - X_train_fe = FEATURIZE_WITH_UPDATE(X_train_sorted, state)\n6. Validation feature build (leakage-safe):\n   - Option A (online validation): continue from the end of training state, then FEATURIZE_WITH_UPDATE(X_valid_sorted, state)\n   - Option B (strict fold isolation): reset state per fold and build features within each fold’s train/valid chronology\n7. Streaming inference loop:\n   a. Keep previous_batch pointer\n   b. For each incoming batch:\n      - If previous_batch has now-revealed labels: update state using previous_batch labels only\n      - current_features = FEATURIZE_NO_UPDATE(current_batch_events, state)\n      - preds = model.predict(current_features)\n      - Emit predictions\n      - previous_batch = current_batch (store for later state update)\n8. Memory/performance controls:\n   - Use defaultdict/int dicts for state; use numpy arrays for feature outputs; periodically del big frames and gc.collect\n   - Cast feature dtypes to compact types (int32/float32/int8) as appropriate",
+    "key_parameters": {
+      "state_keys (entity granularity)": "Which identifiers define the state (e.g., user-level, item-level, session-level, or composite). Choose the smallest key that preserves the intended history; composite keys increase memory.",
+      "event_filter_for_updates": "Rule for which rows update state (e.g., only rows with known labels, only certain event types). Prevents corrupting state with unlabeled/irrelevant events.",
+      "chronological_ordering": "Columns used to enforce time order (timestamp + stable tie-breakers). Must reflect the true information flow to avoid leakage.",
+      "feature_set_from_state": "Which running statistics to compute (counts, sums, means, exponentially-decayed means, time-since-last, rolling-window approximations). Start with count/sum/mean; add complexity only if needed.",
+      "default_values / cold-start handling": "How unseen entities are handled (0 counts, global prior mean, or smoothed prior). Recommended: keep count=0 and use mean = sum / max(count,1) plus an optional prior.",
+      "smoothing_strength (optional)": "For mean-like features: mean_smoothed = (sum + prior_weight * global_mean) / (count + prior_weight). prior_weight typically 1–50 depending on noise and entity frequency.",
+      "batch_size (streaming)": "Maximum events per batch processed before emitting predictions. Larger batches improve throughput; smaller batches reduce latency. Tune to environment constraints.",
+      "dtype_choices": "Use int32 for counts/sums, float32 for ratios; smaller types reduce memory. Ensure no overflow for sums (int64 if needed).",
+      "max_state_size / eviction (optional)": "If entity cardinality is huge, consider LRU eviction, hashing, or periodic pruning of inactive entities; trade accuracy for memory."
+    },
+    "when_to_use": "Use when you need leakage-safe, history-based features for tabular/time-series classification or regression, especially with high-cardinality entities and sequential dependence. Particularly effective in streaming or batch-by-batch inference settings where you only learn labels after predicting, and where full vectorization would require repeated groupby/join computations. Also useful when memory is constrained but you can afford a single pass over data.",
+    "when_not_to_use": "Avoid when features can be computed reliably with vectorized groupby/rolling operations without leakage risk, or when the dataset is small enough that straightforward pandas transformations are simpler and fast. Also avoid if event order is unreliable/unknown (cannot define causality), or if entity cardinality is so large that maintaining state exceeds memory without an eviction strategy.",
+    "example_impact": "Not reported numerically in the source notebook; the notebook claims roughly \"3 features extracted within ~10 minutes for ~100M training rows\" (throughput/performance impact rather than an AUC delta)."
+  },
+  "source": {
+    "notebook_id": "12740569",
+    "notebook_title": "LGBM with Loop Feature Engineering",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/its7171_lgbm-with-loop-feature-engineering/lgbm-with-loop-feature-engineering.ipynb",
+    "competition": "Riiid Answer Correctness Prediction",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Feature_Engineering"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 3,
+  "created_at": "2026-03-04T06:02:03.665554",
+  "version": "3.0"
+}

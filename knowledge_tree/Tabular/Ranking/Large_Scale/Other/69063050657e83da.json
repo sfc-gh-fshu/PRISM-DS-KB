@@ -1,0 +1,111 @@
+{
+  "id": "69063050657e83da",
+  "meta_tags": [
+    "candidate_generation",
+    "reranking",
+    "topk"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Ranking",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "Tabular/Ranking/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Candidate generation + reranking (retrieval → rank)",
+    "problem_type": "Ranking/recommendation where the item universe is too large to score exhaustively per user/query",
+    "applicability": "Works well when you can cheaply generate a high-recall candidate set (e.g., from history, popularity, co-occurrence, ANN) and then apply a stronger scoring/reranking step to output a small top-K list",
+    "risk_warning": "If candidate generation misses relevant items, reranking cannot recover (recall bottleneck). Needs careful top-K size selection and leakage-safe validation for sequential data.",
+    "expected_improvement": "5-30% improvement in ranking metrics versus single-source candidates, depending on candidate recall",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 10000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use a fast retrieval layer to assemble a compact candidate pool per query/user, then rerank with rules or a supervised model to produce the final top-K."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map",
+        "ndcg"
+      ],
+      "secondary_metrics": [
+        "recall"
+      ],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "Extra computation for building candidates and reranking; must balance candidate pool size vs inference cost.",
+      "expected_improvement": "Often increases Recall@K by 5-20% and NDCG/MAP by 2-10%"
+    },
+    "code_stages": [
+      "feature_engineering",
+      "inference",
+      "post_processing",
+      "validation"
+    ],
+    "quick_tags": [
+      "scalable",
+      "high_impact",
+      "retrieval_rerank"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nfrom collections import Counter, defaultdict\n\ndef build_cooccurrence(sequences, window=20, top_m=50):\n    counts = defaultdict(Counter)\n    for seq in sequences:\n        n = len(seq)\n        for i, a in enumerate(seq):\n            for j in range(i+1, min(n, i+window)):\n                b = seq[j]\n                if a != b:\n                    counts[a][b] += 1\n    top = {a: [b for b, _ in c.most_common(top_m)] for a, c in counts.items()}\n    return top\n\ndef retrieve_then_rerank(history, cooc_map, popular, k_candidates=200, k_final=20,\n                         type_weights=None, decay=None):\n    hist = list(dict.fromkeys(history[::-1]))  # recent unique\n    cand_scores = Counter()\n    # base: history\n    for pos, item in enumerate(hist):\n        w = 1.0 if decay is None else decay(pos)\n        cand_scores[item] += w\n        for nb in cooc_map.get(item, []):\n            cand_scores[nb] += 0.2 * w\n    # add popular fallback\n    for item in popular:\n        cand_scores[item] += 0.01\n    # candidates\n    candidates = [i for i, _ in cand_scores.most_common(k_candidates)]\n    # rerank: simple weighted score already in cand_scores\n    final = []\n    seen = set()\n    for i in candidates:\n        if i not in seen:\n            final.append(i); seen.add(i)\n        if len(final) == k_final:\n            break\n    return final\n",
+    "usage_example": "final_items = retrieve_then_rerank(user_history, cooc_map, popular_items, k_candidates=500, k_final=20)",
+    "integration_notes": "Fits after basic data cleaning and sessionization. Retrieval artifacts (popularity lists, co-occurrence tables, ANN indexes) are computed offline in feature_engineering; inference uses them to generate candidates; reranking happens during inference; post_processing enforces constraints (dedup, padding, formatting); validation must be time/group-aware and should measure both retrieval recall@K_candidates and final ranking quality@K_final.",
+    "strategy_description": "Build a two-stage ranking system that first retrieves a large but manageable set of candidate items per query/user using fast heuristics (e.g., recent interactions, popularity, co-occurrence), then reranks those candidates to output a small final list using a scoring function (rules or a learned model). This works because expensive ranking features/models are applied only to a narrowed candidate set, enabling scalability while preserving recall. The retrieval stage prioritizes coverage (high recall), while the rerank stage prioritizes precision and business objectives.",
+    "pseudocode": "1. Inputs: interaction_log (query/user-item events with timestamps and event types), item_catalog (optional), K_final, K_candidates, retrieval_sources, rerank_method\n2. Split data for validation (time-based or grouped) to avoid leakage.\n3. Build retrieval artifacts (offline):\n   a. Compute global/popularity top lists per objective (optional).\n   b. Compute co-occurrence / co-visitation tables (optionally time-decayed and/or event-type weighted):\n      - For each session/user, create ordered sequences of items.\n      - For each item i, count co-occurring items j within a window (time or position).\n      - Keep top M neighbors per item (sparse map: item -> [(neighbor, score)]).\n4. Candidate generation (online/inference) for each query/user:\n   a. Get user history items in reverse chronological order.\n   b. Add candidates from multiple sources:\n      - Source 1: recent unique history items (recency prior)\n      - Source 2: co-occurrence neighbors of history items (aggregate counts/scores)\n      - Source 3: global popular items (fallback)\n      - (Optional) other sources: embeddings ANN, category priors, business rules\n   c. De-duplicate candidates while retaining source/score features.\n   d. Truncate to K_candidates (ensure recall-focused selection).\n5. Reranking for each query/user:\n   a. For each candidate item, compute features:\n      - recency features (last seen position/time), frequency, event-type counts\n      - aggregated co-occurrence scores across history items\n      - global popularity priors\n      - (Optional) learned features/embeddings\n   b. Score candidates:\n      - Rule-based weighted sum OR\n      - Train a learning-to-rank / classifier model on labeled pairs and predict probability/score\n   c. Sort by score, remove any invalid items, output top K_final.\n6. Post-processing:\n   a. If fewer than K_final, pad with popular items.\n   b. Ensure final list has unique items.\n7. Validation:\n   a. Evaluate recall@K_candidates (retrieval quality) and ranking metric@K_final.\n   b. Tune weights/windows/K_candidates to maximize metric.\n8. Deploy:\n   a. Persist retrieval artifacts (top-neighbors maps, popularity lists).\n   b. Run inference in batches; optimize with vectorization/accelerators as needed.",
+    "key_parameters": {
+      "K_candidates": "Number of retrieved candidates per query/user before reranking. Typical 100–2000 depending on scale; increase for recall, decrease for speed.",
+      "K_final": "Number of final recommendations. Common values 10–50; fixed by product/metric.",
+      "cooccurrence_window": "Max time or positional distance when counting co-occurrences. Typical: 10–50 events or 1–24 hours; smaller emphasizes intent, larger increases recall/noise.",
+      "top_neighbors_per_item (M)": "Sparsity of co-occurrence map per item. Typical 20–200; larger increases recall and memory.",
+      "event_type_weights": "Relative importance of interaction types (e.g., view/cart/purchase). Start with monotonic increasing weights; tune via validation.",
+      "time_decay": "Decay function for older interactions (e.g., exponential, log-spaced). Typical half-life hours to days; stronger decay for short sessions.",
+      "source_mix_weights": "Weights assigned to candidate sources (history vs co-occurrence vs popularity). Tune to balance personalization vs exploration.",
+      "rerank_model": "Rule-based scoring vs learned model (e.g., GBDT, linear model, neural ranker). Choose based on label availability and latency budget.",
+      "negative_sampling_ratio": "If training a reranker: number of negatives per positive. Typical 5–50; higher improves discrimination but increases training time.",
+      "dedup_policy": "How to handle duplicates across sources (keep best score, sum scores, keep source flags). Sum or max are common.",
+      "fallback_strategy": "What to output when history is short/empty (e.g., popular items, category popular). Critical for cold-start."
+    },
+    "when_to_use": "Use when the item space is very large and scoring every item per query/user is infeasible, but you can exploit interaction logs or side signals to retrieve a high-recall candidate set. Especially effective for session-based or implicit-feedback recommenders, clickstream ranking, marketplace search, and any top-K ranking task with strict latency constraints. Works well when co-occurrence, recency, and popularity are strong baselines and can be computed offline at scale.",
+    "when_not_to_use": "Avoid when the candidate space is already small enough to score exhaustively, or when interaction data is extremely sparse and lacks repeated patterns (co-occurrence unreliable). Also less helpful if you cannot build leakage-safe validation and your retrieval artifacts would overfit to future information. If strict interpretability is required and learned reranking is not allowed, you may be limited to simpler rule-based reranking.",
+    "example_impact": "Leaderboard score improved from 0.573 to 0.575 across notebook iterations (with additional tuning and efficiency improvements)."
+  },
+  "source": {
+    "notebook_id": "32203507",
+    "notebook_title": "Candidate ReRank Model - [LB 0.575]",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/cdeotte_candidate-rerank-model-lb-0-575/candidate-rerank-model-lb-0-575.ipynb",
+    "competition": "OTTO – Multi-Objective Recommender System",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "High_Cardinality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:58:59.441588",
+  "version": "3.0"
+}

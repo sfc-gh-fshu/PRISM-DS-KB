@@ -1,0 +1,114 @@
+{
+  "id": "3f48b2fe572422fc",
+  "meta_tags": [
+    "baseline_pipeline",
+    "dtype_optimization",
+    "early_stopping"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Regression",
+    "challenge": "Large_Scale",
+    "solution_family": "Gradient_Boosting",
+    "path": "Tabular/Regression/Large_Scale/Gradient_Boosting"
+  },
+  "preview_card": {
+    "method_name": "Scalable baseline pipeline for large tabular regression",
+    "problem_type": "Large-scale tabular data with missing values and mixed feature types where strong baselines are needed quickly",
+    "applicability": "Works well as a first serious model when you have (a) many rows, (b) moderate feature count, (c) missingness, (d) categorical features that can be label-encoded, and (e) potential temporal signals captured by coarse time parts",
+    "risk_warning": "Mean imputation can be suboptimal if missingness is informative (consider adding missing indicators); naive datetime parts can overfit if time leakage exists; label encoding imposes arbitrary order—tree models handle it reasonably but not perfectly",
+    "expected_improvement": "Often reaches 70-90% of a strong solution quickly; 5-25% error reduction vs. untuned linear baselines depending on nonlinearity",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 100000,
+      "max_features": 500,
+      "min_features": 5,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.0,
+      "compatible_models": [
+        "lightgbm",
+        "xgboost"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use fast imputation + type downcasting + basic datetime features, then train GBDT with early stopping to control overfitting and reduce training time."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "rmse"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [],
+      "trade_off_description": "May underperform feature-rich approaches; improvements plateau without better encoding/feature engineering.",
+      "expected_improvement": "Commonly 5-20% RMSE reduction vs. naive baselines; large runtime/memory savings from dtype optimization"
+    },
+    "code_stages": [
+      "data_cleaning",
+      "data_preprocessing",
+      "feature_engineering",
+      "model_definition",
+      "training_loop",
+      "validation"
+    ],
+    "quick_tags": [
+      "scalable",
+      "memory_efficient",
+      "strong_baseline"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "lightgbm"
+    ],
+    "code_snippet": "import numpy as np\nimport pandas as pd\nfrom sklearn.model_selection import KFold\nfrom sklearn.preprocessing import OrdinalEncoder\nimport lightgbm as lgb\n\nclass SimpleTabularPreprocessor:\n    def fit(self, X, num_cols, cat_cols, dt_cols):\n        self.num_cols, self.cat_cols, self.dt_cols = num_cols, cat_cols, dt_cols\n        self.num_means_ = X[num_cols].mean()\n        self.enc_ = OrdinalEncoder(handle_unknown='use_encoded_value', unknown_value=-1)\n        self.enc_.fit(X[cat_cols].astype(str))\n        return self\n\n    def transform(self, X):\n        X = X.copy()\n        X[self.num_cols] = X[self.num_cols].fillna(self.num_means_).astype('float32')\n        X[self.cat_cols] = self.enc_.transform(X[self.cat_cols].astype(str)).astype('int32')\n        for c in self.dt_cols:\n            dt = pd.to_datetime(X[c])\n            X[c + '_hour'] = dt.dt.hour.astype('uint8')\n            X[c + '_weekday'] = dt.dt.weekday.astype('uint8')\n            X[c + '_month'] = dt.dt.month.astype('uint8')\n            X.drop(columns=[c], inplace=True)\n        return X\n\ndef train_gbdt_cv(X, y, n_splits=5):\n    models = []\n    for tr, va in KFold(n_splits=n_splits, shuffle=True, random_state=42).split(X):\n        m = lgb.LGBMRegressor(n_estimators=8000, learning_rate=0.1, subsample=0.8,\n                             colsample_bytree=0.9, num_leaves=31)\n        m.fit(X.iloc[tr], y.iloc[tr], eval_set=[(X.iloc[va], y.iloc[va])],\n              eval_metric='rmse', callbacks=[lgb.early_stopping(50, verbose=False)])\n        models.append(m)\n    return models",
+    "usage_example": "models = train_gbdt_cv(X_proc, y_log, n_splits=5)",
+    "integration_notes": "Fit preprocessing on the training split only (or inside each CV fold for leakage-sensitive steps), then apply the same transform to validation/test. Use early stopping during training to select boosting rounds. Run batched inference and fold-averaging after model training; invert any target transform at the very end.",
+    "strategy_description": "Use simple, scalable preprocessing for large tabular regression: impute missing numeric values with global means, encode categorical features compactly, and decompose timestamps into a small set of time parts. Reduce memory footprint by casting to compact dtypes and applying basic monotonic transforms (e.g., log) to heavy-tailed variables. Train a gradient-boosted decision tree regressor with early stopping under cross-validation to prevent overfitting and to pick the effective number of boosting rounds automatically.",
+    "pseudocode": "1. Split columns into: numeric_cols, categorical_cols, datetime_cols, target_col\n2. Fit preprocessing on training data:\n   a. Compute numeric_impute_values = mean(X_train[numeric_cols])\n   b. Fit category_encoders for categorical_cols (e.g., label encoding)\n3. Transform train/valid/test consistently:\n   a. Impute numeric missing values with numeric_impute_values\n   b. Encode categorical columns to integer codes\n   c. For each datetime column:\n      - extract hour, day, weekday, month, year (or a subset)\n      - drop the original datetime column\n   d. Apply optional transforms for skewed continuous predictors (e.g., log1p)\n   e. Cast columns to compact dtypes (uint8/uint16/float32) where safe\n   f. If target is heavy-tailed and metric is log-based, transform y = log1p(y)\n4. Define feature_cols = all columns except target_col and any identifiers\n5. Cross-validation loop (K folds, optionally grouped/stratified by an entity id):\n   For each fold:\n     a. Create (X_tr, y_tr), (X_va, y_va)\n     b. Train GBDT regressor with large max_estimators and early_stopping on (X_va, y_va)\n     c. Save model and best_iteration\n6. Inference:\n   a. Predict test in batches if memory constrained\n   b. Average predictions across folds\n   c. If target was transformed, invert transform (e.g., expm1)\n   d. Apply basic post-processing constraints if required (e.g., clip to non-negative)\n7. (Optional) Aggregate feature importances across folds to sanity-check signal and prune clearly useless features.",
+    "key_parameters": {
+      "numeric_imputation_strategy": "How to fill missing numeric values. Use global mean for speed and stability; median if outliers are extreme.",
+      "categorical_encoding": "Label/ordinal encoding is fast and works well with tree boosting. Use consistent mapping learned on train; handle unknown categories with a sentinel (e.g., -1).",
+      "datetime_parts": "Which parts to extract (hour, weekday, month, etc.). Typical: hour+weekday+month; add year only if train/test spans multiple years and leakage risk is acceptable.",
+      "dtype_policy": "Memory vs precision tradeoff. Common: float32 for continuous, uint8/uint16 for small non-negative integers. Validate no overflow/underflow.",
+      "target_transform": "Use log1p for strictly non-negative, heavy-tailed regression targets; invert with expm1 at inference.",
+      "n_splits": "Number of CV folds; typical 3–10. More folds improves stability but increases compute.",
+      "split_strategy": "KFold for iid rows; GroupKFold when leakage risk exists across entities; StratifiedKFold on a proxy group for distribution balance.",
+      "model_type": "GBDT implementation (LightGBM/CatBoost/XGBoost). LightGBM is usually best for very large datasets.",
+      "n_estimators": "Set high (e.g., 2000–10000) and rely on early stopping to choose effective rounds.",
+      "learning_rate": "Typical 0.03–0.3. Higher rates converge faster but can overfit; pair with early stopping.",
+      "num_leaves_or_max_depth": "Controls model complexity. Typical LightGBM num_leaves 16–128; keep small for speed and generalization on noisy data.",
+      "subsample_and_colsample": "Row/feature sampling to regularize and speed up. Typical subsample 0.2–0.9, feature_fraction 0.6–1.0.",
+      "early_stopping_rounds": "How quickly to stop when validation stalls. Typical 25–200 depending on dataset size/noise.",
+      "eval_metric": "Choose metric aligned with objective (e.g., RMSE on transformed target if log-transform used).",
+      "batch_inference_size": "Tune to avoid OOM; predict in chunks when test is large."
+    },
+    "when_to_use": "Large tabular regression with mixed numeric/categorical features and some missingness, where you need a strong baseline quickly and the dataset is big enough that complex imputation is unnecessary. Particularly effective when the target is skewed/heavy-tailed and tree boosting benefits from log-transform plus early stopping. Also useful when memory constraints matter (many rows/columns) and you need compact dtypes and batched inference.",
+    "when_not_to_use": "Avoid if missingness is highly informative and requires model-based imputation, if categorical features are extremely high-cardinality with many rare/unseen categories (consider target/frequency encoding or CatBoost), or if the task is dominated by sequential dependencies that require true time-series validation/forecasting models. Also avoid aggressive dtype downcasting if numerical precision is critical (e.g., small deltas) or if integer ranges can overflow.",
+    "example_impact": "Not reported in the source notebook (no before/after metric values were provided)."
+  },
+  "source": {
+    "notebook_id": "6251114",
+    "notebook_title": "Starter EDA and Feature selection ASHRAE3",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/hmendonca_starter-eda-and-feature-selection-ashrae3/starter-eda-and-feature-selection-ashrae3.ipynb",
+    "competition": "ASHRAE - Great Energy Predictor III",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "Missing_Values",
+    "Overfitting"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:16:02.939541",
+  "version": "3.0"
+}

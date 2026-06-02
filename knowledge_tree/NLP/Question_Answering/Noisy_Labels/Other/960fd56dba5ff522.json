@@ -1,0 +1,109 @@
+{
+  "id": "960fd56dba5ff522",
+  "meta_tags": [
+    "retry-loop",
+    "feedback",
+    "convergence"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Noisy_Labels",
+    "solution_family": "Other",
+    "path": "NLP/Question_Answering/Noisy_Labels/Other"
+  },
+  "preview_card": {
+    "method_name": "Closed-loop prompting with error-directed follow-ups",
+    "problem_type": "LLM outputs that often contain logical errors, incomplete work, or ungrounded final answers",
+    "applicability": "Useful when outputs can be checked (via code execution, constraints, or consistency checks) and when the model can correct itself given specific feedback (e.g., tool output, contradiction prompts)",
+    "risk_warning": "Can loop without convergence; needs stopping rules and timeouts; follow-up prompts must be carefully designed to avoid drifting or producing new errors",
+    "expected_improvement": "5-15% relative accuracy improvement when combined with verification",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 1,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 2.0,
+      "compatible_models": [
+        "llm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Works when you can define 'completion' (e.g., a final boxed answer) and have a feedback signal (tool output or contradiction detection) to drive correction"
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "accuracy"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "latency"
+      ],
+      "trade_off_description": "More turns per question increases runtime and can reduce throughput under strict time budgets",
+      "expected_improvement": "2-10 percentage point gain in exact-match by converting near-misses into correct final answers"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing"
+    ],
+    "quick_tags": [
+      "self-correction",
+      "guardrails",
+      "iterative"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "re",
+      "subprocess",
+      "tempfile",
+      "collections (Counter)",
+      "random",
+      "an LLM inference library (e.g., vLLM/Transformers)",
+      "optional: numpy/sympy for executed math code"
+    ],
+    "code_snippet": "import re, tempfile, subprocess\nfrom collections import Counter\n\ndef extract_answer(text):\n    m = re.findall(r\"\\\\boxed\\{(.*?)\\}\", text, flags=re.S)\n    return [x.strip() for x in m if x.strip()]\n\ndef run_code(code, timeout=5):\n    with tempfile.TemporaryDirectory() as d:\n        path = f\"{d}/tmp.py\"\n        open(path, \"w\", encoding=\"utf-8\").write(code)\n        p = subprocess.run([\"python\", path], capture_output=True, text=True, timeout=timeout)\n        out = (p.stdout + \"\\n\" + p.stderr).strip()\n        return (p.returncode == 0), out\n\ndef refinement_loop(llm_generate, conversations, max_rounds=4):\n    collected = []\n    for _ in range(max_rounds):\n        conversations = llm_generate(conversations)\n        keep = []\n        for conv in conversations:\n            answers = [a for msg in conv if msg[\"role\"]==\"assistant\" for a in extract_answer(msg[\"content\"])]\n            if len(answers) >= 1:\n                collected.append(answers[-1])\n            else:\n                last = conv[-1][\"content\"]\n                code = \"\\n\".join(re.findall(r\"```python\\s*(.*?)\\s*```\", last, flags=re.S))\n                if code:\n                    ok, out = run_code(\"import math\\n\" + code)\n                    conv.append({\"role\":\"user\",\"content\":f\"```output\\n{out}\\n```\"})\n                else:\n                    conv.append({\"role\":\"user\",\"content\":\"Localize the first contradiction and fix from there. Put the contradiction in \\\\boxed{}.\"})\n                keep.append(conv)\n        conversations = keep\n        if not conversations:\n            break\n    cnt = Counter([a for a in collected if a])\n    return cnt.most_common(1)[0][0] if cnt else None",
+    "usage_example": "final_answer = refinement_loop(llm_generate=batch_generate_fn, conversations=seed_conversations, max_rounds=4)",
+    "integration_notes": "Inference + post-processing technique. Insert after you construct the initial prompts and before final answer selection/serialization. Requires an answer parser, a contradiction/stability gate, optional code execution sandbox, and an aggregation step to choose the final output across parallel samples.",
+    "strategy_description": "Run an iterative refinement loop around an LLM (or other generative solver) that detects outputs which are likely unreliable (missing final answer, self-contradiction, or unverified computed claims) and forces targeted follow-up turns to resolve them. If the model produced executable code, automatically run it and feed the output back to the model; otherwise, ask the model to localize the contradiction and repair from that point. This works because it converts vague failures into concrete, verifiable feedback signals (execution traces or contradiction points), increasing the chance of converging to a consistent final answer.",
+    "pseudocode": "1. Initialize N parallel conversations with a base system+user prompt for the task.\n2. For iter in 1..max_rounds:\n   a. For each conversation i:\n      - Generate assistant response with chosen decoding params.\n   b. For each conversation i:\n      - Extract candidate final answers from the assistant response (e.g., regex for \\boxed{...}, JSON field, or delimiter).\n      - If an answer is present AND passes a stability/consistency check (see step 2c), mark conversation as DONE and store its answer.\n      - Else keep conversation for refinement.\n   c. Stability/consistency check (generic):\n      - If there are >=2 assistant turns, require that the penultimate turn contains exactly one answer.\n      - Require that the latest turn does not introduce a different answer (or explicitly flags a contradiction without changing the answer).\n      - Optionally require answer parseability (numeric/int) and domain constraints.\n   d. For each remaining (not DONE) conversation i, add a targeted follow-up user message:\n      - If the last assistant message contains a code block:\n           i. Extract code.\n          ii. Wrap with standard imports/helpers.\n         iii. Optionally instrument to print key assigned variables.\n          iv. Execute with a timeout.\n           v. Append execution output/errors back to the conversation as a fenced output block.\n      - Else:\n           i. If the last assistant message mentions contradiction/uncertainty: ask it to fix starting from the contradiction point.\n          ii. Otherwise ask it to verify in reverse and localize the first contradiction; require it to present the contradiction location in a structured marker (e.g., \\boxed{...}).\n   e. If all conversations are DONE, break.\n3. Aggregate stored answers across DONE conversations:\n   - Parse to canonical form (e.g., integer); discard unparsable.\n   - Select final by majority vote (optionally tie-break with small random jitter).\n   - Apply any required post-processing (e.g., modulo or clipping) generically as per task spec.\n4. Return the aggregated final answer.",
+    "key_parameters": {
+      "num_parallel_conversations": "How many independent samples to run in parallel for robustness. Typical: 4–32 depending on latency/GPU.",
+      "max_rounds": "Max refinement iterations (generate→check→follow-up). Typical: 2–6; higher improves reliability but costs time.",
+      "decoding_temperature": "Sampling diversity; higher increases exploration but may increase inconsistency. Typical: 0.7–1.2 for multi-sample voting; 0–0.3 for deterministic.",
+      "max_tokens_per_round": "Upper bound per generation. Ensure enough room for reasoning + final format. Typical: 512–4096.",
+      "stop_sequences": "Strings that terminate generation (e.g., code fence ends). Use to prevent run-on outputs; task-dependent.",
+      "answer_extraction_rule": "Regex/JSON-path/delimiter used to find final answers. Must be strict to avoid false positives.",
+      "stability_check_policy": "Rules for accepting an answer (single-answer in penultimate, no new conflicting answers, parseable). Stricter reduces wrong accepts but may increase retries.",
+      "code_execution_timeout_s": "Max runtime for extracted code. Typical: 2–10 seconds; include safety limits.",
+      "code_sanitization_level": "Whether to restrict imports, file/network access, and builtins. Recommended: high in untrusted environments.",
+      "aggregation_method": "Majority vote, weighted vote (by confidence), or verifier-based selection. Majority vote is simplest and strong with enough samples.",
+      "instrument_assignments": "Whether to auto-print top-level assigned variables to expose intermediate values. Boolean; useful for math/logic tasks."
+    },
+    "when_to_use": "When outputs can be verified via lightweight execution (math, algorithmic reasoning, symbolic manipulation) or when the model often produces non-final/contradictory answers. Especially effective with long-chain reasoning tasks where intermediate arithmetic/logical errors are common, and when you can afford multiple samples and a few follow-up turns.",
+    "when_not_to_use": "Avoid when execution is unsafe or impossible (untrusted code environment without sandboxing), when latency budget is extremely tight (single-shot required), or when tasks are purely subjective (creative writing) where contradiction localization doesn’t yield a clear corrective signal. Also less useful if the model already has high single-pass accuracy and strict deterministic output format.",
+    "example_impact": "Not reported in the source notebook (no before/after metric or ablation provided)."
+  },
+  "source": {
+    "notebook_id": "69024281",
+    "notebook_title": "Qwen2.5-72B-Instruct with TIR",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/huikang_qwen2-5-72b-instruct-with-tir/qwen2-5-72b-instruct-with-tir.ipynb",
+    "competition": "AI Mathematical Olympiad - Progress Prize 2",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Noisy_Labels",
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:12:00.439639",
+  "version": "3.0"
+}

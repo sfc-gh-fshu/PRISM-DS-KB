@@ -1,0 +1,102 @@
+{
+  "id": "6878a784faacea5e",
+  "meta_tags": [
+    "cls_baseline",
+    "topk_spans",
+    "span_constraints"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Hyperparameter_Tuning",
+    "solution_family": "Threshold_Tuning",
+    "path": "NLP/Question_Answering/Hyperparameter_Tuning/Threshold_Tuning"
+  },
+  "preview_card": {
+    "method_name": "Null-baseline contrast scoring for span selection (and efficient top-k span search)",
+    "problem_type": "Choosing the best answer span when models can over-predict plausible spans and when 'no-answer' must be handled reliably",
+    "applicability": "Applicable to extractive QA models that output start/end logits and include a designated null position (often CLS). Select candidate start/end indices via top-k, constrain by max span length, and score spans by (start+end) minus (null_start+null_end) to normalize across examples/windows.",
+    "risk_warning": "Requires careful handling of invalid positions/masks; top-k too small can miss correct spans; contrast scoring can be miscalibrated across domains and may need a validation-tuned bias/threshold",
+    "expected_improvement": "1-6% absolute improvement in F1/EM from better no-answer handling and fewer false positives",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 500,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.2,
+      "compatible_models": [
+        "transformers",
+        "tf_keras_transformer"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Best when the model provides a null option and you need stable ranking of spans across many candidate windows."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "recall"
+      ],
+      "trade_off_description": "Aggressive null calibration can lower recall if the bias is too strong.",
+      "expected_improvement": "Reduces false positive spans (precision up), especially on unanswerable questions"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing",
+      "hyperparameter_tuning"
+    ],
+    "quick_tags": [
+      "calibration",
+      "efficient_search",
+      "robust_inference"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy"
+    ],
+    "code_snippet": "import numpy as np\n\ndef top_k_valid_indices(logits, valid_mask, k):\n    idx = np.where(valid_mask)[0]\n    if idx.size == 0:\n        return np.array([], dtype=int)\n    scores = logits[idx]\n    k = min(k, idx.size)\n    return idx[np.argpartition(scores, -k)[-k:]]\n\ndef best_calibrated_span(start_logits, end_logits, valid_mask, k=20, max_len=30, null_index=0):\n    s_idx = top_k_valid_indices(start_logits, valid_mask, k)\n    e_idx = top_k_valid_indices(end_logits, valid_mask, k)\n    if s_idx.size == 0 or e_idx.size == 0:\n        return None\n    null_score = float(start_logits[null_index] + end_logits[null_index])\n    best = (-np.inf, None, None)\n    for s in s_idx:\n        for e in e_idx:\n            if e <= s or (e - s + 1) > max_len:\n                continue\n            score = float(start_logits[s] + end_logits[e] - null_score)\n            if score > best[0]:\n                best = (score, int(s), int(e))\n    return best if best[1] is not None else None\n\ndef predict_span_or_null(start_logits, end_logits, valid_mask, threshold, **kwargs):\n    out = best_calibrated_span(start_logits, end_logits, valid_mask, **kwargs)\n    if out is None or out[0] < threshold:\n        return {\"is_null\": True}\n    return {\"is_null\": False, \"score\": out[0], \"start\": out[1], \"end\": out[2]}",
+    "usage_example": "pred = predict_span_or_null(start_logits, end_logits, valid_mask, threshold=2.0, k=20, max_len=30, null_index=0)",
+    "integration_notes": "Fits in the inference and post-processing stages after the model outputs start/end logits. Threshold tuning belongs in a hyperparameter tuning stage using a held-out validation set (or cross-validation) to select k/max_answer_length and the null-calibrated decision thresholds before generating final predictions.",
+    "strategy_description": "This strategy selects extractive QA spans by scoring candidate (start, end) pairs using the sum of start and end logits, then calibrates that score by subtracting a null baseline score (typically the CLS/no-answer position). The contrast-to-null calibration makes scores comparable across examples and helps decide when to abstain (predict no-answer) without needing perfectly calibrated probabilities. A top-k constrained span search (taking only the best k start and k end positions and enforcing length/ordering constraints) makes inference efficient while retaining most of the quality of an exhaustive search.",
+    "pseudocode": "1. Run the QA model to obtain start_logits[seq_len], end_logits[seq_len] for each input window; optionally also obtain answer_type_logits.\n2. For each window, identify valid token positions (e.g., tokens that map to original text; exclude special tokens and padding).\n3. Select candidate indices:\n   a. start_candidates = top_k_valid_indices(start_logits, k)\n   b. end_candidates   = top_k_valid_indices(end_logits, k)\n4. Enumerate candidate spans with constraints:\n   For each s in start_candidates:\n     For each e in end_candidates:\n       if e <= s: continue\n       if (e - s + 1) > max_answer_length: continue\n       span_score = start_logits[s] + end_logits[e]\n       null_score = start_logits[null_index] + end_logits[null_index]   # usually CLS at index 0\n       calibrated_score = span_score - null_score\n       store (calibrated_score, s, e)\n5. Merge candidates across all windows for the same example; sort by calibrated_score descending.\n6. Convert token indices back to original-text offsets; optionally map each short span to a containing long span region.\n7. Apply threshold tuning to decide abstention and final outputs:\n   a. If best_calibrated_score < short_threshold: output no short answer.\n   b. If best_long_span_score < long_threshold: output no long answer.\n   (Optionally use different thresholds per answer type.)\n8. During hyperparameter tuning, sweep k, max_answer_length, and thresholds on a validation set to maximize the task metric; pick the best configuration and fix it for test inference.",
+    "key_parameters": {
+      "top_k (k)": "Number of start and end positions to consider per window. Typical range: 5–50. Smaller is faster but may miss answers; larger increases compute roughly O(k^2).",
+      "max_answer_length": "Maximum allowed span length in tokens. Typical range: 10–50 depending on expected answer length distribution; too small truncates true spans, too large increases false positives.",
+      "null_index": "Token position used as the no-answer baseline (commonly CLS at position 0). Usually fixed; ensure logits at this index represent 'no answer'.",
+      "short_threshold": "Minimum calibrated score to emit a short span. Tune on validation; common to sweep a wide range (e.g., from -5 to +15 depending on logit scale).",
+      "long_threshold": "Minimum calibrated score to emit a long span (if applicable). Tune separately from short_threshold.",
+      "valid_token_mask / token_map": "Rule for excluding tokens not aligned to original text (special tokens, padding, non-mappable pieces). Must be applied before top-k selection to avoid invalid spans.",
+      "window_aggregation": "How to combine candidates across multiple overlapping windows for the same example (e.g., take global best span across windows; optionally keep top-n).",
+      "tie_breaker": "Deterministic tie-breaking when multiple spans share the same score (e.g., earlier span, shorter span, or stable insertion order)."
+    },
+    "when_to_use": "Use for extractive question answering (span selection) models that output start/end logits, especially when many questions are unanswerable or when you need a robust no-answer decision. It is particularly effective when inputs are split into overlapping windows (long contexts) because calibration against a null baseline reduces window-to-window score variance. Also useful when you need fast inference: top-k pruning makes span search tractable without large quality loss.",
+    "when_not_to_use": "Avoid when the task is generative QA (free-form answers) or when the model does not provide a meaningful null/no-answer logit (e.g., trained without unanswerable examples). It may be less helpful if answerability is guaranteed and you never want abstention, or if logits are heavily post-processed (e.g., already normalized probabilities with temperature scaling) and you have a better-calibrated confidence estimate.",
+    "example_impact": "Not reported in the source notebook (no before/after metric values provided)."
+  },
+  "source": {
+    "notebook_id": "7360641",
+    "notebook_title": "BERT Joint",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/mmmarchetti_bert-joint/bert-joint.ipynb",
+    "competition": "TensorFlow 2.0 Question Answering",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Hyperparameter_Tuning",
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:13:13.494932",
+  "version": "3.0"
+}

@@ -1,0 +1,110 @@
+{
+  "id": "95c744bbd9b98c29",
+  "meta_tags": [
+    "class_weights",
+    "multilabel_stratification",
+    "boosting_baseline"
+  ],
+  "taxonomy": {
+    "modality": "Tabular",
+    "task_type": "Classification",
+    "challenge": "Imbalanced_Data",
+    "solution_family": "Cost_Sensitive",
+    "path": "Tabular/Classification/Imbalanced_Data/Cost_Sensitive"
+  },
+  "preview_card": {
+    "method_name": "Cost-sensitive boosting + multilabel stratified CV",
+    "problem_type": "Imbalanced classification with small/medium data where naive K-fold splits create high variance and unreliable validation estimates",
+    "applicability": "Works best when (a) class imbalance exists, and (b) you have additional discrete attributes/metadata that should be proportionally represented across folds (to reduce distribution mismatch)",
+    "risk_warning": "If auxiliary labels are noisy or leakage-prone, stratifying on them can bias CV; auto class weights can overcompensate and hurt calibration; multilabel stratification may be slower",
+    "expected_improvement": "2-10% relative improvement in minority-class-sensitive metrics and/or reduced fold-to-fold variance",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 300,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.5,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": 1.5,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Train a gradient boosting model with class weights (or built-in balanced weighting) and use stratified CV; if you have multiple relevant discrete labels, use multilabel stratification to keep folds comparable."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1",
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May reduce precision and probability calibration; consider post-hoc calibration if needed.",
+      "expected_improvement": "5-15% improvement in minority class recall and more stable CV estimates"
+    },
+    "code_stages": [
+      "validation",
+      "model_definition",
+      "training_loop"
+    ],
+    "quick_tags": [
+      "robust_cv",
+      "imbalanced",
+      "strong_baseline"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "scikit-learn",
+      "iterstrat (iterative-stratification)",
+      "catboost (or LightGBM/XGBoost equivalents)"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.preprocessing import LabelEncoder\nfrom iterstrat.ml_stratifiers import MultilabelStratifiedKFold\nfrom catboost import CatBoostClassifier\n\ndef fit_cost_sensitive_gbdt_cv(X, y, aux=None, X_test=None, cat_cols=None, n_splits=5, seed=42):\n    X = X.copy(); X_test = None if X_test is None else X_test.copy()\n    if cat_cols:\n        for c in cat_cols:\n            enc = LabelEncoder()\n            X[c] = enc.fit_transform(X[c].astype(str))\n            if X_test is not None:\n                X_test[c] = enc.transform(X_test[c].astype(str))\n\n    splitter = MultilabelStratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)\n    strat_mat = aux if aux is not None else y.reshape(-1, 1)\n\n    oof = np.zeros((len(y), len(np.unique(y))))\n    test_pred = None if X_test is None else 0\n\n    params = dict(iterations=10000, learning_rate=0.01, auto_class_weights='Balanced',\n                  loss_function='MultiClass', eval_metric='MultiClass:use_weights=True',\n                  early_stopping_rounds=300, random_seed=seed, use_best_model=True)\n\n    for tr_idx, va_idx in splitter.split(X, strat_mat):\n        model = CatBoostClassifier(**params)\n        model.fit(X.iloc[tr_idx], y[tr_idx], eval_set=(X.iloc[va_idx], y[va_idx]), verbose=False)\n        oof[va_idx] = model.predict_proba(X.iloc[va_idx])\n        if X_test is not None:\n            test_pred += model.predict_proba(X_test) / n_splits\n\n    return oof, test_pred\n",
+    "usage_example": "oof_pred, test_pred = fit_cost_sensitive_gbdt_cv(X, y, aux=aux_matrix, X_test=X_test, cat_cols=categorical_cols)",
+    "integration_notes": "Use after basic preprocessing (imputation, categorical encoding or model-native handling) and before final training/submission. The CV loop produces OOF predictions for honest metric estimation and can be extended to hyperparameter tuning; fold-averaged test predictions are used for inference/ensembling.",
+    "strategy_description": "Train a gradient boosting classifier with explicit cost-sensitivity (class weights or weighted loss) and evaluate it via stratified cross-validation that is aligned not only to the target but also to auxiliary labels/metadata. Cost-sensitivity reduces bias toward the majority class by penalizing mistakes on the minority class more heavily, while stratifying folds on additional stable signals (e.g., multi-label metadata) reduces fold-to-fold distribution drift, stabilizing validation scores and early stopping behavior.",
+    "pseudocode": "1. Inputs: feature matrix X, target y (binary or multiclass), optional auxiliary matrix A (one or more columns), and model hyperparameters.\n2. Preprocess:\n   a. Encode categorical features (label/ordinal encoding or model-native categorical handling).\n   b. Keep X in a consistent column order for train/valid/test.\n3. Build CV splitter:\n   a. If auxiliary A exists: use multilabel stratified K-fold on A (optionally include y as an additional column in A).\n   b. Else: use stratified K-fold on y.\n4. Define cost-sensitivity:\n   a. Option 1: set model class weights to 'balanced' or provide explicit class_weight.\n   b. Option 2: use sample_weight per row computed from class frequencies.\n   c. Ensure evaluation metric uses weights (if supported).\n5. For each fold (train_idx, valid_idx):\n   a. Split: X_tr, y_tr = X[train_idx], y[train_idx]; X_va, y_va = X[valid_idx], y[valid_idx].\n   b. Initialize gradient boosting model with early stopping.\n   c. Fit on (X_tr, y_tr) with eval_set=(X_va, y_va) and weights enabled.\n   d. Predict probabilities on X_va; store as out-of-fold (OOF) predictions.\n   e. Predict probabilities on held-out/test; store fold predictions.\n6. Aggregate:\n   a. Compute weighted/balanced log loss (or task metric) using OOF predictions.\n   b. Average fold test probabilities for final prediction.\n7. (Optional) Tune: adjust class weights, depth/leaves, learning rate, and early stopping patience to improve minority recall and calibration.",
+    "key_parameters": {
+      "n_splits": "Number of CV folds (commonly 5 or 10). More folds reduce variance but increase runtime.",
+      "cv_stratification_target": "Use (y) for standard stratification; use auxiliary matrix A for multilabel stratification when group/metadata shifts exist. If possible, include y in the stratification matrix to preserve class balance.",
+      "class_weights": "Controls cost-sensitivity. Use 'balanced' or explicit weights (e.g., inverse class frequency). For severe imbalance, consider scaling minority weight higher than inverse frequency, but watch calibration.",
+      "loss_function": "Classification loss (e.g., logloss/cross-entropy). Prefer implementations that support class/sample weights cleanly.",
+      "eval_metric_weighted": "Ensure validation metric respects weights (e.g., weighted logloss / balanced logloss) to align training selection with the objective.",
+      "learning_rate": "Smaller values (e.g., 0.01–0.1) often improve generalization; pair with higher iterations and early stopping.",
+      "iterations_or_estimators": "Upper bound on boosting rounds (e.g., 2000–20000). Use early stopping to find the effective number.",
+      "early_stopping_rounds": "Patience for stopping (e.g., 100–1000) depending on dataset size and learning rate.",
+      "model_capacity": "Depth / num_leaves / max_leaves controls complexity; increase for non-linear interactions but regularize to prevent overfit.",
+      "regularization": "L2 (and other) regularization to reduce overfitting; tune when folds are unstable or features are noisy.",
+      "random_seed": "Set for reproducibility across splits and model training."
+    },
+    "when_to_use": "Use for tabular classification when (1) the target is imbalanced and misclassification costs are asymmetric, and/or (2) the dataset has known subpopulations or metadata-defined strata that can drift across folds. Especially helpful when validation metrics fluctuate heavily between folds, indicating unstable splits or hidden structure not captured by target-only stratification.",
+    "when_not_to_use": "Avoid when no reliable auxiliary labels/metadata exist (multilabel stratification can add noise), when auxiliary fields leak future information, or when the dataset is extremely small and high-dimensional such that adding stratification constraints makes folds too similar or infeasible. Also avoid overly aggressive class weighting if probability calibration is critical and post-calibration is not planned.",
+    "example_impact": "Not quantified in the source notebook (no before/after metric values were reported); the author notes reduced fold variance and improved results from using class weights and auxiliary-label stratification."
+  },
+  "source": {
+    "notebook_id": "38476847",
+    "notebook_title": "ICR | Simple EDA & Baseline",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/datafan07_icr-simple-eda-baseline/icr-simple-eda-baseline.ipynb",
+    "competition": "ICR - Identifying Age-Related Conditions",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Imbalanced_Data",
+    "Cross_Validation"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T05:58:21.187032",
+  "version": "3.0"
+}

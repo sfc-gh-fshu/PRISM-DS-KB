@@ -1,0 +1,110 @@
+{
+  "id": "49a77c66ba4fe806",
+  "meta_tags": [
+    "focal_loss",
+    "class_weights",
+    "cyclical_lr"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Image_Classification",
+    "challenge": "Imbalanced_Data",
+    "solution_family": "Cost_Sensitive",
+    "path": "CV/Image_Classification/Imbalanced_Data/Cost_Sensitive"
+  },
+  "preview_card": {
+    "method_name": "Cost-sensitive training + LR range test with cyclic schedules",
+    "problem_type": "Severe class imbalance causing models to ignore the minority class, plus unstable optimization sensitive to learning rate choice",
+    "applicability": "Works well for deep nets on imbalanced classification where selecting a good LR is non-trivial and minority recall matters; especially useful when you can’t easily rebalance via data collection",
+    "risk_warning": "Over-weighting the minority can inflate false positives and hurt calibration; focal loss hyperparameters (gamma/alpha) can be brittle. LR range tests based on a proxy metric (e.g., F1 on train) can mislead if it overfits—prefer monitoring a validation signal when possible.",
+    "expected_improvement": "2-10% improvement in minority recall/F1; sometimes 0.005-0.02 AUC",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": 1000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.1,
+      "compatible_models": [
+        "xgboost",
+        "lightgbm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": 5,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use weighted CE or focal loss to emphasize minority examples; pick learning-rate bounds via an LR range test, then train with cyclical LR (triangular) to improve convergence robustness."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1",
+        "auc"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "May decrease precision by 2-8% depending on class weights/gamma.",
+      "expected_improvement": "5-15% improvement in minority class recall"
+    },
+    "code_stages": [
+      "model_definition",
+      "training_loop",
+      "hyperparameter_tuning"
+    ],
+    "quick_tags": [
+      "imbalance",
+      "optimization",
+      "deep_learning"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "torch",
+      "torchvision",
+      "numpy",
+      "scikit-learn"
+    ],
+    "code_snippet": "import numpy as np\nimport torch\nimport torch.nn.functional as F\nfrom sklearn.utils.class_weight import compute_class_weight\n\nclass FocalLoss(torch.nn.Module):\n    def __init__(self, class_weights=None, gamma=2.0):\n        super().__init__(); self.w=class_weights; self.g=gamma\n    def forward(self, logits, y):\n        ce = F.cross_entropy(logits, y, weight=self.w, reduction='none')\n        pt = torch.exp(-ce)\n        return ((1-pt)**self.g * ce).mean()\n\ndef lr_range_test(model, loader, optimizer, lr_min, lr_max, steps, device):\n    sched = torch.optim.lr_scheduler.CyclicLR(optimizer, lr_min, lr_max,\n                                             step_size_up=steps, step_size_down=steps)\n    lrs, losses = [], []\n    model.train(); it = iter(loader)\n    for _ in range(steps):\n        batch = next(it)\n        x, y = batch['image'].to(device), batch['target'].to(device)\n        optimizer.zero_grad()\n        loss = F.cross_entropy(model(x), y)\n        loss.backward(); optimizer.step(); sched.step()\n        lrs.append(optimizer.param_groups[0]['lr']); losses.append(loss.item())\n    return np.array(lrs), np.array(losses)\n\ndef train_with_clr(model, train_loader, optimizer, criterion, min_lr, max_lr, steps_per_epoch, device):\n    sched = torch.optim.lr_scheduler.CyclicLR(optimizer, min_lr, max_lr,\n                                             step_size_up=2*steps_per_epoch,\n                                             step_size_down=2*steps_per_epoch)\n    model.train()\n    for batch in train_loader:\n        x, y = batch['image'].to(device), batch['target'].to(device)\n        optimizer.zero_grad()\n        loss = criterion(model(x), y)\n        loss.backward(); optimizer.step(); sched.step()\n",
+    "usage_example": "lrs, losses = lr_range_test(model, train_loader, optimizer, 1e-4, 1e-1, steps=1000, device=device)",
+    "integration_notes": "Compute class weights after creating the training split (or per-fold inside CV) and before initializing the loss. Run the LR range test early (after model/optimizer setup, before full training) to select CLR bounds. Use CLR during the main training loop with scheduler.step() per batch; perform validation/early stopping at epoch boundaries and checkpoint the best model.",
+    "strategy_description": "This strategy addresses severe class imbalance in image classification by using cost-sensitive losses (e.g., class-weighted cross-entropy or focal loss) so minority-class errors are penalized more strongly during optimization. It then tunes an effective learning-rate regime by running an LR range test (linearly increasing LR while tracking loss/metrics) to find stable min/max bounds, and trains with a cyclical learning rate (CLR) within those bounds to improve convergence and generalization without extensive manual LR tuning.",
+    "pseudocode": "1. Split data into train/valid (or use K-fold CV) preserving label proportions.\n2. Compute class weights from y_train (e.g., inverse frequency or sklearn balanced weights).\n3. Choose a cost-sensitive criterion:\n   a. Weighted Cross-Entropy: CE(logits, y, weight=class_weights)\n   b. Focal Loss: (1 - pt)^gamma * CE(logits, y, weight=class_weights)\n4. Build a pretrained backbone + task head; optionally initialize new head weights.\n5. LR range test (to pick CLR bounds):\n   a. Set lr_min_small (e.g., 1e-5 to 1e-3), lr_max_big (e.g., 1e-1 to 1)\n   b. Define scheduler that increases LR from lr_min_small to lr_max_big over N_steps (few epochs)\n   c. Train for a short run using ONLY training phase:\n      - for each batch: forward -> compute loss -> backward -> optimizer.step -> scheduler.step\n      - log (lr, loss, imbalance-aware metric such as F1/recall/AUROC)\n   d. Choose CLR bounds:\n      - min_lr: LR where loss starts decreasing consistently / metric improves\n      - max_lr: LR before loss explodes or metric collapses\n6. Full training with CLR:\n   a. Create CyclicLR scheduler with base_lr=min_lr, max_lr=max_lr\n   b. Choose step_size ~ 2 * steps_per_epoch (triangular policy common)\n   c. For each epoch:\n      - train: update model, optimizer, scheduler each batch\n      - validate: compute AUROC + threshold-based metrics (F1/recall) on probabilities\n      - early stop on validation AUROC (or chosen metric) with patience\n      - checkpoint best model + optimizer + scheduler state\n7. Inference:\n   a. Load best checkpoint\n   b. Predict probabilities; optionally use test-time augmentation and average probabilities",
+    "key_parameters": {
+      "loss_type": "Cost-sensitive objective to counter imbalance. Common choices: 'weighted_ce' or 'focal'. If imbalance is extreme, start with weighted CE; focal can help reduce dominance of easy negatives.",
+      "class_weighting_scheme": "How weights are computed (inverse frequency, 'balanced', effective-number). Start with balanced/inverse-frequency; verify it doesn't over-amplify noisy minority labels.",
+      "focal_gamma": "Strength of focal focusing term. Typical range 0–5. gamma=0 reduces to (weighted) cross-entropy; gamma≈1–2 is a common starting point.",
+      "optimizer": "SGD(+momentum) or AdamW. CLR often pairs well with SGD; AdamW also works but may need smaller max_lr.",
+      "lr_range_min": "Starting LR for LR range test. Typical 1e-5–1e-3 depending on batch size/model.",
+      "lr_range_max": "Ending LR for LR range test. Typical 1e-2–1.0; stop earlier if loss diverges.",
+      "lr_range_steps": "Total optimizer steps during LR range test (few epochs). Enough to see trend; e.g., 500–3000 steps depending on dataset size.",
+      "clr_min_lr": "Chosen lower bound from LR range test; often near where loss begins to drop reliably.",
+      "clr_max_lr": "Chosen upper bound from LR range test; often below divergence point (e.g., 3–10× smaller than the LR where loss spikes).",
+      "clr_step_size": "Half-cycle steps for CyclicLR. A common heuristic is ~2×steps_per_epoch for triangular CLR; tune 1–8×steps_per_epoch.",
+      "metric_for_selection": "Imbalance-aware metric (AUROC, F1, recall). AUROC is threshold-free; F1/recall help ensure minority sensitivity.",
+      "early_stopping_patience": "Number of epochs without improvement before stopping. Typical 1–5 for rapid iteration; larger for noisy validation."
+    },
+    "when_to_use": "Use when you have (1) strong label imbalance (e.g., minority class <10–20%), (2) a probabilistic classifier trained with gradient descent (especially deep CNN/ViT), and (3) LR sensitivity or unstable training where a well-chosen schedule materially affects results. Particularly helpful when the default LR is unclear due to changes in batch size, augmentation strength, or model backbone.",
+    "when_not_to_use": "Avoid if classes are roughly balanced, or if you can reliably fix imbalance via data-level approaches (massive minority oversampling/augmentation) without harming calibration. Also avoid relying on CLR if your training loop cannot step the scheduler per batch, if you train with extremely small batch sizes that make the LR range test too noisy, or if your primary metric is highly threshold-dependent but you cannot tune thresholds separately.",
+    "example_impact": "Not quantified in the source notebook (no before/after metric deltas reported)."
+  },
+  "source": {
+    "notebook_id": "9752001",
+    "notebook_title": "Don't turn into a Smoothie after the Shake-Up",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/allunia_don-t-turn-into-a-smoothie-after-the-shake-up/don-t-turn-into-a-smoothie-after-the-shake-up.ipynb",
+    "competition": "SIIM-ISIC Melanoma Classification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Imbalanced_Data",
+    "Hyperparameter_Tuning"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 4,
+  "created_at": "2026-03-04T06:03:56.714198",
+  "version": "3.0"
+}

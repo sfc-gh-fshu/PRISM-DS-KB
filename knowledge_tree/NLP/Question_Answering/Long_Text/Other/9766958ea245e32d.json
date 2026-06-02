@@ -1,0 +1,112 @@
+{
+  "id": "9766958ea245e32d",
+  "meta_tags": [
+    "agent_pipeline",
+    "retrieval_over_repo",
+    "decomposition"
+  ],
+  "taxonomy": {
+    "modality": "NLP",
+    "task_type": "Question_Answering",
+    "challenge": "Long_Text",
+    "solution_family": "Other",
+    "path": "NLP/Question_Answering/Long_Text/Other"
+  },
+  "preview_card": {
+    "method_name": "Select–Patch–Verify pipeline",
+    "problem_type": "Generating correct code patches when the input codebase is too large to fit into a single context window",
+    "applicability": "Works well when the agent must modify an unfamiliar repository under tight latency constraints; especially useful when only a small subset of files is relevant and you can iteratively narrow scope before generating changes.",
+    "risk_warning": "If file selection misses the true root-cause file, the patch step can confidently produce plausible but wrong diffs; requires guardrails (format checks, dry-run) to avoid invalid outputs.",
+    "expected_improvement": "10-40% higher solve rate vs single-shot patching in large repos",
+    "conditions": {
+      "max_samples": 1000000,
+      "min_samples": null,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": true,
+      "estimated_time_factor": 1.8,
+      "compatible_models": [
+        "vllm"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use an LLM to (1) select relevant files + search strings, (2) retrieve only matching snippets with context, (3) draft a patch, (4) verify and choose the best patch."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "f1"
+      ],
+      "secondary_metrics": [],
+      "trade_off_metrics": [
+        "precision"
+      ],
+      "trade_off_description": "Over-aggressive pruning can miss necessary context, lowering precision of file selection",
+      "expected_improvement": "Higher pass@1 by reducing irrelevant context and focusing the model on likely root-cause code paths"
+    },
+    "code_stages": [
+      "data_loading",
+      "data_preprocessing",
+      "inference",
+      "post_processing",
+      "validation"
+    ],
+    "quick_tags": [
+      "scalable",
+      "context_management",
+      "agentic"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "os",
+      "re",
+      "subprocess",
+      "pathlib",
+      "xml.etree.ElementTree",
+      "unidiff",
+      "LLM inference runtime (e.g., vLLM or equivalent)",
+      "a tokenizer/chat-template compatible with the chosen model"
+    ],
+    "code_snippet": "def select_patch_verify(issue_text, repo_path, llm):\n    files = list_files(repo_path, exclude=['.venv', '__pycache__', '.git', '.pytest_cache'])\n    dir_str = \"\\n\".join(files)\n\n    queries = []\n    for _ in range(N_SELECT):\n        sel = llm(generate_select_prompt(issue_text, dir_str), temp=0.6)\n        queries.append(parse_selection_xml(sel))  # {path: [terms]}\n\n    contexts = [build_context(q, context_lines=12, merge_gap=0) for q in queries]\n\n    diffs = []\n    for ctx in contexts:\n        if not ctx: continue\n        out = llm(generate_patch_prompt(issue_text, ctx), temp=0.6)\n        diffs.append(extract_unified_diff(out))\n\n    diffs = [d for d in diffs if d and valid_unified_diff(d) and patch_dry_run(repo_path, d, timeout=60)]\n    if not diffs: return None\n\n    scores = {}\n    for d in diffs:\n        votes = []\n        for _ in range(N_VERIFY):\n            v = llm(generate_verify_prompt(issue_text, d), temp=0.6)\n            votes.append('<label>Yes</label>' in v)\n        scores[d] = sum(votes)\n\n    return max(diffs, key=lambda d: (scores[d], -diff_size(d)))",
+    "usage_example": "best_diff = select_patch_verify(issue_text, repo_path, llm)",
+    "integration_notes": "Fits into an automated code-fixing pipeline after repo checkout/unpacking and before applying the final patch and running full test suites. The Select step replaces naive full-repo prompting; Patch produces a candidate unified diff; Verify should run before any expensive unit/integration tests to filter malformed or non-applicable patches.",
+    "strategy_description": "Select–Patch–Verify is a decomposition strategy for repo-level code fixing with LLMs: (1) Select likely relevant files and search cues from a repo tree and issue text, (2) Patch by generating a targeted git diff using only the most relevant code snippets, and (3) Verify by filtering invalid patches (format + dry-run) and using an LLM judge (optionally self-consistency) to pick the best candidate. It works by constraining context (reducing hallucinations), forcing the model to ground edits in concrete code excerpts, and adding a verification gate that improves reliability under long-context and multi-file ambiguity.",
+    "pseudocode": "Inputs: issue_text, repo_path\nOutputs: best_patch_diff (string) or None\n\n1) Build repo index\n   a. file_list = list_all_files(repo_path, exclude_patterns=[venv, caches, binaries, docs, etc.])\n   b. directory_summary = join(file_list, separator='\\n')\n\n2) SELECT: propose files + search strings (N samples)\n   a. for i in 1..N_select:\n        prompt_i = render_select_prompt(issue_text, directory_summary)\n        select_out_i = LLM.generate(prompt_i, sampling=select_sampling)\n        query_i = parse_structured_output(select_out_i)  # {filepath: [search_terms...]}\n        queries.append(query_i)\n\n3) Retrieve grounded context for each selection\n   a. for each query_i in queries:\n        snippets_i = []\n        for (path, terms) in query_i:\n           hits = grep_with_context(path, terms, context_lines=C)\n           merged_hits = merge_overlapping_intervals(hits, gap=G)\n           snippets_i.append(format_snippets(path, terms, merged_hits))\n        context_i = concat(snippets_i)\n        contexts.append(context_i)\n\n4) PATCH: generate candidate diffs from grounded context\n   a. candidates = []\n   b. for each context_i where context_i not empty:\n        prompt_i = render_patch_prompt(issue_text, context_i)\n        patch_out_i = LLM.generate(prompt_i, sampling=patch_sampling)\n        diff_i = extract_last_code_block(patch_out_i, language='diff')\n        candidates.append(diff_i)\n\n5) Pre-verify (cheap, deterministic filters)\n   a. valid_candidates = []\n   b. for diff in candidates:\n        if diff is None: continue\n        if not parses_as_unified_diff(diff): continue\n        if not patch_dry_run(repo_path, diff, strip_level=1, timeout=T): continue\n        valid_candidates.append(diff)\n\n6) VERIFY: LLM judging (optional self-consistency)\n   a. judgments = {diff: [] for diff in valid_candidates}\n   b. for diff in valid_candidates:\n        for k in 1..N_verify:\n            v_prompt = render_verify_prompt(issue_text, maybe_context=context_for_diff, patch=diff)\n            v_out = LLM.generate(v_prompt, sampling=verify_sampling)\n            verdict = parse_binary_label(v_out, yes_token='<label>Yes</label>')\n            judgments[diff].append(verdict)\n\n7) Choose best patch\n   a. score(diff) = count_true(judgments[diff])\n   b. best = argmax(score) with tie-breakers (e.g., shorter diff, fewer files changed)\n   c. return best if exists else None",
+    "key_parameters": {
+      "N_select": "Number of independent selection samples to generate (typical: 3–10). Higher increases recall of relevant files but costs time.",
+      "N_verify": "Number of independent verification judgments per candidate (typical: 1–5). More improves robustness via majority vote.",
+      "context_lines (C)": "Lines of code before/after each match to include (typical: 8–30). Larger helps understanding but increases prompt length.",
+      "merge_gap (G)": "Maximum line gap to merge nearby snippets into one block (typical: 0–5). Prevents duplicated/fragmented context.",
+      "exclude_patterns": "Repo paths/extensions to ignore (e.g., virtualenvs, caches, large generated assets). Reduces noise and token usage.",
+      "max_prompt_tokens / max_output_tokens": "Hard budget for context and generation. Set to fit model context and throughput constraints.",
+      "sampling_temperature": "Controls diversity for selection/patch/verify (common: 0.2–0.8). Higher helps exploration; lower helps deterministic patching.",
+      "top_p or min_p": "Nucleus/typical sampling controls (e.g., top_p 0.8–0.95 or min_p 0.01). Tune for diversity without drifting.",
+      "patch_format_validator": "Diff parser strictness (e.g., require at least one file change, unified diff headers). Prevents unusable outputs.",
+      "patch_dry_run_timeout (T)": "Seconds before canceling patch dry-run (typical: 10–120). Prevents hanging on malformed diffs.",
+      "tie_breakers": "Heuristics for selecting among equal scores (e.g., prefer fewer touched files/lines)."
+    },
+    "when_to_use": "Use when fixing bugs or implementing small-to-medium repo changes from natural-language issue descriptions, especially when the repo is too large to fit into a single prompt. Particularly effective when the correct fix is localized to a few files but identifying them requires search over the codebase.",
+    "when_not_to_use": "Avoid when the task requires broad refactors across many files, deep architectural redesign, or when you cannot run any deterministic validation (diff parsing / dry-run) and cannot afford verification calls. Also less useful when the issue is underspecified and needs interactive clarification rather than patch generation.",
+    "example_impact": "Not reported in the source notebook (no quantitative metric like pass@k, accuracy, or score deltas were logged)."
+  },
+  "source": {
+    "notebook_id": "73413301",
+    "notebook_title": "Starter notebook - Select-Patch-Verify",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/huikang_starter-notebook-select-patch-verify/starter-notebook-select-patch-verify.ipynb",
+    "competition": "Konwinski Prize",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Long_Text"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:16:55.985342",
+  "version": "3.0"
+}

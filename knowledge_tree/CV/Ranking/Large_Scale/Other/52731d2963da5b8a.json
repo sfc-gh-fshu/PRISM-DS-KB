@@ -1,0 +1,117 @@
+{
+  "id": "52731d2963da5b8a",
+  "meta_tags": [
+    "nearest_neighbors",
+    "cosine_distance",
+    "embedding_index"
+  ],
+  "taxonomy": {
+    "modality": "CV",
+    "task_type": "Ranking",
+    "challenge": "Large_Scale",
+    "solution_family": "Other",
+    "path": "CV/Ranking/Large_Scale/Other"
+  },
+  "preview_card": {
+    "method_name": "Embedding + kNN retrieval for top-k ranking",
+    "problem_type": "Need top-k ranked predictions for many classes where nearest-neighbor similarity outperforms direct softmax confidence",
+    "applicability": "Effective when labels are high-cardinality, evaluation is top-k/MAP-like, and the model can learn an embedding space where same-class items cluster; also useful when adding more reference embeddings (e.g., train+val) improves coverage",
+    "risk_warning": "Memory/time can be heavy for large reference sets (consider approximate NN/FAISS); sensitive to embedding normalization, distance metric choice, and domain shift between reference and query sets",
+    "expected_improvement": "1-6% MAP@k / Recall@k improvement versus pure softmax inference in retrieval-like settings",
+    "conditions": {
+      "max_samples": null,
+      "min_samples": 5000,
+      "max_features": null,
+      "min_features": null,
+      "requires_gpu": false,
+      "estimated_time_factor": 1.8,
+      "compatible_models": [
+        "tf_keras_cnn",
+        "pytorch_cnn",
+        "vision_transformer"
+      ],
+      "incompatible_models": [],
+      "min_imbalance_ratio": null,
+      "max_imbalance_ratio": null,
+      "requires_categorical": false,
+      "requires_numerical": false,
+      "handles_missing": true,
+      "description": "Use when evaluation rewards retrieving the correct class in the top-k and embeddings are meaningful."
+    },
+    "metric_impact": {
+      "primary_metrics": [
+        "map@k",
+        "recall@k"
+      ],
+      "secondary_metrics": [
+        "topk_accuracy"
+      ],
+      "trade_off_metrics": [
+        "latency",
+        "memory"
+      ],
+      "trade_off_description": "Higher inference latency/memory than a single forward pass; may require ANN indexing for scale.",
+      "expected_improvement": "Typically +1-6% absolute MAP@k depending on embedding quality and reference set size"
+    },
+    "code_stages": [
+      "inference",
+      "post_processing",
+      "validation"
+    ],
+    "quick_tags": [
+      "retrieval",
+      "knn",
+      "scalable_with_ann"
+    ]
+  },
+  "implementation": {
+    "dependencies": [
+      "numpy",
+      "pandas",
+      "tensorflow (or pytorch)",
+      "scikit-learn",
+      "tqdm"
+    ],
+    "code_snippet": "import numpy as np\nfrom sklearn.neighbors import NearestNeighbors\n\ndef build_knn_predictions(embed_model, X_ref, y_ref, X_query, top_k=5, knn_k=50, thr=0.5):\n    E_ref = embed_model(X_ref)\n    E_q = embed_model(X_query)\n    E_ref = E_ref / (np.linalg.norm(E_ref, axis=1, keepdims=True) + 1e-12)\n    E_q = E_q / (np.linalg.norm(E_q, axis=1, keepdims=True) + 1e-12)\n\n    knn = NearestNeighbors(n_neighbors=knn_k, metric=\"cosine\").fit(E_ref)\n    dists, idxs = knn.kneighbors(E_q, return_distance=True)\n\n    preds = []\n    for i in range(len(X_query)):\n        scores = 1.0 - dists[i]\n        labels = y_ref[idxs[i]]\n        best = {}\n        for lbl, sc in zip(labels, scores):\n            best[lbl] = max(best.get(lbl, -1e9), sc)\n        ranked = sorted(best.items(), key=lambda x: x[1], reverse=True)\n        ranked_labels = [l for l, _ in ranked]\n        if ranked[0][1] < thr:\n            out = [\"unknown\", ranked_labels[0]]\n        else:\n            out = [ranked_labels[0], \"unknown\"]\n        out += [l for l in ranked_labels[1:] if l not in out]\n        preds.append(out[:top_k])\n    return preds\n",
+    "usage_example": "pred_topk = build_knn_predictions(embed_model, X_gallery, y_gallery, X_test, top_k=5, knn_k=50, thr=best_thr)",
+    "integration_notes": "Fits after model training and before submission/serving: (1) train embedding model with a margin-based head, (2) compute and cache embeddings for the labeled reference set, (3) build a kNN/ANN index, (4) run retrieval for queries, then (5) post-process into top-k predictions (including optional open-set thresholding). Validation is used to tune the unknown/new threshold and potentially k/aggregation choices.",
+    "strategy_description": "Train a deep embedding model that maps each image (or item) into a normalized vector space where same-identity samples are close and different-identity samples are far. At inference, perform approximate or exact k-nearest-neighbor retrieval in that embedding space using cosine distance, then post-process the retrieved labels into top-k predictions with a confidence-based rule to optionally insert an \"unknown/new\" class. This works well for large-scale identification because it decouples representation learning (stage 1) from scalable retrieval (stage 2), and supports open-set behavior via a distance threshold.",
+    "pseudocode": "1. Split data into train/validation folds.\n2. Build an embedding network backbone (e.g., CNN/ViT) producing D-dim embeddings.\n3. Train with a metric-learning classification head (e.g., ArcFace/CosFace) using labels:\n   a. Forward: emb = backbone(x)\n   b. Compute margin-based logits from (emb, y)\n   c. Optimize cross-entropy over classes\n4. After training, discard the classification head; keep the embedding model.\n5. Create an embedding index for retrieval:\n   a. Compute embeddings for all reference (gallery) samples: E_ref = embed_model(X_ref)\n   b. L2-normalize embeddings (recommended for cosine)\n   c. Fit kNN / ANN index on E_ref with cosine distance.\n6. Validation (threshold selection):\n   a. Compute embeddings for validation queries: E_val\n   b. Retrieve k neighbors: (distances, indices) = knn(E_val, k)\n   c. Convert to per-query candidate labels with scores (e.g., score = 1 - cosine_distance)\n   d. Aggregate duplicates per label using max/mean score\n   e. For each candidate threshold t in a grid:\n      i. If best_score < t, insert \"unknown\" at rank-1; else put best label at rank-1 and \"unknown\" at rank-2\n      ii. Fill remaining ranks with next-best unique labels until top_k is reached\n      iii. Evaluate ranking metric (e.g., MAP@K) and pick best t\n7. Final inference:\n   a. Refit retrieval index on all available labeled data (train + optional val)\n   b. Compute embeddings for test queries and retrieve top-k neighbors\n   c. Apply the selected thresholding + aggregation to produce final top-k label predictions.\n8. Export predictions in required format (top_k labels per query).",
+    "key_parameters": {
+      "embedding_dim": "Size of embedding vector D (common: 128–1024; often 256/512 is a strong default).",
+      "backbone_type": "Feature extractor architecture (EfficientNet/ResNet/ViT). Choose based on latency/accuracy constraints.",
+      "input_resolution": "Training/inference image size; larger can improve retrieval but increases compute (typical 224–512+).",
+      "metric_learning_head": "ArcFace/CosFace/SphereFace; ArcFace is a robust default for identity problems.",
+      "arcface_scale_s": "Logit scaling (common 16–64; typical default ~30).",
+      "arcface_margin_m": "Angular margin (common 0.1–0.5; typical default 0.2–0.35).",
+      "normalize_embeddings": "Whether to L2-normalize embeddings before retrieval (recommended: true for cosine similarity).",
+      "knn_k": "Number of neighbors retrieved before post-processing (common 20–200; must be >= top_k).",
+      "distance_metric": "Cosine distance is standard for normalized embeddings; Euclidean works if embeddings are normalized similarly.",
+      "label_aggregation": "How to merge multiple retrieved samples of same label (max score is simple and effective; mean can be smoother).",
+      "unknown_threshold": "Confidence cutoff to insert an \"unknown/new\" label (tuned on validation; typical 0.1–0.9 depending on scoring).",
+      "top_k_output": "How many labels to return per query (e.g., 5).",
+      "augmentation_strength": "Flip/color jitter/cutout etc.; helps generalization but can hurt fine-grained identity if too strong.",
+      "index_type": "Exact kNN for smaller galleries; ANN (FAISS/ScaNN) for large galleries to reduce latency/memory."
+    },
+    "when_to_use": "Use for large-scale instance/identity retrieval or classification with many classes, where nearest-neighbor search in an embedding space is appropriate. Especially effective when you need top-k predictions, have fine-grained visual similarity, expect new/unknown identities at inference (open-set), or want scalable inference by indexing embeddings rather than evaluating a huge softmax over all classes.",
+    "when_not_to_use": "Avoid when classes are few and closed-set (a standard classifier is simpler), when you cannot store/index a gallery of embeddings, when labels are extremely noisy (metric learning can collapse), or when the task is not similarity-based (e.g., predicting continuous targets or global scene labels without instance-level similarity). Also less effective if you have too few samples per class to learn meaningful margins without additional tricks (e.g., sampling/mining, proxies, or heavy regularization).",
+    "example_impact": "Not reported in the source notebook (no baseline-vs-improved metric delta provided)."
+  },
+  "source": {
+    "notebook_id": "24355225",
+    "notebook_title": "HappyWhale ArcFace Baseline (TPU)",
+    "kaggle_kernel_url": "/data/fshu/dsagent/knowledge_base/run_20260203_082122/kernels/ks2019_happywhale-arcface-baseline-tpu/happywhale-arcface-baseline-tpu.ipynb",
+    "competition": "Happywhale - Whale and Dolphin Identification",
+    "medal": "bronze",
+    "original_score": null
+  },
+  "solves_challenges": [
+    "Large_Scale",
+    "High_Cardinality"
+  ],
+  "usage_count": 0,
+  "success_count": 0,
+  "generalizability_score": 5,
+  "created_at": "2026-03-04T06:15:52.461158",
+  "version": "3.0"
+}
